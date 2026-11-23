@@ -43,7 +43,7 @@ from fastapi import HTTPException
 
 from server.db import get_pool
 from server.dependencies import check_namespace_access
-from server.services.inbox_authz import Decision, lock_names, seat_attempt, seat_owning_project
+from server.services.inbox_authz import Decision, lock_names, principal_addresses, seat_attempt
 from server.services.memory_service import (
     ASK_INTENTS,
     DEATH_SCOPE,
@@ -625,28 +625,31 @@ async def _breathing_at(conn, seats: list[str], project: str,
     return out
 
 
+async def seat_record_is_live(conn, row, now: datetime) -> bool:
+    """Use the register's heartbeat and presence windows, with death taking precedence."""
+    if row["last_used_at"] is None or _cert_is_for_this_occupant(row, exact_nonce=True):
+        return False
+    if (now - row["last_used_at"]).total_seconds() < SEAT_LIVE_SECONDS:
+        return True
+    return await _presence_is_fresh(conn, row["seat"], row["project"])
+
+
 async def _claim_collision(conn, seat: str, project: str) -> bool:
-    """A competing record cannot block the project that owns the flat name."""
-    if "@" in seat or seat.startswith("machine:"):
+    """Do not allocate reserved names or names already live in another project."""
+    if "@" in seat or seat.startswith("machine:") or await principal_addresses(conn, [seat]):
         return True
     rows = await conn.fetch(
         """
-        SELECT project FROM memories
+        SELECT $5::text AS seat, project, metadata, created_at, last_used_at FROM memories
         WHERE namespace = $1 AND scope = $2 AND key = $3 AND project <> $4
-        UNION
-        SELECT project FROM seat_claimants
-        WHERE namespace = $1 AND seat = $5 AND project <> $4
-        UNION
-        SELECT NULL::text FROM principals WHERE name = $5
-        UNION
-        SELECT NULL::text FROM principal_aliases a
-        JOIN principals p ON p.id = a.principal_id
-        WHERE lower(a.alias) = $5
         """,
         SEAT_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", project, seat,
     )
-    projects = {row["project"] for row in rows}
-    return None in projects or seat_owning_project(seat, projects | {project}) != project
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        if await seat_record_is_live(conn, row, now):
+            return True
+    return False
 
 
 async def _last_claimant(conn, seat: str, project: str) -> str | None:
@@ -659,7 +662,7 @@ async def _last_claimant(conn, seat: str, project: str) -> str | None:
     )
 
 
-async def _try_insert(conn, seat: str, project: str, meta: dict) -> bool:
+async def _try_insert(conn, seat: str, project: str, meta: dict, *, checking=False) -> bool:
     """Atomically claim a free seat. True if we got it.
 
     ``ON CONFLICT DO NOTHING`` against the existing
@@ -668,12 +671,16 @@ async def _try_insert(conn, seat: str, project: str, meta: dict) -> bool:
     index, exactly one inserts, the losers get zero rows and advance to the next
     ordinal. No advisory locks, no retry loop, no transaction gymnastics.
     """
+    # The checked path can wait on a flat-name lock after its transaction starts.
+    # Record insertion order, rather than the order in which transactions started.
+    created_column = ", created_at" if checking else ""
+    created_value = ", clock_timestamp()" if checking else ""
     row = await conn.fetchrow(
-        """
+        f"""
         INSERT INTO memories
             (namespace, key, value, scope, user_id, project,
-             tags, tags_search, search_text, embedding, metadata)
-        VALUES ($1, $2, $3, $4, $5, $6, '', '', $3, NULL, $7::jsonb)
+             tags, tags_search, search_text, embedding, metadata{created_column})
+        VALUES ($1, $2, $3, $4, $5, $6, '', '', $3, NULL, $7::jsonb{created_value})
         ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
         RETURNING key
         """,
@@ -1061,7 +1068,9 @@ async def seat_claim(
                                         report_mail_block = not refuse_inheritance
                                         if report_mail_block:
                                             new_meta["inherited_mail_blocked"] = True
-                                moved = not blocked and await _try_insert(conn, preferred, project, new_meta)
+                                moved = not blocked and await _try_insert(
+                                    conn, preferred, project, new_meta, checking=checking,
+                                )
                                 if not moved and not blocked:
                                     # The name exists. Ours already (a prior re-seat, a
                                     # race with our own heartbeat) → refresh it and treat
@@ -1380,7 +1389,7 @@ async def seat_claim(
                     if report_mail_block or prior.get("inherited_mail_blocked"):
                         meta["inherited_mail_blocked"] = True
                 if row is None:
-                    if await _try_insert(conn, seat, project, meta):
+                    if await _try_insert(conn, seat, project, meta, checking=checking):
                         # LANE-4: a newly allocated occupant may inherit the
                         # lane's read-cursor (succession) — see
                         # _apply_lane_inheritance for the conditions.

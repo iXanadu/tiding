@@ -128,23 +128,16 @@ async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]
     return reserved
 
 
-def seat_owning_project(seat: str, projects) -> str | None:
-    """Select the unique longest project match for a flat seat name."""
-    from server.services.project_alias import family
+async def _seat_address_record(conn, rows, now: datetime):
+    if len(rows) == 1:
+        return rows[0]
+    from server.services.session_registry import seat_record_is_live
 
-    projects = set(projects)
-    if len(projects) == 1:
-        return next(iter(projects))
-    matches = {
-        project: len(project) if seat == project else max(
-            (len(name) for name in family(project) if seat.startswith(name + "-")),
-            default=0,
-        )
-        for project in projects
-    }
-    longest = max(matches.values(), default=0)
-    winners = [project for project, length in matches.items() if length == longest]
-    return winners[0] if longest and len(winners) == 1 else None
+    current = (row for row in rows if row["active"])
+    for row in sorted(current, key=lambda row: (row["created_at"], row["project"])):
+        if await seat_record_is_live(conn, row, now):
+            return row
+    return None
 
 
 async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[str]:
@@ -167,12 +160,14 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         SELECT substr(key, 6) AS seat, project, metadata->>'host' AS host,
                metadata->>'provider' AS provider,
                metadata->>'claimant_principal' AS claimant, true AS active,
-               (metadata->>'inherited_mail_blocked' = 'true') AS mail_blocked
+               (metadata->>'inherited_mail_blocked' = 'true') AS mail_blocked,
+               metadata, created_at, last_used_at
         FROM memories
         WHERE namespace = $1 AND scope = 'seat'
           AND (key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
         UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, false
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, false,
+               NULL, NULL, NULL
         FROM seat_claimants h
         WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
           AND NOT EXISTS (
@@ -217,20 +212,21 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
                 shared.add(f"{lane}@{host}")
 
     holds = set()
+    selected = {}
+    now = datetime.now(timezone.utc)
     for address in addresses:
         base, _, host = address.partition("@")
         if base == policy.name or base in reserved or address in reserved:
             if base == policy.name or reserved.get(base, reserved.get(address)) == {policy.name}:
                 holds.add(address)
         elif base in exact_seats:
-            rows = exact_seats[base]
-            owning_project = seat_owning_project(base, (row["project"] for row in rows))
-            if owning_project is not None and any(
-                row["project"] == owning_project and row["claimant"] == policy.name
+            if base not in selected:
+                selected[base] = await _seat_address_record(conn, exact_seats[base], now)
+            row = selected[base]
+            if (row is not None and row["claimant"] == policy.name
                 and not row["mail_blocked"]
                 and (not host or (host == (row["host"] or "").lower()
-                                  and (base, owning_project) not in exact_only)) for row in rows
-            ):
+                                  and (base, row["project"]) not in exact_only))):
                 holds.add(address)
         elif address in shared:
             holds.add(address)

@@ -584,16 +584,46 @@ async def test_rightful_project_claim_and_inbox_survive_an_unrelated_seat_record
         await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", other)
 
 
-def test_seat_owning_project_prefers_longest_match_and_fails_closed_on_ties(monkeypatch):
-    from server.services import project_alias
-    from server.services.inbox_authz import seat_owning_project
-
-    assert seat_owning_project("build-tools-seat", ["build", "build-tools"]) == "build-tools"
-    assert seat_owning_project("named-seat", ["build"]) == "build"
-    assert seat_owning_project("named-seat", ["build", "tools"]) is None
-    monkeypatch.setattr(project_alias, "_aliases", {"former": "build"})
-    assert seat_owning_project("former-seat", ["build", "tools"]) == "build"
-    assert seat_owning_project("former-seat", ["build", "former"]) is None
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parked", [False, True])
+async def test_oldest_live_seat_keeps_name_against_longer_project_prefix(
+    secured_inbox, db_pool, monkeypatch, parked,
+):
+    client, project, actors = secured_inbox
+    longer = f"{project}-tools"
+    seat = f"{longer}-seat"
+    incumbent = dict(claim_data(project), preferred_seat=seat)
+    rival = dict(claim_data(longer), preferred_seat=seat)
+    try:
+        assert await claim(client, actors["holder"], incumbent) == seat
+        if parked:
+            message = await send(client, actors["reader"], seat)
+        response = await client.post("/session/claim", headers=actors["peer"], json=rival)
+        assert response.status_code == 200, response.text
+        assert response.json()["seat"] != seat
+        assert response.json()["refusal_code"] == "seat_address_collision"
+        await client.post("/session/release", headers=actors["peer"], json={
+            key: rival[key] for key in ("project", "session_key", "session_nonce")
+        })
+        monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+        assert await claim(client, actors["peer"], rival) == seat
+        monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+        assert await claim(client, actors["holder"], incumbent) == seat
+        if not parked:
+            message = await send(client, actors["reader"], seat)
+        listed = await inbox(client, actors["holder"], [seat])
+        assert [entry["id"] for entry in listed["messages"]] == [message]
+        refused = await inbox(client, actors["peer"], [seat])
+        assert refused["refused_addresses"] == [seat]
+        await db_pool.execute(
+            "UPDATE memories SET last_used_at = NOW() - INTERVAL '1 day' WHERE key = $1",
+            f"seat/{seat}",
+        )
+        assert (await inbox(client, actors["holder"], [seat]))["refused_addresses"] == [seat]
+        assert [entry["id"] for entry in (await inbox(client, actors["admin"], [seat]))["messages"]] == [message]
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", longer)
 
 
 @pytest.mark.asyncio
