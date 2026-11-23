@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 
+from server.services.inbox_authz import decision
 from server.dependencies import check_namespace_access, get_current_principal
 from server.models import (
     AddressEntry,
@@ -53,7 +54,8 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
     rather than burning an ordinal, so a running session's address never moves
     underneath it or its watcher.
     """
-    check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "write")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, SEAT_NAMESPACE, "write")
     try:
         result = await seat_claim(
             session_key=req.session_key,
@@ -63,7 +65,10 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
             host=req.host,
             preferred_seat=req.preferred_seat,
             runtime_seat=req.runtime_seat,
+            authz=decision("/session/claim", principal),
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         # Exhausted ordinals is a caller problem (a session_key that changes
         # every claim), not a server fault — 409 so it is actionable.
@@ -106,14 +111,18 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
     The clean path: an explicit release returns the ordinal now, so the next
     session gets a tight number instead of waiting out the grace period.
     """
-    check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "write")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, SEAT_NAMESPACE, "write")
     try:
         released = await seat_release(
             req.session_key,
             req.project,
             req.evidence,
             session_nonce=req.session_nonce,
+            authz=decision("/session/release", principal),
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("seat_release failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -178,7 +187,10 @@ async def certify_death(req: DeathCertRequest, request: Request):
             cause=req.cause,
             graceful=req.graceful,
             certified_by=certifier,
+            authz=decision("/session/death", principal),
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("death_certify failed")
         raise HTTPException(status_code=500, detail="death intake failed")
@@ -198,7 +210,9 @@ async def list_addresses(request: Request, project: str | None = None):
     """
     check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "read")
     try:
-        entries = await address_register(project)
+        entries = await address_register(
+            project, decision("/session/addresses", get_current_principal(request)),
+        )
     except Exception:
         logger.exception("address_register failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -241,7 +255,10 @@ async def list_seats(req: SeatListRequest, request: Request):
     """
     check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "read")
     try:
-        seats = await seat_list(req.project, req.session_key)
+        seats = await seat_list(
+            req.project, req.session_key,
+            decision("/session/seats", get_current_principal(request)),
+        )
     except Exception:
         logger.exception("seat_list failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")

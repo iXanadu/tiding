@@ -36,9 +36,14 @@ holes this implementation closes.
 
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
+from fastapi import HTTPException
+
 from server.db import get_pool
+from server.dependencies import check_namespace_access
+from server.services.inbox_authz import Decision
 from server.services.memory_service import (
     ASK_INTENTS,
     DEATH_SCOPE,
@@ -456,7 +461,7 @@ async def _presence_is_fresh(conn, seat: str, project: str) -> bool:
     return age < SEAT_LIVE_SECONDS
 
 
-def _cert_is_for_this_occupant(row) -> bool:
+def _cert_is_for_this_occupant(row, *, exact_nonce: bool = False) -> bool:
     """SEAT-13 + REG-DEATH-1: is the death certificate about the session
     sitting here NOW, or about a predecessor who shared its name?
 
@@ -511,7 +516,7 @@ def _cert_is_for_this_occupant(row) -> bool:
     # that is the whole point — the bad cert's timestamp always looks good.
     cert_nonce = (md.get("death_certified_nonce") or "").strip()
     row_nonce = (md.get("session_nonce") or "").strip()
-    if cert_nonce and row_nonce and cert_nonce != row_nonce:
+    if row_nonce and (cert_nonce or exact_nonce) and cert_nonce != row_nonce:
         return False
 
     stamped = md.get("death_certified_at")
@@ -616,6 +621,44 @@ async def _breathing_at(conn, seats: list[str], project: str,
     return out
 
 
+@asynccontextmanager
+async def registry_write(pool):
+    """Serialize authorization and mutation of the shared seat register."""
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", 549173056)
+        yield conn
+
+
+async def _claim_collision(conn, seat: str, project: str) -> bool:
+    """Inbox seat names are flat, even across different project rows."""
+    if "@" in seat or seat.startswith("machine:"):
+        return True
+    return await conn.fetchval(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM memories
+            WHERE namespace = $1 AND scope = $2 AND key = $3
+              AND project <> $4
+            UNION ALL
+            SELECT 1 FROM principals WHERE name = $5 AND active
+            UNION ALL
+            SELECT 1 FROM principal_aliases WHERE alias = $5
+        )
+        """,
+        SEAT_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", project, seat,
+    )
+
+
+async def _last_claimant(conn, seat: str, project: str) -> str | None:
+    return await conn.fetchval(
+        """
+        SELECT claimant FROM seat_claimants
+        WHERE namespace = $1 AND seat = $2 AND project = $3
+        """,
+        SEAT_NAMESPACE, seat, project,
+    )
+
+
 async def _try_insert(conn, seat: str, project: str, meta: dict) -> bool:
     """Atomically claim a free seat. True if we got it.
 
@@ -665,9 +708,11 @@ async def _try_takeover(conn, seat: str, project: str, meta: dict,
 
 def _meta(session_key: str, session_nonce: str | None, provider: str,
           host: str | None, superseded: list[str] | None = None,
-          runtime: bool = False, preferred: str | None = None) -> dict:
+          runtime: bool = False, preferred: str | None = None,
+          claimant: str | None = None) -> dict:
     return {
         "kind": "seat",
+        "claimant_principal": claimant,
         "session_key": session_key,
         "session_nonce": session_nonce,
         "provider": provider,
@@ -699,6 +744,7 @@ async def seat_claim(
     host: str | None = None,
     preferred_seat: str | None = None,
     runtime_seat: bool = False,
+    authz: Decision | None = None,
 ) -> dict:
     """Allocate (or re-confirm) this session's unique inbox address.
 
@@ -776,27 +822,29 @@ async def seat_claim(
     grace_cutoff = now - timedelta(seconds=SEAT_GRACE_SECONDS)
 
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with registry_write(pool) as conn:
         # Step 8: the project root registers itself on first contact. Every
         # session claims, so this IS the census; claims are heartbeat-
         # throttled, so the upsert is cheap. Best-effort — the registry is
         # an observation, never a gate on the claim.
         try:
-            await conn.execute(
-                """
-                INSERT INTO memories (namespace, key, value, scope, user_id,
-                                      project, tags, tags_search, metadata,
-                                      last_used_at)
-                VALUES ($1, $2, 'project-root', $3, $4, $5, '', '',
-                        jsonb_build_object('kind', 'project-root'), NOW())
-                ON CONFLICT (namespace, key, scope, user_id, project)
-                  DO UPDATE SET last_used_at = NOW()
-                """,
-                SEAT_NAMESPACE, f"project/{project}",
-                PROJECT_REGISTRY_SCOPE, SEAT_USER_ID, project,
-            )
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO memories (namespace, key, value, scope, user_id,
+                                          project, tags, tags_search, metadata,
+                                          last_used_at)
+                    VALUES ($1, $2, 'project-root', $3, $4, $5, '', '',
+                            jsonb_build_object('kind', 'project-root'), NOW())
+                    ON CONFLICT (namespace, key, scope, user_id, project)
+                      DO UPDATE SET last_used_at = NOW()
+                    """,
+                    SEAT_NAMESPACE, f"project/{project}",
+                    PROJECT_REGISTRY_SCOPE, SEAT_USER_ID, project,
+                )
         except Exception:
             pass
+        exact_nonce = bool(authz and authz.mode == "enforce")
         # 1. Continuity: do I already hold a seat in this project?
         #
         # session_key means CONTINUITY, (key, nonce) means IDENTITY. A claim
@@ -827,7 +875,7 @@ async def seat_claim(
         # take the lowest ordinal. Same input, same seat, always.
         held_rows = await conn.fetch(
             """
-            SELECT key, metadata, last_used_at FROM memories
+            SELECT key, metadata, last_used_at, created_at FROM memories
             WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
               AND metadata->>'session_key' = $5
             """,
@@ -856,6 +904,23 @@ async def seat_claim(
             held = mine[0] if mine else ordered[0]
             held_md = _md(held)
             held_nonce = held_md.get("session_nonce")
+            held_seat = held["key"].removeprefix("seat/")
+            claimant = held_md.get("claimant_principal")
+            # A legacy row can only be attested by its live occupant, using
+            # both stored credentials. Provider and naming patterns prove nothing.
+            legacy_attested = (
+                not claimant and bool(session_nonce) and held_nonce == session_nonce
+                and held["last_used_at"] > live_cutoff
+                and not _cert_is_for_this_occupant(held, exact_nonce=exact_nonce)
+            )
+            caller = authz.name if authz else None
+            owns_held = bool(caller and (claimant == caller or legacy_attested))
+            if authz and authz.checking and not authz.admin and not owns_held:
+                authz.refuse("seat_claimant_required", held_seat)
+            if legacy_attested and caller:
+                claimant = caller
+                logger.info("seat_claimant_recorded seat=%r principal=%r",
+                            held_seat, caller)
             superseded = list(held_md.get("superseded_nonces") or [])
             same_process = (
                 bool(mine)
@@ -910,6 +975,18 @@ async def seat_claim(
                 if not same_process and held_nonce:
                     superseded.append(held_nonce)
                 held_runtime = bool(held_md.get("runtime"))
+                if legacy_attested and claimant:
+                    await conn.execute(
+                        """
+                        UPDATE memories
+                        SET metadata = metadata ||
+                            jsonb_build_object('claimant_principal', $5::text)
+                        WHERE namespace = $1 AND scope = $2
+                          AND project = $3 AND key = $4
+                        """,
+                        SEAT_NAMESPACE, SEAT_SCOPE, project, held["key"],
+                        claimant,
+                    )
 
                 # ID-2 RE-SEAT: a runtime-declared name that differs from the
                 # held seat MOVES the registration instead of losing to it.
@@ -950,9 +1027,17 @@ async def seat_claim(
                     # 2026-08-18: projalpha-app-grok's moved row lost it).
                     new_meta = _meta(session_key, session_nonce, provider,
                                      host, superseded, runtime=True,
-                                     preferred=preferred)
-                    moved = await _try_insert(conn, preferred, project, new_meta)
-                    if not moved:
+                                     preferred=preferred, claimant=caller)
+                    blocked = False
+                    if authz and authz.checking:
+                        if await _claim_collision(conn, preferred, project):
+                            blocked = authz.refuse("seat_address_collision", preferred, partial=True)
+                        if (await _address_holds_mail(conn, preferred)
+                                and not authz.admin
+                                and await _last_claimant(conn, preferred, project) != caller):
+                            blocked |= authz.refuse("seat_claimant_required", preferred, partial=True)
+                    moved = not blocked and await _try_insert(conn, preferred, project, new_meta)
+                    if not moved and not blocked:
                         # The name exists. Ours already (a prior re-seat, a
                         # race with our own heartbeat) → refresh it and treat
                         # as moved. Anyone else's → refuse; never evict for a
@@ -968,8 +1053,10 @@ async def seat_claim(
                             SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
                             project, f"seat/{preferred}",
                         )
-                        if (other is not None
-                                and _md(other).get("session_key") == session_key):
+                        if other is not None and _md(other).get("session_key") == session_key:
+                            if (authz and authz.checking and not authz.admin
+                                    and _md(other).get("claimant_principal") != caller):
+                                authz.refuse("seat_claimant_required", preferred)
                             await conn.execute(
                                 """
                                 UPDATE memories
@@ -1029,7 +1116,8 @@ async def seat_claim(
                               # must not erase what the original claim wanted.
                               preferred=held_md.get("preferred_seat")
                               or (preferred if preferred and preferred != base
-                                  else None))
+                                  else None),
+                              claimant=claimant)
                     ),
                     SEAT_NAMESPACE, SEAT_SCOPE,
                     SEAT_USER_ID, project, held["key"],
@@ -1045,6 +1133,11 @@ async def seat_claim(
                 for row in ordered:
                     if row["key"] == held["key"]:
                         continue
+                    if (authz and authz.checking and not authz.admin
+                            and _md(row).get("claimant_principal") != caller):
+                        if authz.refuse("seat_claimant_required", row["key"].removeprefix("seat/"),
+                                        partial=True):
+                            continue
                     if _md(row).get("session_nonce") != session_nonce:
                         continue  # not provably mine — never free another's seat
                     dupe = row["key"].removeprefix("seat/")
@@ -1118,7 +1211,8 @@ async def seat_claim(
             # fallback to base/ordinal is an allocation, not a choice.
             meta = _meta(session_key, session_nonce, provider, host,
                          runtime=runtime_seat and seat == preferred,
-                         preferred=distinct_preferred)
+                         preferred=distinct_preferred,
+                         claimant=authz.name if authz else None)
 
             # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
             # DECISION made by allocation_decision — the same function the
@@ -1159,7 +1253,7 @@ async def seat_claim(
                 # ("a FACT consumers may weigh") and a fresh claim rewrites
                 # metadata without it, so it clears itself on re-occupation.
                 # No extra query: the row is already in hand.
-                certified_dead=_cert_is_for_this_occupant(row),
+                certified_dead=_cert_is_for_this_occupant(row, exact_nonce=exact_nonce),
             )
             # SEAT-DEAD-HOLDER-1 (2026-10-07). R8 parks a name with open mail
             # so a STRANGER allocated the same ordinal never reads it. A
@@ -1185,7 +1279,7 @@ async def seat_claim(
                     and not runtime_seat
                     and d["reason"] in ("mail-parked", "grace-window",
                                         "live-holder")):
-                certified = _cert_is_for_this_occupant(row)
+                certified = _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
                 if certified:
                     holder_gone = True
                 elif seat in breathing or d["reason"] == "live-holder":
@@ -1223,6 +1317,21 @@ async def seat_claim(
                     parked_reason = _PARKED_REASON_TEXT.get(
                         d["reason"], d["reason"])
                 continue
+            if authz and authz.checking:
+                if await _claim_collision(conn, seat, project):
+                    if authz.refuse("seat_address_collision", seat, partial=True):
+                        parked_reason = "seat_address_collision: that name conflicts with another address"
+                        continue
+                if holds_mail and not authz.admin:
+                    prior_claimant = (_md(row).get("claimant_principal") if row
+                                      else await _last_claimant(conn, seat, project))
+                    if not prior_claimant or prior_claimant != authz.name:
+                        if authz.refuse("seat_claimant_required", seat, partial=True):
+                            parked_reason = "seat_claimant_required: that name holds mail from an unverified claimant"
+                            continue
+                        # Report mode grants the legacy allocation without
+                        # certifying authority over mail that was already parked.
+                        meta["claimant_principal"] = prior_claimant
             if row is None:
                 if await _try_insert(conn, seat, project, meta):
                     # LANE-4: a newly allocated occupant may inherit the
@@ -1254,7 +1363,7 @@ async def seat_claim(
             # while the ladder reads the guard would leave the second gate
             # wider than the first — and this is the gate that actually
             # performs the eviction.
-            takeover_cutoff = (now if _cert_is_for_this_occupant(row)
+            takeover_cutoff = (now if _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
                                else live_cutoff)
             if await _try_takeover(conn, seat, project, meta,
                                    older_than=takeover_cutoff):
@@ -1291,6 +1400,7 @@ async def death_certify(
     cause: str,
     graceful: bool | None,
     certified_by: str | None,
+    authz: Decision | None = None,
     session_nonce: str | None = None,
 ) -> dict:
     """LANE-4: record a spawner's death certificate and feed the lane cursor.
@@ -1341,7 +1451,35 @@ async def death_certify(
         "received_at": datetime.now(timezone.utc).isoformat(),
     }
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with registry_write(pool) as conn:
+        if authz and authz.checking:
+            try:
+                check_namespace_access(authz.principal, SEAT_NAMESPACE, "write", force=True)
+            except HTTPException:
+                authz.refuse("seat_write_required", seat)
+            rows = await conn.fetch(
+                """
+                SELECT key, metadata FROM memories
+                WHERE namespace = $1 AND scope = $2 AND user_id = $3
+                  AND project = $4
+                  AND (key = $5 OR ($5::text IS NULL AND metadata->>'session_key' = $6))
+                """,
+                SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project,
+                f"seat/{seat}" if seat else None, session_key,
+            )
+            current = next((r for r in rows if
+                            _md(r).get("session_nonce") == meta["session_nonce"]),
+                           rows[0] if rows else None)
+            current_meta = _md(current) if current else {}
+            if not authz.admin and (not authz.name or
+                                    current_meta.get("claimant_principal") != authz.name):
+                authz.refuse("seat_claimant_required", seat)
+            if current and (
+                (current_meta.get("session_nonce") and
+                 current_meta["session_nonce"] != meta["session_nonce"])
+                or (session_key and current_meta.get("session_key") != session_key)
+            ):
+                authz.refuse("seat_occupant_mismatch", current["key"].removeprefix("seat/"))
         row = await conn.fetchrow(
             """
             INSERT INTO memories
@@ -1566,7 +1704,8 @@ RELEASE_EVIDENCE = ("performed", "observed", "inferred")
 
 async def seat_release(session_key: str, project: str,
                        evidence: str | None = None,
-                       session_nonce: str | None = None) -> str | None:
+                       session_nonce: str | None = None,
+                       authz: Decision | None = None) -> str | None:
     """Release this session's seat. Returns the freed seat, or None.
 
     The clean path, always preferable to waiting out the grace period: an
@@ -1643,11 +1782,25 @@ async def seat_release(session_key: str, project: str,
     certain = declared != "inferred"
 
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with registry_write(pool) as conn:
         # One transaction: the DELETE→presence-stamp gap must not let a
         # successor claim+heartbeat land between them and then inherit
         # released_at (SEAT-RELEASE-FENCE-1 audit, 2026-09-09).
         async with conn.transaction():
+            if authz and authz.checking and not authz.admin:
+                rows = await conn.fetch(
+                    """
+                    SELECT key, metadata FROM memories
+                    WHERE namespace = $1 AND scope = $2 AND user_id = $3
+                      AND project = $4 AND metadata->>'session_key' = $5
+                      AND ($6::text IS NULL OR metadata->>'session_nonce' = $6)
+                    """,
+                    SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project,
+                    session_key, nonce,
+                )
+                for row in rows:
+                    if not authz.name or _md(row).get("claimant_principal") != authz.name:
+                        authz.refuse("seat_claimant_required", row["key"].removeprefix("seat/"))
             if nonce is None:
                 row = await conn.fetchrow(
                     """
@@ -1781,6 +1934,7 @@ async def _stamp_presence_released(
 async def seat_list(
     project: str | None = None,
     session_key: str | None = None,
+    authz: Decision | None = None,
 ) -> list[dict]:
     """Allocated seats, freshest first. The registry's read side.
 
@@ -1827,6 +1981,14 @@ async def seat_list(
         md = _md(r)
         age = (now - r["last_used_at"]).total_seconds()
         key = md.get("session_key")
+        if authz and authz.checking and not authz.admin and (
+            not authz.name or md.get("claimant_principal") != authz.name
+        ):
+            if authz.refuse("seat_credentials_private", r["key"].removeprefix("seat/"),
+                            partial=True):
+                if session_key:
+                    continue
+                key = None
         # SEATS-1: the watcher's beat, in the roster's exact three-valued
         # vocabulary (_watcher_state): True = beat within the freshness
         # window, mail will wake it; False = a watcher HAS beaten here and
@@ -1880,7 +2042,8 @@ async def seat_list(
     return out
 
 
-async def address_register(project: str | None = None) -> list[dict]:
+async def address_register(project: str | None = None,
+                           authz: Decision | None = None) -> list[dict]:
     """ADDR-REG: every name the store is holding, and why — the owner's view.
 
     The register the roster is not: the roster answers "who is speaking",
@@ -2158,6 +2321,12 @@ async def address_register(project: str | None = None) -> list[dict]:
                     death = None  # someone lived here after the "death"
             except (TypeError, ValueError):
                 pass  # unparseable died_at: attach as before, facts kept
+        visible_key = key
+        if authz and authz.checking and not authz.admin and (
+            not authz.name or md.get("claimant_principal") != authz.name
+        ):
+            if key and authz.refuse("seat_credentials_private", seat, partial=True):
+                visible_key = None
         out.append({
             "address": seat,
             "entry_type": "seat",
@@ -2165,9 +2334,9 @@ async def address_register(project: str | None = None) -> list[dict]:
             "provider": md.get("provider"),
             "host": md.get("host"),
             "hosts_seen": pmd.get("hosts_seen"),
-            "session_key": key,
+            "session_key": visible_key,
             "session_key_generated": bool(
-                key and key.startswith(GENERATED_KEY_PREFIX)
+                visible_key and visible_key.startswith(GENERATED_KEY_PREFIX)
             ),
             "runtime": bool(md.get("runtime")),
             "preferred_seat": md.get("preferred_seat"),

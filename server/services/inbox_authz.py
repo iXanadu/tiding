@@ -8,6 +8,7 @@ from threading import Lock
 
 from fastapi import HTTPException
 
+from server.auth import is_owner_relay
 from server.config import settings
 
 logger = logging.getLogger(__name__)
@@ -83,3 +84,83 @@ def report_snapshot() -> dict:
             "recent": list(reversed(_recent)),
             "recent_limit": REPORT_LIMIT,
         }
+
+
+async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[str]:
+    """Authorize exactly the addresses the server can associate with this principal."""
+    if policy.admin:
+        return set(addresses)
+    if not policy.name or not addresses:
+        return set()
+    if is_owner_relay(policy.principal):
+        owner = settings.owner_principal_name.strip().lower()
+        return {a for a in addresses if a.partition("@")[0] == owner}
+
+    namespace = settings.primary_namespace
+    bare = list({a.partition("@")[0] for a in addresses})
+    seats = await conn.fetch(
+        """
+        SELECT substr(key, 6) AS seat, project, metadata->>'host' AS host,
+               metadata->>'provider' AS provider,
+               metadata->>'claimant_principal' AS claimant, true AS active
+        FROM memories
+        WHERE namespace = $1 AND scope = 'seat'
+          AND (key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
+        UNION ALL
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false
+        FROM seat_claimants h
+        WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
+          AND NOT EXISTS (
+              SELECT 1 FROM memories m WHERE m.namespace = h.namespace
+                AND m.scope = 'seat' AND m.key = 'seat/' || h.seat
+                AND m.project = h.project
+          )
+        """,
+        namespace, [f"seat/{a}" for a in bare], policy.name, bare,
+    )
+    aliases = await conn.fetch(
+        """
+        SELECT name AS address, name FROM principals
+        WHERE active AND name = ANY($1::text[])
+        UNION ALL
+        SELECT a.alias AS address, p.name FROM principal_aliases a
+        JOIN principals p ON p.id = a.principal_id
+        WHERE p.active AND a.alias = ANY($1::text[])
+        """,
+        addresses,
+    )
+    reserved = {}
+    for row in aliases:
+        reserved.setdefault(row["address"], set()).add(row["name"])
+
+    exact_seats = {}
+    shared = set()
+    for seat in seats:
+        host = (seat["host"] or "").lower()
+        exact_seats.setdefault(seat["seat"], []).append(seat)
+        if seat["claimant"] != policy.name or not seat["active"]:
+            continue
+        project = seat["project"]
+        lane = f"{project}-{seat['provider']}" if seat["provider"] else None
+        shared.update(a for a in (project, lane) if a)
+        if host:
+            shared.update({f"{project}@{host}", f"machine:{host}"})
+            if lane:
+                shared.add(f"{lane}@{host}")
+
+    holds = set()
+    for address in addresses:
+        base, _, host = address.partition("@")
+        if address == policy.name or reserved.get(address) == {policy.name}:
+            holds.add(address)
+        elif address in reserved:
+            continue
+        elif base in exact_seats:
+            rows = exact_seats[base]
+            if len(rows) == 1 and rows[0]["claimant"] == policy.name and (
+                not host or host == (rows[0]["host"] or "").lower()
+            ):
+                holds.add(address)
+        elif address in shared:
+            holds.add(address)
+    return holds

@@ -37,6 +37,39 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw ON memories
     USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64);
 CREATE INDEX IF NOT EXISTS idx_memories_key ON memories (key);
+
+-- Durable claimant of a flat inbox address. Active seat rows may be deleted
+-- at release or renamed, but mail can still be addressed to the old seat.
+CREATE TABLE IF NOT EXISTS seat_claimants (
+    namespace TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    project TEXT NOT NULL,
+    claimant TEXT NOT NULL,
+    host TEXT,
+    PRIMARY KEY (namespace, seat, project)
+);
+
+ALTER TABLE seat_claimants ADD COLUMN IF NOT EXISTS host TEXT;
+
+CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO seat_claimants (namespace, seat, project, claimant, host)
+    VALUES (NEW.namespace, substr(NEW.key, 6), NEW.project,
+            NEW.metadata->>'claimant_principal', NEW.metadata->>'host')
+    ON CONFLICT (namespace, seat, project) DO UPDATE
+        SET claimant = EXCLUDED.claimant, host = EXCLUDED.host
+        WHERE (seat_claimants.claimant, seat_claimants.host) IS DISTINCT FROM
+              (EXCLUDED.claimant, EXCLUDED.host);
+    RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER remember_seat_claimant
+AFTER INSERT OR UPDATE OF metadata ON memories
+FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
+                   AND NEW.metadata->>'claimant_principal' IS NOT NULL)
+EXECUTE FUNCTION remember_seat_claimant();
+
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
 CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories (namespace);
