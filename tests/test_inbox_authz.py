@@ -477,13 +477,13 @@ async def test_named_claim_cannot_shadow_principal_or_machine_addresses(secured_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["owner", "principal", "alias"])
+@pytest.mark.parametrize("kind", ["owner", "principal", "alias", "inactive"])
+@pytest.mark.parametrize("claim_field", ["project", "host"])
 async def test_principal_mail_is_reserved_across_host_qualifiers(
-    secured_inbox, db_pool, monkeypatch, kind,
+    secured_inbox, db_pool, monkeypatch, kind, claim_field,
 ):
     client, project, actors = secured_inbox
     principal = f"{project}-peer"
-    recipient = "peer"
     if kind == "owner":
         monkeypatch.setattr(settings, "owner_principal_name", principal)
     if kind == "alias":
@@ -491,11 +491,24 @@ async def test_principal_mail_is_reserved_across_host_qualifiers(
         await principal_service.add_alias(principal, reserved.upper(), "test")
     else:
         reserved = principal
-    data = claim_data(reserved)
+    if kind == "inactive":
+        await db_pool.execute("UPDATE principals SET active = false WHERE name = $1", principal)
+    data = claim_data(reserved if claim_field == "project" else project)
+    if claim_field == "host":
+        data["host"] = reserved
     thread = f"sample/{project}"
     targets = [reserved, f"{reserved}@{data['host']}"]
+    lane = f"{data['project']}-{data['provider']}"
+    machine = f"machine:{data['host']}"
     try:
-        await claim(client, actors["holder"], data)
+        seat = await claim(client, actors["holder"], data)
+        blocked = list(dict.fromkeys([*targets, data["project"], lane, machine,
+                                      f"{lane}@{data['host']}", f"{seat}@{data['host']}"]))
+        for path, fields in (("/memory/inbox", {}), ("/memory/inbox/wait", {"timeout_seconds": 0}),
+                             ("/memory/wake/poll", {"timeout_seconds": 0})):
+            refused = await inbox(client, actors["holder"], [seat, *blocked], path, **fields)
+            assert refused["refused_addresses"] == blocked
+        targets.append(f"{lane}@{data['host']}")
         for target in targets:
             message = await send(client, actors["reader"], target, thread_id=thread)
             refused = await inbox(client, actors["holder"], [target])
@@ -510,11 +523,27 @@ async def test_principal_mail_is_reserved_across_host_qualifiers(
                                          json={"thread_id": thread, "listen_set": [target],
                                                "reader_identity": target})
             assert_refusal(response, "inbox_address_not_held")
-            listed = await inbox(client, actors[recipient], [target])
-            assert [entry["id"] for entry in listed["messages"]] == [message]
+            if kind != "inactive" and target != targets[-1]:
+                listed = await inbox(client, actors["peer"], [target])
+                assert [entry["id"] for entry in listed["messages"]] == [message]
     finally:
-        await db_pool.execute("DELETE FROM memories WHERE project = $1", reserved)
-        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", reserved)
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
+                              data["project"], machine)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", data["project"])
+
+
+@pytest.mark.asyncio
+async def test_qualified_alias_is_reserved_in_its_exact_normalized_form(secured_inbox):
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    seat = await claim(client, actors["holder"], data)
+    alias = f"{seat}@{data['host']}"
+    await principal_service.add_alias(f"{project}-peer", alias.upper(), "test")
+    message = await send(client, actors["reader"], alias)
+    refused = await inbox(client, actors["holder"], [seat, alias])
+    assert refused["refused_addresses"] == [alias]
+    listed = await inbox(client, actors["peer"], [alias])
+    assert [entry["id"] for entry in listed["messages"]] == [message]
 
 
 @pytest.mark.asyncio

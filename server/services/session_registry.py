@@ -637,11 +637,11 @@ async def _claim_collision(conn, seat: str, project: str) -> bool:
         SELECT project FROM seat_claimants
         WHERE namespace = $1 AND seat = $5 AND project <> $4
         UNION
-        SELECT NULL::text FROM principals WHERE name = $5 AND active
+        SELECT NULL::text FROM principals WHERE name = $5
         UNION
         SELECT NULL::text FROM principal_aliases a
         JOIN principals p ON p.id = a.principal_id
-        WHERE p.active AND lower(a.alias) = $5
+        WHERE lower(a.alias) = $5
         """,
         SEAT_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", project, seat,
     )

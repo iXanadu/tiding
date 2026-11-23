@@ -110,15 +110,15 @@ def report_snapshot() -> dict:
 
 
 async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]:
-    """Find active principals associated with each requested name or alias."""
+    """Find reserved principal names and aliases, including inactive principals."""
     rows = await conn.fetch(
         """
         SELECT name AS address, name FROM principals
-        WHERE active AND name = ANY($1::text[])
+        WHERE name = ANY($1::text[])
         UNION ALL
         SELECT lower(a.alias) AS address, p.name FROM principal_aliases a
         JOIN principals p ON p.id = a.principal_id
-        WHERE p.active AND lower(a.alias) = ANY($1::text[])
+        WHERE lower(a.alias) = ANY($1::text[])
         """,
         addresses,
     )
@@ -183,10 +183,19 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         """,
         namespace, [f"seat/{a}" for a in bare], policy.name, bare,
     )
-    reserved = await principal_addresses(conn, list(set(bare).union(addresses)))
+    families = {seat["project"]: family(seat["project"]) for seat in seats
+                if seat["claimant"] == policy.name and seat["active"]}
+    words = set(bare).union(addresses)
+    for seat in seats:
+        if seat["claimant"] == policy.name and seat["active"]:
+            words.update(families[seat["project"]])
+            if seat["host"]:
+                words.add(seat["host"].lower())
+    reserved = await principal_addresses(conn, list(words))
 
     exact_seats = {}
     shared = set()
+    exact_only = set()
     for seat in seats:
         host = (seat["host"] or "").lower()
         exact_seats.setdefault(seat["seat"], []).append(seat)
@@ -194,7 +203,10 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             continue
         project = seat["project"]
         lane = f"{project}-{seat['provider']}" if seat["provider"] else None
-        names = family(project)
+        names = families[project]
+        if host in reserved or any(name in reserved for name in names):
+            exact_only.add((seat["seat"], project))
+            continue
         shared.update(names)
         if lane:
             shared.add(lane)
@@ -216,7 +228,8 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             if owning_project is not None and any(
                 row["project"] == owning_project and row["claimant"] == policy.name
                 and not row["mail_blocked"]
-                and (not host or host == (row["host"] or "").lower()) for row in rows
+                and (not host or (host == (row["host"] or "").lower()
+                                  and (base, owning_project) not in exact_only)) for row in rows
             ):
                 holds.add(address)
         elif address in shared:
