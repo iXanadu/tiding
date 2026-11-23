@@ -536,6 +536,8 @@ Its sender can still act on the messages they sent, and admins retain access.
 A principal holds its own name, its registered aliases, and the seat, lane,
 project, and machine addresses backed by its recorded claims. The server
 uses the registered host for machine and host-qualified addresses.
+A long-poll request uses the address permissions evaluated when it starts.
+The next request evaluates them again.
 Project and host supplied at claim time are assertions carried by the claim.
 Verifying those assertions independently is tracked under TOKEN-BIND-1.
 An admin can access all addresses. An owner-relay token remains scoped to the

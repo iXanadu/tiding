@@ -135,3 +135,30 @@ async def test_routine_seat_listing_only_counts_redactions(client, db_pool, monk
                        for record in caplog.records)
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
+
+
+@pytest.mark.asyncio
+async def test_long_poll_authorizes_addresses_once_across_database_rounds(
+    client, db_pool, monkeypatch,
+):
+    from server.services.principal_service import create_principal
+
+    monkeypatch.setattr(settings, "require_auth", True)
+    monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+    principal = f"poll-count-{uuid4().hex[:12]}"
+    _, token = await create_principal(principal, "agent", read_namespaces=[
+        settings.primary_namespace,
+    ])
+    try:
+        with record_statements(monkeypatch) as statements:
+            response = await client.post("/memory/inbox/wait",
+                                         headers={"Authorization": f"Bearer {token}"},
+                                         json={"listen_set": [principal],
+                                               "timeout_seconds": 4.1})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "timeout"
+        assert sum("FROM seat_claimants h" in sql for sql in statements) == 1
+        assert sum("FROM principal_aliases a" in sql for sql in statements) == 1
+        assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) >= 3
+    finally:
+        await db_pool.execute("DELETE FROM principals WHERE name = $1", principal)

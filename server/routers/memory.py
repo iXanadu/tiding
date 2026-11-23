@@ -1624,33 +1624,35 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
         own.add(req.reader_identity.strip().lower())
     poll_every = 2.0
     try:
+        # Authorize this subscription once. Reissue the bounded request to
+        # pick up address changes. Never keep a DB connection across a sleep.
+        async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
+            allowed, refused, _ = scope
         while True:
-            async with inbox_read_scope(policy, listen_set, admin_expansion=True) as (allowed, refused, conn):
-                msgs = await inbox_list(
-                    listen_set=allowed,
-                    reader_identity=req.reader_identity,
-                    unread_only=True,
-                    limit=50,
-                    newest_first=True,
-                    # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
-                    created_after=since,
-                    expand_addresses=not enforced,
-                    scoped_reader=policy.name if enforced else None,
-                    connection=conn,
-                )
-                fresh = [
-                    m for m in msgs
-                    if m.created_at and m.created_at > since
-                    and (m.from_ or "").strip().lower() not in own
-                    and (req.include_fyi or (m.intent or "") != "fyi")
-                ]
-                waited = (datetime.now(timezone.utc) - started).total_seconds()
-                # Band D 10a: ephemeral wakes ride the same long-poll — a wake
-                # is a wake for the HTTP-loop harnesses too. Additive field;
-                # pre-10a clients never look at it.
-                wakes = await wake_list_fresh(
-                    listen_set=allowed, since=since, connection=conn,
-                    reader_identity=req.reader_identity, expand_addresses=not enforced)
+            msgs = await inbox_list(
+                listen_set=allowed,
+                reader_identity=req.reader_identity,
+                unread_only=True,
+                limit=50,
+                newest_first=True,
+                # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
+                created_after=since,
+                expand_addresses=not enforced,
+                scoped_reader=policy.name if enforced else None,
+            )
+            fresh = [
+                m for m in msgs
+                if m.created_at and m.created_at > since
+                and (m.from_ or "").strip().lower() not in own
+                and (req.include_fyi or (m.intent or "") != "fyi")
+            ]
+            waited = (datetime.now(timezone.utc) - started).total_seconds()
+            # Band D 10a: ephemeral wakes ride the same long-poll — a wake
+            # is a wake for the HTTP-loop harnesses too. Additive field;
+            # pre-10a clients never look at it.
+            wakes = await wake_list_fresh(
+                listen_set=allowed, since=since,
+                reader_identity=req.reader_identity, expand_addresses=not enforced)
             if fresh or wakes:
                 fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
                 return InboxWaitResponse(
