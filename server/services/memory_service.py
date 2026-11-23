@@ -538,13 +538,15 @@ async def memory_get(
         namespace, key, scope, user_id, project
     )
     all_writers = user_id == "*" and scope == "project"
+    check_inbox = authz and authz.checking and scope == INBOX_SCOPE
+    sender_column = ", metadata->>'from_principal' AS sender" if check_inbox else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
         if all_writers:
             row = await conn.fetchrow(
                 """
                 SELECT namespace, key, value, scope, user_id, project, tags,
-                       tags_search, created_at, metadata->>'from_principal' AS sender
+                       tags_search, created_at
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND project IS NOT DISTINCT FROM $4
@@ -564,8 +566,8 @@ async def memory_get(
                 user_id = row["user_id"]
         else:
             row = await conn.fetchrow(
-                """
-                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at, metadata->>'from_principal' AS sender
+                f"""
+                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at{sender_column}
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND user_id IS NOT DISTINCT FROM $4
@@ -583,7 +585,7 @@ async def memory_get(
                 user_id,
                 project,
             )
-        if authz and authz.checking and scope == INBOX_SCOPE:
+        if check_inbox:
             allowed = (
                 row and ((authz.name and row["sender"] == authz.name)
                          or user_id in await held_addresses(conn, authz, [user_id]))
@@ -1472,6 +1474,12 @@ async def inbox_send(
     return msg_id
 
 
+def _inbox_read_by_sql(parameter: int, *, scoped: bool) -> str:
+    if scoped:
+        return f"metadata->'read_labels_by_principal'->${parameter}::text"
+    return "metadata->'read_by'"
+
+
 async def inbox_unread_by_sender(
     listen_set: list[str],
     reader_identity: str,
@@ -1511,10 +1519,12 @@ async def inbox_unread_by_sender(
         listen_set += await expand_listen_set(listen_set)
     if not listen_set or not reader_identity:
         return []
+    read_by = _inbox_read_by_sql(6, scoped=scoped_reader is not None)
+    reader_args = (scoped_reader,) if scoped_reader is not None else ()
     pool = await get_pool()
     async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT COALESCE(metadata->>'from', '(unknown)') AS sender,
                    count(*) AS unread,
                    max(created_at) AS latest
@@ -1524,10 +1534,7 @@ async def inbox_unread_by_sender(
               AND user_id = ANY($3::text[])
               AND COALESCE((metadata->>'archived')::bool, false) = false
               AND COALESCE(metadata->>'status', $4) = $4
-              AND NOT COALESCE(
-                  CASE WHEN $6::text IS NULL THEN metadata->'read_by'
-                       ELSE metadata->'read_labels_by_principal'->$6::text END,
-                  '[]'::jsonb) ? $5::text
+              AND NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text
               -- jsonb_array_length() ERRORS on a non-array, and `participants`
               -- is absent on most rows and has been seen carrying a scalar.
               -- Type-check before measuring: a malformed row must fall through
@@ -1541,7 +1548,7 @@ async def inbox_unread_by_sender(
             ORDER BY max(created_at) DESC
             """,
             INBOX_NAMESPACE, INBOX_SCOPE, listen_set, INBOX_OPEN,
-            reader_identity.lower(), scoped_reader,
+            reader_identity.lower(), *reader_args,
         )
     return [
         {
@@ -1756,7 +1763,15 @@ async def inbox_list(
     # The clause is spliced in only when set (not `$9 IS NULL OR ...`): a
     # cached generic plan for the OR form cannot turn it into an index range
     # bound, which is the whole point. Without it the SQL is byte-identical.
-    after_clause = "AND created_at > $11" if created_after is not None else ""
+    read_by = _inbox_read_by_sql(9, scoped=scoped_reader is not None)
+    recipients = "user_id = ANY($3::text[])"
+    scope_args = ()
+    if scoped_reader is not None or sent_to:
+        recipients = f"""({recipients}
+                       OR (user_id = ANY($10::text[])
+                           AND metadata->>'from_principal' = $9::text))"""
+        scope_args = (scoped_reader, sent_to or [])
+    after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""
     after_args = (created_after,) if created_after is not None else ()
     pool = await get_pool()
     async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
@@ -1767,9 +1782,7 @@ async def inbox_list(
                 FROM memories
                 WHERE namespace = $1
                   AND scope = $2
-                  AND (user_id = ANY($3::text[])
-                       OR (user_id = ANY($10::text[])
-                           AND metadata->>'from_principal' = $9::text))
+                  AND {recipients}
                   AND COALESCE((metadata->>'archived')::bool, false) = false
                   AND (
                       $7::bool
@@ -1778,10 +1791,7 @@ async def inbox_list(
                   AND (
                       NOT $4::bool
                       OR $5::text IS NULL
-                      OR NOT COALESCE(
-                          CASE WHEN $9::text IS NULL THEN metadata->'read_by'
-                               ELSE metadata->'read_labels_by_principal'->$9::text END,
-                          '[]'::jsonb) ? $5::text
+                      OR NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text
                   )
                   {after_clause}
                 ORDER BY created_at DESC
@@ -1797,8 +1807,7 @@ async def inbox_list(
             limit,
             include_resolved,
             INBOX_OPEN,
-            scoped_reader,
-            sent_to or [],
+            *scope_args,
             *after_args,
         )
         messages = [_row_to_inbox_message(dict(r)) for r in rows]
@@ -3018,10 +3027,12 @@ async def inbox_unread_count(
         listen_set += await expand_listen_set(listen_set)
     if not listen_set:
         return 0
+    read_by = _inbox_read_by_sql(6, scoped=scoped_reader is not None)
+    reader_args = (scoped_reader,) if scoped_reader is not None else ()
     pool = await get_pool()
     async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         return await conn.fetchval(
-            """
+            f"""
             SELECT count(*)
             FROM memories
             WHERE namespace = $1
@@ -3031,14 +3042,11 @@ async def inbox_unread_count(
               AND COALESCE(metadata->>'status', $4) = $4
               AND (
                   $5::text IS NULL
-                  OR NOT COALESCE(
-                      CASE WHEN $6::text IS NULL THEN metadata->'read_by'
-                           ELSE metadata->'read_labels_by_principal'->$6::text END,
-                      '[]'::jsonb) ? $5::text
+                  OR NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text
               )
             """,
             INBOX_NAMESPACE, INBOX_SCOPE, listen_set, INBOX_OPEN,
-            reader_identity.lower() if reader_identity else None, scoped_reader,
+            reader_identity.lower() if reader_identity else None, *reader_args,
         )
 
 
@@ -3374,12 +3382,13 @@ async def inbox_autoresolve_stale(
     retrievable via ``include_resolved`` — nothing is deleted. The ``resolver``
     marker (``system:stale-sweep``) keeps policy drains distinct from human ones.
     """
+    read_key = "recipient_read_principals" if settings.inbox_authz_mode == "enforce" else "read_by"
     pool = await get_pool()
     async with pool.acquire() as conn:
         result = await conn.execute(
-            """
+            f"""
             UPDATE memories
-            SET metadata = COALESCE(metadata, '{}'::jsonb)
+            SET metadata = COALESCE(metadata, '{{}}'::jsonb)
                 || jsonb_build_object(
                        'status', $1::text,
                        'resolved_at', to_jsonb(now()),
@@ -3390,9 +3399,7 @@ async def inbox_autoresolve_stale(
                 WHERE namespace = $3 AND scope = $4
                   AND COALESCE(metadata->>'status', $5) = $5
                   AND COALESCE((metadata->>'archived')::bool, false) = false
-                  AND jsonb_array_length(COALESCE(
-                      metadata->(CASE WHEN $8::bool THEN 'recipient_read_principals'
-                                     ELSE 'read_by' END), '[]'::jsonb)) > 0
+                  AND jsonb_array_length(COALESCE(metadata->'{read_key}', '[]'::jsonb)) > 0
                   AND created_at < now() - make_interval(hours => $6)
                 ORDER BY created_at ASC
                 LIMIT $7
@@ -3406,7 +3413,6 @@ async def inbox_autoresolve_stale(
             INBOX_OPEN,
             older_than_hours,
             batch_size,
-            settings.inbox_authz_mode == "enforce",
         )
     # asyncpg returns a command tag like "UPDATE 138"
     return int(result.split()[-1]) if result.startswith("UPDATE") else 0

@@ -1,6 +1,7 @@
 """Measure top-level PostgreSQL statements issued by inbox request paths."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 from uuid import uuid4
 
 import asyncpg
@@ -16,17 +17,26 @@ BASELINE_COUNTS = {
     "claim": 10, "renew": 6, "send": 15, "list": 7,
     "ack": 4, "resolve": 4, "archive": 7, "release": 7,
 }
+# SHA-256 of the exact SQL strings from BASELINE_SHA, including whitespace.
+BASELINE_INBOX_QUERY_SHA256 = [
+    "62dfde35acd0ddb4831d4ca4d2439aeddcd4d02799e9f360b11c60036a899090",  # list
+    "b05d1fac5c0796d8f0edcd43e92c5f6f5c279076f8a256159964a12ae65bb8cc",  # cursor list
+    "79f861cb1548a996387a185c04aa7c788e91d5d2ddf3df578dfc73637f482663",  # unread count
+    "f8181bbaf216aff56e4adad7604953696712ec09fc57512981c8295739ae2dcb",  # unread by sender
+    "ee5bb8c79e563eaa6737ee6b3c94a9298fd4ab8a14b3442ad11a641e691b29cd",  # get
+    "66f8e43ea3b0bd54ce749b250e4a99a45f16b96ee5f5c669508ac8d2020156c9",  # stale sweep
+]
 
 
 @contextmanager
-def record_statements(monkeypatch):
+def record_statements(monkeypatch, *, exact=False):
     statements = []
     with monkeypatch.context() as patch:
         for method in ("execute", "fetch", "fetchrow", "fetchval"):
             original = getattr(asyncpg.Connection, method)
 
             async def counted(self, sql, *args, _original=original, **kwargs):
-                statements.append(" ".join(sql.split()))
+                statements.append(sql if exact else " ".join(sql.split()))
                 return await _original(self, sql, *args, **kwargs)
 
             patch.setattr(asyncpg.Connection, method, counted)
@@ -72,6 +82,41 @@ async def test_off_matches_base_request_statement_counts(client, db_pool, monkey
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
                               project, target)
+
+
+@pytest.mark.asyncio
+async def test_off_inbox_query_text_matches_base(client, db_pool, monkeypatch):
+    from server.services import memory_service
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    await project_alias.refresh(force=True)
+    await address_roles.refresh(force=True)
+    target = f"sql-text-{uuid4().hex[:12]}"
+    payload = {"listen_set": [target], "reader_identity": target}
+    with record_statements(monkeypatch, exact=True) as statements:
+        for path, body in (
+            ("/memory/inbox", payload),
+            ("/memory/inbox/wait", dict(payload, timeout_seconds=0)),
+        ):
+            response = await client.post(path, json=body)
+            assert response.status_code == 200, response.text
+        await memory_service.inbox_unread_count([target], target)
+        response = await client.post("/memory/inbox/unread-summary", json=payload)
+        assert response.status_code == 200, response.text
+        response = await client.post("/memory/get", json={
+            "namespace": settings.primary_namespace, "scope": "inbox", "user_id": target,
+            "key": f"inbox/{uuid4()}",
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "not_found"
+        await memory_service.inbox_autoresolve_stale(batch_size=0)
+    query_starts = (
+        "SELECT key, value, user_id, metadata, created_at FROM (", "SELECT count(*)",
+        "SELECT COALESCE(metadata->>'from'", "SELECT namespace, key, value, scope, user_id",
+        "UPDATE memories SET metadata = COALESCE",
+    )
+    captured = [sql for sql in statements if " ".join(sql.split()).startswith(query_starts)]
+    assert [sha256(sql.encode()).hexdigest() for sql in captured] == BASELINE_INBOX_QUERY_SHA256
 
 
 @pytest.mark.asyncio
