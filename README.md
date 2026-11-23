@@ -446,7 +446,7 @@ Built on top of the memory table. Enables Claude Code sessions (or any agent) to
 - `POST /memory/send` — Send a message to an address (supports `intent`, threading via `reply_to`, and `supersedes` to retire an earlier message)
 - `POST /memory/inbox` — List inbox messages for a set of listen addresses (open-only by default; `include_resolved` for history)
 - `POST /memory/inbox/{id}/ack` — Mark a message as read (per-reader)
-- `POST /memory/inbox/{id}/resolve` — Close a finished thread so it drains from the default view (kept, reversible; either party may resolve)
+- `POST /memory/inbox/{id}/resolve` — Close a finished thread so it drains from the default view (kept and reversible). In enforce mode, the authenticated sender, recipient address holder, or an admin may resolve it.
 - `POST /memory/inbox/{id}/archive` — Archive a message (global hide; for noise/mistakes — prefer resolve)
 - `POST /memory/inbox/wait` — Long-poll for new mail **and wakes** (what the watcher uses)
 - `POST /memory/inbox/resolve-thread` — Drain a whole finished thread in one call (your own copies only; idempotent)
