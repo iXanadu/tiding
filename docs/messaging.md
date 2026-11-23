@@ -510,20 +510,24 @@ Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
 
 - `report` evaluates the policy and preserves legacy request behavior. It
   counts at most one would-refuse decision per request. Administrators can
-  read `GET /admin/inbox-authz/report` for counts by endpoint and reason and
-  the 200 most recent records per server process. Each record includes its time,
+  read `GET /admin/inbox-authz/report` for counts by endpoint and reason,
+  counts by principal, and the 200 most recent records per server process.
+  Each record includes its time,
   authenticated principal, endpoint, reason, and target ID where available.
   The process also emits a structured warning to the server error log. Routine
   seat listings that would redact foreign credentials update the counter
-  alone. A direct lookup by session key still produces a recent record.
-  A process restart resets the counters and recent records.
+  alone. Session keys are still visible to every caller who can list seats
+  in report mode. A direct lookup by session key still produces a recent
+  record. A process restart resets the counters and recent records.
 - `enforce` applies the restrictions below. Full policy refusals return 403
   with `{"detail":{"code":"<reason>"}}`. For mixed-address reads the API still
   returns authorized results, with optional `refused_addresses` and
   `refusal_code`. Thread resolution and credential redaction can return an
   optional `refusal_code` alongside successful work.
 - `off` restores the legacy request paths. Additional claimant checks,
-  actor attribution, and authorization locks are disabled.
+  actor attribution, and authorization locks are disabled. Renewing a live
+  seat in off mode removes its claimant metadata and any inherited-mail
+  block. Retained claimant history for closed seats remains available.
 
 A new authenticated seat claim records its principal. Release and death leave
 the last claimant available for mail addressed to the closed seat. An existing
@@ -533,11 +537,20 @@ first attribution. A closed or unattested legacy seat grants no authority
 through its provider, the shape of its name, or any claimed reader label.
 Its sender can still act on the messages they sent, and admins retain access.
 
+A seat claim that report mode grants despite an inherited-mail refusal
+records the new claimant and marks the seat. Its report record identifies the
+seat as `mail_blocked_seat`. The claimant can renew or release the seat and
+file a death certificate for it. In enforce mode, the mark blocks access
+through the seat to all mail addressed to it, including new mail. Lane,
+project, and machine access follow their usual rules. Release followed by an
+accepted claim removes the mark.
+
 A principal holds its own name, its registered aliases, and the seat, lane,
 project, and machine addresses backed by its recorded claims. The server
 uses the registered host for machine and host-qualified addresses.
-A long-poll request uses the address permissions evaluated when it starts.
-The next request evaluates them again.
+During a long-poll request, the server refreshes address permissions at most
+once every 30 seconds and discards results based on permissions 30 seconds old
+or older. Losing an address stops delivery through that wait within 30 seconds.
 Project and host supplied at claim time are assertions carried by the claim.
 Verifying those assertions independently is tracked under TOKEN-BIND-1.
 An admin can access all addresses. An owner-relay token remains scoped to the

@@ -1,5 +1,6 @@
 """Authenticated inbound authorization tests."""
 
+import asyncio
 import json
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -307,6 +308,55 @@ async def test_inbox_and_related_reads_filter_unheld_addresses(secured_inbox):
                                  json={"namespace": settings.primary_namespace,
                                        "scope": "inbox", "user_id": other, "key": second})
     assert_refusal(raw_read, "inbox_party_required")
+
+
+@pytest.mark.asyncio
+async def test_long_poll_refreshes_after_seat_release(secured_inbox, monkeypatch):
+    from server.routers import memory
+
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    seat = await claim(client, actors["holder"], data)
+    clock = 100.0
+    reads = []
+    started, resume = asyncio.Event(), asyncio.Event()
+    original_list = memory.inbox_list
+
+    async def observe_read(**kwargs):
+        nonlocal clock
+        reads.append(kwargs["listen_set"])
+        if len(reads) == 1:
+            started.set()
+            await resume.wait()
+        else:
+            clock = 131.0
+        return await original_list(**kwargs)
+
+    monkeypatch.setattr(memory, "monotonic", lambda: clock)
+    monkeypatch.setattr(memory, "inbox_list", observe_read)
+    wait = asyncio.create_task(client.post("/memory/inbox/wait", headers=actors["holder"],
+                                           json={"listen_set": [seat], "timeout_seconds": 31}))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        release = {key: data[key] for key in ("project", "session_key", "session_nonce")}
+        response = await client.post("/session/release", headers=actors["holder"], json=release)
+        assert response.json()["released"] == seat
+        successor = dict(data, session_key=f"{project}-successor", session_nonce="successor")
+        assert await claim(client, actors["peer"], successor) == seat
+        await send(client, actors["reader"], seat)
+        clock = 130.0
+        resume.set()
+        response = await asyncio.wait_for(wait, timeout=5)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["status"] == "timeout"
+        assert result["messages"] == []
+        assert result["refused_addresses"] == [seat]
+        assert reads == [[seat], []]
+    finally:
+        if not wait.done():
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
 
 
 @pytest.mark.asyncio

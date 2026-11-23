@@ -3,6 +3,7 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -1600,6 +1601,9 @@ async def poll_wakes(req: InboxWaitRequest, request: Request):
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
 
+_INBOX_WAIT_AUTHZ_TTL = 30.0
+
+
 @router.post("/inbox/wait", response_model=InboxWaitResponse)
 async def wait_inbox(req: InboxWaitRequest, request: Request):
     """Block until new mail arrives for the listen_set, or timeout.
@@ -1617,43 +1621,53 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(e))
     policy = decision("/memory/inbox/wait", principal)
     enforced = policy.mode == "enforce"
-    started = datetime.now(timezone.utc)
-    since = req.since or started
+    started = monotonic()
+    since = req.since or datetime.now(timezone.utc)
     own = {a.lower() for a in listen_set}
     if req.reader_identity:
         own.add(req.reader_identity.strip().lower())
     poll_every = 2.0
+    refresh_at = started if policy.checking else float("inf")
+    allowed, refused = listen_set, []
     try:
-        # Authorize this subscription once. Reissue the bounded request to
-        # pick up address changes. Never keep a DB connection across a sleep.
-        async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
-            allowed, refused, _ = scope
         while True:
-            msgs = await inbox_list(
-                listen_set=allowed,
-                reader_identity=req.reader_identity,
-                unread_only=True,
-                limit=50,
-                newest_first=True,
-                # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
-                created_after=since,
-                expand_addresses=not enforced,
-                scoped_reader=policy.name if enforced else None,
-            )
+            now = monotonic()
+            if now >= refresh_at:
+                # Age starts before the lookup. Never keep a connection across a sleep.
+                refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
+                async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
+                    allowed, refused, _ = scope
+            msgs = []
+            if monotonic() < refresh_at:
+                msgs = await inbox_list(
+                    listen_set=allowed,
+                    reader_identity=req.reader_identity,
+                    unread_only=True,
+                    limit=50,
+                    newest_first=True,
+                    # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
+                    created_after=since,
+                    expand_addresses=not enforced,
+                    scoped_reader=policy.name if enforced else None,
+                )
             fresh = [
                 m for m in msgs
                 if m.created_at and m.created_at > since
                 and (m.from_ or "").strip().lower() not in own
                 and (req.include_fyi or (m.intent or "") != "fyi")
             ]
-            waited = (datetime.now(timezone.utc) - started).total_seconds()
             # Band D 10a: ephemeral wakes ride the same long-poll — a wake
             # is a wake for the HTTP-loop harnesses too. Additive field;
             # pre-10a clients never look at it.
-            wakes = await wake_list_fresh(
-                listen_set=allowed, since=since,
-                reader_identity=req.reader_identity, expand_addresses=not enforced)
-            if fresh or wakes:
+            wakes = []
+            if monotonic() < refresh_at:
+                wakes = await wake_list_fresh(
+                    listen_set=allowed, since=since,
+                    reader_identity=req.reader_identity, expand_addresses=not enforced)
+            now = monotonic()
+            waited = now - started
+            # A database read can straddle expiry. Recheck before returning its results.
+            if now < refresh_at and (fresh or wakes):
                 fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
                 return InboxWaitResponse(
                     **_inbox_refusal_fields(refused),
@@ -1670,7 +1684,7 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                 )
             if waited >= req.timeout_seconds:
                 return InboxWaitResponse(
-                    **_inbox_refusal_fields(refused),
+                    **_inbox_refusal_fields(refused if now < refresh_at else []),
                     status="timeout", messages=[], waited_seconds=round(waited, 1),
                     guidance="No new mail. Re-issue the wait to keep listening.",
                 )
@@ -1680,17 +1694,20 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
             # 2026-08-26: one 120s wait held SIGTERM for 116s, and callers may
             # ask for up to 300. Return the moment we are asked to stop; the
             # client re-issues, which is what it already does on a timeout.
-            sleep_for = min(poll_every, max(0.05, req.timeout_seconds - waited))
+            if now >= refresh_at and not shutting_down.is_set():
+                continue
+            sleep_for = min(poll_every, max(0, refresh_at - now),
+                            max(0.05, req.timeout_seconds - waited))
             try:
                 await asyncio.wait_for(shutting_down.wait(), timeout=sleep_for)
             except asyncio.TimeoutError:
                 pass
             if shutting_down.is_set():
+                now = monotonic()
                 return InboxWaitResponse(
-                    **_inbox_refusal_fields(refused),
+                    **_inbox_refusal_fields(refused if now < refresh_at else []),
                     status="timeout", messages=[],
-                    waited_seconds=round(
-                        (datetime.now(timezone.utc) - started).total_seconds(), 1),
+                    waited_seconds=round(now - started, 1),
                     guidance="Server is restarting — re-issue the wait to keep listening.",
                 )
     except HTTPException:
