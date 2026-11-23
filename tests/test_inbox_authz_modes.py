@@ -2,7 +2,8 @@
 
 Criterion 19b: a caller that is neither sender nor holder still has the
 legacy request carried out. Report mode adds exactly one admin-visible
-record; off mode adds none. Enforce is covered elsewhere.
+record unless the decision is counted only; off mode adds none. Enforce is
+covered elsewhere.
 """
 
 from collections import Counter, deque
@@ -58,6 +59,12 @@ def _assert_report(snapshot, mode, endpoint):
     if mode == "off":
         assert snapshot["recent"] == []
         assert snapshot["counts"] == []
+        return
+    if endpoint == "/session/seats":
+        assert snapshot["recent"] == []
+        assert snapshot["counts"] == [{
+            "endpoint": endpoint, "reason": "seat_credentials_private", "count": 1,
+        }]
         return
     assert len(snapshot["recent"]) == 1, snapshot
     record = snapshot["recent"][0]

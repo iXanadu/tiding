@@ -106,3 +106,32 @@ async def test_unrelated_seat_claims_and_message_updates_do_not_wait(client, db_
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
                               project, target)
+
+
+@pytest.mark.asyncio
+async def test_routine_seat_listing_only_counts_redactions(client, db_pool, monkeypatch, caplog):
+    from collections import Counter, deque
+
+    from server.services import inbox_authz, session_registry
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    monkeypatch.setattr(inbox_authz, "_counts", Counter())
+    monkeypatch.setattr(inbox_authz, "_recent", deque(maxlen=inbox_authz.REPORT_LIMIT))
+    project = f"routine-list-{uuid4().hex[:12]}"
+    try:
+        await session_registry.seat_claim(project, project, "codex")
+        for _ in range(1000):
+            response = await client.post("/session/seats", json={"project": project})
+            assert response.status_code == 200
+        decision = inbox_authz.decision("/memory/inbox/resolve", {"name": "sample"})
+        assert decision.refuse("inbox_party_required", "sample-id") is False
+        report = inbox_authz.report_snapshot()
+        assert [row["endpoint"] for row in report["recent"]] == ["/memory/inbox/resolve"]
+        assert report["counts"] == [
+            {"endpoint": "/memory/inbox/resolve", "reason": "inbox_party_required", "count": 1},
+            {"endpoint": "/session/seats", "reason": "seat_credentials_private", "count": 1000},
+        ]
+        assert not any("seat_credentials_private" in record.getMessage()
+                       for record in caplog.records)
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", project)

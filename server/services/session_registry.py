@@ -2025,7 +2025,7 @@ async def seat_list(
             not authz.name or md.get("claimant_principal") != authz.name
         ):
             if authz.refuse("seat_credentials_private", r["key"].removeprefix("seat/"),
-                            partial=True):
+                            partial=True, count_only=session_key is None):
                 if session_key:
                     continue
                 key = None
@@ -2365,7 +2365,7 @@ async def address_register(project: str | None = None,
         if authz and authz.checking and not authz.admin and (
             not authz.name or md.get("claimant_principal") != authz.name
         ):
-            if key and authz.refuse("seat_credentials_private", seat, partial=True):
+            if key and authz.refuse("seat_credentials_private", seat, partial=True, count_only=True):
                 visible_key = None
         out.append({
             "address": seat,

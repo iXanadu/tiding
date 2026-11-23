@@ -38,7 +38,8 @@ class Decision:
     def admin(self) -> bool:
         return bool((self.principal or {}).get("is_admin"))
 
-    def refuse(self, reason: str, target_id: str | None = None, *, partial=False) -> bool:
+    def refuse(self, reason: str, target_id: str | None = None, *,
+               partial: bool = False, count_only: bool = False) -> bool:
         """Return whether to apply the restriction, raising for a full refusal."""
         if self.mode == "off":
             return False
@@ -49,6 +50,10 @@ class Decision:
             return True
         if not self.reported:
             self.reported = True
+            if count_only:
+                with _report_lock:
+                    _counts[(self.endpoint, reason)] += 1
+                return False
             record = ReportRecord(
                 at=datetime.now(timezone.utc).isoformat(),
                 principal=self.name,

@@ -513,7 +513,9 @@ Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
   read `GET /admin/inbox-authz/report` for counts by endpoint and reason and
   the 200 most recent records per server process. Each record includes its time,
   authenticated principal, endpoint, reason, and target ID where available.
-  The process also emits a structured warning to the server error log.
+  The process also emits a structured warning to the server error log. Routine
+  seat listings that would redact foreign credentials update the counter
+  alone. A direct lookup by session key still produces a recent record.
   A process restart resets the counters and recent records.
 - `enforce` applies the restrictions below. Full policy refusals return 403
   with `{"detail":{"code":"<reason>"}}`. For mixed-address reads the API still
