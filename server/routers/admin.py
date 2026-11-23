@@ -58,7 +58,10 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 @router.get("/inbox-authz/report")
 async def inbox_authz_report(_caller=Depends(require_admin)):
-    return inbox_authz.report_snapshot()
+    return {
+        **inbox_authz.report_snapshot(),
+        "mail_blocked_seats": await inbox_authz.report_mail_blocked_seats(),
+    }
 
 
 @router.get("/memories", response_model=MemoryListResponse)

@@ -6,7 +6,7 @@ record unless the decision is counted only; off mode adds none. Enforce is
 covered elsewhere.
 """
 
-from collections import Counter, deque
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 import pytest
@@ -38,7 +38,7 @@ ENDPOINTS = {
 async def mode_env(secured_inbox, monkeypatch, request):
     mode = request.param
     monkeypatch.setattr(settings, "inbox_authz_mode", mode)
-    monkeypatch.setattr(inbox_authz, "_recent", deque())
+    monkeypatch.setattr(inbox_authz, "_recent", defaultdict(inbox_authz._recent.default_factory))
     monkeypatch.setattr(inbox_authz, "_counts", Counter())
     client, project, actors = secured_inbox
     yield client, project, actors, mode

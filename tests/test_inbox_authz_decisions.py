@@ -1,4 +1,4 @@
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 
 import pytest
 from fastapi import HTTPException
@@ -8,7 +8,7 @@ from server.services import inbox_authz
 
 @pytest.mark.parametrize("mode", ["enforce", "report", "off"])
 def test_inbox_authz_mode_decision(mode, monkeypatch):
-    records = deque()
+    records = defaultdict(deque)
     counts = Counter()
     monkeypatch.setattr(inbox_authz, "_recent", records)
     monkeypatch.setattr(inbox_authz, "_counts", counts)
@@ -25,15 +25,16 @@ def test_inbox_authz_mode_decision(mode, monkeypatch):
     if mode == "report":
         assert counts == {("/test", "sample_reason", "sample"): 1}
         assert len(records) == 1
-        assert records[0]["principal"] == "sample"
-        assert records[0]["target_id"] == "sample-id"
+        record, = records[("/test", "sample_reason", "sample")]
+        assert record["principal"] == "sample"
+        assert record["target_id"] == "sample-id"
     else:
         assert not records
         assert not counts
 
 
 def test_report_keeps_totals_and_counts_each_principal(monkeypatch):
-    monkeypatch.setattr(inbox_authz, "_recent", deque())
+    monkeypatch.setattr(inbox_authz, "_recent", defaultdict(deque))
     monkeypatch.setattr(inbox_authz, "_counts", Counter())
     endpoint, reason = "/session/seats", "seat_credentials_private"
     for name in ("one", "one", "two"):

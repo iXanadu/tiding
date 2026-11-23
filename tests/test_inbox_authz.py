@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -308,6 +309,10 @@ async def test_report_mail_block_with_empty_history_survives_off_reclaim(
     monkeypatch.setattr(settings, "inbox_authz_mode", "off")
     assert await claim(client, actors["peer"], data) == seat
     await release(data)
+    report = await client.get("/admin/inbox-authz/report", headers=actors["admin"])
+    assert {"namespace": settings.primary_namespace, "seat": seat, "project": project} in (
+        report.json()["mail_blocked_seats"]
+    )
     successor = dict(data, session_key=f"{project}-second", session_nonce="second")
     assert await claim(client, actors["peer"], successor) == seat
     monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
@@ -327,6 +332,8 @@ async def test_report_mail_block_with_empty_history_survives_off_reclaim(
     fresh = await send(client, actors["reader"], seat)
     listed = await inbox(client, actors["peer"], [seat])
     assert [entry["id"] for entry in listed["messages"]] == [fresh]
+    report = await client.get("/admin/inbox-authz/report", headers=actors["admin"])
+    assert all(record["seat"] != seat for record in report.json()["mail_blocked_seats"])
 
 
 async def inbox(client, headers, addresses, path="/memory/inbox", **fields):
@@ -686,10 +693,39 @@ async def test_inbox_authz_report_is_admin_only_and_mode_is_public(secured_inbox
     assert response.status_code == 403
     response = await client.get(path, headers=actors["admin"])
     assert response.status_code == 200, response.text
-    assert len(response.json()["recent"]) <= response.json()["recent_limit"]
+    counts = Counter((record["endpoint"], record["reason"], record["principal"])
+                     for record in response.json()["recent"])
+    assert all(count <= response.json()["recent_limit"] for count in counts.values())
     assert "counts" in response.json()
     response = await client.get("/health")
     assert response.json()["inbox_authz_mode"] == "enforce"
+
+
+@pytest.mark.asyncio
+async def test_report_flood_does_not_evict_other_principals_or_endpoints(
+    secured_inbox, monkeypatch, caplog,
+):
+    from server.services import inbox_authz
+
+    client, project, actors = secured_inbox
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    monkeypatch.setattr(inbox_authz, "_counts", Counter())
+    monkeypatch.setattr(inbox_authz, "_recent",
+                        defaultdict(lambda: deque(maxlen=inbox_authz.REPORT_LIMIT)))
+    caplog.set_level("ERROR", logger=inbox_authz.__name__)
+    target = f"{project}-unheld"
+    await inbox(client, actors["holder"], [target])
+    await inbox(client, actors["peer"], [target], "/memory/wake/poll", timeout_seconds=0)
+    for _ in range(1000):
+        await inbox(client, actors["peer"], [target])
+    response = await client.get("/admin/inbox-authz/report", headers=actors["admin"])
+    assert response.status_code == 200, response.text
+    recent = Counter((record["endpoint"], record["principal"]) for record in response.json()["recent"])
+    assert recent == {
+        ("/memory/inbox", f"{project}-holder"): 1,
+        ("/memory/wake/poll", f"{project}-peer"): 1,
+        ("/memory/inbox", f"{project}-peer"): inbox_authz.REPORT_LIMIT,
+    }
 
 
 @pytest.mark.asyncio

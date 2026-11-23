@@ -1,7 +1,7 @@
 """Authorization decisions and report-mode telemetry for inbox and seats."""
 
 import logging
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -14,7 +14,7 @@ from server.config import settings
 logger = logging.getLogger(__name__)
 REPORT_LIMIT = 200
 _counts: Counter[tuple[str, str, str]] = Counter()
-_recent: deque[dict] = deque(maxlen=REPORT_LIMIT)
+_recent: dict[tuple[str, str, str], deque[dict]] = defaultdict(lambda: deque(maxlen=REPORT_LIMIT))
 _report_lock = Lock()
 
 
@@ -65,7 +65,7 @@ class Decision:
             )
             with _report_lock:
                 self._report_record = asdict(record)
-                _recent.append(self._report_record)
+                _recent[count_key].append(self._report_record)
                 _counts[count_key] += 1
             logger.warning("inbox_authz_would_refuse %s", record)
         return False
@@ -98,15 +98,30 @@ def report_snapshot() -> dict:
             totals[(endpoint, reason)] += count
             counts_by_principal.append({"endpoint": endpoint, "reason": reason,
                                         "principal": principal or None, "count": count})
+        records = (record.copy() for bucket in _recent.values() for record in bucket)
         return {
             "counts": [
                 {"endpoint": endpoint, "reason": reason, "count": count}
                 for (endpoint, reason), count in sorted(totals.items())
             ],
             "counts_by_principal": counts_by_principal,
-            "recent": [record.copy() for record in reversed(_recent)],
+            "recent": sorted(records, key=lambda record: record["at"], reverse=True),
             "recent_limit": REPORT_LIMIT,
         }
+
+
+async def report_mail_blocked_seats() -> list[dict]:
+    from server.db import get_pool
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT namespace, seat, project FROM seat_claimants
+            WHERE mail_blocked ORDER BY namespace, project, seat
+            """,
+        )
+    return [dict(row) for row in rows]
 
 
 async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]:

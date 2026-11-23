@@ -155,13 +155,14 @@ async def test_unrelated_seat_claims_and_message_updates_do_not_wait(client, db_
 
 @pytest.mark.asyncio
 async def test_routine_seat_listing_only_counts_redactions(client, db_pool, monkeypatch, caplog):
-    from collections import Counter, deque
+    from collections import Counter, defaultdict, deque
 
     from server.services import inbox_authz, session_registry
 
     monkeypatch.setattr(settings, "inbox_authz_mode", "report")
     monkeypatch.setattr(inbox_authz, "_counts", Counter())
-    monkeypatch.setattr(inbox_authz, "_recent", deque(maxlen=inbox_authz.REPORT_LIMIT))
+    monkeypatch.setattr(inbox_authz, "_recent",
+                        defaultdict(lambda: deque(maxlen=inbox_authz.REPORT_LIMIT)))
     project = f"routine-list-{uuid4().hex[:12]}"
     try:
         await session_registry.seat_claim(project, project, "codex")
