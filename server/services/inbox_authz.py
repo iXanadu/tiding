@@ -13,6 +13,7 @@ from server.config import settings
 
 logger = logging.getLogger(__name__)
 REPORT_LIMIT = 200
+_COUNTING_SINCE = datetime.now(timezone.utc).isoformat()
 _counts: Counter[tuple[str, str, str]] = Counter()
 _recent: dict[tuple[str, str, str], deque[dict]] = defaultdict(lambda: deque(maxlen=REPORT_LIMIT))
 _report_lock = Lock()
@@ -100,6 +101,7 @@ def report_snapshot() -> dict:
                                         "principal": principal or None, "count": count})
         records = (record.copy() for bucket in _recent.values() for record in bucket)
         return {
+            "counting_since": _COUNTING_SINCE,
             "counts": [
                 {"endpoint": endpoint, "reason": reason, "count": count}
                 for (endpoint, reason), count in sorted(totals.items())

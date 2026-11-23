@@ -508,17 +508,18 @@ Small-limit reads always return the **newest** N, oldest-first for reading.
 Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
 `GET /health` reports the active mode in `inbox_authz_mode`.
 
-- `report` evaluates the policy and preserves legacy request behavior. It
-  counts at most one would-refuse decision per request. Administrators can
-  read `GET /admin/inbox-authz/report` for counts by endpoint and reason,
-  counts by principal, and the 200 most recent records per server process.
-  Each record includes its time,
-  authenticated principal, endpoint, reason, and target ID where available.
-  The process also emits a structured warning to the server error log. Routine
-  seat listings that would redact foreign credentials update the counter
-  alone. Session keys are still visible to every caller who can list seats
-  in report mode. A direct lookup by session key still produces a recent
-  record. A process restart resets the counters and recent records.
+- `report` evaluates the policy and preserves legacy request behavior.
+  Counters start when the process starts and record one would-refuse decision
+  per request. `GET /admin/inbox-authz/report` shows `counting_since`, totals
+  by endpoint and reason, the breakdown by principal, and up to 200 recent
+  records per endpoint, reason, and principal. The server logs each counted
+  decision with its time, principal, endpoint, reason, and available target
+  ID. Routine seat listings that would redact foreign session keys are the
+  exception. They update the count alone. Session keys remain visible to
+  every caller who can list seats in report mode. A direct lookup by session
+  key still produces a recent record. A process restart drops the counters
+  and recent records. Administrators can find durable mailbox blocks under
+  `mail_blocked_seats`, which reads retained seat history.
 - `enforce` applies the restrictions below. Full policy refusals return 403
   with `{"detail":{"code":"<reason>"}}`. For mixed-address reads the API still
   returns authorized results, with optional `refused_addresses` and
@@ -526,8 +527,9 @@ Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
   optional `refusal_code` alongside successful work.
 - `off` restores the legacy request paths. Additional claimant checks,
   actor attribution, and authorization locks are disabled. Renewing a live
-  seat in off mode removes its claimant metadata and any inherited-mail
-  block. Retained claimant history for closed seats remains available.
+  seat in off mode can remove the claimant and block from the live row's
+  metadata. Retained claimant history and durable mailbox blocks survive
+  off-mode renewals, releases, and reclaims.
 
 A new authenticated seat claim records its principal. Release and death leave
 the last claimant available for mail addressed to the closed seat. An existing
@@ -538,12 +540,18 @@ through its provider, the shape of its name, or any claimed reader label.
 Its sender can still act on the messages they sent, and admins retain access.
 
 A seat claim that report mode grants despite an inherited-mail refusal
-records the new claimant and marks the seat. Its report record identifies the
-seat as `mail_blocked_seat`. The claimant can renew or release the seat and
-file a death certificate for it. In enforce mode, the mark blocks access
-through the seat to all mail addressed to it, including new mail. Lane,
-project, and machine access follow their usual rules. Release followed by an
-accepted claim removes the mark.
+records the new claimant and saves a durable mark for the seat name and
+project. Its report record identifies the seat as `mail_blocked_seat`. In
+enforce mode a durable mark or a different principal in retained claimant
+history blocks access to all mail addressed to that seat, including new
+mail. The claimant can still renew, release, or file a death certificate.
+Lane, project, and machine access follow their usual rules. An accepted
+fresh claim clears the mark when made by the previous recorded claimant, by
+an admin, or when the name has no open mail.
+
+A live seat with empty history and no durable mark re-attests fully with its
+registered session key and nonce. This also applies to a claim made during
+off mode when the server has no evidence of another claimant or refusal.
 
 A principal holds its own name, its registered aliases, and the seat, lane,
 project, and machine addresses backed by its recorded claims. The server
