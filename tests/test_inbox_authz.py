@@ -464,7 +464,10 @@ async def test_own_watcher_can_file_farewell(secured_inbox, db_pool):
 async def test_named_claim_cannot_shadow_principal_or_machine_addresses(secured_inbox):
     client, project, actors = secured_inbox
     data = claim_data(project)
-    for i, address in enumerate((f"{project}-peer", f"machine:{data['host']}")):
+    principal = f"{project}-peer"
+    alias = f"{project}-alias"
+    await principal_service.add_alias(principal, alias.upper(), "test")
+    for i, address in enumerate((principal, alias, f"machine:{data['host']}")):
         response = await client.post("/session/claim", headers=actors["holder"],
                                      json=dict(data, session_key=f"{project}-key-{i}",
                                                preferred_seat=address))
@@ -485,7 +488,7 @@ async def test_principal_mail_is_reserved_across_host_qualifiers(
         monkeypatch.setattr(settings, "owner_principal_name", principal)
     if kind == "alias":
         reserved = f"{project}-alias"
-        await principal_service.add_alias(principal, reserved, "test")
+        await principal_service.add_alias(principal, reserved.upper(), "test")
     else:
         reserved = principal
     data = claim_data(reserved)

@@ -116,9 +116,9 @@ async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]
         SELECT name AS address, name FROM principals
         WHERE active AND name = ANY($1::text[])
         UNION ALL
-        SELECT a.alias AS address, p.name FROM principal_aliases a
+        SELECT lower(a.alias) AS address, p.name FROM principal_aliases a
         JOIN principals p ON p.id = a.principal_id
-        WHERE p.active AND a.alias = ANY($1::text[])
+        WHERE p.active AND lower(a.alias) = ANY($1::text[])
         """,
         addresses,
     )
