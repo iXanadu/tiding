@@ -220,3 +220,105 @@ async def test_named_succession_and_sender_resolution_after_release(secured_inbo
     assert response.status_code == 200, response.text
     await send(client, actors["reader"], seat)
     assert await claim(client, actors["holder"], new_data) == seat
+
+
+async def inbox(client, headers, addresses, path="/memory/inbox", **fields):
+    response = await client.post(path, headers=headers,
+                                 json={"listen_set": addresses, **fields})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.asyncio
+async def test_inbox_and_related_reads_filter_unheld_addresses(secured_inbox):
+    client, project, actors = secured_inbox
+    own, other = f"{project}-holder", f"{project}-peer"
+    first = await send(client, actors["reader"], own)
+    second = await send(client, actors["reader"], other)
+    result = await inbox(client, actors["holder"], [own, other])
+    assert [m["id"] for m in result["messages"]] == [first]
+    assert result["refused_addresses"] == [other]
+    assert result["refusal_code"] == "inbox_address_not_held"
+    summary = await inbox(client, actors["holder"], [own, other],
+                          "/memory/inbox/unread-summary", reader_identity=own)
+    assert summary["total"] == 1
+    assert summary["refused_addresses"] == [other]
+    wait = await inbox(client, actors["holder"], [own, other], "/memory/inbox/wait",
+                       since="2020-01-01T00:00:00Z", timeout_seconds=0)
+    assert [m["id"] for m in wait["messages"]] == [first]
+    assert wait["refused_addresses"] == [other]
+    by_sender = await inbox(client, actors["reader"], [other])
+    assert [m["id"] for m in by_sender["messages"]] == [second]
+    raw_read = await client.post("/memory/get", headers=actors["holder"],
+                                 json={"namespace": settings.primary_namespace,
+                                       "scope": "inbox", "user_id": other, "key": second})
+    assert_refusal(raw_read, "inbox_party_required")
+
+
+@pytest.mark.asyncio
+async def test_recorded_claim_holds_seat_lane_project_and_machine(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    seat = await claim(client, actors["holder"], data)
+    addresses = [seat, f"{project}-codex", project, f"machine:{data['host']}"]
+    for address in addresses:
+        message = await send(client, actors["reader"], address)
+        listed = await inbox(client, actors["holder"], [address], reader_identity=seat)
+        assert message in [m["id"] for m in listed["messages"]]
+        assert not listed["refused_addresses"]
+        for action in ("ack", "resolve"):
+            response = await client.post(f"/memory/inbox/{message}/{action}",
+                                         headers=actors["holder"],
+                                         json={"reader_identity": seat})
+            assert response.status_code == 200, response.text
+    siblings = await inbox(client, actors["peer"], addresses)
+    assert siblings["refused_addresses"] == addresses
+    assert not siblings["messages"]
+    await db_pool.execute("DELETE FROM memories WHERE user_id = $1", addresses[-1])
+
+
+@pytest.mark.asyncio
+async def test_wake_uses_mail_destinations_and_held_poll_addresses(secured_inbox):
+    client, project, actors = secured_inbox
+    holder = f"{project}-holder"
+    payload = {"ref": "sample/thread", "to": "#retired"}
+    refusal = await client.post("/memory/wake", headers=actors["reader"], json=payload)
+    assert_refusal(refusal, "wake_recipient_not_sendable")
+    response = await client.post("/memory/wake", headers=actors["reader"],
+                                 json=dict(payload, to=holder))
+    assert response.status_code == 200, response.text
+    result = await inbox(client, actors["peer"], [holder], "/memory/wake/poll")
+    assert result["wakes"] == []
+    assert result["refusal_code"] == "inbox_address_not_held"
+    assert result["refused_addresses"] == [holder]
+    result = await inbox(client, actors["holder"], [holder], "/memory/wake/poll")
+    assert [w["id"] for w in result["wakes"]] == response.json()["ids"]
+
+
+@pytest.mark.asyncio
+async def test_admin_and_owner_relay_read_boundaries(secured_inbox, monkeypatch):
+    client, project, actors = secured_inbox
+    owner, peer = f"{project}-admin", f"{project}-peer"
+    monkeypatch.setattr(settings, "owner_principal_name", owner)
+    monkeypatch.setattr(settings, "owner_relay_principals", f"{project}-reader")
+    incoming = await send(client, actors["holder"], owner)
+    foreign = await send(client, actors["holder"], peer)
+    for role in ("admin", "reader"):
+        result = await inbox(client, actors[role], [owner])
+        assert [m["id"] for m in result["messages"]] == [incoming]
+    response = await client.post("/memory/inbox", headers=actors["reader"],
+                                 json={"listen_set": [peer]})
+    assert response.status_code == 403
+    for action in ("resolve", "archive"):
+        response = await client.post(f"/memory/inbox/{foreign}/{action}",
+                                     headers=actors["admin"],
+                                     json={"reader_identity": owner})
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_janitor_keeps_climb_and_sweep_access(secured_inbox):
+    client, _, actors = secured_inbox
+    for action in ("climb", "sweep"):
+        response = await client.post(f"/admin/inbox/{action}", headers=actors["admin"])
+        assert response.status_code == 200, response.text

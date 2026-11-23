@@ -883,6 +883,8 @@ class InboxListResponse(BaseModel):
     status: str
     messages: list[InboxMessage]
     guidance: str | None = None
+    refused_addresses: list[str] | None = None
+    refusal_code: str | None = None
 
 
 # --- Per-sender unread summary (session-card badge) -----------------------
@@ -912,6 +914,8 @@ class InboxUnreadSummaryResponse(BaseModel):
     senders: list[InboxUnreadSender]
     total: int
     guidance: str | None = None
+    refused_addresses: list[str] | None = None
+    refusal_code: str | None = None
 
 
 # --- Inbox long-poll wait (any-harness wake primitive) --------------------
@@ -938,6 +942,8 @@ class InboxWaitResponse(BaseModel):
     messages: list["InboxMessage"]
     waited_seconds: float
     guidance: str | None = None
+    refused_addresses: list[str] | None = None
+    refusal_code: str | None = None
     # Band D 10a: ephemeral wakes for the listen_set — an utterance's ping,
     # never a letter (O6). Additive; pre-10a clients ignore it.
     wakes: list["WakeEvent"] = []

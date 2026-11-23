@@ -110,7 +110,7 @@ from server.services.memory_service import (
     roster_list,
 )
 
-from server.services.inbox_authz import decision
+from server.services.inbox_authz import decision, scope_listen_set
 from server.auth import is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
 
@@ -350,7 +350,8 @@ async def set_memory(req: MemorySetRequest, request: Request):
 async def get_memory(req: MemoryGetRequest, request: Request):
     _reject_wake_read(req.scope)
     logger.debug(f"GET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
-    check_namespace_access(get_current_principal(request), req.namespace, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, req.namespace, "read")
     try:
         item = await memory_get(
             namespace=req.namespace,
@@ -358,6 +359,7 @@ async def get_memory(req: MemoryGetRequest, request: Request):
             scope=req.scope,
             user_id=req.user_id,
             project=req.project,
+            authz=decision("/memory/get", principal),
         )
         if item:
             return MemoryGetResponse(status="ok", memory=item)
@@ -379,7 +381,9 @@ async def get_memory(req: MemoryGetRequest, request: Request):
                 for w in others
             ]
         return MemoryGetResponse(status="not_found", partition_warnings=warnings)
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         logger.exception("memory_get failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
@@ -458,9 +462,14 @@ async def search_memory(req: MemorySearchRequest, request: Request):
             except ValueError:
                 listen_set = []
             if listen_set:
+                policy = decision("/memory/search", principal)
+                listen_set, _ = await scope_listen_set(policy, listen_set)
+                enforced = policy.mode == "enforce"
                 banner_dict = await inbox_banner(
                     listen_set=listen_set,
                     reader_identity=req.reader_identity,
+                    expand_addresses=not enforced,
+                    scoped_reader=policy.name if enforced else None,
                 )
                 if banner_dict:
                     banner = InboxBanner(**banner_dict)
@@ -808,6 +817,14 @@ def _participant_set(recipients: list[str], sender: str | None) -> list[str]:
     return out
 
 
+def _correct_recipients(raw_targets):
+    return [autocorrect_address(target) for target in raw_targets]
+
+
+def _retired_recipient_addresses(corrected):
+    return [target for target, _ in corrected if target.startswith("#")]
+
+
 @router.post("/send", response_model=InboxSendResponse)
 async def send_inbox(req: InboxSendRequest, request: Request):
     """Send an inbox message to a project, machine, #channel, or a list of
@@ -841,9 +858,7 @@ async def send_inbox(req: InboxSendRequest, request: Request):
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
     raw_targets = req.to if isinstance(req.to, list) else [req.to]
     try:
-        corrected: list[tuple[str, str | None]] = [
-            autocorrect_address(t) for t in raw_targets
-        ]
+        corrected = _correct_recipients(raw_targets)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     # Step 18 (#channels rip): '#'-addressed mail is refused at the door.
@@ -853,7 +868,7 @@ async def send_inbox(req: InboxSendRequest, request: Request):
     # writer that still targets '#' must fail LOUD (WIRE-1), and the guidance
     # must not pretend equivalence: #devagents was box-wide, and no single
     # project channel is its rename.
-    _hash_targets = [t for t, _ in corrected if t.startswith("#")]
+    _hash_targets = _retired_recipient_addresses(corrected)
     if _hash_targets:
         raise HTTPException(
             status_code=409,
@@ -1263,6 +1278,12 @@ async def send_inbox(req: InboxSendRequest, request: Request):
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
 
+def _inbox_refusal_fields(refused: list[str]) -> dict:
+    if not refused:
+        return {}
+    return {"refused_addresses": refused, "refusal_code": "inbox_address_not_held"}
+
+
 @router.post("/inbox", response_model=InboxListResponse)
 async def list_inbox(req: InboxListRequest, request: Request):
     """List inbox messages for the given listen_set."""
@@ -1282,6 +1303,10 @@ async def list_inbox(req: InboxListRequest, request: Request):
                 detail="This principal may read only the owner's inbox. "
                        "Refused addresses: " + ", ".join(_foreign[:8]))
     try:
+        policy = decision("/memory/inbox", _principal)
+        requested = listen_set
+        listen_set, refused = await scope_listen_set(policy, listen_set, admin_expansion=True)
+        enforced = policy.mode == "enforce"
         messages = await inbox_list(
             listen_set=listen_set,
             reader_identity=req.reader_identity,
@@ -1291,14 +1316,15 @@ async def list_inbox(req: InboxListRequest, request: Request):
             newest_first=req.newest_first,
             unhandled_only=req.unhandled_only,
             mark_delivered=req.mark_delivered,
+            expand_addresses=not enforced,
+            scoped_reader=policy.name if enforced else None,
+            sent_to=requested if enforced and not is_owner_relay(_principal) else None,
         )
-        counts = await inbox_counts(
-            listen_set=listen_set,
-            reader_identity=req.reader_identity,
-        )
+        counts = await inbox_counts(listen_set, expand_addresses=not enforced)
         return InboxListResponse(
             status="ok",
             messages=messages,
+            **_inbox_refusal_fields(refused),
             guidance=inbox_list_guidance(
                 reader_identity=req.reader_identity or "(unknown)",
                 listen_set=listen_set,
@@ -1325,15 +1351,21 @@ async def inbox_unread_summary(req: InboxUnreadSummaryRequest, request: Request)
     which is precisely how a field with two authors ends up disagreeing with
     itself. One query, one meaning, every client.
     """
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         listen_set = validate_listen_set(req.listen_set)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     try:
+        policy = decision("/memory/inbox/unread-summary", principal)
+        listen_set, refused = await scope_listen_set(policy, listen_set)
+        enforced = policy.mode == "enforce"
         rows = await inbox_unread_by_sender(
             listen_set=listen_set,
             reader_identity=req.reader_identity,
+            scoped_reader=policy.name if enforced else None,
+            expand_addresses=not enforced,
         )
         senders = [
             InboxUnreadSender(
@@ -1344,6 +1376,7 @@ async def inbox_unread_summary(req: InboxUnreadSummaryRequest, request: Request)
         return InboxUnreadSummaryResponse(
             status="ok",
             senders=senders,
+            **_inbox_refusal_fields(refused),
             total=sum(s.unread for s in senders),
             guidance=(
                 "Counts DIRECT unread mail only — fan-out and huddle threads are "
@@ -1481,14 +1514,35 @@ async def send_wake(req: WakeRequest, request: Request):
     events. Same membership gate as every protocol verb. The relay's half
     (posting to the room instead of fanning letters) is 10c and separately
     gated — until then both paths run side by side, which IS the 10b soak."""
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
-        principal = get_current_principal(request)
-        ids = await wake_send(to=req.to, ref=req.ref, note=req.note,
+        policy = decision("/memory/wake", principal)
+        targets = req.to
+        if policy.checking:
+            raw_targets = targets if isinstance(targets, list) else [targets]
+            try:
+                corrected = _correct_recipients(raw_targets)
+            except ValueError:
+                policy.refuse("wake_recipient_not_sendable")
+            else:
+                await project_alias.refresh()
+                canonical = [(project_alias.canonical_address(a), original)
+                             for a, original in corrected]
+                prohibited = _retired_recipient_addresses(canonical)
+                if _relay_settings.require_qualified_admin:
+                    prohibited.extend(a for a, _ in canonical if is_unqualified_admin(a))
+                if prohibited:
+                    policy.refuse("wake_recipient_not_sendable", prohibited[0])
+                if policy.mode == "enforce":
+                    targets = list(dict.fromkeys(a for a, _ in canonical))
+        ids = await wake_send(to=targets, ref=req.ref, note=req.note,
                               from_=req.from_,
                               from_principal=(principal or {}).get("name"),
                               relayed_from=req.relayed_from)
         return WakeResponse(status="ok", ids=ids)
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("wake_send failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -1499,17 +1553,21 @@ async def poll_wakes(req: InboxWaitRequest, request: Request):
     """One non-blocking wake fetch for polling watchers (the reference
     watcher polls on its own timer rather than long-polling). Returns only
     wakes; messages stays empty — mail keeps its existing poll path."""
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         listen_set = validate_listen_set(req.listen_set)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     try:
+        policy = decision("/memory/wake/poll", principal)
+        listen_set, refused = await scope_listen_set(policy, listen_set)
         wakes = await wake_list_fresh(
             listen_set=listen_set, since=req.since,
-            reader_identity=req.reader_identity)
+            reader_identity=req.reader_identity, expand_addresses=policy.mode != "enforce")
         return InboxWaitResponse(status="ok", messages=[], waited_seconds=0.0,
-                                 wakes=[WakeEvent(**w) for w in wakes])
+                                 wakes=[WakeEvent(**w) for w in wakes],
+                                 **_inbox_refusal_fields(refused))
     except Exception:
         logger.exception("wake poll failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -1524,11 +1582,14 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
     self-asserted `from` matches the reader) and `fyi` intent are excluded
     from wakes by default — same semantics as the reference watcher.
     """
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         listen_set = validate_listen_set(req.listen_set)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    policy = decision("/memory/inbox/wait", principal)
+    enforced = policy.mode == "enforce"
     started = datetime.now(timezone.utc)
     since = req.since or started
     own = {a.lower() for a in listen_set}
@@ -1537,14 +1598,17 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
     poll_every = 2.0
     try:
         while True:
+            allowed, refused = await scope_listen_set(policy, listen_set, admin_expansion=True)
             msgs = await inbox_list(
-                listen_set=listen_set,
+                listen_set=allowed,
                 reader_identity=req.reader_identity,
                 unread_only=True,
                 limit=50,
                 newest_first=True,
                 # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
                 created_after=since,
+                expand_addresses=not enforced,
+                scoped_reader=policy.name if enforced else None,
             )
             fresh = [
                 m for m in msgs
@@ -1557,11 +1621,12 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
             # is a wake for the HTTP-loop harnesses too. Additive field;
             # pre-10a clients never look at it.
             wakes = await wake_list_fresh(
-                listen_set=listen_set, since=since,
-                reader_identity=req.reader_identity)
+                listen_set=allowed, since=since,
+                reader_identity=req.reader_identity, expand_addresses=not enforced)
             if fresh or wakes:
                 fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
                 return InboxWaitResponse(
+                    **_inbox_refusal_fields(refused),
                     status="ok", messages=fresh, waited_seconds=round(waited, 1),
                     wakes=[WakeEvent(**w) for w in wakes],
                     guidance=(
@@ -1575,6 +1640,7 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                 )
             if waited >= req.timeout_seconds:
                 return InboxWaitResponse(
+                    **_inbox_refusal_fields(refused),
                     status="timeout", messages=[], waited_seconds=round(waited, 1),
                     guidance="No new mail. Re-issue the wait to keep listening.",
                 )
@@ -1591,6 +1657,7 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                 pass
             if shutting_down.is_set():
                 return InboxWaitResponse(
+                    **_inbox_refusal_fields(refused),
                     status="timeout", messages=[],
                     waited_seconds=round(
                         (datetime.now(timezone.utc) - started).total_seconds(), 1),

@@ -174,3 +174,24 @@ async def registry_write(pool):
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", 549173056)
         yield conn
+
+
+async def scope_listen_set(policy: Decision, addresses: list[str], *, admin_expansion=False):
+    """Return a filtered set and the original addresses the request was refused."""
+    if not policy.checking:
+        return addresses, []
+    from server.db import get_pool
+    from server.services.identity import admin_listen_expansion
+    from server.services.project_alias import expand_listen_set
+
+    expanded = addresses + (admin_listen_expansion(addresses) if admin_expansion else [])
+    expanded += await expand_listen_set(expanded)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        held = await held_addresses(conn, policy, expanded)
+    refused = [a for a in dict.fromkeys(addresses) if a not in held]
+    if refused:
+        policy.refuse("inbox_address_not_held", refused[0], partial=True)
+    if policy.mode == "enforce":
+        return [a for a in dict.fromkeys(expanded) if a in held], refused
+    return addresses, []

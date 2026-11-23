@@ -505,6 +505,7 @@ async def memory_get(
     scope: str = "user",
     user_id: str = "default",
     project: str | None = None,
+    authz: Decision | None = None,
 ) -> MemoryItem | None:
     """Retrieve a memory by exact key within a namespace.
 
@@ -543,7 +544,7 @@ async def memory_get(
             row = await conn.fetchrow(
                 """
                 SELECT namespace, key, value, scope, user_id, project, tags,
-                       tags_search, created_at
+                       tags_search, created_at, metadata->>'from_principal' AS sender
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND project IS NOT DISTINCT FROM $4
@@ -564,7 +565,7 @@ async def memory_get(
         else:
             row = await conn.fetchrow(
                 """
-                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at
+                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at, metadata->>'from_principal' AS sender
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND user_id IS NOT DISTINCT FROM $4
@@ -582,6 +583,13 @@ async def memory_get(
                 user_id,
                 project,
             )
+        if authz and authz.checking and scope == INBOX_SCOPE:
+            allowed = (
+                row and ((authz.name and row["sender"] == authz.name)
+                         or user_id in await held_addresses(conn, authz, [user_id]))
+            )
+            if not allowed:
+                authz.refuse("inbox_party_required", key)
         if row:
             await conn.execute(
                 """UPDATE memories SET last_used_at = NOW()
@@ -1466,6 +1474,8 @@ async def inbox_send(
 async def inbox_unread_by_sender(
     listen_set: list[str],
     reader_identity: str,
+    *, scoped_reader: str | None = None,
+    expand_addresses: bool = True,
 ) -> list[dict]:
     """Per-sender count of DIRECT mail this reader has not read.
 
@@ -1495,7 +1505,8 @@ async def inbox_unread_by_sender(
     hit at 56 unread while having read every message by another path.
     """
     listen_set = [addr.lower() for addr in listen_set]
-    listen_set = listen_set + await expand_listen_set(listen_set)
+    if expand_addresses:
+        listen_set += await expand_listen_set(listen_set)
     if not listen_set or not reader_identity:
         return []
     pool = await get_pool()
@@ -1511,7 +1522,10 @@ async def inbox_unread_by_sender(
               AND user_id = ANY($3::text[])
               AND COALESCE((metadata->>'archived')::bool, false) = false
               AND COALESCE(metadata->>'status', $4) = $4
-              AND NOT COALESCE(metadata->'read_by', '[]'::jsonb) ? $5::text
+              AND NOT COALESCE(
+                  CASE WHEN $6::text IS NULL THEN metadata->'read_by'
+                       ELSE metadata->'read_labels_by_principal'->$6::text END,
+                  '[]'::jsonb) ? $5::text
               -- jsonb_array_length() ERRORS on a non-array, and `participants`
               -- is absent on most rows and has been seen carrying a scalar.
               -- Type-check before measuring: a malformed row must fall through
@@ -1525,7 +1539,7 @@ async def inbox_unread_by_sender(
             ORDER BY max(created_at) DESC
             """,
             INBOX_NAMESPACE, INBOX_SCOPE, listen_set, INBOX_OPEN,
-            reader_identity.lower(),
+            reader_identity.lower(), scoped_reader,
         )
     return [
         {
@@ -1682,6 +1696,10 @@ async def inbox_list(
     unhandled_only: bool = False,
     mark_delivered: bool = False,
     created_after: "datetime | None" = None,
+    *,
+    expand_addresses: bool = True,
+    scoped_reader: str | None = None,
+    sent_to: list[str] | None = None,
 ) -> list[InboxMessage]:
     """List inbox messages addressed to any member of ``listen_set``.
 
@@ -1711,17 +1729,18 @@ async def inbox_list(
     for the ``user_id = ANY(...)`` shape. None = no predicate (unchanged).
     """
     listen_set = [addr.lower() for addr in listen_set]
-    if not listen_set:
+    if not listen_set and not sent_to:
         return []
     # ADMIN-ADDR-1: a reader on the bare shared role also receives the
     # DECLARED broadcast form `admin@fleet`. Done here, server-side, so the
     # new form is deliverable to every already-running admin session without
     # waiting on a bridge sweep (a bridge change lands only at the next
     # session start, and admin sessions on quiet boxes live for weeks).
-    listen_set = listen_set + admin_listen_expansion(listen_set)
+    if expand_addresses:
+        listen_set += admin_listen_expansion(listen_set)
     # PROJECT-RENAME-1: a renamed project's old and new names are one
     # mailbox — same read-time reasoning as the admin expansion above.
-    listen_set = listen_set + await expand_listen_set(listen_set)
+        listen_set += await expand_listen_set(listen_set)
     # Always select the NEWEST `limit` messages (inner DESC LIMIT), then present
     # them in the caller's reading order (outer sort). Selecting the oldest N
     # would hide the most-recent mail once the backlog exceeds `limit` — wrong
@@ -1733,7 +1752,7 @@ async def inbox_list(
     # The clause is spliced in only when set (not `$9 IS NULL OR ...`): a
     # cached generic plan for the OR form cannot turn it into an index range
     # bound, which is the whole point. Without it the SQL is byte-identical.
-    after_clause = "AND created_at > $9" if created_after is not None else ""
+    after_clause = "AND created_at > $11" if created_after is not None else ""
     after_args = (created_after,) if created_after is not None else ()
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -1744,7 +1763,9 @@ async def inbox_list(
                 FROM memories
                 WHERE namespace = $1
                   AND scope = $2
-                  AND user_id = ANY($3::text[])
+                  AND (user_id = ANY($3::text[])
+                       OR (user_id = ANY($10::text[])
+                           AND metadata->>'from_principal' = $9::text))
                   AND COALESCE((metadata->>'archived')::bool, false) = false
                   AND (
                       $7::bool
@@ -1753,7 +1774,10 @@ async def inbox_list(
                   AND (
                       NOT $4::bool
                       OR $5::text IS NULL
-                      OR NOT COALESCE(metadata->'read_by', '[]'::jsonb) ? $5::text
+                      OR NOT COALESCE(
+                          CASE WHEN $9::text IS NULL THEN metadata->'read_by'
+                               ELSE metadata->'read_labels_by_principal'->$9::text END,
+                          '[]'::jsonb) ? $5::text
                   )
                   {after_clause}
                 ORDER BY created_at DESC
@@ -1769,6 +1793,8 @@ async def inbox_list(
             limit,
             include_resolved,
             INBOX_OPEN,
+            scoped_reader,
+            sent_to or [],
             *after_args,
         )
         messages = [_row_to_inbox_message(dict(r)) for r in rows]
@@ -2946,6 +2972,8 @@ async def reply_seat_retarget(in_reply_to: str | None, to: str) -> str | None:
 async def inbox_unread_count(
     listen_set: list[str],
     reader_identity: str | None,
+    *, scoped_reader: str | None = None,
+    expand_addresses: bool = True,
 ) -> int:
     """How many open messages this reader has not acked. A COUNT, not a page.
 
@@ -2967,7 +2995,8 @@ async def inbox_unread_count(
     them.
     """
     listen_set = [addr.lower() for addr in listen_set]
-    listen_set = listen_set + await expand_listen_set(listen_set)
+    if expand_addresses:
+        listen_set += await expand_listen_set(listen_set)
     if not listen_set:
         return 0
     pool = await get_pool()
@@ -2983,11 +3012,14 @@ async def inbox_unread_count(
               AND COALESCE(metadata->>'status', $4) = $4
               AND (
                   $5::text IS NULL
-                  OR NOT COALESCE(metadata->'read_by', '[]'::jsonb) ? $5::text
+                  OR NOT COALESCE(
+                      CASE WHEN $6::text IS NULL THEN metadata->'read_by'
+                           ELSE metadata->'read_labels_by_principal'->$6::text END,
+                      '[]'::jsonb) ? $5::text
               )
             """,
             INBOX_NAMESPACE, INBOX_SCOPE, listen_set, INBOX_OPEN,
-            reader_identity.lower() if reader_identity else None,
+            reader_identity.lower() if reader_identity else None, scoped_reader,
         )
 
 
@@ -2995,6 +3027,8 @@ async def inbox_banner(
     listen_set: list[str],
     reader_identity: str | None,
     preview_limit: int = 5,
+    *, scoped_reader: str | None = None,
+    expand_addresses: bool = True,
 ) -> dict | None:
     """Return ``{unread_count, shown, preview}`` if there is unread mail.
 
@@ -3005,7 +3039,9 @@ async def inbox_banner(
     listen_set = [addr.lower() for addr in listen_set]
     if not listen_set:
         return None
-    total = await inbox_unread_count(listen_set, reader_identity)
+    total = await inbox_unread_count(
+        listen_set, reader_identity, scoped_reader=scoped_reader, expand_addresses=expand_addresses,
+    )
     if not total:
         return None
     msgs = await inbox_list(
@@ -3014,6 +3050,8 @@ async def inbox_banner(
         unread_only=True,
         limit=preview_limit,
         newest_first=True,
+        scoped_reader=scoped_reader,
+        expand_addresses=expand_addresses,
     )
     preview = []
     for m in msgs[:preview_limit]:
@@ -3212,6 +3250,7 @@ async def inbox_autoresolve_stale(
 async def inbox_counts(
     listen_set: list[str],
     reader_identity: str | None = None,
+    *, expand_addresses: bool = True,
 ) -> dict:
     """Return a status digest for a listen_set: ``{open, resolved, superseded,
     stale}``. ``stale`` is the subset of ``open`` past the staleness threshold.
@@ -3219,7 +3258,8 @@ async def inbox_counts(
     inbox digest. NULL/missing status counts as ``open``.
     """
     listen_set = [addr.lower() for addr in listen_set]
-    listen_set = listen_set + await expand_listen_set(listen_set)
+    if expand_addresses:
+        listen_set += await expand_listen_set(listen_set)
     if not listen_set:
         return {"open": 0, "resolved": 0, "superseded": 0, "stale": 0}
     pool = await get_pool()
@@ -3319,13 +3359,15 @@ async def wake_list_fresh(
     listen_set: list[str],
     since: "datetime | None" = None,
     reader_identity: str | None = None,
+    *, expand_addresses: bool = True,
 ) -> list[dict]:
     """Unexpired wake rows for the listen_set, newest first.
 
     Self-echo excluded the same way mail wakes are: your own wake must not
     wake you. `since` is the caller's cursor (arm time / last event)."""
     listen = [a.lower() for a in listen_set if a]
-    listen = listen + await expand_listen_set(listen)
+    if expand_addresses:
+        listen += await expand_listen_set(listen)
     if not listen:
         return []
     # Self-echo, both forms (amendment 6, completed): mail filters on the
