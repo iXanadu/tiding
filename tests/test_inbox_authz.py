@@ -417,6 +417,56 @@ async def test_principal_mail_is_reserved_across_host_qualifiers(
 
 
 @pytest.mark.asyncio
+async def test_rightful_project_claim_and_inbox_survive_an_unrelated_seat_record(
+    secured_inbox, db_pool, monkeypatch,
+):
+    client, project, actors = secured_inbox
+    other = f"{project}-unrelated"
+    data = claim_data(project)
+    seat = data["preferred_seat"]
+    stale = dict(claim_data(other), preferred_seat=seat)
+    try:
+        monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+        assert await claim(client, actors["peer"], stale) == seat
+        await db_pool.execute(
+            "UPDATE memories SET last_used_at = NOW() - INTERVAL '1 day' "
+            "WHERE scope = 'seat' AND project = $1", other,
+        )
+        monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+        assert await claim(client, actors["holder"], data) == seat
+        targets = [seat, f"{seat}@{data['host']}"]
+        messages = [await send(client, actors["reader"], target) for target in targets]
+        listed = await inbox(client, actors["holder"], targets)
+        assert not listed["refused_addresses"]
+        assert {entry["id"] for entry in listed["messages"]} == set(messages)
+        losing_addresses = [*targets, f"{seat}@{stale['host']}"]
+        refused = await inbox(client, actors["peer"], losing_addresses)
+        assert refused["refused_addresses"] == losing_addresses
+        assert refused["messages"] == []
+        url = f"/memory/inbox/{messages[0]}/resolve"
+        assert_refusal(await client.post(url, headers=actors["peer"],
+                                         json={"reader_identity": seat}),
+                       "inbox_party_required")
+        resolved = await client.post(url, headers=actors["holder"], json={"reader_identity": seat})
+        assert resolved.status_code == 200, resolved.text
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", other)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", other)
+
+
+def test_seat_owning_project_prefers_longest_match_and_fails_closed_on_ties(monkeypatch):
+    from server.services import project_alias
+    from server.services.inbox_authz import seat_owning_project
+
+    assert seat_owning_project("build-tools-seat", ["build", "build-tools"]) == "build-tools"
+    assert seat_owning_project("named-seat", ["build"]) == "build"
+    assert seat_owning_project("named-seat", ["build", "tools"]) is None
+    monkeypatch.setattr(project_alias, "_aliases", {"former": "build"})
+    assert seat_owning_project("former-seat", ["build", "tools"]) == "build"
+    assert seat_owning_project("former-seat", ["build", "former"]) is None
+
+
+@pytest.mark.asyncio
 async def test_inbox_authz_report_is_admin_only_and_mode_is_public(secured_inbox):
     client, _, actors = secured_inbox
     path = "/admin/inbox-authz/report"

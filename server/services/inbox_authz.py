@@ -112,6 +112,25 @@ async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]
     return reserved
 
 
+def seat_owning_project(seat: str, projects) -> str | None:
+    """Select the unique longest project match for a flat seat name."""
+    from server.services.project_alias import family
+
+    projects = set(projects)
+    if len(projects) == 1:
+        return next(iter(projects))
+    matches = {
+        project: len(project) if seat == project else max(
+            (len(name) for name in family(project) if seat.startswith(name + "-")),
+            default=0,
+        )
+        for project in projects
+    }
+    longest = max(matches.values(), default=0)
+    winners = [project for project, length in matches.items() if length == longest]
+    return winners[0] if longest and len(winners) == 1 else None
+
+
 async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
@@ -176,8 +195,10 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
                 holds.add(address)
         elif base in exact_seats:
             rows = exact_seats[base]
-            if len(rows) == 1 and rows[0]["claimant"] == policy.name and (
-                not host or host == (rows[0]["host"] or "").lower()
+            owning_project = seat_owning_project(base, (row["project"] for row in rows))
+            if owning_project is not None and any(
+                row["project"] == owning_project and row["claimant"] == policy.name
+                and (not host or host == (row["host"] or "").lower()) for row in rows
             ):
                 holds.add(address)
         elif address in shared:

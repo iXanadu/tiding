@@ -43,7 +43,7 @@ from fastapi import HTTPException
 
 from server.db import get_pool
 from server.dependencies import check_namespace_access
-from server.services.inbox_authz import Decision, lock_names, seat_attempt
+from server.services.inbox_authz import Decision, lock_names, seat_attempt, seat_owning_project
 from server.services.memory_service import (
     ASK_INTENTS,
     DEATH_SCOPE,
@@ -626,28 +626,27 @@ async def _breathing_at(conn, seats: list[str], project: str,
 
 
 async def _claim_collision(conn, seat: str, project: str) -> bool:
-    """Inbox seat names are flat, even across different project rows."""
+    """A competing record cannot block the project that owns the flat name."""
     if "@" in seat or seat.startswith("machine:"):
         return True
-    return await conn.fetchval(
+    rows = await conn.fetch(
         """
-        SELECT EXISTS (
-            SELECT 1 FROM memories
-            WHERE namespace = $1 AND scope = $2 AND key = $3
-              AND project <> $4
-            UNION ALL
-            SELECT 1 FROM seat_claimants
-            WHERE namespace = $1 AND seat = $5 AND project <> $4
-            UNION ALL
-            SELECT 1 FROM principals WHERE name = $5 AND active
-            UNION ALL
-            SELECT 1 FROM principal_aliases a
-            JOIN principals p ON p.id = a.principal_id
-            WHERE p.active AND a.alias = $5
-        )
+        SELECT project FROM memories
+        WHERE namespace = $1 AND scope = $2 AND key = $3 AND project <> $4
+        UNION
+        SELECT project FROM seat_claimants
+        WHERE namespace = $1 AND seat = $5 AND project <> $4
+        UNION
+        SELECT NULL::text FROM principals WHERE name = $5 AND active
+        UNION
+        SELECT NULL::text FROM principal_aliases a
+        JOIN principals p ON p.id = a.principal_id
+        WHERE p.active AND a.alias = $5
         """,
         SEAT_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", project, seat,
     )
+    projects = {row["project"] for row in rows}
+    return None in projects or seat_owning_project(seat, projects | {project}) != project
 
 
 async def _last_claimant(conn, seat: str, project: str) -> str | None:
