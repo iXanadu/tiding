@@ -314,6 +314,8 @@ async def test_admin_and_owner_relay_read_boundaries(secured_inbox, monkeypatch)
     response = await client.post("/memory/inbox", headers=actors["reader"],
                                  json={"listen_set": [peer]})
     assert response.status_code == 403
+    result = await inbox(client, actors["admin"], [peer])
+    assert [m["id"] for m in result["messages"]] == [foreign]
     for action in ("resolve", "archive"):
         response = await client.post(f"/memory/inbox/{foreign}/{action}",
                                      headers=actors["admin"],
@@ -383,3 +385,16 @@ async def test_protocol_records_require_their_dedicated_endpoints(secured_inbox)
                "key": f"{project}-entry", "value": "sample"}
     response = await client.post("/memory/set", headers=actors["holder"], json=payload)
     assert_refusal(response, "protocol_scope_requires_endpoint")
+
+
+@pytest.mark.asyncio
+async def test_read_only_assistant_can_read_and_resolve_its_own_mail(secured_inbox):
+    client, project, actors = secured_inbox
+    target = f"{project}-reader"
+    message = await send(client, actors["holder"], target)
+    result = await inbox(client, actors["reader"], [target])
+    assert [entry["id"] for entry in result["messages"]] == [message]
+    response = await client.post(f"/memory/inbox/{message}/resolve",
+                                 headers=actors["reader"],
+                                 json={"reader_identity": target})
+    assert response.status_code == 200, response.text
