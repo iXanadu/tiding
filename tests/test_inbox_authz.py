@@ -325,11 +325,21 @@ async def test_admin_and_owner_relay_read_boundaries(secured_inbox, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_janitor_keeps_climb_and_sweep_access(secured_inbox):
-    client, _, actors = secured_inbox
-    for action in ("climb", "sweep"):
-        response = await client.post(f"/admin/inbox/{action}", headers=actors["admin"])
-        assert response.status_code == 200, response.text
+async def test_janitor_keeps_climb_and_sweep_access(secured_inbox, db_pool):
+    client, project, _ = secured_inbox
+    janitor = f"{project}-inbox-janitor"
+    namespace = settings.primary_namespace
+    _, token = await principal_service.create_principal(
+        janitor, "agent", is_admin=True,
+        read_namespaces=[namespace], write_namespaces=[namespace],
+    )
+    try:
+        headers = {"Authorization": f"Bearer {token}"}
+        for action in ("climb", "sweep"):
+            response = await client.post(f"/admin/inbox/{action}", headers=headers)
+            assert response.status_code == 200, response.text
+    finally:
+        await db_pool.execute("DELETE FROM principals WHERE name = $1", janitor)
 
 
 @pytest.mark.asyncio
