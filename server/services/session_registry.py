@@ -1134,7 +1134,7 @@ async def seat_claim(
                                           preferred=held_md.get("preferred_seat")
                                           or (preferred if preferred and preferred != base
                                               else None),
-                                          claimant=claimant)
+                                          claimant=claimant if checking else None)
                                 ),
                                 SEAT_NAMESPACE, SEAT_SCOPE,
                                 SEAT_USER_ID, project, held["key"],

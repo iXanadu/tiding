@@ -54,6 +54,14 @@ ALTER TABLE seat_claimants ADD COLUMN IF NOT EXISTS host TEXT;
 CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- Death stamps and unchanged claim renewals have nothing to persist.
+    IF TG_OP = 'UPDATE' AND
+       (OLD.namespace, OLD.key, OLD.project, OLD.metadata->>'claimant_principal',
+        OLD.metadata->>'host') IS NOT DISTINCT FROM
+       (NEW.namespace, NEW.key, NEW.project, NEW.metadata->>'claimant_principal',
+        NEW.metadata->>'host') THEN
+        RETURN NEW;
+    END IF;
     INSERT INTO seat_claimants (namespace, seat, project, claimant, host)
     VALUES (NEW.namespace, substr(NEW.key, 6), NEW.project,
             NEW.metadata->>'claimant_principal', NEW.metadata->>'host')
