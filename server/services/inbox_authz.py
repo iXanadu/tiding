@@ -13,7 +13,7 @@ from server.config import settings
 
 logger = logging.getLogger(__name__)
 REPORT_LIMIT = 200
-_counts: Counter[tuple[str, str]] = Counter()
+_counts: Counter[tuple[str, str, str]] = Counter()
 _recent: deque[dict] = deque(maxlen=REPORT_LIMIT)
 _report_lock = Lock()
 
@@ -51,9 +51,10 @@ class Decision:
             return True
         if not self.reported:
             self.reported = True
+            count_key = (self.endpoint, reason, self.name or "")
             if count_only:
                 with _report_lock:
-                    _counts[(self.endpoint, reason)] += 1
+                    _counts[count_key] += 1
                 return False
             record = ReportRecord(
                 at=datetime.now(timezone.utc).isoformat(),
@@ -65,7 +66,7 @@ class Decision:
             with _report_lock:
                 self._report_record = asdict(record)
                 _recent.append(self._report_record)
-                _counts[(self.endpoint, reason)] += 1
+                _counts[count_key] += 1
             logger.warning("inbox_authz_would_refuse %s", record)
         return False
 
@@ -91,11 +92,18 @@ def decision(endpoint: str, principal: dict | None) -> Decision:
 
 def report_snapshot() -> dict:
     with _report_lock:
+        totals = Counter()
+        counts_by_principal = []
+        for (endpoint, reason, principal), count in sorted(_counts.items()):
+            totals[(endpoint, reason)] += count
+            counts_by_principal.append({"endpoint": endpoint, "reason": reason,
+                                        "principal": principal or None, "count": count})
         return {
             "counts": [
                 {"endpoint": endpoint, "reason": reason, "count": count}
-                for (endpoint, reason), count in sorted(_counts.items())
+                for (endpoint, reason), count in sorted(totals.items())
             ],
+            "counts_by_principal": counts_by_principal,
             "recent": [record.copy() for record in reversed(_recent)],
             "recent_limit": REPORT_LIMIT,
         }

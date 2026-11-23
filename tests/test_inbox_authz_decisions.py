@@ -23,10 +23,27 @@ def test_inbox_authz_mode_decision(mode, monkeypatch):
         assert policy.refuse("other_reason", "sample-id") is False
     assert policy.checking is (mode != "off")
     if mode == "report":
-        assert counts == {("/test", "sample_reason"): 1}
+        assert counts == {("/test", "sample_reason", "sample"): 1}
         assert len(records) == 1
         assert records[0]["principal"] == "sample"
         assert records[0]["target_id"] == "sample-id"
     else:
         assert not records
         assert not counts
+
+
+def test_report_keeps_totals_and_counts_each_principal(monkeypatch):
+    monkeypatch.setattr(inbox_authz, "_recent", deque())
+    monkeypatch.setattr(inbox_authz, "_counts", Counter())
+    endpoint, reason = "/session/seats", "seat_credentials_private"
+    for name in ("one", "one", "two"):
+        policy = inbox_authz.Decision(endpoint, {"name": name}, "report")
+        assert policy.refuse(reason, count_only=True) is False
+        assert policy.refuse(reason, count_only=True) is False
+    snapshot = inbox_authz.report_snapshot()
+    assert snapshot["recent"] == []
+    assert snapshot["counts"] == [{"endpoint": endpoint, "reason": reason, "count": 3}]
+    assert snapshot["counts_by_principal"] == [
+        {"endpoint": endpoint, "reason": reason, "principal": "one", "count": 2},
+        {"endpoint": endpoint, "reason": reason, "principal": "two", "count": 1},
+    ]
