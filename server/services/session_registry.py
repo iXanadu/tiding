@@ -36,14 +36,13 @@ holes this implementation closes.
 
 import json
 import logging
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
 from server.db import get_pool
 from server.dependencies import check_namespace_access
-from server.services.inbox_authz import Decision
+from server.services.inbox_authz import Decision, registry_write
 from server.services.memory_service import (
     ASK_INTENTS,
     DEATH_SCOPE,
@@ -619,14 +618,6 @@ async def _breathing_at(conn, seats: list[str], project: str,
                 out.add(r["seat"])
                 break
     return out
-
-
-@asynccontextmanager
-async def registry_write(pool):
-    """Serialize authorization and mutation of the shared seat register."""
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock($1)", 549173056)
-        yield conn
 
 
 async def _claim_collision(conn, seat: str, project: str) -> bool:

@@ -2,13 +2,13 @@
 
 import logging
 from collections import Counter, deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from threading import Lock
 
 from fastapi import HTTPException
 
-from server.auth import is_owner_relay
 from server.config import settings
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,8 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         return set(addresses)
     if not policy.name or not addresses:
         return set()
+    from server.auth import is_owner_relay
+
     if is_owner_relay(policy.principal):
         owner = settings.owner_principal_name.strip().lower()
         return {a for a in addresses if a.partition("@")[0] == owner}
@@ -164,3 +166,11 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         elif address in shared:
             holds.add(address)
     return holds
+
+
+@asynccontextmanager
+async def registry_write(pool):
+    """Keep claimant authorization and related mutations in one transaction."""
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", 549173056)
+        yield conn

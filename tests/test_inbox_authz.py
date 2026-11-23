@@ -110,3 +110,113 @@ async def test_death_requires_write_holder_and_current_nonce(secured_inbox):
         assert_refusal(response, "seat_occupant_mismatch")
     response = await client.post("/session/death", headers=actors["admin"], json=cert)
     assert response.status_code == 200, response.text
+
+
+async def send(client, headers, target, **fields):
+    response = await client.post("/memory/send", headers=headers,
+                                 json={"to": target, "body": "Sample", **fields})
+    assert response.status_code == 200, response.text
+    return response.json()["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["ack", "archive", "resolve"])
+async def test_message_actions_require_a_party(secured_inbox, db_pool, action):
+    client, project, actors = secured_inbox
+    target = f"{project}-holder"
+    message = await send(client, actors["reader"], target)
+    url = f"/memory/inbox/{message}/{action}"
+    response = await client.post(url, headers=actors["peer"],
+                                 json={"reader_identity": target})
+    assert_refusal(response, "inbox_party_required")
+    response = await client.post(url, headers=actors["holder"],
+                                 json={"reader_identity": "local-label"})
+    assert response.status_code == 200, response.text
+    import json
+    metadata = json.loads(await db_pool.fetchval("SELECT metadata FROM memories WHERE key = $1",
+                                                   message))
+    assert metadata["read_by_principals"] == [target]
+    assert metadata["recipient_read_principals"] == [target]
+    if action != "ack":
+        assert metadata[f"{action}d_by_principal"] == target
+
+
+@pytest.mark.asyncio
+async def test_supersede_requires_original_sending_principal(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    target = f"{project}-holder"
+    original = await send(client, actors["reader"], target)
+    payload = {"to": [target, f"{project}-reader"], "body": "Changed",
+               "supersedes": original}
+    response = await client.post("/memory/send", headers=actors["peer"], json=payload)
+    assert_refusal(response, "inbox_sender_required")
+    assert await db_pool.fetchval(
+        "SELECT count(*) FROM memories WHERE user_id = ANY($1) AND scope = 'inbox'",
+        payload["to"],
+    ) == 1
+    replacement = await send(client, actors["reader"], target, supersedes=original)
+    assert await db_pool.fetchval("SELECT metadata->>'superseded_by' FROM memories WHERE key = $1",
+                                 original) == replacement
+    response = await client.post(f"/memory/inbox/{replacement}/resolve",
+                                 headers=actors["reader"], json={"reader_identity": f"{project}-reader"})
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_thread_resolution_touches_held_recipients_only(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    own, other = f"{project}-holder", f"{project}-peer"
+    thread = f"sample/{project}"
+    first = await send(client, actors["reader"], own, thread_id=thread)
+    second = await send(client, actors["reader"], other, thread_id=thread)
+    url = "/memory/inbox/resolve-thread"
+    response = await client.post(url, headers=actors["holder"],
+                                 json={"thread_id": thread, "listen_set": [other], "reader_identity": own})
+    assert_refusal(response, "inbox_address_not_held")
+    response = await client.post(url, headers=actors["holder"],
+                                 json={"thread_id": thread, "listen_set": [own, other], "reader_identity": own})
+    assert response.json()["resolved"] == 1
+    assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1", first) == "resolved"
+    assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1", second) == "open"
+
+
+@pytest.mark.asyncio
+async def test_sender_ack_does_not_qualify_as_recipient_read(secured_inbox, db_pool):
+    from server.services.memory_service import inbox_autoresolve_stale
+
+    client, project, actors = secured_inbox
+    target = f"{project}-holder"
+    message = await send(client, actors["reader"], target)
+    url = f"/memory/inbox/{message}/ack"
+    response = await client.post(url, headers=actors["reader"], json={"reader_identity": target})
+    assert response.status_code == 200, response.text
+    await db_pool.execute("UPDATE memories SET created_at = NOW() - INTERVAL '4 days' WHERE key = $1",
+                          message)
+    await inbox_autoresolve_stale()
+    assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1", message) == "open"
+    response = await client.post(url, headers=actors["holder"], json={"reader_identity": target})
+    assert response.status_code == 200, response.text
+    await inbox_autoresolve_stale()
+    assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1", message) == "resolved"
+
+
+@pytest.mark.asyncio
+async def test_named_succession_and_sender_resolution_after_release(secured_inbox):
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    seat = await claim(client, actors["holder"], data)
+    original = await send(client, actors["reader"], seat)
+    release = {k: data[k] for k in ("project", "session_key", "session_nonce")}
+    response = await client.post("/session/release", headers=actors["holder"], json=release)
+    assert response.json()["released"] == seat
+    new_data = dict(data, session_key=f"{project}-next-key", session_nonce=f"{project}-next-nonce")
+    response = await client.post("/session/claim", headers=actors["peer"],
+                                 json=dict(new_data, session_key=f"{project}-peer-key"))
+    assert response.status_code == 200, response.text
+    assert response.json()["seat"] != seat
+    assert "seat_claimant_required" in response.json()["warning"]
+    response = await client.post(f"/memory/inbox/{original}/resolve",
+                                 headers=actors["reader"], json={"reader_identity": f"{project}-reader"})
+    assert response.status_code == 200, response.text
+    await send(client, actors["reader"], seat)
+    assert await claim(client, actors["holder"], new_data) == seat

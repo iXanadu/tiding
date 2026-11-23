@@ -18,6 +18,7 @@ from server.config import settings
 from server.db import get_pool
 from server.embeddings import embed
 from server.models import InboxMessage, MemoryItem
+from server.services.inbox_authz import Decision, held_addresses, registry_write
 
 # NS-1: inbox/presence rows live in the primary (provider-agnostic) namespace.
 INBOX_NAMESPACE = settings.primary_namespace
@@ -1331,6 +1332,7 @@ async def inbox_send(
     in_reply_to: str | None = None,
     huddle_lifecycle: bool = False,
     relayed_from: str | None = None,
+    authz: Decision | None = None,
 ) -> str:
     """Create an inbox message. Returns the generated message id (memory key).
 
@@ -1415,6 +1417,17 @@ async def inbox_send(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            if supersedes and authz and authz.checking:
+                sender = await conn.fetchrow(
+                    """
+                    SELECT metadata->>'from_principal' AS principal
+                    FROM memories WHERE namespace = $1 AND scope = $2 AND key = $3
+                    FOR UPDATE
+                    """,
+                    INBOX_NAMESPACE, INBOX_SCOPE, supersedes,
+                )
+                if not sender or not authz.name or sender["principal"] != authz.name:
+                    authz.refuse("inbox_sender_required", supersedes)
             await conn.execute(
                 """
                 INSERT INTO memories
@@ -3011,178 +3024,131 @@ async def inbox_banner(
     return {"unread_count": total, "shown": len(preview), "preview": preview}
 
 
-async def inbox_ack(message_id: str, reader_identity: str) -> bool:
-    """Append ``reader_identity`` to ``metadata.read_by`` for the given inbox message.
+async def _inbox_action(conn, row, action: str, label: str | None,
+                        authz: Decision | None, holder: bool) -> None:
+    """Update a row already locked by the caller."""
+    principal = authz.name if authz else None
+    metadata = row["metadata"]
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    metadata = metadata or {}
+    patch = {}
+    if label:
+        patch["read_by"] = list(dict.fromkeys([*(metadata.get("read_by") or []), label]))
+    if principal:
+        patch["read_by_principals"] = list(dict.fromkeys([
+            *(metadata.get("read_by_principals") or []), principal,
+        ]))
+        labels = dict(metadata.get("read_labels_by_principal") or {})
+        if label:
+            labels[principal] = list(dict.fromkeys([*labels.get(principal, []), label]))
+            patch["read_labels_by_principal"] = labels
+        if holder:
+            patch["recipient_read_principals"] = list(dict.fromkeys([
+                *(metadata.get("recipient_read_principals") or []), principal,
+            ]))
+    if action == "archive":
+        patch["archived"] = True
+        if principal:
+            patch["archived_by_principal"] = principal
+        if label:
+            patch["archived_by"] = label
+    elif action == "resolve":
+        patch.update(status=INBOX_RESOLVED,
+                     resolved_at=datetime.now(timezone.utc).isoformat())
+        if principal:
+            patch["resolved_by_principal"] = principal
+        if label:
+            patch["resolved_by"] = label
+    await conn.execute(
+        """
+        UPDATE memories SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb
+        WHERE id = $1
+        """,
+        row["id"], json.dumps(patch),
+    )
 
-    Idempotent — re-acking is a no-op. Returns True if the message exists.
-    """
+
+async def _change_inbox(message_id: str, action: str, label: str | None,
+                        authz: Decision | None) -> bool:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        result = await conn.execute(
+    async with registry_write(pool) as conn:
+        row = await conn.fetchrow(
             """
-            UPDATE memories
-            SET metadata = jsonb_set(
-                COALESCE(metadata, '{}'::jsonb),
-                '{read_by}',
-                CASE
-                    WHEN metadata->'read_by' IS NULL THEN jsonb_build_array($1::text)
-                    WHEN metadata->'read_by' ? $1::text THEN metadata->'read_by'
-                    ELSE metadata->'read_by' || to_jsonb($1::text)
-                END
-            )
-            WHERE namespace = $2 AND scope = $3 AND key = $4
+            SELECT id, user_id, metadata, metadata->>'from_principal' AS sender
+            FROM memories WHERE namespace = $1 AND scope = $2 AND key = $3
+            FOR UPDATE
             """,
-            reader_identity,
-            INBOX_NAMESPACE,
-            INBOX_SCOPE,
-            message_id,
+            INBOX_NAMESPACE, INBOX_SCOPE, message_id,
         )
-    return result.endswith(" 1")
+        if not row:
+            if authz and authz.checking:
+                authz.refuse("inbox_party_required", message_id)
+            return False
+        holder = False
+        if authz and authz.checking:
+            holder = row["user_id"] in await held_addresses(conn, authz, [row["user_id"]])
+            if not holder and (not authz.name or row["sender"] != authz.name):
+                authz.refuse("inbox_party_required", message_id)
+        await _inbox_action(conn, row, action, label, authz, holder)
+    return True
 
 
-async def inbox_archive(message_id: str, reader_identity: str | None = None) -> bool:
-    """Mark an inbox message archived. Also acks for the reader if given."""
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            result = await conn.execute(
-                """
-                UPDATE memories
-                SET metadata = jsonb_set(
-                    COALESCE(metadata, '{}'::jsonb),
-                    '{archived}',
-                    'true'::jsonb
-                )
-                WHERE namespace = $1 AND scope = $2 AND key = $3
-                """,
-                INBOX_NAMESPACE,
-                INBOX_SCOPE,
-                message_id,
-            )
-            if reader_identity and result.endswith(" 1"):
-                await conn.execute(
-                    """
-                    UPDATE memories
-                    SET metadata = jsonb_set(
-                        COALESCE(metadata, '{}'::jsonb),
-                        '{read_by}',
-                        CASE
-                            WHEN metadata->'read_by' IS NULL THEN jsonb_build_array($1::text)
-                            WHEN metadata->'read_by' ? $1::text THEN metadata->'read_by'
-                            ELSE metadata->'read_by' || to_jsonb($1::text)
-                        END
-                    )
-                    WHERE namespace = $2 AND scope = $3 AND key = $4
-                    """,
-                    reader_identity,
-                    INBOX_NAMESPACE,
-                    INBOX_SCOPE,
-                    message_id,
-                )
-    return result.endswith(" 1")
+async def inbox_ack(message_id: str, reader_identity: str,
+                    authz: Decision | None = None) -> bool:
+    """Record a read by the authenticated sender or recipient address holder."""
+    return await _change_inbox(message_id, "ack", reader_identity, authz)
 
 
-async def inbox_resolve(message_id: str, resolver_identity: str | None = None) -> bool:
-    """Mark an inbox message ``resolved`` so it drains from the default view.
+async def inbox_archive(message_id: str, reader_identity: str | None = None,
+                        authz: Decision | None = None) -> bool:
+    """Archive mail as the authenticated sender or recipient address holder."""
+    return await _change_inbox(message_id, "archive", reader_identity, authz)
 
-    Records who resolved it and when. Also acks for the resolver (resolving
-    implies you've handled it). Either party in a thread may resolve. Returns
-    True if the message exists.
-    """
-    resolved_at = datetime.now(timezone.utc).isoformat()
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        result = await conn.execute(
-            """
-            UPDATE memories
-            SET metadata = COALESCE(metadata, '{}'::jsonb)
-                || jsonb_build_object('status', $1::text, 'resolved_at', $2::text)
-                || CASE WHEN $3::text IS NULL THEN '{}'::jsonb
-                        ELSE jsonb_build_object('resolved_by', $3::text) END
-                || CASE
-                       WHEN $3::text IS NULL THEN '{}'::jsonb
-                       WHEN COALESCE(metadata->'read_by', '[]'::jsonb) ? $3::text
-                           THEN '{}'::jsonb
-                       ELSE jsonb_build_object(
-                           'read_by',
-                           COALESCE(metadata->'read_by', '[]'::jsonb) || to_jsonb($3::text)
-                       )
-                   END
-            WHERE namespace = $4 AND scope = $5 AND key = $6
-            """,
-            INBOX_RESOLVED,
-            resolved_at,
-            resolver_identity,
-            INBOX_NAMESPACE,
-            INBOX_SCOPE,
-            message_id,
-        )
-    return result.endswith(" 1")
+
+async def inbox_resolve(message_id: str, resolver_identity: str | None = None,
+                        authz: Decision | None = None) -> bool:
+    """Resolve mail as the authenticated sender or recipient address holder."""
+    return await _change_inbox(message_id, "resolve", resolver_identity, authz)
 
 
 async def inbox_resolve_thread(
     thread_id: str,
     listen_set: list[str],
     resolver_identity: str | None = None,
+    authz: Decision | None = None,
 ) -> int:
-    """Resolve every open message in a thread that was delivered to this reader.
-
-    The gap this closes: a room gets closed and its mail stays ``open``
-    forever. A peer reported reading twenty present-tense messages from a
-    huddle the owner had shut days earlier — "standing by", "I will not race
-    you" — and concluded a counterparty was waiting on it. Nothing in a
-    durable message says the conversation is over, so the whole thread keeps
-    reading as live. Per-message resolve exists, but a 20-message room needs
-    20 calls and a 130-message backlog is simply not drainable by hand, so in
-    practice nobody drains anything.
-
-    SCOPED TO THE CALLER'S OWN MAIL, deliberately: ``user_id = ANY(listen_set)``
-    means this can only resolve copies addressed to you. Resolving a thread is
-    a statement about YOUR handling of it, not a claim over everyone else's
-    inbox — a fan-out lands one row per recipient, and one participant
-    declaring the room finished must not drain it out from under the others.
-
-    Returns the number of messages resolved (0 if the thread is unknown or
-    already drained — idempotent, so a closer can call it without checking).
-    """
+    """Resolve open copies only at recipient addresses the caller holds."""
     listen_set = [a.lower() for a in listen_set if a]
-    listen_set = listen_set + await expand_listen_set(listen_set)
+    listen_set += await expand_listen_set(listen_set)
     if not thread_id or not listen_set:
         return 0
-    resolved_at = datetime.now(timezone.utc).isoformat()
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with registry_write(pool) as conn:
+        selected = set(listen_set)
+        held = set()
+        if authz and authz.checking:
+            held = await held_addresses(conn, authz, listen_set)
+            if selected - held:
+                if not held:
+                    authz.refuse("inbox_address_not_held", thread_id)
+                if authz.refuse("inbox_address_not_held", thread_id, partial=True):
+                    selected = held
         rows = await conn.fetch(
             """
-            UPDATE memories
-            SET metadata = COALESCE(metadata, '{}'::jsonb)
-                || jsonb_build_object('status', $1::text, 'resolved_at', $2::text)
-                || CASE WHEN $3::text IS NULL THEN '{}'::jsonb
-                        ELSE jsonb_build_object('resolved_by', $3::text) END
-                || CASE
-                       WHEN $3::text IS NULL THEN '{}'::jsonb
-                       WHEN COALESCE(metadata->'read_by', '[]'::jsonb) ? $3::text
-                           THEN '{}'::jsonb
-                       ELSE jsonb_build_object(
-                           'read_by',
-                           COALESCE(metadata->'read_by', '[]'::jsonb) || to_jsonb($3::text)
-                       )
-                   END
-            WHERE namespace = $4 AND scope = $5
-              AND user_id = ANY($6::text[])
-              AND metadata->>'thread_id' = $7
-              AND COALESCE(metadata->>'status', $8) = $8
-            RETURNING key
+            SELECT id, user_id, metadata FROM memories
+            WHERE namespace = $1 AND scope = $2
+              AND user_id = ANY($3::text[])
+              AND metadata->>'thread_id' = $4
+              AND COALESCE(metadata->>'status', $5) = $5
+            ORDER BY id
+            FOR UPDATE
             """,
-            INBOX_RESOLVED,
-            resolved_at,
-            resolver_identity,
-            INBOX_NAMESPACE,
-            INBOX_SCOPE,
-            listen_set,
-            thread_id,
-            INBOX_OPEN,
+            INBOX_NAMESPACE, INBOX_SCOPE, list(selected), thread_id, INBOX_OPEN,
         )
+        for row in rows:
+            await _inbox_action(conn, row, "resolve", resolver_identity, authz,
+                                row["user_id"] in held)
     return len(rows)
 
 
@@ -3221,7 +3187,9 @@ async def inbox_autoresolve_stale(
                 WHERE namespace = $3 AND scope = $4
                   AND COALESCE(metadata->>'status', $5) = $5
                   AND COALESCE((metadata->>'archived')::bool, false) = false
-                  AND jsonb_array_length(COALESCE(metadata->'read_by', '[]'::jsonb)) > 0
+                  AND jsonb_array_length(COALESCE(
+                      metadata->(CASE WHEN $8::bool THEN 'recipient_read_principals'
+                                     ELSE 'read_by' END), '[]'::jsonb)) > 0
                   AND created_at < now() - make_interval(hours => $6)
                 ORDER BY created_at ASC
                 LIMIT $7
@@ -3235,6 +3203,7 @@ async def inbox_autoresolve_stale(
             INBOX_OPEN,
             older_than_hours,
             batch_size,
+            settings.inbox_authz_mode == "enforce",
         )
     # asyncpg returns a command tag like "UPDATE 138"
     return int(result.split()[-1]) if result.startswith("UPDATE") else 0

@@ -110,6 +110,7 @@ from server.services.memory_service import (
     roster_list,
 )
 
+from server.services.inbox_authz import decision
 from server.auth import is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
 
@@ -1086,6 +1087,7 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 thread_id=thread_id,
                 participants=participants,
                 supersedes=req.supersedes if not ids else None,  # supersede once
+                authz=decision("/memory/send", principal),
                 intent=req.intent,
                 # Server-derived, unspoofable: taken from the authenticated principal
                 # (request.state), NOT the request body — a client cannot assert
@@ -1254,6 +1256,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
             recipient_warnings=warnings or None,
             cost_warnings=cost or None,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("inbox_send failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -1359,9 +1363,13 @@ async def ack_inbox(message_id: str, req: InboxAckRequest, request: Request):
     """Mark an inbox message as read by a specific reader."""
     # Mail lifecycle: read-gated, same rule as send — acking, archiving or
     # resolving a message addressed to you is not a write to shared memory.
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
-        updated = await inbox_ack(message_id=message_id, reader_identity=req.reader_identity)
+        updated = await inbox_ack(
+            message_id=message_id, reader_identity=req.reader_identity,
+            authz=decision("/memory/inbox/ack", principal),
+        )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Inbox message {message_id!r} not found")
         return InboxAckResponse(status="ok", id=message_id, guidance=ack_guidance())
@@ -1377,11 +1385,13 @@ async def archive_inbox(message_id: str, req: InboxAckRequest, request: Request)
     """Archive an inbox message (hides from all inbox queries)."""
     # Mail lifecycle: read-gated, same rule as send — acking, archiving or
     # resolving a message addressed to you is not a write to shared memory.
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         updated = await inbox_archive(
             message_id=message_id,
             reader_identity=req.reader_identity,
+            authz=decision("/memory/inbox/archive", principal),
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Inbox message {message_id!r} not found")
@@ -1402,11 +1412,13 @@ async def resolve_inbox(message_id: str, req: InboxResolveRequest, request: Requ
     """
     # Mail lifecycle: read-gated, same rule as send — acking, archiving or
     # resolving a message addressed to you is not a write to shared memory.
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         updated = await inbox_resolve(
             message_id=message_id,
             resolver_identity=req.reader_identity,
+            authz=decision("/memory/inbox/resolve", principal),
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Inbox message {message_id!r} not found")
@@ -1432,12 +1444,14 @@ async def resolve_inbox_thread(req: InboxResolveThreadRequest, request: Request)
     """
     # Mail lifecycle: read-gated, same rule as send — acking, archiving or
     # resolving a message addressed to you is not a write to shared memory.
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         n = await inbox_resolve_thread(
             thread_id=req.thread_id,
             listen_set=req.listen_set,
             resolver_identity=req.reader_identity,
+            authz=decision("/memory/inbox/resolve-thread", principal),
         )
         return InboxResolveThreadResponse(
             status="ok",
@@ -1450,7 +1464,9 @@ async def resolve_inbox_thread(req: InboxResolveThreadRequest, request: Request)
                 "their own."
             ),
         )
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         logger.exception("inbox_resolve_thread failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
