@@ -3,7 +3,7 @@
 import logging
 from collections import Counter, deque
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from threading import Lock
 
@@ -25,6 +25,7 @@ class Decision:
     mode: str
     reported: bool = False
     restriction: str | None = None
+    _report_record: dict | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def checking(self) -> bool:
@@ -62,10 +63,17 @@ class Decision:
                 target_id=target_id,
             )
             with _report_lock:
-                _recent.append(asdict(record))
+                self._report_record = asdict(record)
+                _recent.append(self._report_record)
                 _counts[(self.endpoint, reason)] += 1
             logger.warning("inbox_authz_would_refuse %s", record)
         return False
+
+    def record_seat_mail_block(self, seat: str) -> None:
+        """Annotate the one would-refuse record after the marked claim succeeds."""
+        with _report_lock:
+            if self._report_record is not None:
+                self._report_record["mail_blocked_seat"] = seat
 
 
 @dataclass(frozen=True)
@@ -88,7 +96,7 @@ def report_snapshot() -> dict:
                 {"endpoint": endpoint, "reason": reason, "count": count}
                 for (endpoint, reason), count in sorted(_counts.items())
             ],
-            "recent": list(reversed(_recent)),
+            "recent": [record.copy() for record in reversed(_recent)],
             "recent_limit": REPORT_LIMIT,
         }
 
@@ -150,12 +158,13 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         """
         SELECT substr(key, 6) AS seat, project, metadata->>'host' AS host,
                metadata->>'provider' AS provider,
-               metadata->>'claimant_principal' AS claimant, true AS active
+               metadata->>'claimant_principal' AS claimant, true AS active,
+               (metadata->>'inherited_mail_blocked' = 'true') AS mail_blocked
         FROM memories
         WHERE namespace = $1 AND scope = 'seat'
           AND (key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
         UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, false
         FROM seat_claimants h
         WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
           AND NOT EXISTS (
@@ -198,6 +207,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             owning_project = seat_owning_project(base, (row["project"] for row in rows))
             if owning_project is not None and any(
                 row["project"] == owning_project and row["claimant"] == policy.name
+                and not row["mail_blocked"]
                 and (not host or host == (row["host"] or "").lower()) for row in rows
             ):
                 holds.add(address)

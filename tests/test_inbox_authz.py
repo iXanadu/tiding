@@ -228,6 +228,54 @@ async def test_named_succession_and_sender_resolution_after_release(secured_inbo
     assert [m["id"] for m in result["messages"]] == [waiting]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releaser", ["peer", "admin"])
+async def test_report_claimant_can_release_but_cannot_hold_seat_mail_after_enforce(
+    secured_inbox, db_pool, monkeypatch, releaser,
+):
+    client, project, actors = secured_inbox
+    original = claim_data(project)
+    seat = await claim(client, actors["holder"], original)
+    qualified = f"{seat}@{original['host']}"
+    parked = await send(client, actors["reader"], qualified)
+    release_fields = ("project", "session_key", "session_nonce")
+    response = await client.post("/session/release", headers=actors["holder"],
+                                 json={name: original[name] for name in release_fields})
+    assert response.json()["released"] == seat
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    takeover = dict(original, session_key=f"{project}-new-key", session_nonce=f"{project}-new-nonce")
+    assert await claim(client, actors["peer"], takeover) == seat
+    report = await client.get("/admin/inbox-authz/report", headers=actors["admin"])
+    assert any(record.get("mail_blocked_seat") == seat and record["principal"] == f"{project}-peer"
+               for record in report.json()["recent"])
+    assert await db_pool.fetchval(
+        "SELECT claimant FROM seat_claimants WHERE project = $1 AND seat = $2", project, seat,
+    ) == f"{project}-holder"
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+    assert await claim(client, actors["peer"], takeover) == seat
+    later = await send(client, actors["reader"], seat)
+    lane = f"{project}-{original['provider']}"
+    lane_message = await send(client, actors["reader"], lane)
+    listed = await inbox(client, actors["peer"], [seat, qualified, lane])
+    assert listed["refused_addresses"] == [seat, qualified]
+    assert [entry["id"] for entry in listed["messages"]] == [lane_message]
+    for action in ("ack", "resolve", "archive"):
+        refused = await client.post(f"/memory/inbox/{parked}/{action}", headers=actors["peer"],
+                                    json={"reader_identity": seat})
+        assert_refusal(refused, "inbox_party_required")
+    assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1",
+                                 parked) == "open"
+
+    response = await client.post("/session/release", headers=actors[releaser],
+                                 json={name: takeover[name] for name in release_fields})
+    assert response.json()["released"] == seat
+    assert await claim(client, actors["holder"], original) == seat
+    listed = await inbox(client, actors["holder"], [seat, qualified])
+    assert {entry["id"] for entry in listed["messages"]} == {parked, later}
+
+
 async def inbox(client, headers, addresses, path="/memory/inbox", **fields):
     response = await client.post(path, headers=headers,
                                  json={"listen_set": addresses, **fields})

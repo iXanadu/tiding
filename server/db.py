@@ -75,7 +75,9 @@ $$;
 CREATE OR REPLACE TRIGGER remember_seat_claimant
 AFTER INSERT OR UPDATE OF metadata ON memories
 FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
-                   AND NEW.metadata->>'claimant_principal' IS NOT NULL)
+                   AND NEW.metadata->>'claimant_principal' IS NOT NULL
+                   -- Keep the prior mailbox claimant when report grants its seat.
+                   AND NEW.metadata->>'inherited_mail_blocked' IS DISTINCT FROM 'true')
 EXECUTE FUNCTION remember_seat_claimant();
 
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
