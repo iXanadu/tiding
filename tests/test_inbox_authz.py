@@ -1,5 +1,6 @@
 """Authenticated inbound authorization tests."""
 
+import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -81,6 +82,7 @@ async def test_seat_credentials_and_release_are_principal_scoped(secured_inbox, 
     listing = await client.post("/session/seats", headers=actors["peer"], json={"project": project})
     assert listing.status_code == 200, listing.text
     assert listing.json()["seats"][0]["session_key"] is None
+    assert listing.json()["refusal_code"] == "seat_credentials_private"
     listing = await client.post("/session/seats", headers=actors["holder"], json={"project": project})
     assert listing.json()["seats"][0]["session_key"] == data["session_key"]
     release = {k: data[k] for k in ("project", "session_key", "session_nonce")}
@@ -132,7 +134,6 @@ async def test_message_actions_require_a_party(secured_inbox, db_pool, action):
     response = await client.post(url, headers=actors["holder"],
                                  json={"reader_identity": "local-label"})
     assert response.status_code == 200, response.text
-    import json
     metadata = json.loads(await db_pool.fetchval("SELECT metadata FROM memories WHERE key = $1",
                                                    message))
     assert metadata["read_by_principals"] == [target]
@@ -176,6 +177,7 @@ async def test_thread_resolution_touches_held_recipients_only(secured_inbox, db_
     response = await client.post(url, headers=actors["holder"],
                                  json={"thread_id": thread, "listen_set": [own, other], "reader_identity": own})
     assert response.json()["resolved"] == 1
+    assert response.json()["refusal_code"] == "inbox_address_not_held"
     assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1", first) == "resolved"
     assert await db_pool.fetchval("SELECT metadata->>'status' FROM memories WHERE key = $1", second) == "open"
 
@@ -214,12 +216,15 @@ async def test_named_succession_and_sender_resolution_after_release(secured_inbo
                                  json=dict(new_data, session_key=f"{project}-peer-key"))
     assert response.status_code == 200, response.text
     assert response.json()["seat"] != seat
+    assert response.json()["refusal_code"] == "seat_claimant_required"
     assert "seat_claimant_required" in response.json()["warning"]
     response = await client.post(f"/memory/inbox/{original}/resolve",
                                  headers=actors["reader"], json={"reader_identity": f"{project}-reader"})
     assert response.status_code == 200, response.text
-    await send(client, actors["reader"], seat)
+    waiting = await send(client, actors["reader"], seat)
     assert await claim(client, actors["holder"], new_data) == seat
+    result = await inbox(client, actors["holder"], [seat])
+    assert [m["id"] for m in result["messages"]] == [waiting]
 
 
 async def inbox(client, headers, addresses, path="/memory/inbox", **fields):
@@ -322,3 +327,59 @@ async def test_janitor_keeps_climb_and_sweep_access(secured_inbox):
     for action in ("climb", "sweep"):
         response = await client.post(f"/admin/inbox/{action}", headers=actors["admin"])
         assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_own_watcher_can_file_farewell(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    seat = await claim(client, actors["holder"], data)
+    body = {"identity": seat, "project": project, "state": "running",
+            "provider": data["provider"], "session_nonce": data["session_nonce"]}
+    started = await client.post("/memory/presence", headers=actors["holder"], json=body)
+    assert started.status_code == 200, started.text
+    body["farewell"] = True
+    denied = await client.post("/memory/presence", headers=actors["peer"], json=body)
+    assert_refusal(denied, "seat_claimant_required")
+    response = await client.post("/memory/presence", headers=actors["holder"], json=body)
+    assert response.status_code == 200, response.text
+    assert await db_pool.fetchval(
+        "SELECT metadata->>'farewell_at' FROM memories WHERE scope = 'presence' AND key = $1",
+        f"presence/{seat}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_named_claim_cannot_shadow_principal_or_machine_addresses(secured_inbox):
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    for i, address in enumerate((f"{project}-peer", f"machine:{data['host']}")):
+        response = await client.post("/session/claim", headers=actors["holder"],
+                                     json=dict(data, session_key=f"{project}-key-{i}",
+                                               preferred_seat=address))
+        assert response.status_code == 200, response.text
+        assert response.json()["seat"] != address
+        assert "seat_address_collision" in response.json()["warning"]
+
+
+@pytest.mark.asyncio
+async def test_inbox_authz_report_is_admin_only_and_mode_is_public(secured_inbox):
+    client, _, actors = secured_inbox
+    path = "/admin/inbox-authz/report"
+    response = await client.get(path, headers=actors["reader"])
+    assert response.status_code == 403
+    response = await client.get(path, headers=actors["admin"])
+    assert response.status_code == 200, response.text
+    assert len(response.json()["recent"]) <= response.json()["recent_limit"]
+    assert "counts" in response.json()
+    response = await client.get("/health")
+    assert response.json()["inbox_authz_mode"] == "enforce"
+
+
+@pytest.mark.asyncio
+async def test_protocol_records_require_their_dedicated_endpoints(secured_inbox):
+    client, project, actors = secured_inbox
+    payload = {"namespace": settings.primary_namespace, "scope": "death",
+               "key": f"{project}-entry", "value": "sample"}
+    response = await client.post("/memory/set", headers=actors["holder"], json=payload)
+    assert_refusal(response, "protocol_scope_requires_endpoint")

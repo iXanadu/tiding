@@ -631,6 +631,9 @@ async def _claim_collision(conn, seat: str, project: str) -> bool:
             WHERE namespace = $1 AND scope = $2 AND key = $3
               AND project <> $4
             UNION ALL
+            SELECT 1 FROM seat_claimants
+            WHERE namespace = $1 AND seat = $5 AND project <> $4
+            UNION ALL
             SELECT 1 FROM principals WHERE name = $5 AND active
             UNION ALL
             SELECT 1 FROM principal_aliases WHERE alias = $5
@@ -910,8 +913,6 @@ async def seat_claim(
                 authz.refuse("seat_claimant_required", held_seat)
             if legacy_attested and caller:
                 claimant = caller
-                logger.info("seat_claimant_recorded seat=%r principal=%r",
-                            held_seat, caller)
             superseded = list(held_md.get("superseded_nonces") or [])
             same_process = (
                 bool(mine)
@@ -978,6 +979,8 @@ async def seat_claim(
                         SEAT_NAMESPACE, SEAT_SCOPE, project, held["key"],
                         claimant,
                     )
+                    logger.info("seat_claimant_recorded seat=%r principal=%r",
+                                held_seat, claimant)
 
                 # ID-2 RE-SEAT: a runtime-declared name that differs from the
                 # held seat MOVES the registration instead of losing to it.
@@ -1023,7 +1026,8 @@ async def seat_claim(
                     if authz and authz.checking:
                         if await _claim_collision(conn, preferred, project):
                             blocked = authz.refuse("seat_address_collision", preferred, partial=True)
-                        if (await _address_holds_mail(conn, preferred)
+                        if ((await _address_holds_mail(conn, preferred)
+                             or (host and await _address_holds_mail(conn, f"{preferred}@{host.lower()}")))
                                 and not authz.admin
                                 and await _last_claimant(conn, preferred, project) != caller):
                             blocked |= authz.refuse("seat_claimant_required", preferred, partial=True)
@@ -1313,7 +1317,9 @@ async def seat_claim(
                     if authz.refuse("seat_address_collision", seat, partial=True):
                         parked_reason = "seat_address_collision: that name conflicts with another address"
                         continue
-                if holds_mail and not authz.admin:
+                if not authz.admin and (
+                    holds_mail or (host and await _address_holds_mail(conn, f"{seat}@{host.lower()}"))
+                ):
                     prior_claimant = (_md(row).get("claimant_principal") if row
                                       else await _last_claimant(conn, seat, project))
                     if not prior_claimant or prior_claimant != authz.name:
@@ -1363,7 +1369,12 @@ async def seat_claim(
                 return {
                     "seat": seat,
                     "is_new": True,
-                    "reclaimed_from": prior.get("session_key"),
+                    "reclaimed_from": (
+                        prior.get("session_key")
+                        if not authz or authz.mode != "enforce" or authz.admin
+                        or prior.get("claimant_principal") == authz.name
+                        else None
+                    ),
                     "warning": _with_park_warning(
                         warning, distinct_preferred, seat, parked_reason),
                 }
@@ -1453,20 +1464,24 @@ async def death_certify(
                 SELECT key, metadata FROM memories
                 WHERE namespace = $1 AND scope = $2 AND user_id = $3
                   AND project = $4
-                  AND (key = $5 OR ($5::text IS NULL AND metadata->>'session_key' = $6))
+                  AND (key = $5 OR metadata->>'session_key' = NULLIF($6, ''))
                 """,
                 SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project,
                 f"seat/{seat}" if seat else None, session_key,
             )
-            current = next((r for r in rows if
-                            _md(r).get("session_nonce") == meta["session_nonce"]),
-                           rows[0] if rows else None)
+            preferred_rows = [r for r in rows if r["key"] == f"seat/{seat}"] if seat else []
+            candidates = preferred_rows or rows
+            current = next(
+                (r for r in candidates if _md(r).get("session_nonce") == meta["session_nonce"]),
+                candidates[0] if candidates else None,
+            )
             current_meta = _md(current) if current else {}
             if not authz.admin and (not authz.name or
                                     current_meta.get("claimant_principal") != authz.name):
                 authz.refuse("seat_claimant_required", seat)
             if current and (
-                (current_meta.get("session_nonce") and
+                (seat and current["key"] != f"seat/{seat}")
+                or (current_meta.get("session_nonce") and
                  current_meta["session_nonce"] != meta["session_nonce"])
                 or (session_key and current_meta.get("session_key") != session_key)
             ):
@@ -2693,7 +2708,7 @@ async def climb_pass() -> dict:
 DEEP_CHATTER_EPOCH_SECONDS = 259200  # 72h
 
 
-async def sweep_pass() -> dict:
+async def sweep_pass(principal: str | None = None) -> dict:
     """Step 14: epoch expiry for deep CHATTER (O5 — depth is fragility).
 
     Chatter only, deep only: open letters that are NOT ask-class, addressed
@@ -2762,11 +2777,12 @@ async def sweep_pass() -> dict:
                         'status', $1::text,
                         'resolved_at', $2::text,
                         'resolved_by', 'system:epoch-sweep',
+                        'resolved_by_principal', $7::text,
                         'sweep_reason', $3::text)
                 WHERE namespace = $4 AND scope = $5 AND key = $6
                 """,
                 INBOX_RESOLVED, now.isoformat(), reason,
-                INBOX_NAMESPACE, INBOX_SCOPE, r["key"],
+                INBOX_NAMESPACE, INBOX_SCOPE, r["key"], principal,
             )
             swept.append({"id": r["key"], "to": to, "reason": reason})
     return {"swept": swept, "skipped": skipped}

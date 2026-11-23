@@ -56,6 +56,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    policy = decision("/session/claim", principal)
     try:
         result = await seat_claim(
             session_key=req.session_key,
@@ -65,7 +66,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
             host=req.host,
             preferred_seat=req.preferred_seat,
             runtime_seat=req.runtime_seat,
-            authz=decision("/session/claim", principal),
+            authz=policy,
         )
     except HTTPException:
         raise
@@ -95,6 +96,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
         guidance = f"⛔ {result['warning']}\n\n{guidance}"
     return SeatClaimResponse(
         status="ok",
+        refusal_code=policy.restriction,
         seat=seat,
         is_new=result.get("is_new", False),
         reclaimed_from=result.get("reclaimed_from"),
@@ -210,14 +212,14 @@ async def list_addresses(request: Request, project: str | None = None):
     """
     check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "read")
     try:
-        entries = await address_register(
-            project, decision("/session/addresses", get_current_principal(request)),
-        )
+        policy = decision("/session/addresses", get_current_principal(request))
+        entries = await address_register(project, policy)
     except Exception:
         logger.exception("address_register failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
     return AddressRegisterResponse(
         status="ok",
+        refusal_code=policy.restriction,
         generated_at=datetime.now(timezone.utc).isoformat(),
         entries=[AddressEntry(**e) for e in entries],
     )
@@ -255,14 +257,14 @@ async def list_seats(req: SeatListRequest, request: Request):
     """
     check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "read")
     try:
-        seats = await seat_list(
-            req.project, req.session_key,
-            decision("/session/seats", get_current_principal(request)),
-        )
+        policy = decision("/session/seats", get_current_principal(request))
+        seats = await seat_list(req.project, req.session_key, policy)
     except Exception:
         logger.exception("seat_list failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
-    return SeatListResponse(status="ok", seats=[SeatEntry(**s) for s in seats])
+    return SeatListResponse(
+        status="ok", refusal_code=policy.restriction, seats=[SeatEntry(**s) for s in seats],
+    )
 
 
 # ─── Watch-claim: one seat, one watch (docs/design/watch-claim.md v2) ────────

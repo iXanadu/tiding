@@ -1423,51 +1423,50 @@ async def inbox_send(
     embedding = await embed(search_text)
 
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            if supersedes and authz and authz.checking:
-                sender = await conn.fetchrow(
-                    """
-                    SELECT metadata->>'from_principal' AS principal
-                    FROM memories WHERE namespace = $1 AND scope = $2 AND key = $3
-                    FOR UPDATE
-                    """,
-                    INBOX_NAMESPACE, INBOX_SCOPE, supersedes,
-                )
-                if not sender or not authz.name or sender["principal"] != authz.name:
-                    authz.refuse("inbox_sender_required", supersedes)
+    async with registry_write(pool) as conn:
+        if supersedes and authz and authz.checking:
+            sender = await conn.fetchrow(
+                """
+                SELECT metadata->>'from_principal' AS principal
+                FROM memories WHERE namespace = $1 AND scope = $2 AND key = $3
+                FOR UPDATE
+                """,
+                INBOX_NAMESPACE, INBOX_SCOPE, supersedes,
+            )
+            if not sender or not authz.name or sender["principal"] != authz.name:
+                authz.refuse("inbox_sender_required", supersedes)
+        await conn.execute(
+            """
+            INSERT INTO memories
+                (namespace, key, value, scope, user_id, tags, tags_search,
+                 embedding, search_text, expires_at, metadata)
+            VALUES ($1, $2, $3, $4, $5, '', '', $6, $7, NULL, $8::jsonb)
+            """,
+            INBOX_NAMESPACE,
+            msg_id,
+            body,
+            INBOX_SCOPE,
+            to,
+            embedding,
+            search_text,
+            json.dumps(metadata),
+        )
+        if supersedes:
             await conn.execute(
                 """
-                INSERT INTO memories
-                    (namespace, key, value, scope, user_id, tags, tags_search,
-                     embedding, search_text, expires_at, metadata)
-                VALUES ($1, $2, $3, $4, $5, '', '', $6, $7, NULL, $8::jsonb)
-                """,
-                INBOX_NAMESPACE,
-                msg_id,
-                body,
-                INBOX_SCOPE,
-                to,
-                embedding,
-                search_text,
-                json.dumps(metadata),
-            )
-            if supersedes:
-                await conn.execute(
-                    """
-                    UPDATE memories
-                    SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
-                        'status', $1::text,
-                        'superseded_by', $2::text
-                    )
-                    WHERE namespace = $3 AND scope = $4 AND key = $5
-                    """,
-                    INBOX_SUPERSEDED,
-                    msg_id,
-                    INBOX_NAMESPACE,
-                    INBOX_SCOPE,
-                    supersedes,
+                UPDATE memories
+                SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                    'status', $1::text,
+                    'superseded_by', $2::text
                 )
+                WHERE namespace = $3 AND scope = $4 AND key = $5
+                """,
+                INBOX_SUPERSEDED,
+                msg_id,
+                INBOX_NAMESPACE,
+                INBOX_SCOPE,
+                supersedes,
+            )
     return msg_id
 
 
@@ -1476,6 +1475,7 @@ async def inbox_unread_by_sender(
     reader_identity: str,
     *, scoped_reader: str | None = None,
     expand_addresses: bool = True,
+    connection=None,
 ) -> list[dict]:
     """Per-sender count of DIRECT mail this reader has not read.
 
@@ -1510,7 +1510,7 @@ async def inbox_unread_by_sender(
     if not listen_set or not reader_identity:
         return []
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         rows = await conn.fetch(
             """
             SELECT COALESCE(metadata->>'from', '(unknown)') AS sender,
@@ -1670,18 +1670,19 @@ async def _mark_delivered(conn, messages, reader_identity: str | None) -> None:
         return
     ids = [m.id for m in messages]
     try:
-        await conn.execute(
-            """
-            UPDATE memories
-            SET metadata = jsonb_set(
-                    COALESCE(metadata, '{}'::jsonb), '{delivered_to}',
-                    COALESCE(metadata->'delivered_to', '[]'::jsonb) || to_jsonb($2::text),
-                    true)
-            WHERE key = ANY($1::text[])
-              AND NOT COALESCE(metadata->'delivered_to', '[]'::jsonb) ? $2::text
-            """,
-            ids, reader_identity,
-        )
+        async with conn.transaction():
+            await conn.execute(
+                """
+                UPDATE memories
+                SET metadata = jsonb_set(
+                        COALESCE(metadata, '{}'::jsonb), '{delivered_to}',
+                        COALESCE(metadata->'delivered_to', '[]'::jsonb) || to_jsonb($2::text),
+                        true)
+                WHERE key = ANY($1::text[])
+                  AND NOT COALESCE(metadata->'delivered_to', '[]'::jsonb) ? $2::text
+                """,
+                ids, reader_identity,
+            )
     except Exception:  # pragma: no cover - bookkeeping never breaks a read
         logger.warning("delivery mark failed for %d row(s)", len(ids), exc_info=True)
 
@@ -1698,6 +1699,7 @@ async def inbox_list(
     created_after: "datetime | None" = None,
     *,
     expand_addresses: bool = True,
+    connection=None,
     scoped_reader: str | None = None,
     sent_to: list[str] | None = None,
 ) -> list[InboxMessage]:
@@ -1755,7 +1757,7 @@ async def inbox_list(
     after_clause = "AND created_at > $11" if created_after is not None else ""
     after_args = (created_after,) if created_after is not None else ()
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         rows = await conn.fetch(
             f"""
             SELECT key, value, user_id, metadata, created_at FROM (
@@ -2355,7 +2357,8 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
     return True
 
 
-async def presence_farewell(identity: str, project: str) -> bool:
+async def presence_farewell(identity: str, project: str,
+                            authz: Decision | None = None) -> bool:
     """Record that a watcher OBSERVED this session's process exit.
 
     Narrow, like presence_watcher_beat, and for the same reasons: merges with
@@ -2378,7 +2381,17 @@ async def presence_farewell(identity: str, project: str) -> bool:
     project = project.lower()
     now = datetime.now(timezone.utc)
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with registry_write(pool) as conn:
+        if authz and authz.checking and not authz.admin:
+            owner = await conn.fetchval(
+                """
+                SELECT metadata->>'claimant_principal' FROM memories
+                WHERE namespace = $1 AND scope = $2 AND project = $3 AND key = $4
+                """,
+                INBOX_NAMESPACE, SEAT_SCOPE, project, f"seat/{identity}",
+            )
+            if not authz.name or owner != authz.name:
+                authz.refuse("seat_claimant_required", identity)
         updated = await conn.execute(
             """
             UPDATE memories
@@ -2974,6 +2987,7 @@ async def inbox_unread_count(
     reader_identity: str | None,
     *, scoped_reader: str | None = None,
     expand_addresses: bool = True,
+    connection=None,
 ) -> int:
     """How many open messages this reader has not acked. A COUNT, not a page.
 
@@ -3000,7 +3014,7 @@ async def inbox_unread_count(
     if not listen_set:
         return 0
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         return await conn.fetchval(
             """
             SELECT count(*)
@@ -3029,6 +3043,7 @@ async def inbox_banner(
     preview_limit: int = 5,
     *, scoped_reader: str | None = None,
     expand_addresses: bool = True,
+    connection=None,
 ) -> dict | None:
     """Return ``{unread_count, shown, preview}`` if there is unread mail.
 
@@ -3041,6 +3056,7 @@ async def inbox_banner(
         return None
     total = await inbox_unread_count(
         listen_set, reader_identity, scoped_reader=scoped_reader, expand_addresses=expand_addresses,
+        connection=connection,
     )
     if not total:
         return None
@@ -3052,6 +3068,7 @@ async def inbox_banner(
         newest_first=True,
         scoped_reader=scoped_reader,
         expand_addresses=expand_addresses,
+        connection=connection,
     )
     preview = []
     for m in msgs[:preview_limit]:
@@ -3251,6 +3268,7 @@ async def inbox_counts(
     listen_set: list[str],
     reader_identity: str | None = None,
     *, expand_addresses: bool = True,
+    connection=None,
 ) -> dict:
     """Return a status digest for a listen_set: ``{open, resolved, superseded,
     stale}``. ``stale`` is the subset of ``open`` past the staleness threshold.
@@ -3263,7 +3281,7 @@ async def inbox_counts(
     if not listen_set:
         return {"open": 0, "resolved": 0, "superseded": 0, "stale": 0}
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         row = await conn.fetchrow(
             """
             SELECT
@@ -3360,6 +3378,7 @@ async def wake_list_fresh(
     since: "datetime | None" = None,
     reader_identity: str | None = None,
     *, expand_addresses: bool = True,
+    connection=None,
 ) -> list[dict]:
     """Unexpired wake rows for the listen_set, newest first.
 
@@ -3385,7 +3404,7 @@ async def wake_list_fresh(
     since_clause = "AND created_at > $4" if since else ""
     since_args = (since,) if since else ()
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
         rows = await conn.fetch(
             f"""
             SELECT key, value, user_id, metadata, created_at FROM memories

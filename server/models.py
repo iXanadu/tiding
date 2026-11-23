@@ -1232,6 +1232,7 @@ class InboxResolveThreadRequest(BaseModel):
 
 class InboxResolveThreadResponse(BaseModel):
     status: str
+    refusal_code: str | None = None
     thread_id: str
     resolved: int
     guidance: str | None = None
@@ -1283,6 +1284,7 @@ class SeatClaimRequest(BaseModel):
 
 class SeatClaimResponse(BaseModel):
     status: str
+    refusal_code: str | None = None
     seat: str
     is_new: bool = False
     # Set when this seat was taken over from an abandoned session — surfaced so
@@ -1446,6 +1448,7 @@ class SeatListRequest(BaseModel):
 
 class SeatListResponse(BaseModel):
     status: str
+    refusal_code: str | None = None
     seats: list[SeatEntry] = []
 
 
@@ -1511,6 +1514,7 @@ class AddressEntry(BaseModel):
 
 class AddressRegisterResponse(BaseModel):
     status: str
+    refusal_code: str | None = None
     generated_at: str
     entries: list[AddressEntry] = []
 

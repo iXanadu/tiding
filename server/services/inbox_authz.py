@@ -24,6 +24,7 @@ class Decision:
     principal: dict | None
     mode: str
     reported: bool = False
+    restriction: str | None = None
 
     @property
     def checking(self) -> bool:
@@ -44,6 +45,7 @@ class Decision:
         if self.mode == "enforce":
             if not partial:
                 raise HTTPException(403, detail={"code": reason})
+            self.restriction = self.restriction or reason
             return True
         if not self.reported:
             self.reported = True
@@ -93,6 +95,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     if not policy.name or not addresses:
         return set()
     from server.auth import is_owner_relay
+    from server.services.project_alias import family
 
     if is_owner_relay(policy.principal):
         owner = settings.owner_principal_name.strip().lower()
@@ -144,9 +147,13 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             continue
         project = seat["project"]
         lane = f"{project}-{seat['provider']}" if seat["provider"] else None
-        shared.update(a for a in (project, lane) if a)
+        names = family(project)
+        shared.update(names)
+        if lane:
+            shared.add(lane)
         if host:
-            shared.update({f"{project}@{host}", f"machine:{host}"})
+            shared.update(f"{name}@{host}" for name in names)
+            shared.add(f"machine:{host}")
             if lane:
                 shared.add(f"{lane}@{host}")
 
@@ -176,10 +183,12 @@ async def registry_write(pool):
         yield conn
 
 
-async def scope_listen_set(policy: Decision, addresses: list[str], *, admin_expansion=False):
-    """Return a filtered set and the original addresses the request was refused."""
-    if not policy.checking:
-        return addresses, []
+@asynccontextmanager
+async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expansion=False):
+    """Bind each enforce-mode mailbox read to one authorization snapshot."""
+    if not policy.checking or not addresses:
+        yield addresses, [], None
+        return
     from server.db import get_pool
     from server.services.identity import admin_listen_expansion
     from server.services.project_alias import expand_listen_set
@@ -187,11 +196,12 @@ async def scope_listen_set(policy: Decision, addresses: list[str], *, admin_expa
     expanded = addresses + (admin_listen_expansion(addresses) if admin_expansion else [])
     expanded += await expand_listen_set(expanded)
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
         held = await held_addresses(conn, policy, expanded)
-    refused = [a for a in dict.fromkeys(addresses) if a not in held]
-    if refused:
-        policy.refuse("inbox_address_not_held", refused[0], partial=True)
-    if policy.mode == "enforce":
-        return [a for a in dict.fromkeys(expanded) if a in held], refused
-    return addresses, []
+        refused = [a for a in dict.fromkeys(addresses) if a not in held]
+        if refused:
+            policy.refuse("inbox_address_not_held", refused[0], partial=True)
+        if policy.mode == "enforce":
+            yield [a for a in dict.fromkeys(expanded) if a in held], refused, conn
+            return
+    yield addresses, [], None

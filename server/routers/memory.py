@@ -110,7 +110,7 @@ from server.services.memory_service import (
     roster_list,
 )
 
-from server.services.inbox_authz import decision, scope_listen_set
+from server.services.inbox_authz import Decision, decision, inbox_read_scope
 from server.auth import is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
 
@@ -163,6 +163,13 @@ def _reject_reserved_scope(scope: str | None) -> None:
                    f"not writable via /memory/set or /memory/forget.",
         )
 
+
+def _check_protocol_write(scope: str, key: str, policy: Decision) -> None:
+    if policy.checking and (scope or "").lower() in (
+        _RESERVED_SCOPES | {"death", "lane_cursor"}
+    ):
+        policy.refuse("protocol_scope_requires_endpoint", key)
+
 router = APIRouter(prefix="/memory", tags=["memory"])
 
 
@@ -185,6 +192,7 @@ async def set_memory(req: MemorySetRequest, request: Request):
     logger.debug(f"SET ns={req.namespace} key={req.key} user_id={req.user_id} scope={req.scope}")
     _reject_reserved_scope(req.scope)
     principal = get_current_principal(request)
+    _check_protocol_write(req.scope, req.key, decision("/memory/set", principal))
     check_namespace_access(principal, req.namespace, "write")
     metadata = {}
     if principal:
@@ -247,10 +255,16 @@ async def set_memory(req: MemorySetRequest, request: Request):
             except ValueError:
                 listen_set = []
             if listen_set:
-                banner_dict = await inbox_banner(
-                    listen_set=listen_set,
-                    reader_identity=req.reader_identity,
-                )
+                policy = decision("/memory/set", principal)
+                enforced = policy.mode == "enforce"
+                async with inbox_read_scope(policy, listen_set) as (allowed, _, conn):
+                    banner_dict = await inbox_banner(
+                        listen_set=allowed,
+                        reader_identity=req.reader_identity,
+                        expand_addresses=not enforced,
+                        scoped_reader=policy.name if enforced else None,
+                        connection=conn,
+                    )
                 if banner_dict:
                     banner = InboxBanner(**banner_dict)
         # SEC-7 (warn, locked 2026-07-27): unknown request fields are almost
@@ -463,14 +477,15 @@ async def search_memory(req: MemorySearchRequest, request: Request):
                 listen_set = []
             if listen_set:
                 policy = decision("/memory/search", principal)
-                listen_set, _ = await scope_listen_set(policy, listen_set)
                 enforced = policy.mode == "enforce"
-                banner_dict = await inbox_banner(
-                    listen_set=listen_set,
-                    reader_identity=req.reader_identity,
-                    expand_addresses=not enforced,
-                    scoped_reader=policy.name if enforced else None,
-                )
+                async with inbox_read_scope(policy, listen_set) as (allowed, _, conn):
+                    banner_dict = await inbox_banner(
+                        listen_set=allowed,
+                        reader_identity=req.reader_identity,
+                        expand_addresses=not enforced,
+                        scoped_reader=policy.name if enforced else None,
+                        connection=conn,
+                    )
                 if banner_dict:
                     banner = InboxBanner(**banner_dict)
         # SEC-9. An empty result and a wrong query were indistinguishable, and
@@ -553,6 +568,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
     logger.debug(f"FORGET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
     _reject_reserved_scope(req.scope)
     principal = get_current_principal(request)
+    _check_protocol_write(req.scope, req.key, decision("/memory/forget", principal))
     check_namespace_access(principal, req.namespace, "write")
     try:
         try:
@@ -641,6 +657,7 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
     rejects the request from the queue.
     """
     principal = get_current_principal(request)
+    _check_protocol_write(req.scope, req.key, decision("/memory/flag-deletion", principal))
     check_namespace_access(principal, req.namespace, "write")
     try:
         row = await memory_flag_deletion(
@@ -817,11 +834,11 @@ def _participant_set(recipients: list[str], sender: str | None) -> list[str]:
     return out
 
 
-def _correct_recipients(raw_targets):
+def _correct_recipients(raw_targets: list[str]) -> list[tuple[str, str | None]]:
     return [autocorrect_address(target) for target in raw_targets]
 
 
-def _retired_recipient_addresses(corrected):
+def _retired_recipient_addresses(corrected: list[tuple[str, str | None]]) -> list[str]:
     return [target for target, _ in corrected if target.startswith("#")]
 
 
@@ -1305,29 +1322,30 @@ async def list_inbox(req: InboxListRequest, request: Request):
     try:
         policy = decision("/memory/inbox", _principal)
         requested = listen_set
-        listen_set, refused = await scope_listen_set(policy, listen_set, admin_expansion=True)
         enforced = policy.mode == "enforce"
-        messages = await inbox_list(
-            listen_set=listen_set,
-            reader_identity=req.reader_identity,
-            unread_only=req.unread_only,
-            limit=req.limit,
-            include_resolved=req.include_resolved,
-            newest_first=req.newest_first,
-            unhandled_only=req.unhandled_only,
-            mark_delivered=req.mark_delivered,
-            expand_addresses=not enforced,
-            scoped_reader=policy.name if enforced else None,
-            sent_to=requested if enforced and not is_owner_relay(_principal) else None,
-        )
-        counts = await inbox_counts(listen_set, expand_addresses=not enforced)
+        async with inbox_read_scope(policy, listen_set, admin_expansion=True) as (allowed, refused, conn):
+            messages = await inbox_list(
+                listen_set=allowed,
+                reader_identity=req.reader_identity,
+                unread_only=req.unread_only,
+                limit=req.limit,
+                include_resolved=req.include_resolved,
+                newest_first=req.newest_first,
+                unhandled_only=req.unhandled_only,
+                mark_delivered=req.mark_delivered,
+                expand_addresses=not enforced,
+                scoped_reader=policy.name if enforced else None,
+                connection=conn,
+                sent_to=requested if enforced and not is_owner_relay(_principal) else None,
+            )
+            counts = await inbox_counts(allowed, expand_addresses=not enforced, connection=conn)
         return InboxListResponse(
             status="ok",
             messages=messages,
             **_inbox_refusal_fields(refused),
             guidance=inbox_list_guidance(
                 reader_identity=req.reader_identity or "(unknown)",
-                listen_set=listen_set,
+                listen_set=allowed,
                 msg_count=len(messages),
                 stale_count=sum(1 for m in messages if m.is_stale),
                 counts=counts,
@@ -1359,14 +1377,15 @@ async def inbox_unread_summary(req: InboxUnreadSummaryRequest, request: Request)
         raise HTTPException(status_code=422, detail=str(e))
     try:
         policy = decision("/memory/inbox/unread-summary", principal)
-        listen_set, refused = await scope_listen_set(policy, listen_set)
         enforced = policy.mode == "enforce"
-        rows = await inbox_unread_by_sender(
-            listen_set=listen_set,
-            reader_identity=req.reader_identity,
-            scoped_reader=policy.name if enforced else None,
-            expand_addresses=not enforced,
-        )
+        async with inbox_read_scope(policy, listen_set) as (allowed, refused, conn):
+            rows = await inbox_unread_by_sender(
+                listen_set=allowed,
+                reader_identity=req.reader_identity,
+                scoped_reader=policy.name if enforced else None,
+                connection=conn,
+                expand_addresses=not enforced,
+            )
         senders = [
             InboxUnreadSender(
                 **{"from": r["from"], "unread": r["unread"], "latest": r["latest"]}
@@ -1479,15 +1498,17 @@ async def resolve_inbox_thread(req: InboxResolveThreadRequest, request: Request)
     # resolving a message addressed to you is not a write to shared memory.
     principal = get_current_principal(request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
+    policy = decision("/memory/inbox/resolve-thread", principal)
     try:
         n = await inbox_resolve_thread(
             thread_id=req.thread_id,
             listen_set=req.listen_set,
             resolver_identity=req.reader_identity,
-            authz=decision("/memory/inbox/resolve-thread", principal),
+            authz=policy,
         )
         return InboxResolveThreadResponse(
             status="ok",
+            refusal_code=policy.restriction,
             thread_id=req.thread_id,
             resolved=n,
             guidance=(
@@ -1561,10 +1582,10 @@ async def poll_wakes(req: InboxWaitRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(e))
     try:
         policy = decision("/memory/wake/poll", principal)
-        listen_set, refused = await scope_listen_set(policy, listen_set)
-        wakes = await wake_list_fresh(
-            listen_set=listen_set, since=req.since,
-            reader_identity=req.reader_identity, expand_addresses=policy.mode != "enforce")
+        async with inbox_read_scope(policy, listen_set) as (allowed, refused, conn):
+            wakes = await wake_list_fresh(
+                listen_set=allowed, since=req.since, connection=conn,
+                reader_identity=req.reader_identity, expand_addresses=policy.mode != "enforce")
         return InboxWaitResponse(status="ok", messages=[], waited_seconds=0.0,
                                  wakes=[WakeEvent(**w) for w in wakes],
                                  **_inbox_refusal_fields(refused))
@@ -1598,31 +1619,32 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
     poll_every = 2.0
     try:
         while True:
-            allowed, refused = await scope_listen_set(policy, listen_set, admin_expansion=True)
-            msgs = await inbox_list(
-                listen_set=allowed,
-                reader_identity=req.reader_identity,
-                unread_only=True,
-                limit=50,
-                newest_first=True,
-                # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
-                created_after=since,
-                expand_addresses=not enforced,
-                scoped_reader=policy.name if enforced else None,
-            )
-            fresh = [
-                m for m in msgs
-                if m.created_at and m.created_at > since
-                and (m.from_ or "").strip().lower() not in own
-                and (req.include_fyi or (m.intent or "") != "fyi")
-            ]
-            waited = (datetime.now(timezone.utc) - started).total_seconds()
-            # Band D 10a: ephemeral wakes ride the same long-poll — a wake
-            # is a wake for the HTTP-loop harnesses too. Additive field;
-            # pre-10a clients never look at it.
-            wakes = await wake_list_fresh(
-                listen_set=allowed, since=since,
-                reader_identity=req.reader_identity, expand_addresses=not enforced)
+            async with inbox_read_scope(policy, listen_set, admin_expansion=True) as (allowed, refused, conn):
+                msgs = await inbox_list(
+                    listen_set=allowed,
+                    reader_identity=req.reader_identity,
+                    unread_only=True,
+                    limit=50,
+                    newest_first=True,
+                    # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
+                    created_after=since,
+                    expand_addresses=not enforced,
+                    scoped_reader=policy.name if enforced else None,
+                    connection=conn,
+                )
+                fresh = [
+                    m for m in msgs
+                    if m.created_at and m.created_at > since
+                    and (m.from_ or "").strip().lower() not in own
+                    and (req.include_fyi or (m.intent or "") != "fyi")
+                ]
+                waited = (datetime.now(timezone.utc) - started).total_seconds()
+                # Band D 10a: ephemeral wakes ride the same long-poll — a wake
+                # is a wake for the HTTP-loop harnesses too. Additive field;
+                # pre-10a clients never look at it.
+                wakes = await wake_list_fresh(
+                    listen_set=allowed, since=since, connection=conn,
+                    reader_identity=req.reader_identity, expand_addresses=not enforced)
             if fresh or wakes:
                 fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
                 return InboxWaitResponse(
@@ -1680,14 +1702,18 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
     # the first fleet-read-only principal (an external assistant with no
     # fleet write BY DESIGN) could send and receive mail but not report its
     # own liveness — a participant the roster could only show as deaf.
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         if req.farewell:
             # The watcher OBSERVED the session's process exit. Checked before
             # `watcher`, because a farewell is the watcher's last act and must
             # not be mistaken for another beat — a beat would refresh the
             # clock and void the very thing being reported.
-            await presence_farewell(identity=req.identity, project=req.project)
+            await presence_farewell(
+                identity=req.identity, project=req.project,
+                authz=decision("/memory/presence/farewell", principal),
+            )
             return PresenceUpdateResponse(
                 status="ok", identity=req.identity, state=req.state, collision=None
             )
@@ -1715,7 +1741,9 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
         return PresenceUpdateResponse(
             status="ok", identity=req.identity, state=req.state, collision=collision
         )
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         logger.exception("presence_update failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
