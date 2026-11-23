@@ -520,9 +520,8 @@ Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
   returns authorized results, with optional `refused_addresses` and
   `refusal_code`. Thread resolution and credential redaction can return an
   optional `refusal_code` alongside successful work.
-- `off` skips authorization decisions and preserves legacy request behavior.
-  Server-derived claimant and actor attribution are still recorded where
-  available.
+- `off` restores the legacy request paths. Additional claimant checks,
+  actor attribution, and authorization locks are disabled.
 
 A new authenticated seat claim records its principal. Release and death leave
 the last claimant available for mail addressed to the closed seat. An existing

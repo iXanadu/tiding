@@ -175,12 +175,38 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     return holds
 
 
+async def lock_names(conn, kind: str, names) -> None:
+    """Acquire deterministic transaction locks for the specific records at issue."""
+    for name in sorted(set(names)):
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                           f"inbox-authz:{kind}:{name}")
+
+
 @asynccontextmanager
-async def registry_write(pool):
-    """Keep claimant authorization and related mutations in one transaction."""
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock($1)", 549173056)
-        yield conn
+async def seat_attempt(conn, authz: Decision | None, names):
+    """Rollback a skipped attempt so it releases its candidate locks immediately."""
+    keep = False
+
+    def keep_changes():
+        nonlocal keep
+        keep = True
+
+    if not authz or not authz.checking:
+        yield keep_changes
+        return
+    savepoint = conn.transaction()
+    await savepoint.start()
+    try:
+        await lock_names(conn, "seat", names)
+        yield keep_changes
+    except BaseException:
+        await savepoint.rollback()
+        raise
+    else:
+        if keep:
+            await savepoint.commit()
+        else:
+            await savepoint.rollback()
 
 
 @asynccontextmanager

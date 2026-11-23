@@ -18,7 +18,7 @@ from server.config import settings
 from server.db import get_pool
 from server.embeddings import embed
 from server.models import InboxMessage, MemoryItem
-from server.services.inbox_authz import Decision, held_addresses, registry_write
+from server.services.inbox_authz import Decision, held_addresses, lock_names
 
 # NS-1: inbox/presence rows live in the primary (provider-agnostic) namespace.
 INBOX_NAMESPACE = settings.primary_namespace
@@ -1423,7 +1423,9 @@ async def inbox_send(
     embedding = await embed(search_text)
 
     pool = await get_pool()
-    async with registry_write(pool) as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        if authz and authz.checking:
+            await lock_names(conn, "seat", [to.partition("@")[0]])
         if supersedes and authz and authz.checking:
             sender = await conn.fetchrow(
                 """
@@ -1670,7 +1672,7 @@ async def _mark_delivered(conn, messages, reader_identity: str | None) -> None:
         return
     ids = [m.id for m in messages]
     try:
-        async with conn.transaction():
+        async with (conn.transaction() if conn.is_in_transaction() else contextlib.nullcontext()):
             await conn.execute(
                 """
                 UPDATE memories
@@ -2381,7 +2383,10 @@ async def presence_farewell(identity: str, project: str,
     project = project.lower()
     now = datetime.now(timezone.utc)
     pool = await get_pool()
-    async with registry_write(pool) as conn:
+    checking = bool(authz and authz.checking)
+    async with pool.acquire() as conn, (conn.transaction() if checking else contextlib.nullcontext()):
+        if checking:
+            await lock_names(conn, "seat", [identity])
         if authz and authz.checking and not authz.admin:
             owner = await conn.fetchval(
                 """
@@ -3127,7 +3132,7 @@ async def _inbox_action(conn, row, action: str, label: str | None,
 async def _change_inbox(message_id: str, action: str, label: str | None,
                         authz: Decision | None) -> bool:
     pool = await get_pool()
-    async with registry_write(pool) as conn:
+    async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """
             SELECT id, user_id, metadata, metadata->>'from_principal' AS sender
@@ -3152,18 +3157,24 @@ async def _change_inbox(message_id: str, action: str, label: str | None,
 async def inbox_ack(message_id: str, reader_identity: str,
                     authz: Decision | None = None) -> bool:
     """Record a read by the authenticated sender or recipient address holder."""
+    if not authz or not authz.checking:
+        return await _legacy_inbox_ack(message_id, reader_identity)
     return await _change_inbox(message_id, "ack", reader_identity, authz)
 
 
 async def inbox_archive(message_id: str, reader_identity: str | None = None,
                         authz: Decision | None = None) -> bool:
     """Archive mail as the authenticated sender or recipient address holder."""
+    if not authz or not authz.checking:
+        return await _legacy_inbox_archive(message_id, reader_identity)
     return await _change_inbox(message_id, "archive", reader_identity, authz)
 
 
 async def inbox_resolve(message_id: str, resolver_identity: str | None = None,
                         authz: Decision | None = None) -> bool:
     """Resolve mail as the authenticated sender or recipient address holder."""
+    if not authz or not authz.checking:
+        return await _legacy_inbox_resolve(message_id, resolver_identity)
     return await _change_inbox(message_id, "resolve", resolver_identity, authz)
 
 
@@ -3174,12 +3185,14 @@ async def inbox_resolve_thread(
     authz: Decision | None = None,
 ) -> int:
     """Resolve open copies only at recipient addresses the caller holds."""
+    if not authz or not authz.checking:
+        return await _legacy_inbox_resolve_thread(thread_id, listen_set, resolver_identity)
     listen_set = [a.lower() for a in listen_set if a]
     listen_set += await expand_listen_set(listen_set)
     if not thread_id or not listen_set:
         return 0
     pool = await get_pool()
-    async with registry_write(pool) as conn:
+    async with pool.acquire() as conn, conn.transaction():
         selected = set(listen_set)
         held = set()
         if authz and authz.checking:
@@ -3205,6 +3218,141 @@ async def inbox_resolve_thread(
             await _inbox_action(conn, row, "resolve", resolver_identity, authz,
                                 row["user_id"] in held)
     return len(rows)
+
+
+async def _legacy_inbox_ack(message_id: str, reader_identity: str) -> bool:
+    """Retain the original SQL path when authorization is disabled."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await _legacy_append_read(conn, message_id, reader_identity)
+
+
+async def _legacy_append_read(conn, message_id: str, reader_identity: str) -> bool:
+    result = await conn.execute(
+        """
+        UPDATE memories
+        SET metadata = jsonb_set(
+            COALESCE(metadata, '{}'::jsonb),
+            '{read_by}',
+            CASE
+                WHEN metadata->'read_by' IS NULL THEN jsonb_build_array($1::text)
+                WHEN metadata->'read_by' ? $1::text THEN metadata->'read_by'
+                ELSE metadata->'read_by' || to_jsonb($1::text)
+            END
+        )
+        WHERE namespace = $2 AND scope = $3 AND key = $4
+        """,
+        reader_identity,
+        INBOX_NAMESPACE,
+        INBOX_SCOPE,
+        message_id,
+    )
+    return result.endswith(" 1")
+
+
+async def _legacy_inbox_archive(message_id: str, reader_identity: str | None = None) -> bool:
+    """Retain the original SQL path when authorization is disabled."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            result = await conn.execute(
+                """
+                UPDATE memories
+                SET metadata = jsonb_set(
+                    COALESCE(metadata, '{}'::jsonb),
+                    '{archived}',
+                    'true'::jsonb
+                )
+                WHERE namespace = $1 AND scope = $2 AND key = $3
+                """,
+                INBOX_NAMESPACE,
+                INBOX_SCOPE,
+                message_id,
+            )
+            if reader_identity and result.endswith(" 1"):
+                await _legacy_append_read(conn, message_id, reader_identity)
+    return result.endswith(" 1")
+
+
+async def _legacy_inbox_resolve(message_id: str, resolver_identity: str | None = None) -> bool:
+    """Retain the original SQL path when authorization is disabled."""
+    resolved_at = datetime.now(timezone.utc).isoformat()
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE memories
+            SET metadata = COALESCE(metadata, '{}'::jsonb)
+                || jsonb_build_object('status', $1::text, 'resolved_at', $2::text)
+                || CASE WHEN $3::text IS NULL THEN '{}'::jsonb
+                        ELSE jsonb_build_object('resolved_by', $3::text) END
+                || CASE
+                       WHEN $3::text IS NULL THEN '{}'::jsonb
+                       WHEN COALESCE(metadata->'read_by', '[]'::jsonb) ? $3::text
+                           THEN '{}'::jsonb
+                       ELSE jsonb_build_object(
+                           'read_by',
+                           COALESCE(metadata->'read_by', '[]'::jsonb) || to_jsonb($3::text)
+                       )
+                   END
+            WHERE namespace = $4 AND scope = $5 AND key = $6
+            """,
+            INBOX_RESOLVED,
+            resolved_at,
+            resolver_identity,
+            INBOX_NAMESPACE,
+            INBOX_SCOPE,
+            message_id,
+        )
+    return result.endswith(" 1")
+
+
+async def _legacy_inbox_resolve_thread(
+    thread_id: str,
+    listen_set: list[str],
+    resolver_identity: str | None = None,
+) -> int:
+    """Retain the original SQL path when authorization is disabled."""
+    listen_set = [a.lower() for a in listen_set if a]
+    listen_set = listen_set + await expand_listen_set(listen_set)
+    if not thread_id or not listen_set:
+        return 0
+    resolved_at = datetime.now(timezone.utc).isoformat()
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            UPDATE memories
+            SET metadata = COALESCE(metadata, '{}'::jsonb)
+                || jsonb_build_object('status', $1::text, 'resolved_at', $2::text)
+                || CASE WHEN $3::text IS NULL THEN '{}'::jsonb
+                        ELSE jsonb_build_object('resolved_by', $3::text) END
+                || CASE
+                       WHEN $3::text IS NULL THEN '{}'::jsonb
+                       WHEN COALESCE(metadata->'read_by', '[]'::jsonb) ? $3::text
+                           THEN '{}'::jsonb
+                       ELSE jsonb_build_object(
+                           'read_by',
+                           COALESCE(metadata->'read_by', '[]'::jsonb) || to_jsonb($3::text)
+                       )
+                   END
+            WHERE namespace = $4 AND scope = $5
+              AND user_id = ANY($6::text[])
+              AND metadata->>'thread_id' = $7
+              AND COALESCE(metadata->>'status', $8) = $8
+            RETURNING key
+            """,
+            INBOX_RESOLVED,
+            resolved_at,
+            resolver_identity,
+            INBOX_NAMESPACE,
+            INBOX_SCOPE,
+            listen_set,
+            thread_id,
+            INBOX_OPEN,
+        )
+    return len(rows)
+
 
 
 async def inbox_autoresolve_stale(

@@ -1,0 +1,108 @@
+"""Measure top-level PostgreSQL statements issued by inbox request paths."""
+
+from contextlib import contextmanager
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+from server.config import settings
+from server.services import address_roles, project_alias
+
+BASELINE_SHA = "2edc396"
+# Recorded by this test against a clean archive of BASELINE_SHA. These
+# counts include asyncpg transaction and pool-reset statements.
+BASELINE_COUNTS = {
+    "claim": 10, "renew": 6, "send": 15, "list": 7,
+    "ack": 4, "resolve": 4, "archive": 7, "release": 7,
+}
+
+
+@contextmanager
+def record_statements(monkeypatch):
+    statements = []
+    with monkeypatch.context() as patch:
+        for method in ("execute", "fetch", "fetchrow", "fetchval"):
+            original = getattr(asyncpg.Connection, method)
+
+            async def counted(self, sql, *args, _original=original, **kwargs):
+                statements.append(" ".join(sql.split()))
+                return await _original(self, sql, *args, **kwargs)
+
+            patch.setattr(asyncpg.Connection, method, counted)
+        yield statements
+
+
+@pytest.mark.asyncio
+async def test_off_matches_base_request_statement_counts(client, db_pool, monkeypatch):
+    if hasattr(settings, "inbox_authz_mode"):
+        monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    project = f"sql-count-{uuid4().hex[:12]}"
+    target = f"{project}-seat"
+    counts = {}
+    await project_alias.refresh(force=True)
+    await address_roles.refresh(force=True)
+
+    async def call(name, path, payload):
+        with record_statements(monkeypatch) as statements:
+            response = await client.post(path, json=payload)
+        assert response.status_code == 200, response.text
+        assert not any("pg_advisory_xact_lock(" in sql or "pg_advisory_lock(" in sql
+                       for sql in statements)
+        counts[name] = len(statements)
+        return response.json()
+
+    claim = {"session_key": f"{project}-key", "session_nonce": f"{project}-nonce",
+             "project": project, "provider": "codex", "preferred_seat": target}
+    try:
+        assert (await call("claim", "/session/claim", claim))["seat"] == target
+        assert (await call("renew", "/session/claim", claim))["seat"] == target
+        message = (await call("send", "/memory/send", {
+            "to": target, "body": "Statement count sample",
+        }))["id"]
+        await call("list", "/memory/inbox", {"listen_set": [target], "reader_identity": target,
+                                             "mark_delivered": True})
+        await call("ack", f"/memory/inbox/{message}/ack", {"reader_identity": target})
+        await call("resolve", f"/memory/inbox/{message}/resolve", {"reader_identity": target})
+        await call("archive", f"/memory/inbox/{message}/archive", {"reader_identity": target})
+        await call("release", "/session/release", {
+            name: claim[name] for name in ("project", "session_key", "session_nonce")
+        })
+        assert counts == BASELINE_COUNTS, BASELINE_SHA
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
+                              project, target)
+
+
+@pytest.mark.asyncio
+async def test_unrelated_seat_claims_and_message_updates_do_not_wait(client, db_pool, monkeypatch):
+    import asyncio
+
+    from server.services.inbox_authz import lock_names
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    project = f"lock-scope-{uuid4().hex[:12]}"
+    other = f"{project}-other"
+    target = f"{project}-seat"
+    try:
+        async with db_pool.acquire() as conn, conn.transaction():
+            await lock_names(conn, "seat", [other])
+            response = await asyncio.wait_for(client.post("/session/claim", json={
+                "session_key": f"{project}-session", "project": project,
+                "provider": "codex", "preferred_seat": target,
+            }), timeout=3)
+            assert response.status_code == 200, response.text
+            assert response.json()["seat"] == target
+        first, second = [
+            (await client.post("/memory/send", json={"to": target, "body": f"Sample {i}"})).json()["id"]
+            for i in range(2)
+        ]
+        async with db_pool.acquire() as conn, conn.transaction():
+            await conn.fetchval("SELECT id FROM memories WHERE key = $1 FOR UPDATE", first)
+            response = await asyncio.wait_for(client.post(f"/memory/inbox/{second}/ack", json={
+                "reader_identity": target,
+            }), timeout=3)
+            assert response.status_code == 200, response.text
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
+                              project, target)
