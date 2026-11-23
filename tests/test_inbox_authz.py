@@ -399,3 +399,29 @@ async def test_read_only_assistant_can_read_and_resolve_its_own_mail(secured_inb
                                  headers=actors["reader"],
                                  json={"reader_identity": target})
     assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", [
+    "/memory/inbox",
+    "/memory/inbox/unread-summary",
+    "/memory/wake/poll",
+    "/memory/inbox/wait",
+])
+async def test_inbox_read_handlers_preserve_policy_refusals(secured_inbox, monkeypatch, path):
+    from contextlib import asynccontextmanager
+
+    from server.routers import memory
+
+    @asynccontextmanager
+    async def refuse(policy, *args, **kwargs):
+        policy.refuse("inbox_address_not_held")
+        yield
+
+    client, project, actors = secured_inbox
+    monkeypatch.setattr(memory, "inbox_read_scope", refuse)
+    address = f"{project}-holder"
+    response = await client.post(path, headers=actors["holder"],
+                                 json={"listen_set": [address], "reader_identity": address,
+                                       "timeout_seconds": 0})
+    assert_refusal(response, "inbox_address_not_held")

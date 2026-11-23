@@ -1351,6 +1351,8 @@ async def list_inbox(req: InboxListRequest, request: Request):
                 counts=counts,
             ),
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("inbox_list failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -1405,6 +1407,8 @@ async def inbox_unread_summary(req: InboxUnreadSummaryRequest, request: Request)
                 "against someone the user is fully current with."
             ),
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("inbox_unread_summary failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -1589,6 +1593,8 @@ async def poll_wakes(req: InboxWaitRequest, request: Request):
         return InboxWaitResponse(status="ok", messages=[], waited_seconds=0.0,
                                  wakes=[WakeEvent(**w) for w in wakes],
                                  **_inbox_refusal_fields(refused))
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("wake poll failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -1685,6 +1691,8 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                         (datetime.now(timezone.utc) - started).total_seconds(), 1),
                     guidance="Server is restarting — re-issue the wait to keep listening.",
                 )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("inbox_wait failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
