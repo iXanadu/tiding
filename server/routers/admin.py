@@ -4,7 +4,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from server.config import settings
-from server.dependencies import admin_or_open
+from server.dependencies import admin_or_open, require_admin
 from server.services.audit_service import audit
 from server.models import (
     BulkDeleteRequest,
@@ -40,7 +40,7 @@ from server.services.memory_service import (
     estate_transfer,
 )
 from server.services.principal_service import get_principal
-from server.services import mail_signal
+from server.services import inbox_authz, mail_signal
 from server.services import address_roles, project_alias
 from server.services.admin_service import (
     bulk_delete,
@@ -54,6 +54,11 @@ from server.services.admin_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+@router.get("/inbox-authz/report")
+async def inbox_authz_report(_caller=Depends(require_admin)):
+    return inbox_authz.report_snapshot()
 
 
 @router.get("/memories", response_model=MemoryListResponse)

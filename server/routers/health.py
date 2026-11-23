@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import APIRouter
 
+from server.config import settings
 from server.db import get_pool
 from server.embeddings import check_health as check_embeddings
 
@@ -59,4 +60,5 @@ async def health():
         "version": SERVER_VERSION,
         "sha": SERVER_SHA,
         "started_at": SERVER_STARTED_AT,
+        "inbox_authz_mode": settings.inbox_authz_mode,
     }
