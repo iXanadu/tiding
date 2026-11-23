@@ -376,6 +376,47 @@ async def test_named_claim_cannot_shadow_principal_or_machine_addresses(secured_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["owner", "principal", "alias"])
+async def test_principal_mail_is_reserved_across_host_qualifiers(
+    secured_inbox, db_pool, monkeypatch, kind,
+):
+    client, project, actors = secured_inbox
+    principal = f"{project}-peer"
+    recipient = "peer"
+    if kind == "owner":
+        monkeypatch.setattr(settings, "owner_principal_name", principal)
+    if kind == "alias":
+        reserved = f"{project}-alias"
+        await principal_service.add_alias(principal, reserved, "test")
+    else:
+        reserved = principal
+    data = claim_data(reserved)
+    thread = f"sample/{project}"
+    targets = [reserved, f"{reserved}@{data['host']}"]
+    try:
+        await claim(client, actors["holder"], data)
+        for target in targets:
+            message = await send(client, actors["reader"], target, thread_id=thread)
+            refused = await inbox(client, actors["holder"], [target])
+            assert refused["refused_addresses"] == [target]
+            assert refused["messages"] == []
+            for action in ("ack", "resolve"):
+                response = await client.post(f"/memory/inbox/{message}/{action}",
+                                             headers=actors["holder"],
+                                             json={"reader_identity": target})
+                assert_refusal(response, "inbox_party_required")
+            response = await client.post("/memory/inbox/resolve-thread", headers=actors["holder"],
+                                         json={"thread_id": thread, "listen_set": [target],
+                                               "reader_identity": target})
+            assert_refusal(response, "inbox_address_not_held")
+            listed = await inbox(client, actors[recipient], [target])
+            assert [entry["id"] for entry in listed["messages"]] == [message]
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", reserved)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", reserved)
+
+
+@pytest.mark.asyncio
 async def test_inbox_authz_report_is_admin_only_and_mode_is_public(secured_inbox):
     client, _, actors = secured_inbox
     path = "/admin/inbox-authz/report"

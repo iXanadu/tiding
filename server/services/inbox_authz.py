@@ -93,6 +93,25 @@ def report_snapshot() -> dict:
         }
 
 
+async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]:
+    """Find active principals associated with each requested name or alias."""
+    rows = await conn.fetch(
+        """
+        SELECT name AS address, name FROM principals
+        WHERE active AND name = ANY($1::text[])
+        UNION ALL
+        SELECT a.alias AS address, p.name FROM principal_aliases a
+        JOIN principals p ON p.id = a.principal_id
+        WHERE p.active AND a.alias = ANY($1::text[])
+        """,
+        addresses,
+    )
+    reserved = {}
+    for row in rows:
+        reserved.setdefault(row["address"], set()).add(row["name"])
+    return reserved
+
+
 async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
@@ -128,20 +147,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         """,
         namespace, [f"seat/{a}" for a in bare], policy.name, bare,
     )
-    aliases = await conn.fetch(
-        """
-        SELECT name AS address, name FROM principals
-        WHERE active AND name = ANY($1::text[])
-        UNION ALL
-        SELECT a.alias AS address, p.name FROM principal_aliases a
-        JOIN principals p ON p.id = a.principal_id
-        WHERE p.active AND a.alias = ANY($1::text[])
-        """,
-        addresses,
-    )
-    reserved = {}
-    for row in aliases:
-        reserved.setdefault(row["address"], set()).add(row["name"])
+    reserved = await principal_addresses(conn, list(set(bare).union(addresses)))
 
     exact_seats = {}
     shared = set()
@@ -165,10 +171,9 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     holds = set()
     for address in addresses:
         base, _, host = address.partition("@")
-        if address == policy.name or reserved.get(address) == {policy.name}:
-            holds.add(address)
-        elif address in reserved:
-            continue
+        if base == policy.name or base in reserved or address in reserved:
+            if base == policy.name or reserved.get(base, reserved.get(address)) == {policy.name}:
+                holds.add(address)
         elif base in exact_seats:
             rows = exact_seats[base]
             if len(rows) == 1 and rows[0]["claimant"] == policy.name and (

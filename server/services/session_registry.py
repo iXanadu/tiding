@@ -641,7 +641,9 @@ async def _claim_collision(conn, seat: str, project: str) -> bool:
             UNION ALL
             SELECT 1 FROM principals WHERE name = $5 AND active
             UNION ALL
-            SELECT 1 FROM principal_aliases WHERE alias = $5
+            SELECT 1 FROM principal_aliases a
+            JOIN principals p ON p.id = a.principal_id
+            WHERE p.active AND a.alias = $5
         )
         """,
         SEAT_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", project, seat,
