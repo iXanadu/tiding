@@ -395,6 +395,10 @@ def _with_park_warning(warning: str | None, preferred: str | None,
     return f"{warning}; {park}" if warning else park
 
 
+def _join_warnings(*warnings: str | None) -> str | None:
+    return "; ".join(warning for warning in warnings if warning) or None
+
+
 async def _address_holds_mail(conn, seat: str) -> bool:
     """Would a NEW holder of this address see mail that was not meant for it?
 
@@ -1187,6 +1191,7 @@ async def seat_claim(
         breathing = await _breathing_at(conn, candidates, project,
                                         exclude_nonce=session_nonce)
         for seat in candidates:
+            inherited_warning = None
             # LANE-1 + Step 9: reserved lane AND root strings are never
             # minted as occupant seats — skip before BOTH the insert and the
             # takeover branch (a takeover would re-mint a not-yet-drained
@@ -1289,13 +1294,12 @@ async def seat_claim(
                 if holder_gone:
                     d = {"would_skip": False, "reason": None,
                          "grace_expires_at": None}
-                    inherited = (
+                    inherited_warning = (
                         f"inherited_parked_mail: {seat!r} was parked holding "
                         f"open mail; its holder is gone and the launch named "
                         f"this seat, so it was granted with that mail — read "
                         f"your inbox."
                     )
-                    warning = f"{warning}; {inherited}" if warning else inherited
             if d["reason"] == "live-no-row":
                 # A wrong release just proved itself. Loud by design: this
                 # can only happen when something inferred a death that had
@@ -1339,7 +1343,7 @@ async def seat_claim(
                     return {"seat": seat, "is_new": True,
                             "reclaimed_from": None,
                             "warning": _with_park_warning(
-                                warning, distinct_preferred, seat,
+                                _join_warnings(warning, inherited_warning), distinct_preferred, seat,
                                 parked_reason)}
                 # Raced: a row appeared between decision and insert. It is
                 # by construction a fresh (live) holder — the old ladder
@@ -1376,7 +1380,7 @@ async def seat_claim(
                         else None
                     ),
                     "warning": _with_park_warning(
-                        warning, distinct_preferred, seat, parked_reason),
+                        _join_warnings(warning, inherited_warning), distinct_preferred, seat, parked_reason),
                 }
 
     raise ValueError(

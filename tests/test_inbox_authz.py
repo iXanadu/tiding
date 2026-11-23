@@ -218,6 +218,7 @@ async def test_named_succession_and_sender_resolution_after_release(secured_inbo
     assert response.json()["seat"] != seat
     assert response.json()["refusal_code"] == "seat_claimant_required"
     assert "seat_claimant_required" in response.json()["warning"]
+    assert "inherited_parked_mail" not in response.json()["warning"]
     response = await client.post(f"/memory/inbox/{original}/resolve",
                                  headers=actors["reader"], json={"reader_identity": f"{project}-reader"})
     assert response.status_code == 200, response.text
