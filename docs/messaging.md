@@ -485,7 +485,8 @@ Messages are coordination, not knowledge — they should *drain*:
 - `ack` — read it, per-reader (others still see it unread).
 - `reply` — answers *and* acks; threads automatically.
 - `resolve` — close the loop; the thread leaves everyone's default view
-  (kept, retrievable with `include_resolved`). Either party may resolve.
+  (kept, retrievable with `include_resolved`). In enforce mode, the server
+  accepts the authenticated sender, the recipient address holder, or an admin.
 - **`resolve-thread`** — drain a whole room in one call
   (`POST /memory/inbox/resolve-thread` with `thread_id` + `listen_set`).
   Closing a room and leaving its mail `open` is how a finished conversation
@@ -495,12 +496,69 @@ Messages are coordination, not knowledge — they should *drain*:
   in practice nothing gets drained. Scoped to **your own copies** — a fan-out
   lands one row per recipient, so one participant tidying up must not hide
   mail its peers haven't read. Idempotent: an unknown or already-drained
-  thread returns `0`, so a closer can call it unconditionally.
+  thread returns `0` within the addresses the caller holds.
 - `supersede` — sender revises; the old message marks itself replaced.
 - **Staleness** — unhandled mail older than 72h is flagged "verify before
   acting" — annotated, never auto-deleted.
 
 Small-limit reads always return the **newest** N, oldest-first for reading.
+
+### Inbox authorization rollout
+
+Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
+`GET /health` reports the active mode in `inbox_authz_mode`.
+
+- `report` evaluates the policy and preserves legacy request behavior. It
+  counts at most one would-refuse decision per request. Administrators can
+  read `GET /admin/inbox-authz/report` for counts by endpoint and reason and
+  the 200 most recent records per server process. Each record includes its time,
+  authenticated principal, endpoint, reason, and target ID where available.
+  The process also emits a structured warning to the server error log.
+  A process restart resets the counters and recent records.
+- `enforce` applies the restrictions below. Full policy refusals return 403
+  with `{"detail":{"code":"<reason>"}}`. For mixed-address reads the API still
+  returns authorized results, with optional `refused_addresses` and
+  `refusal_code`. Thread resolution and credential redaction can return an
+  optional `refusal_code` alongside successful work.
+- `off` skips authorization decisions and preserves legacy request behavior.
+  Server-derived claimant and actor attribution are still recorded where
+  available.
+
+A new authenticated seat claim records its principal. Release and death leave
+the last claimant available for mail addressed to the closed seat. An existing
+live seat without claimant metadata can establish ownership by repeating its
+claim with both the registered session key and nonce. The server logs that
+first attribution. A closed or unattested legacy seat grants no authority
+through its provider, the shape of its name, or any claimed reader label.
+Its sender can still act on the messages they sent, and admins retain access.
+
+A principal holds its own name, its registered aliases, and the seat, lane,
+project, and machine addresses backed by its recorded claims. The server
+uses the registered host for machine and host-qualified addresses.
+Project and host supplied at claim time are assertions carried by the claim.
+Verifying those assertions independently is tracked under TOKEN-BIND-1.
+An admin can access all addresses. An owner-relay token remains scoped to the
+owner's mail and cannot archive mail, act as an admin, or use session routes.
+
+The original sending principal may supersede a message. The authenticated
+sender or a recipient address holder may acknowledge, resolve, or archive it.
+Only a recipient holder's ack qualifies an open message for stale auto-resolve
+in enforce mode. A claimed identity label can be retained for per-reader
+display. Actor attribution comes from the principal authenticated by the
+server.
+
+| Code | Enforced rule |
+| --- | --- |
+| `inbox_party_required` | Message access or mutation requires the authenticated sender or a recipient address holder. |
+| `inbox_sender_required` | Supersede requires the message's original sending principal. |
+| `inbox_address_not_held` | Recipient-scoped reads and thread resolution require a recorded address association. |
+| `wake_recipient_not_sendable` | The wake destination must pass mail recipient validation. |
+| `seat_claimant_required` | Seat operations and inheritance require the recorded claimant or an admin. |
+| `seat_credentials_private` | Seat listings redact credentials for other principals. |
+| `seat_occupant_mismatch` | A death certificate must name the current occupant and match its nonce when it has one. |
+| `seat_write_required` | A death certificate requires write access to the registry namespace. |
+| `seat_address_collision` | The seat name conflicts with a different project's seat or another address type. |
+| `protocol_scope_requires_endpoint` | Mail and registry records are written through their dedicated endpoints. |
 
 ### Handled: was that ask ever answered?
 
