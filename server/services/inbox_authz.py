@@ -157,16 +157,18 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     bare = list({a.partition("@")[0] for a in addresses})
     seats = await conn.fetch(
         """
-        SELECT substr(key, 6) AS seat, project, metadata->>'host' AS host,
+        SELECT substr(m.key, 6) AS seat, m.project, metadata->>'host' AS host,
                metadata->>'provider' AS provider,
                metadata->>'claimant_principal' AS claimant, true AS active,
-               (metadata->>'inherited_mail_blocked' = 'true') AS mail_blocked,
+               (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
+                h.claimant IS DISTINCT FROM metadata->>'claimant_principal')) AS mail_blocked,
                metadata, created_at, last_used_at
-        FROM memories
-        WHERE namespace = $1 AND scope = 'seat'
-          AND (key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
+        FROM memories m LEFT JOIN seat_claimants h
+          ON h.namespace = m.namespace AND h.seat = substr(m.key, 6) AND h.project = m.project
+        WHERE m.namespace = $1 AND m.scope = 'seat'
+          AND (m.key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
         UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, false,
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, h.mail_blocked,
                NULL, NULL, NULL
         FROM seat_claimants h
         WHERE h.namespace = $1 AND h.seat = ANY($4::text[])

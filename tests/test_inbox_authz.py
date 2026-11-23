@@ -245,7 +245,8 @@ async def test_report_claimant_can_release_but_cannot_hold_seat_mail_after_enfor
     assert response.json()["released"] == seat
 
     monkeypatch.setattr(settings, "inbox_authz_mode", "report")
-    takeover = dict(original, session_key=f"{project}-new-key", session_nonce=f"{project}-new-nonce")
+    takeover = dict(original, session_key=f"{project}-new-key", session_nonce=f"{project}-new-nonce",
+                    host=f"{project}-other-host")
     assert await claim(client, actors["peer"], takeover) == seat
     report = await client.get("/admin/inbox-authz/report", headers=actors["admin"])
     assert any(record.get("mail_blocked_seat") == seat and record["principal"] == f"{project}-peer"
@@ -254,6 +255,11 @@ async def test_report_claimant_can_release_but_cannot_hold_seat_mail_after_enfor
         "SELECT claimant FROM seat_claimants WHERE project = $1 AND seat = $2", project, seat,
     ) == f"{project}-holder"
 
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    assert await claim(client, actors["peer"], takeover) == seat
+    assert await db_pool.fetchval(
+        "SELECT mail_blocked FROM seat_claimants WHERE project = $1 AND seat = $2", project, seat,
+    ) is True
     monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
     assert await claim(client, actors["peer"], takeover) == seat
     later = await send(client, actors["reader"], seat)
@@ -275,6 +281,52 @@ async def test_report_claimant_can_release_but_cannot_hold_seat_mail_after_enfor
     assert await claim(client, actors["holder"], original) == seat
     listed = await inbox(client, actors["holder"], [seat, qualified])
     assert {entry["id"] for entry in listed["messages"]} == {parked, later}
+
+
+@pytest.mark.asyncio
+async def test_report_mail_block_with_empty_history_survives_off_reclaim(
+    secured_inbox, db_pool, monkeypatch,
+):
+    client, project, actors = secured_inbox
+    data = claim_data(project)
+    seat = data["preferred_seat"]
+    parked = await send(client, actors["reader"], seat)
+
+    async def release(registration):
+        response = await client.post("/session/release", headers=actors["peer"], json={
+            key: registration[key] for key in ("project", "session_key", "session_nonce")
+        })
+        assert response.json()["released"] == seat
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    assert await claim(client, actors["peer"], data) == seat
+    stored = await db_pool.fetchrow(
+        "SELECT claimant, mail_blocked FROM seat_claimants WHERE project = $1 AND seat = $2",
+        project, seat,
+    )
+    assert dict(stored) == {"claimant": None, "mail_blocked": True}
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    assert await claim(client, actors["peer"], data) == seat
+    await release(data)
+    successor = dict(data, session_key=f"{project}-second", session_nonce="second")
+    assert await claim(client, actors["peer"], successor) == seat
+    monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+    assert await claim(client, actors["peer"], successor) == seat
+    refused = await inbox(client, actors["peer"], [seat])
+    assert refused["refused_addresses"] == [seat]
+    assert refused["messages"] == []
+
+    resolved = await client.post(f"/memory/inbox/{parked}/resolve", headers=actors["reader"],
+                                 json={"reader_identity": f"{project}-reader"})
+    assert resolved.status_code == 200, resolved.text
+    await release(successor)
+    assert await claim(client, actors["peer"], data) == seat
+    assert await db_pool.fetchval(
+        "SELECT mail_blocked FROM seat_claimants WHERE project = $1 AND seat = $2", project, seat,
+    ) is False
+    fresh = await send(client, actors["reader"], seat)
+    listed = await inbox(client, actors["peer"], [seat])
+    assert [entry["id"] for entry in listed["messages"]] == [fresh]
 
 
 async def inbox(client, headers, addresses, path="/memory/inbox", **fields):

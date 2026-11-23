@@ -400,7 +400,7 @@ def _join_warnings(*warnings: str | None) -> str | None:
     return "; ".join(warning for warning in warnings if warning) or None
 
 
-async def _address_holds_mail(conn, seat: str) -> bool:
+async def _address_holds_mail(conn, seat: str, *, qualified=False) -> bool:
     """Would a NEW holder of this address see mail that was not meant for it?
 
     The hard guard on handing an address to a stranger. Mail for a session that
@@ -422,10 +422,13 @@ async def _address_holds_mail(conn, seat: str) -> bool:
     ``open`` (resolved/superseded mail has drained from the default view). That
     is exactly this query, and it is the set the guard has to protect.
     """
+    address = "user_id = $3"
+    if qualified:
+        address = "(user_id = $3 OR starts_with(user_id, $3 || '@'))"
     row = await conn.fetchrow(
-        """
+        f"""
         SELECT 1 FROM memories
-        WHERE namespace = $1 AND scope = $2 AND user_id = $3
+        WHERE namespace = $1 AND scope = $2 AND {address}
           AND COALESCE((metadata->>'archived')::bool, false) = false
           AND COALESCE(metadata->>'status', $4) = $4
         LIMIT 1
@@ -652,14 +655,22 @@ async def _claim_collision(conn, seat: str, project: str) -> bool:
     return False
 
 
-async def _last_claimant(conn, seat: str, project: str) -> str | None:
-    return await conn.fetchval(
+async def _seat_mail_history(conn, seat: str, project: str):
+    return await conn.fetchrow(
         """
-        SELECT claimant FROM seat_claimants
+        SELECT claimant, mail_blocked FROM seat_claimants
         WHERE namespace = $1 AND seat = $2 AND project = $3
         """,
         SEAT_NAMESPACE, seat, project,
     )
+
+
+async def _inheritance_would_be_refused(conn, seat: str, project: str, authz: Decision,
+                                        *, bare_has_mail=False) -> bool:
+    if authz.admin or not (bare_has_mail or await _address_holds_mail(conn, seat, qualified=True)):
+        return False
+    history = await _seat_mail_history(conn, seat, project)
+    return not authz.name or history is None or history["claimant"] != authz.name
 
 
 async def _try_insert(conn, seat: str, project: str, meta: dict, *, checking=False) -> bool:
@@ -940,8 +951,12 @@ async def seat_claim(
                         owns_held = bool(caller and (claimant == caller or legacy_attested))
                         if authz and authz.checking and not authz.admin and not owns_held:
                             authz.refuse("seat_claimant_required", held_seat)
-                        if legacy_attested and caller:
-                            claimant = caller
+                        held_mail_block = checking and bool(held_md.get("inherited_mail_blocked"))
+                        if checking and not claimant:
+                            history = await _seat_mail_history(conn, held_seat, project)
+                            if history and (history["mail_blocked"] or
+                                            history["claimant"] not in (None, caller)):
+                                held_mail_block = True
                         superseded = list(held_md.get("superseded_nonces") or [])
                         same_process = (
                             bool(mine)
@@ -996,20 +1011,22 @@ async def seat_claim(
                             if not same_process and held_nonce:
                                 superseded.append(held_nonce)
                             held_runtime = bool(held_md.get("runtime"))
-                            if legacy_attested and claimant:
+                            if legacy_attested and caller:
+                                held_md["claimant_principal"] = caller
+                                if held_mail_block:
+                                    held_md["inherited_mail_blocked"] = True
                                 await conn.execute(
                                     """
                                     UPDATE memories
-                                    SET metadata = metadata ||
-                                        jsonb_build_object('claimant_principal', $5::text)
+                                    SET metadata = $5::jsonb
                                     WHERE namespace = $1 AND scope = $2
                                       AND project = $3 AND key = $4
                                     """,
                                     SEAT_NAMESPACE, SEAT_SCOPE, project, held["key"],
-                                    claimant,
+                                    json.dumps(held_md),
                                 )
                                 logger.info("seat_claimant_recorded seat=%r principal=%r",
-                                            held_seat, claimant)
+                                            held_seat, caller)
 
                             # ID-2 RE-SEAT: a runtime-declared name that differs from the
                             # held seat MOVES the registration instead of losing to it.
@@ -1057,10 +1074,7 @@ async def seat_claim(
                                 if authz and authz.checking:
                                     if await _claim_collision(conn, preferred, project):
                                         blocked = authz.refuse("seat_address_collision", preferred, partial=True)
-                                    if ((await _address_holds_mail(conn, preferred)
-                                         or (host and await _address_holds_mail(conn, f"{preferred}@{host.lower()}")))
-                                            and not authz.admin
-                                            and await _last_claimant(conn, preferred, project) != caller):
+                                    if await _inheritance_would_be_refused(conn, preferred, project, authz):
                                         refuse_inheritance = authz.refuse(
                                             "seat_claimant_required", preferred, partial=True,
                                         )
@@ -1091,8 +1105,6 @@ async def seat_claim(
                                         if (authz and authz.checking and not authz.admin
                                                 and _md(other).get("claimant_principal") != caller):
                                             authz.refuse("seat_claimant_required", preferred)
-                                        if checking and _md(other).get("inherited_mail_blocked"):
-                                            new_meta["inherited_mail_blocked"] = True
                                         await conn.execute(
                                             """
                                             UPDATE memories
@@ -1137,9 +1149,8 @@ async def seat_claim(
 
                             report_mail_block = (
                                 checking and authz.mode == "report" and not authz.admin
-                                and not owns_held and not held_md.get("inherited_mail_blocked")
-                                and (await _address_holds_mail(conn, seat)
-                                     or (host and await _address_holds_mail(conn, f"{seat}@{host.lower()}")))
+                                and not owns_held and not held_mail_block
+                                and await _inheritance_would_be_refused(conn, seat, project, authz)
                             )
                             await conn.execute(
                                 """
@@ -1163,8 +1174,7 @@ async def seat_claim(
                                           or (preferred if preferred and preferred != base
                                               else None),
                                           claimant=caller,
-                                          inherited_mail_blocked=checking and bool(
-                                              report_mail_block or held_md.get("inherited_mail_blocked")))
+                                          inherited_mail_blocked=bool(report_mail_block or held_mail_block))
                                 ),
                                 SEAT_NAMESPACE, SEAT_SCOPE,
                                 SEAT_USER_ID, project, held["key"],
@@ -1375,18 +1385,13 @@ async def seat_claim(
                         if authz.refuse("seat_address_collision", seat, partial=True):
                             parked_reason = "seat_address_collision: that name conflicts with another address"
                             continue
-                    if not authz.admin and (
-                        holds_mail or (host and await _address_holds_mail(conn, f"{seat}@{host.lower()}"))
+                    if await _inheritance_would_be_refused(
+                        conn, seat, project, authz, bare_has_mail=holds_mail,
                     ):
-                        prior_claimant = (prior.get("claimant_principal")
-                                          if row and not prior.get("inherited_mail_blocked")
-                                          else await _last_claimant(conn, seat, project))
-                        if not prior_claimant or prior_claimant != authz.name:
-                            if authz.refuse("seat_claimant_required", seat, partial=True):
-                                parked_reason = "seat_claimant_required: that name holds mail from an unverified claimant"
-                                continue
-                            report_mail_block = True
-                    if report_mail_block or prior.get("inherited_mail_blocked"):
+                        if authz.refuse("seat_claimant_required", seat, partial=True):
+                            parked_reason = "seat_claimant_required: that name holds mail from an unverified claimant"
+                            continue
+                        report_mail_block = True
                         meta["inherited_mail_blocked"] = True
                 if row is None:
                     if await _try_insert(conn, seat, project, meta, checking=checking):
