@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import asyncpg
@@ -91,7 +93,9 @@ class DisposableDatabases:
             # The fixture role owns this disposable database. Revoking even
             # its ordinary table privileges makes the app's sessions SELECT-only.
             await conn.execute("""
-                REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM CURRENT_USER
+                REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM CURRENT_USER;
+                REVOKE CREATE ON SCHEMA public FROM CURRENT_USER, PUBLIC, pg_database_owner;
+                REVOKE UPDATE, USAGE ON ALL SEQUENCES IN SCHEMA public FROM CURRENT_USER, PUBLIC;
             """)
         finally:
             await conn.close()
@@ -362,6 +366,8 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         uncommented = re.sub(r"--[^\n]*", "", sql)
         statement = " ".join(uncommented.upper().split()).rstrip(";")
         assert ";" not in statement, sql
+        if statement == "RESET ALL":
+            continue
         assert statement.startswith(("SELECT ", "WITH VECTOR_RESULTS ", "WITH RECURSIVE ")), sql
     print(f"Recorded {len(queries)} standby SQL statements at the asyncpg protocol boundary")
     print(json.dumps(queries, indent=2))
@@ -373,11 +379,18 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         ("auth", "ENGRAM_REQUIRE_AUTH=true"),
         ("missing", "dump stamp"),
         ("invalid", "dump stamp"),
+        ("future", "dump stamp"),
         ("writable-table", "write privileges"),
         ("writable-column", "write privileges"),
+        ("schema-create", "CREATE on public"),
+        ("sequence-update", "UPDATE or USAGE on a public sequence"),
+        ("sequence-usage", "UPDATE or USAGE on a public sequence"),
+        ("volatile-function", "EXECUTE on a non-extension volatile public function"),
         ("old-schema", "schema mismatch in public.principals"),
         ("wrong-type", "schema mismatch in public.request_log"),
         ("missing-index", "missing required indexes"),
+        ("password-hash", "password_hash"),
+        ("request-history", "request_log"),
     ],
 )
 async def test_standby_refuses_unsafe_startup(
@@ -390,14 +403,42 @@ async def test_standby_refuses_unsafe_startup(
         stamp()
     if defect == "invalid":
         stamp_path.write_text("2026-11-30T15:00:00-05:00")
+    if defect == "future":
+        stamp(timedelta(minutes=-6))
     if defect == "auth":
         monkeypatch.setattr(settings, "require_auth", False)
         monkeypatch.setattr(settings, "allow_insecure_bind", True)
 
+    restored_data = {
+        "password-hash": "UPDATE principals SET password_hash = 'fixture' WHERE name = 'inactive'",
+        "request-history": """
+            INSERT INTO request_log (method, path, status, duration_ms)
+            VALUES ('GET', '/health', 200, 1)
+        """,
+    }
+    if defect in restored_data:
+        conn = await databases.connect(name, control=True)
+        try:
+            await conn.execute(restored_data[defect])
+        finally:
+            await conn.close()
     await databases.make_read_only(name)
     changes = {
-        "writable-table": "CREATE TABLE fixture_extra (id integer)",
+        "writable-table": """
+            GRANT CREATE ON SCHEMA public TO CURRENT_USER;
+            CREATE TABLE fixture_extra (id integer);
+            REVOKE CREATE ON SCHEMA public FROM CURRENT_USER
+        """,
         "writable-column": "GRANT UPDATE (value) ON memories TO CURRENT_USER",
+        "schema-create": "GRANT CREATE ON SCHEMA public TO PUBLIC",
+        "sequence-update": "GRANT UPDATE ON SEQUENCE memories_id_seq TO CURRENT_USER",
+        "sequence-usage": "GRANT USAGE ON SEQUENCE memories_id_seq TO PUBLIC",
+        "volatile-function": """
+            GRANT CREATE ON SCHEMA public TO CURRENT_USER;
+            CREATE FUNCTION fixture_volatile() RETURNS integer
+            LANGUAGE sql VOLATILE AS 'SELECT 1';
+            REVOKE CREATE ON SCHEMA public FROM CURRENT_USER
+        """,
         "old-schema": "ALTER TABLE principals DROP COLUMN updated_at",
         "wrong-type": "ALTER TABLE request_log ALTER COLUMN duration_ms TYPE text",
         "missing-index": "DROP INDEX idx_principals_token_lookup",
@@ -416,6 +457,199 @@ async def test_standby_refuses_unsafe_startup(
     with pytest.raises(RuntimeError, match=reason):
         async with running_app():
             pytest.fail("unsafe standby accepted requests")
+
+
+async def test_standby_rejects_a_future_stamp_after_start(
+    databases, configure_standby,
+):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    nearby = stamp(timedelta(minutes=-4))
+    async with running_app() as client:
+        response = await client.get("/whoami", headers=READER)
+        assert response.status_code == 200
+        marked(response, nearby)
+
+        stamp(timedelta(minutes=-6))
+        response = await client.get("/whoami", headers=READER)
+        assert response.status_code == 503
+        assert marked(response, None)["code"] == "standby-stale"
+
+
+async def test_standby_lifespan_loads_embeddings_offline(
+    databases, configure_standby, monkeypatch,
+):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    expected_stamp = stamp()
+    calls = []
+    model = object()
+
+    def offline_constructor(*args, local_files_only=False, **kwargs):
+        assert local_files_only is True
+        assert kwargs["device"] == "cpu"
+        calls.append(args)
+        return model
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(standby, "init_client", embeddings.init_client)
+    monkeypatch.setattr(standby, "close_client", embeddings.close_client)
+    monkeypatch.setattr(health, "check_embeddings", embeddings.check_health)
+    monkeypatch.setattr(embeddings, "_model", None)
+    monkeypatch.setattr(embeddings, "SentenceTransformer", offline_constructor)
+    monkeypatch.setattr(embeddings.torch, "set_num_threads", lambda _threads: None)
+
+    async with running_app() as client:
+        assert embeddings._model is model
+        response = await client.get("/health")
+        assert response.status_code == 200
+        assert marked(response, expected_stamp)["checks"]["embeddings"] is True
+    assert calls == [(settings.embed_model,)]
+    assert embeddings._model is None
+
+
+async def test_standby_handler_timeout_returns_unavailable(
+    databases, configure_standby, monkeypatch,
+):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    expected_stamp = stamp()
+
+    async def stuck(_query):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(standby, "REQUEST_TIMEOUT_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(memory_service, "embed", stuck)
+    async with running_app() as client:
+        async with asyncio.timeout(3):
+            response = await client.post(
+                "/memory/search", headers=READER, json={**READ_BODY, "query": "stuck"},
+            )
+        assert response.status_code == 503
+        assert marked(response, expected_stamp)["code"] == "standby-unavailable"
+        assert (await client.get("/whoami", headers=READER)).status_code == 200
+
+
+async def test_standby_cancelled_search_keeps_model_serialized(monkeypatch):
+    first_started, finish_first, second_started = (threading.Event() for _ in range(3))
+    monkeypatch.setattr(settings, "standby_mode", True)
+    monkeypatch.setattr(embeddings, "_model", object())
+    monkeypatch.setattr(embeddings, "_encode_lock", asyncio.Lock())
+
+    def encode(text):
+        if text == "first":
+            first_started.set()
+            assert finish_first.wait(3)
+        else:
+            second_started.set()
+        return VECTOR
+
+    monkeypatch.setattr(embeddings, "_encode", encode)
+    first = asyncio.create_task(embeddings.embed("first"))
+    assert await asyncio.to_thread(first_started.wait, 2)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    second = asyncio.create_task(embeddings.embed("second"))
+    try:
+        assert not await asyncio.to_thread(second_started.wait, 0.1)
+    finally:
+        finish_first.set()
+        await second
+
+
+async def test_standby_unexpected_read_failure_returns_unavailable(
+    databases, configure_standby, monkeypatch,
+):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    expected_stamp = stamp()
+
+    async def broken_model():
+        raise RuntimeError("synthetic health failure")
+
+    monkeypatch.setattr(health, "check_embeddings", broken_model)
+    async with running_app() as client:
+        response = await client.get("/health")
+        assert response.status_code == 503
+        payload = marked(response, expected_stamp)
+        assert payload["code"] == "standby-unavailable"
+        assert payload["extensions"].keys() == {"vector", "pg_trgm"}
+        assert "synthetic" not in response.text
+
+
+async def test_standby_lifespan_connects_through_unix_socket(
+    databases, configure_standby, monkeypatch,
+):
+    port = databases.options["port"]
+    directories = [Path("/tmp"), Path("/var/run/postgresql")]
+    if databases.options["host"].startswith("/"):
+        directories.insert(0, Path(databases.options["host"]))
+    socket = next((path for path in directories if (path / f".s.PGSQL.{port}").is_socket()), None)
+    if socket is None:
+        pytest.skip("test PostgreSQL has no local filesystem socket")
+
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    monkeypatch.setattr(settings, "db_host", str(socket))
+    expected_stamp = stamp()
+    async with running_app() as client:
+        response = await client.get("/whoami", headers=READER)
+        assert response.status_code == 200
+        assert marked(response, expected_stamp)["name"] == "reader"
+        async with app.state.standby.snapshot.pool.acquire() as connection:
+            assert await connection.fetchval("SELECT inet_server_addr() IS NULL")
+
+
+async def test_standby_pool_resets_session_state_and_keeps_transactions_read_only(
+    databases, configure_standby,
+):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    stamp()
+    async with running_app():
+        pool = app.state.standby.snapshot.pool
+        async with pool.acquire() as connection:
+            pid = connection.get_server_pid()
+            await connection.execute("SET default_transaction_read_only = off")
+            await connection.execute("SET statement_timeout = 0")
+        async with pool.acquire() as connection:
+            assert connection.get_server_pid() == pid
+            assert await connection.fetchval("SELECT current_setting('default_transaction_read_only')") == "on"
+            assert await connection.fetchval("SELECT current_setting('statement_timeout')") == "3s"
+
+
+async def test_standby_accepts_stock_extension_execute_grants(
+    databases, configure_standby,
+):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    expected_stamp = stamp()
+    conn = await databases.connect(name)
+    try:
+        assert await conn.fetchval("""
+            SELECT has_function_privilege('public.set_limit(real)', 'EXECUTE')
+        """)
+    finally:
+        await conn.close()
+    async with running_app() as client:
+        response = await client.get("/health")
+        assert response.status_code == 200
+        assert marked(response, expected_stamp)["extensions"].keys() == {"vector", "pg_trgm"}
 
 
 async def test_standby_model_load_is_single_cpu_only_and_reports_missing_cache(monkeypatch):

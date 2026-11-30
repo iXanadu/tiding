@@ -31,6 +31,7 @@ REFUSALS = {
     "standby-unavailable": "The standby database is unavailable.",
     "standby-stale": "The standby copy is too old or has no valid dump stamp.",
 }
+REQUEST_TIMEOUT_SECONDS = 8
 
 # The restored schema must match this server release, including columns added
 # by migrations. Extension version skew is allowed.
@@ -53,7 +54,7 @@ SCHEMA_COLUMNS = {
     "address_roles": "role holder assigned_by assigned_at:timestamptz",
     "address_role_history": "id:bigint role holder assigned_by assigned_at:timestamptz ended_at:timestamptz",
 }
-READ_TABLES = ["memories", "principals", "project_aliases", "address_roles"]
+READ_TABLES = ["memories", "principals", "project_aliases", "address_roles", "request_log"]
 REQUIRED_INDEXES = {
     "idx_memories_embedding_hnsw",
     "idx_memories_search_text_trgm",
@@ -97,6 +98,8 @@ def _read_stamp(path: Path) -> Stamp:
         stamp = datetime.fromisoformat(path.read_text(encoding="ascii").strip())
         if stamp.utcoffset() != timedelta(0) or identity != _identity(path):
             raise ValueError("expected a stable UTC stamp")
+        if stamp > datetime.now(timezone.utc) + timedelta(minutes=5):
+            raise StampError("Standby dump stamp is more than five minutes in the future")
         return Stamp(stamp, identity)
     except (OSError, ValueError) as exc:
         raise StampError("Standby dump stamp is missing, unreadable or invalid") from exc
@@ -105,6 +108,7 @@ def _read_stamp(path: Path) -> Stamp:
 async def _inspect_database(conn: asyncpg.Connection) -> dict[str, str]:
     row = await conn.fetchrow("""
         SELECT current_database() AS database,
+               has_schema_privilege('public', 'CREATE') AS can_create,
                EXISTS (
                    SELECT 1 FROM pg_class c
                    JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -112,6 +116,24 @@ async def _inspect_database(conn: asyncpg.Connection) -> dict[str, str]:
                      AND (has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
                           OR has_any_column_privilege(c.oid, 'INSERT, UPDATE'))
                ) AS can_write,
+               EXISTS (
+                   SELECT 1 FROM pg_sequence s
+                   JOIN pg_class c ON c.oid = s.seqrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'public'
+                     AND has_sequence_privilege(s.seqrelid, 'UPDATE, USAGE')
+               ) AS can_advance_sequence,
+               EXISTS (
+                   SELECT 1 FROM pg_proc p
+                   JOIN pg_namespace n ON n.oid = p.pronamespace
+                   WHERE n.nspname = 'public' AND p.provolatile = 'v'
+                     AND has_function_privilege(p.oid, 'EXECUTE')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM pg_depend d
+                         WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                           AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+                     )
+               ) AS can_execute_volatile,
                (
                    SELECT c.relname FROM pg_class c
                    JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -122,8 +144,14 @@ async def _inspect_database(conn: asyncpg.Connection) -> dict[str, str]:
     """, READ_TABLES)
     if row["database"] != settings.db_name:
         raise StandbyConfigurationError("Standby is connected to the wrong database")
-    if row["can_write"]:
-        raise StandbyConfigurationError("Standby database role has write privileges")
+    for flag, privilege in (
+        ("can_write", "table writes"),
+        ("can_create", "CREATE on public"),
+        ("can_advance_sequence", "UPDATE or USAGE on a public sequence"),
+        ("can_execute_volatile", "EXECUTE on a non-extension volatile public function"),
+    ):
+        if row[flag]:
+            raise StandbyConfigurationError(f"Standby database role has write privileges: {privilege}")
     if row["unreadable_table"]:
         raise StandbyConfigurationError(
             f"Standby database role cannot read public.{row['unreadable_table']}"
@@ -168,14 +196,24 @@ async def _inspect_database(conn: asyncpg.Connection) -> dict[str, str]:
     """))
     if extensions.keys() != {"vector", "pg_trgm"}:
         raise StandbyConfigurationError("Standby schema requires vector and pg_trgm")
+
+    hygiene = await conn.fetchrow("""
+        SELECT EXISTS (SELECT 1 FROM public.principals WHERE password_hash IS NOT NULL)
+                   AS has_password_hash,
+               EXISTS (SELECT 1 FROM public.request_log) AS has_request_log
+    """)
+    if hygiene["has_password_hash"]:
+        raise StandbyConfigurationError("Standby restore must clear principals.password_hash")
+    if hygiene["has_request_log"]:
+        raise StandbyConfigurationError("Standby restore must leave request_log empty")
     return extensions
 
 
 async def _reset_connection(conn: asyncpg.Connection) -> None:
     # asyncpg already rolls back an open transaction before calling this.
-    # Standby never changes session state and does not need the driver's
-    # default RESET ALL, CLOSE ALL or UNLISTEN statements.
-    pass
+    # RESET ALL restores the connection's startup defaults, including
+    # default_transaction_read_only=on.
+    await conn.execute("RESET ALL")
 
 
 @dataclass
@@ -369,18 +407,22 @@ class StandbyMiddleware:
             elif message["type"] == "http.response.body":
                 body.extend(message.get("body", b""))
 
+        deadline = asyncio.timeout(REQUEST_TIMEOUT_SECONDS)
         try:
-            with use_standby_pool(snapshot.pool):
-                await self.app(scope, receive, collect)
+            async with deadline:
+                with use_standby_pool(snapshot.pool):
+                    await self.app(scope, receive, collect)
+            data = json.loads(body)
+            if start is None or not isinstance(data, dict):
+                raise ValueError("Standby routes must return a JSON object")
         except DATABASE_FAILURES:
-            standby.invalidate(snapshot)
+            if not deadline.expired():
+                standby.invalidate(snapshot)
             code = "standby-restoring" if standby.marked() else "standby-unavailable"
             return standby.refusal(code, health)
         except Exception:
             logger.exception("Standby read failed")
-            return JSONResponse(
-                {"detail": "Internal server error", **standby.metadata()}, status_code=500,
-            )
+            return standby.refusal("standby-unavailable", health)
 
         if standby.marked():
             standby.invalidate(snapshot)
@@ -391,7 +433,6 @@ class StandbyMiddleware:
         if bearer and standby.past_age(settings.standby_stale_hard_seconds):
             return standby.refusal("standby-stale", health)
 
-        data = json.loads(body)
         data.update(standby.metadata())
         if route == ("POST", "/memory/search"):
             data.pop("inbox_banner", None)
