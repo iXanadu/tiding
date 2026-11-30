@@ -842,7 +842,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - **SEAT-DEAD-HOLDER-2** *(the rest of a 2026-10-06 incident report; part 1
   shipped 2026-10-07)* (b) A send to a seat whose holder is certified dead
   succeeds silently. Return a recipient warning that names the project lane
-  as the live alternative. (c) A seat rename at launch is announced once.
+  as the live alternative. (Re-reported 2026-11-28 by a non-PM agent that mailed a
+  dead numbered seat: the open mail then parked the number. Also: the
+  cold-start orientation card never says "mail a project by its project
+  name", and the 2026-08 decision reads as a huddle rule.) (c) A seat rename at launch is announced once.
   Keep it in every status/inbox banner until resolved, and show the
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
@@ -986,6 +989,31 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   role and not the box. Since WATCH-ADMIN-SEAT-1 each box holds its own claim,
   so the receipt can name the box; until it does, the sender cannot tell which
   admin woke. `class:absence-vs-failure`
+  **Worse than the name (peer report 2026-11-25, not yet measured here):**
+  the receipt said "Woke 1 agent: admin" twice when, per the reporter, no
+  admin session existed on that box. Ask: say "woke" only when a reader is
+  attached to that seat's stream now; otherwise "queued, no reader
+  attached". Measure first: on 2026-11-30 a process search missed a live
+  admin session, so "no session" needs the store's own record.
+
+- **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25)*
+  `class:absence-vs-failure` A wake line carries id, sender, subject,
+  thread, time, intent and body, but not the address the mail was stored
+  under. A launcher therefore tells a seat "new mail for your seat" when
+  the mail may be a lane or group delivery, and a builder obeyed an owner
+  DM addressed to its manager. In the same report the DM reached a seat
+  launched 37 minutes after it was sent, on a reused session key and seat
+  number (see SEND-ADVISORY-STALE-1, SEAT-EXHAUST-2). Fix: add `to` to the
+  wake line; then establish why that watcher emitted the earlier mail.
+  · Status: OPEN · Root: watcher wake line · Found: peer report
+
+- **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
+  Cursor session has no engram tools and no wake stream: no FIFO exists for
+  its session key, the watch reads unheld, and no launcher reader is
+  configured. Mail is readable over REST but never wakes it. Decide whether
+  the launcher hosts the watcher for Cursor or Cursor seats are documented
+  as poll-only.
+  · Status: OPEN · Root: launcher/bridge boundary · Found: peer report
 
 - **WAKE-STATUS-1 severity raised again** *(2026-08-29: mechanism now measured,
   not merely observed. FROZEN.)* `class:absence-vs-failure`
@@ -1356,11 +1384,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   store on a separate server, no separation of private memory for now;
   separation is documented only, in
   [docs/design/memory-separation.md](docs/design/memory-separation.md).
-  Order drafted, not released: waits on the standby host existing, on a
-  threat model, and on the INBOX-LIFECYCLE-AUTHZ-1 merge. ON HOLD since
-  2026-11-24: the owner parked the standby host and wants a design where
-  both copies serve and failover is automatic compared with this warm
-  copy first; do not build until he decides.)* A second,
+  HOLD LIFTED 2026-11-30: the standby host exists and the operator's
+  restored copy is live (refreshed every 15 minutes, normally 15 to 60
+  minutes behind, full copy including principals). Automatic failover of
+  this store is not wanted (the primary stays near the agents). Order
+  drafted, being revised; waits on a threat model.)* A second,
   read-only instance that answers reads from a restored copy when the
   primary or its network is down. The copy is refreshed by restoring the
   primary's regular dump (the operator's side, outside this repo). Needs
@@ -1715,6 +1743,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   silent in a way that reads as reassurance — which is now done.
 
 ## Owner's drivable menu — store & ops (start when the owner names one)
+
+- **RESEARCH-PEER-MEMORY-1** *(request 2026-11-28, via a peer agent)*
+  Evaluate a published single-agent memory design against this one.
+  Candidates it raised, ranked: automatic end-of-session extraction into
+  typed notes; a small always-loaded "in force" card for cold start; an
+  exact keyword path beside semantic search (only if exact lookups miss);
+  failure-scoped fix lookup in the agent tool. Probably skip: injecting
+  memory into every prompt. Detail: the request mail in project memory.
+  · Status: OPEN, research only · Root: — · Found: peer request
 
 - **PERF-POLL-1** ★ *(owner: medium-high priority, 2026-10-29; owner-named
   2026-11-23 for the service half, third in the queue, not started; measured,
