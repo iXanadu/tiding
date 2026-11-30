@@ -8,6 +8,7 @@ from uuid import UUID
 
 import bcrypt
 
+from server.config import settings
 from server.db import get_pool
 
 
@@ -209,11 +210,12 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
             bcrypt.checkpw, _bcrypt_input(raw_token), row["token_hash"].encode()
         )
         if match:
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE principals SET token_lookup = $1 WHERE id = $2",
-                    lookup, row["id"],
-                )
+            if not settings.standby_mode:
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE principals SET token_lookup = $1 WHERE id = $2",
+                        lookup, row["id"],
+                    )
             return _principal_dict(row)
     return None
 

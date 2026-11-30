@@ -25,6 +25,7 @@ from server.services.cleanup_task import (
     inbox_autoresolve_loop,
     request_log_prune_loop,
 )
+from server.standby import StandbyMiddleware, standby_lifespan
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper()),
@@ -176,6 +177,10 @@ async def lifespan(app: FastAPI):
     timestamp_uvicorn_handlers()
     redact_signal_keys_in_access_log()
     logger.info("Starting engram service")
+    if settings.standby_mode:
+        async with standby_lifespan(app):
+            yield
+        return
     check_bind_security(settings.host, settings.require_auth,
                         settings.api_token, settings.allow_insecure_bind)
     if settings.require_auth:
@@ -239,6 +244,7 @@ if settings.cors_origins_list():
         allow_methods=["*"],
         allow_headers=["*"],
     )
+app.add_middleware(StandbyMiddleware)
 # Anti-DNS-rebinding: reject forged Host headers before routing. CORS does not
 # stop rebinding (the malicious page becomes same-origin); a Host allowlist
 # does. Starlette's TrustedHostMiddleware runs outermost (added last).

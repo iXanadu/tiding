@@ -1380,26 +1380,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
-- **STANDBY-1** *(owner direction 2026-11-23: a backup copy of the whole
-  store on a separate server, no separation of private memory for now;
-  separation is documented only, in
-  [docs/design/memory-separation.md](docs/design/memory-separation.md).
-  HOLD LIFTED 2026-11-30: the standby host exists and the operator's
-  restored copy is live (refreshed every 15 minutes, normally 15 to 60
-  minutes behind, full copy including principals). Automatic failover of
-  this store is not wanted (the primary stays near the agents). Order
-  drafted, being revised; waits on a threat model.)* A second,
-  read-only instance that answers reads from a restored copy when the
-  primary or its network is down. The copy is refreshed by restoring the
-  primary's regular dump (the operator's side, outside this repo). Needs
-  in this repo: a server standby mode that performs no writes at all
-  (reads set a last-used timestamp today), one stable refusal for every
-  write, admin, seat and session endpoint, mail endpoints off by a setting
-  until the mail-path permission fix is live, a "data as of" time on
-  health and on read results, no schema creation or migration at start,
-  survival of the database being swapped underneath it, and an optional
-  second address in the bridge for reads only. Order in project memory
-  (`order/STANDBY-1`).
+- **STANDBY-1** Finish read-only standby release. Remaining work includes
+  server review, optional bridge fallback for reads, and operator acceptance
+  of the restore and service installation.
+  [Operator guide](docs/standby.md) · Order: `order/STANDBY-1` in project memory.
 
 - **GROUP-WAKE-1** *(measured 2026-09-25; owner chose **A** on 2026-10-07:
   "likely important once everything else is stable" — build after the

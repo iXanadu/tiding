@@ -45,8 +45,27 @@ def _encode(inputs):
     return result
 
 
+def _load_standby_model() -> SentenceTransformer:
+    torch.set_num_threads(settings.standby_torch_threads)
+    return SentenceTransformer(
+        settings.embed_model,
+        trust_remote_code=True,
+        revision=settings.embed_model_revision or None,
+        device="cpu",
+        local_files_only=True,
+    )
+
+
 async def init_client() -> None:
     global _model
+    if settings.standby_mode:
+        try:
+            _model = await asyncio.to_thread(_load_standby_model)
+        except Exception as exc:
+            raise RuntimeError(
+                "Standby requires a loadable embedding model already on disk"
+            ) from exc
+        return
     _model = await asyncio.to_thread(
         lambda: SentenceTransformer(
             settings.embed_model,

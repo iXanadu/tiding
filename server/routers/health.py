@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import APIRouter
 
+from server.config import settings
 from server.db import get_pool
 from server.embeddings import check_health as check_embeddings
 
@@ -47,7 +48,8 @@ async def health():
             await conn.fetchval("SELECT 1")
         checks["postgres"] = True
     except Exception:
-        pass
+        if settings.standby_mode:
+            raise
 
     checks["embeddings"] = await check_embeddings()
 

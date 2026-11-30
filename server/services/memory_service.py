@@ -582,17 +582,18 @@ async def memory_get(
                 project,
             )
         if row:
-            await conn.execute(
-                """UPDATE memories SET last_used_at = NOW()
-                   WHERE namespace = $1 AND key = $2 AND scope = $3
-                     AND user_id IS NOT DISTINCT FROM $4
-                     AND project IS NOT DISTINCT FROM $5""",
-                namespace,
-                key,
-                scope,
-                user_id,
-                project,
-            )
+            if not settings.standby_mode:
+                await conn.execute(
+                    """UPDATE memories SET last_used_at = NOW()
+                       WHERE namespace = $1 AND key = $2 AND scope = $3
+                         AND user_id IS NOT DISTINCT FROM $4
+                         AND project IS NOT DISTINCT FROM $5""",
+                    namespace,
+                    key,
+                    scope,
+                    user_id,
+                    project,
+                )
             item = dict(row)
             # MEM-4: hand back the version so a caller that intends to
             # read-modify-write this value can pass it as if_match.
@@ -697,7 +698,8 @@ async def memory_search(
                     status=row["lifecycle_status"],
                 )
             )
-            keys_to_update.setdefault(row["namespace"], []).append(row["key"])
+            if not settings.standby_mode:
+                keys_to_update.setdefault(row["namespace"], []).append(row["key"])
 
         for ns, keys in keys_to_update.items():
             await conn.execute(

@@ -1,5 +1,7 @@
 import logging
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 import asyncpg
 from pgvector.asyncpg import register_vector
 
@@ -9,6 +11,20 @@ logger = logging.getLogger(__name__)
 
 pool: asyncpg.Pool | None = None
 
+
+class StandbyPool:
+    """Bound pool wait time, including connection setup after a swap."""
+
+    def __init__(self, pool: asyncpg.Pool):
+        self._pool = pool
+
+    def acquire(self):
+        return self._pool.acquire(timeout=3)
+
+
+_standby_pool: ContextVar[StandbyPool | None] = ContextVar("standby_pool", default=None)
+
+# Keep server.standby.SCHEMA_COLUMNS in sync when changing the schema.
 SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -420,7 +436,21 @@ async def close_pool() -> None:
         pool = None
 
 
-async def get_pool() -> asyncpg.Pool:
+async def get_pool() -> asyncpg.Pool | StandbyPool:
+    if settings.standby_mode:
+        current = _standby_pool.get()
+        if current is None:
+            raise RuntimeError("Standby database pool is unavailable")
+        return current
     if pool is None:
         raise RuntimeError("Database pool not initialized")
     return pool
+
+
+@contextmanager
+def use_standby_pool(current: asyncpg.Pool):
+    token = _standby_pool.set(StandbyPool(current))
+    try:
+        yield
+    finally:
+        _standby_pool.reset(token)

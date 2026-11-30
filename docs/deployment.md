@@ -1,5 +1,7 @@
 # Deployment: where engram lives and how to run it as a service
 
+For an off-site read-only copy, see [Operate a read-only standby](standby.md).
+
 ## Docker (experimental)
 
 `docker compose up -d` at the repo root defines the whole stack — server +
