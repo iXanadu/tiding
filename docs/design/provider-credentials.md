@@ -41,7 +41,11 @@ wrong.
 - Each file is `.env`-style `key=value` — deliberately trivial so **raw-HTTP
   harnesses with no MCP** can read it too (`memory_api_token=` line, done).
 - A file holds that identity's **token**, and optionally `memory_api_url` and
-  `memory_default_scope` if that identity wants non-defaults. Nothing else.
+  `memory_default_scope` if that identity wants non-defaults. The MCP bridge
+  also accepts `ENGRAM_STANDBY_API_URL` in the selected identity file or
+  bridge environment. It defaults to empty. Keep `memory_api_url` pointed at
+  the primary and use the optional variable for the trusted standby.
+  [Configure read fallback](../standby.md).
 - The provider's own config carries exactly **one non-secret line**:
 
   | Provider | Where | Line |

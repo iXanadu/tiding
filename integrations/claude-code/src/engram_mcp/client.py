@@ -49,6 +49,46 @@ _AUTH_LAST_PATH: str | None = None
 # Deliberately small. A hard refusal is final, not flaky: the only reason to
 # allow any repeat at all is a token rotated in-flight between two calls.
 AUTH_REFUSAL_LIMIT = 3
+_CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout)
+_FALLBACK_CONNECT_TIMEOUT = 5.0
+
+
+class PrimaryUnreachable(RuntimeError):
+    def __init__(self):
+        super().__init__("primary unreachable")
+
+
+class StandbyReadError(RuntimeError):
+    pass
+
+
+class _StandbyResult(dict):
+    """A response obtained through the configured fallback for this call."""
+
+
+def standby_line(result: dict) -> str:
+    if not isinstance(result, _StandbyResult):
+        return ""
+    return f"Read from standby (data_as_of: {result.get('data_as_of') or 'unknown'})\n"
+
+
+def _decode_response(resp: httpx.Response) -> dict:
+    # Preserve the server's guidance in a refusal instead of dropping its body.
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                detail = str(body.get("detail") or "").strip()
+        except Exception:
+            pass
+        if detail:
+            raise httpx.HTTPStatusError(
+                f"{resp.status_code}: {detail}",
+                request=resp.request, response=resp,
+            )
+    resp.raise_for_status()
+    return resp.json()
 
 
 def _note_auth_failure(status: int, path: str) -> None:
@@ -86,14 +126,30 @@ class MemoryClient:
     avoiding connection setup overhead when multiple calls fire in parallel.
     """
 
-    def __init__(self, base_url: str = "http://localhost:8920", api_token: str = ""):
+    def __init__(
+        self, base_url: str = "http://localhost:8920", api_token: str = "",
+        *, standby_url: str = "",
+    ):
         self.base_url = base_url.rstrip("/")
+        standby_url = standby_url.strip().rstrip("/")
         headers = {"X-Engram-Machine": socket.gethostname().split(".")[0].lower()}
         if api_token:
             headers["Authorization"] = f"Bearer {api_token}"
+        timeout = 30.0
+        if standby_url:
+            timeout = httpx.Timeout(30.0, connect=_FALLBACK_CONNECT_TIMEOUT)
         self._client = httpx.AsyncClient(
-            base_url=self.base_url, headers=headers, timeout=30.0,
+            base_url=self.base_url, headers=headers, timeout=timeout,
         )
+        self._standby = None
+        if standby_url:
+            self._standby = httpx.AsyncClient(
+                base_url=standby_url, headers=headers, timeout=timeout,
+            )
+
+    @property
+    def standby_configured(self) -> bool:
+        return self._standby is not None
 
     def _provenance_headers(self, project_dir: str | None) -> dict:
         """Per-request headers identifying which folder the caller is in.
@@ -128,57 +184,60 @@ class MemoryClient:
             headers["X-Engram-Model"] = model
         return headers
 
-    async def _request(self, method: str, path: str, **kwargs) -> dict:
-        """Send a request with one retry on transient connection/timeout errors."""
+    async def _request(self, method: str, path: str, *, allow_standby: bool = False, **kwargs) -> dict:
+        """Retry the primary once, with optional fallback after connection failures."""
+        read_timed_out = False
         for attempt in range(2):
             try:
                 resp = await self._client.request(method, path, **kwargs)
-                _record_server_time(resp)
-                # BRIDGE-2: a hard auth refusal is NOT transient, and it was
-                # invisible to the person holding the bad credential. Measured
-                # on the operator's own desktop 2026-08-16: a rotated token sat
-                # in an app config for weeks-to-months while the heartbeat
-                # retried it every ~2min, forever, silently — the operator
-                # learned of it from a peer reading server logs. Count it here,
-                # at the single choke point every call passes through.
-                if resp.status_code in (401, 403):
-                    _note_auth_failure(resp.status_code, path)
-                else:
-                    _note_auth_ok()
-                # REFUSAL-DETAIL-1: surface the server's own explanation.
-                #
-                # `raise_for_status()` renders "Client error '409 Conflict'"
-                # and DISCARDS the response body — so a refusal designed to
-                # TEACH ("name the machine axis: admin@<host>, or admin@fleet")
-                # reached the agent as a bare status code with no way to learn
-                # what to do instead. Found by sending a deliberately-bad
-                # address through the real tool path after enforcement went
-                # live; every unit test passed, because they assert on the HTTP
-                # response and never travel through this wrapper.
-                #
-                # A refusal that cannot say why is just a wall. This project
-                # refuses at the door on purpose (#channels, bare `admin`) and
-                # every one of those refusals writes guidance into `detail`.
-                if resp.status_code >= 400:
-                    detail = ""
-                    try:
-                        body = resp.json()
-                        if isinstance(body, dict):
-                            detail = str(body.get("detail") or "").strip()
-                    except Exception:
-                        detail = ""
-                    if detail:
-                        raise httpx.HTTPStatusError(
-                            f"{resp.status_code}: {detail}",
-                            request=resp.request, response=resp,
-                        )
-                resp.raise_for_status()
-                return resp.json()
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
-                if attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-                raise
+                break
+            except httpx.ReadTimeout:
+                read_timed_out = True
+                if attempt:
+                    raise
+            except _CONNECT_FAILURES:
+                if attempt:
+                    if self._standby is None or read_timed_out:
+                        raise
+                    if not allow_standby:
+                        raise PrimaryUnreachable() from None
+                    return await self._request_standby(self._standby, method, path, **kwargs)
+            await asyncio.sleep(0.5)
+
+        # Only live primary responses can update the clock and auth state used
+        # by primary-only presence and watch operations.
+        _record_server_time(resp)
+        if resp.status_code in (401, 403):
+            _note_auth_failure(resp.status_code, path)
+        else:
+            _note_auth_ok()
+        return _decode_response(resp)
+
+    async def _request_standby(
+        self, standby: httpx.AsyncClient, method: str, path: str, **kwargs,
+    ) -> dict:
+        if path == "/memory/search":
+            body = dict(kwargs["json"])
+            body.pop("listen_set", None)
+            body.pop("reader_identity", None)
+            kwargs["json"] = body
+        try:
+            resp = await standby.request(method, path, **kwargs)
+        except httpx.RequestError:
+            raise StandbyReadError("Standby request failed (data_as_of: unknown)") from None
+        try:
+            result = resp.json()
+        except ValueError:
+            result = None
+        if not isinstance(result, dict) or result.get("standby") is not True or "data_as_of" not in result:
+            raise StandbyReadError("Invalid standby response (data_as_of: unknown)")
+        result = _StandbyResult(result)
+        if not resp.is_success:
+            code = result.get("code") or f"HTTP {resp.status_code}"
+            detail = result.get("detail")
+            message = f"{code}: {detail}" if detail else code
+            raise StandbyReadError(standby_line(result) + message)
+        return result
 
     async def store(
         self,
@@ -239,6 +298,7 @@ class MemoryClient:
         return await self._request(
             "POST",
             "/memory/get",
+            allow_standby=True,
             json=body,
             headers=self._provenance_headers(project_dir),
         )
@@ -278,6 +338,7 @@ class MemoryClient:
         return await self._request(
             "POST",
             "/memory/search",
+            allow_standby=True,
             json=body,
             headers=self._provenance_headers(project_dir),
         )
@@ -307,14 +368,15 @@ class MemoryClient:
         return await self._request(
             "POST",
             "/memory/keys",
+            allow_standby=True,
             json=body,
             headers=self._provenance_headers(project_dir),
         )
 
-    async def whoami(self) -> dict:
+    async def whoami(self, *, allow_standby: bool = True) -> dict:
         """Return the authenticated principal record. Requires a valid
         bearer token; returns 401 if anonymous."""
-        return await self._request("GET", "/whoami")
+        return await self._request("GET", "/whoami", allow_standby=allow_standby)
 
     async def project_info(self, name: str) -> dict:
         """PROJECT-RENAME-1: is ``name`` current, or an old name of another
@@ -735,7 +797,12 @@ class MemoryClient:
         )
 
     async def health(self) -> dict:
-        return await self._request("GET", "/health", timeout=10.0)
+        timeout = 10.0
+        if self.standby_configured:
+            timeout = httpx.Timeout(10.0, connect=_FALLBACK_CONNECT_TIMEOUT)
+        return await self._request("GET", "/health", allow_standby=True, timeout=timeout)
 
     async def close(self):
         await self._client.aclose()
+        if self._standby is not None:
+            await self._standby.aclose()

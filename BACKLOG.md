@@ -1380,7 +1380,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 ## Needs-decision
 
 - **STANDBY-1** Finish read-only standby release. Remaining work includes
-  server review, optional bridge fallback for reads, and operator acceptance
+  server review, bridge fallback review, and operator acceptance
   of the restore and service installation.
   [Operator guide](docs/standby.md) · Order: `order/STANDBY-1` in project memory.
 
