@@ -51,6 +51,7 @@ _AUTH_LAST_PATH: str | None = None
 AUTH_REFUSAL_LIMIT = 3
 _CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout)
 _FALLBACK_CONNECT_TIMEOUT = 5.0
+_PRIMARY_ONLY_SCOPES = {"inbox", "presence", "seat", "wake"}
 
 
 class PrimaryUnreachable(RuntimeError):
@@ -216,6 +217,12 @@ class MemoryClient:
     async def _request_standby(
         self, standby: httpx.AsyncClient, method: str, path: str, **kwargs,
     ) -> dict:
+        if path in {"/memory/get", "/memory/keys"}:
+            body = kwargs["json"]
+            if (body["scope"].strip().lower() in _PRIMARY_ONLY_SCOPES
+                    or body.get("key", "").lower().startswith("inbox/")
+                    or body.get("prefix", "").lower().startswith("inbox/")):
+                raise PrimaryUnreachable() from None
         if path == "/memory/search":
             body = dict(kwargs["json"])
             body.pop("listen_set", None)
