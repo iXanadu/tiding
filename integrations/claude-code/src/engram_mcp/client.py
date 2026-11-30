@@ -274,8 +274,8 @@ class MemoryClient:
         if path in {"/memory/get", "/memory/keys", "/memory/search"}:
             body = kwargs["json"]
             if (body["scope"].strip().lower() in _PRIMARY_ONLY_SCOPES
-                    or body.get("key", "").lower().startswith("inbox/")
-                    or body.get("prefix", "").lower().startswith("inbox/")):
+                    or body.get("key", "").strip().lower().startswith("inbox/")
+                    or body.get("prefix", "").strip().lower().startswith("inbox/")):
                 raise PrimaryUnreachable() from None
         if path == "/memory/search":
             body = dict(kwargs["json"])
