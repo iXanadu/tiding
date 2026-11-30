@@ -20,9 +20,10 @@ covers memory get, search, keys, and whoami. Status uses only `/health` and
 `/whoami` in fallback mode. Search leaves out inbox addressing. Each fallback
 result starts with the snapshot's `data_as_of` timestamp. A snapshot from the
 primary URL carries the same label. Missing or invalid timestamps display as
-`unknown`. Get and keys require the primary for inbox addresses and for the
-`inbox`, `presence`, `seat`, and `wake` scopes. Those requests, writes, mail,
-and session operations report `primary unreachable` when they cannot connect.
+`unknown`. Get, keys, and search require the primary for the `inbox`,
+`presence`, `seat`, and `wake` scopes. Get and keys also require the primary
+for inbox addresses. Those requests, writes, mail, and session operations
+report `primary unreachable` when they cannot connect.
 
 ## Before first start
 

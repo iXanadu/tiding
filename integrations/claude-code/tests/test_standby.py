@@ -322,6 +322,21 @@ async def test_get_and_keys_keep_inbox_addresses_and_reserved_scopes_on_primary(
     assert standby.call_count == 0
 
 
+@pytest.mark.parametrize("scope", ["inbox", "presence", "seat", "wake", "  InBoX\t"])
+async def test_search_keeps_reserved_scopes_on_primary(bridge, respx_mock, scope):
+    primary = respx_mock.post(PRIMARY + "/memory/search").mock(
+        side_effect=httpx.ConnectError("offline"),
+    )
+    standby = respx_mock.post(STANDBY + "/memory/search").respond(
+        json=snapshot(status="ok", results=[]),
+    )
+    result = await call_tool("memory_search", query="sample", scope=scope)
+    assert standby.call_count == 0
+    assert primary.call_count == 2
+    assert result.isError
+    assert result.content[0].text == "primary unreachable"
+
+
 async def test_missing_snapshot_stamp_is_reported_as_unknown(bridge, respx_mock):
     respx_mock.get(PRIMARY + "/health").mock(side_effect=httpx.ConnectError("offline"))
     respx_mock.get(STANDBY + "/health").respond(

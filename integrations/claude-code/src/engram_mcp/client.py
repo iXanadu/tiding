@@ -271,7 +271,7 @@ class MemoryClient:
     async def _request_standby(
         self, standby: httpx.AsyncClient, method: str, path: str, **kwargs,
     ) -> dict:
-        if path in {"/memory/get", "/memory/keys"}:
+        if path in {"/memory/get", "/memory/keys", "/memory/search"}:
             body = kwargs["json"]
             if (body["scope"].strip().lower() in _PRIMARY_ONLY_SCOPES
                     or body.get("key", "").lower().startswith("inbox/")
