@@ -676,6 +676,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
+- **TEST-STANDBY-SKIP-1** *(DEGRADING, found 2026-11-30)*
+  `class:absence-vs-failure` The standby tests skip unless the test
+  database settings are passed in the environment; the dev `.env` does
+  not count. A plain `pytest tests/` on a dev checkout reports 27 skips
+  and exit 0, so a broken standby mode can pass a careless run. Fix:
+  read the same settings conftest uses, or fail instead of skipping
+  when they are missing.
+  · Status: OPEN · Root: tests/test_standby.py · Found: PM suite run
+
 - **TAKE-SEAT-NORM-1** *(DEGRADING, review note 2026-11-30)* The launched
   Codex repair compares the requested name and the provider value without
   normalising case or whitespace, so "Codex" or a mixed-case repair name is
