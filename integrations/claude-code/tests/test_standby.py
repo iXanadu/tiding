@@ -238,6 +238,46 @@ async def test_fallback_status_only_uses_health_and_whoami(bridge, respx_mock, m
     ]
 
 
+@pytest.mark.parametrize("identity_status", [200, 401])
+async def test_status_rechecks_primary_health_when_primary_answers_whoami(
+    bridge, respx_mock, monkeypatch, identity_status,
+):
+    monkeypatch.setattr(server, "_watcher_attach_command", lambda: None)
+    monkeypatch.setattr(server, "_project_rename_line", AsyncMock(return_value=None))
+    respx_mock.get(PRIMARY + "/health").mock(side_effect=[
+        httpx.ConnectError("offline"),
+        httpx.ConnectError("offline"),
+        httpx.Response(200, json={"status": "ok", "version": "primary-version"}),
+    ])
+    respx_mock.get(STANDBY + "/health").respond(json=snapshot(status="degraded"))
+    respx_mock.get(PRIMARY + "/whoami").respond(identity_status, json=WHOAMI)
+    result = await call_tool("memory_status")
+    assert not result.isError
+    assert result.content[0].text.splitlines()[0] == "Memory service: ok"
+    assert "primary-version" in result.content[0].text
+    assert "data_as_of" not in result.content[0].text
+    assert [(call.request.url.host, call.request.url.path) for call in respx_mock.calls] == [
+        ("primary.example.org", "/health"),
+        ("primary.example.org", "/health"),
+        ("standby.example.org", "/health"),
+        ("primary.example.org", "/whoami"),
+        ("primary.example.org", "/health"),
+    ]
+
+
+async def test_status_does_not_return_to_standby_if_primary_health_retry_fails(
+    bridge, respx_mock,
+):
+    primary = respx_mock.get(PRIMARY + "/health").mock(side_effect=httpx.ConnectError("offline"))
+    standby = respx_mock.get(STANDBY + "/health").respond(json=snapshot(status="degraded"))
+    respx_mock.get(PRIMARY + "/whoami").respond(json=WHOAMI)
+    result = await call_tool("memory_status")
+    assert "primary unreachable" in result.content[0].text
+    assert "data_as_of" not in result.content[0].text
+    assert primary.call_count == 4
+    assert standby.call_count == 1
+
+
 @pytest.mark.parametrize(("tool", "path", "method", "arguments"), [
     ("memory_get", "/memory/get", "POST", {"key": "sample"}),
     ("memory_search", "/memory/search", "POST", {"query": "sample"}),

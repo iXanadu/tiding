@@ -2140,7 +2140,7 @@ async def _project_rename_line(project_dir: str) -> str | None:
     return None
 
 
-async def _standby_status(health: dict) -> str:
+def _standby_status(health: dict, identity: dict | None, identity_error: Exception | None) -> str:
     lines = [
         standby_line(health).rstrip("\n"),
         f"Memory service: {health.get('status', 'unknown')}",
@@ -2148,16 +2148,13 @@ async def _standby_status(health: dict) -> str:
     ]
     for name, version in health.get("extensions", {}).items():
         lines.append(f"  {name}: {version}")
-    if settings.memory_api_token:
-        try:
-            who = await _client.whoami()
-        except (StandbyReadError, httpx.HTTPError) as exc:
-            lines.append(f"Identity unavailable. {exc}")
-        else:
-            source = standby_line(who).rstrip("\n") or "Read from primary"
-            if source != lines[0]:
-                lines.append(source)
-            lines.append(f"Principal: {who.get('name')}")
+    if identity_error:
+        lines.append(f"Identity unavailable. {identity_error}")
+    if identity is not None:
+        source = standby_line(identity).rstrip("\n")
+        if source != lines[0]:
+            lines.append(source)
+        lines.append(f"Principal: {identity.get('name')}")
     return "\n".join(lines)
 
 
@@ -2175,8 +2172,24 @@ async def memory_status() -> str:
     try:
         result = await _client.health()
         if standby_line(result):
-            output = await _standby_status(result)
-            return f"{output}\n{warning}" if warning else output
+            identity = identity_error = None
+            primary_answered = False
+            if settings.memory_api_token:
+                try:
+                    identity = await _client.whoami()
+                except httpx.HTTPStatusError:
+                    # A primary refusal still proves the primary answered.
+                    primary_answered = True
+                except (StandbyReadError, httpx.HTTPError) as exc:
+                    identity_error = exc
+                else:
+                    primary_answered = not standby_line(identity)
+            if primary_answered:
+                result = await _client.health(allow_standby=False)
+                identity = None
+            if standby_line(result):
+                output = _standby_status(result, identity, identity_error)
+                return f"{output}\n{warning}" if warning else output
         checks = result.get("checks", {})
         status = result.get("status", "unknown")
         # VER-1: two honest lines. The SERVER's version comes from /health on

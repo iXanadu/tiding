@@ -845,11 +845,11 @@ class MemoryClient:
             headers=self._provenance_headers(project_dir),
         )
 
-    async def health(self) -> dict:
+    async def health(self, *, allow_standby: bool = True) -> dict:
         timeout = 10.0
         if self.standby_configured:
             timeout = httpx.Timeout(10.0, connect=_FALLBACK_CONNECT_TIMEOUT)
-        return await self._request("GET", "/health", allow_standby=True, timeout=timeout)
+        return await self._request("GET", "/health", allow_standby=allow_standby, timeout=timeout)
 
     async def close(self):
         await self._client.aclose()
