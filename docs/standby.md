@@ -18,9 +18,11 @@ the standby. With fallback enabled, connection attempts have a five-second
 timeout. Read timeouts and HTTP errors stay on the primary. The fallback
 covers memory get, search, keys, and whoami. Status uses only `/health` and
 `/whoami` in fallback mode. Search leaves out inbox addressing. Each fallback
-result starts with the snapshot's `data_as_of` timestamp. Writes, mail, and
-session operations require the primary and report `primary unreachable`
-when they cannot connect.
+result starts with the snapshot's `data_as_of` timestamp. A snapshot from the
+primary URL carries the same label. Missing or invalid timestamps display as
+`unknown`. Get and keys require the primary for inbox addresses and for the
+`inbox`, `presence`, `seat`, and `wake` scopes. Those requests, writes, mail,
+and session operations report `primary unreachable` when they cannot connect.
 
 ## Before first start
 

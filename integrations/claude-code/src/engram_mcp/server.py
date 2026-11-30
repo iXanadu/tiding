@@ -218,11 +218,15 @@ async def _get_principal_name() -> str | None:
         return None
     try:
         # This lookup also runs inside write tools. Cache only primary identity.
-        _PRINCIPAL_CACHE = await _client.whoami(allow_standby=False)
+        result = await _client.whoami(allow_standby=False)
     except Exception:
         _PRINCIPAL_CACHE = None
         _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
         return None
+    if standby_line(result):
+        _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
+        return None
+    _PRINCIPAL_CACHE = result
     _PRINCIPAL_FETCHED = True
     return _PRINCIPAL_CACHE.get("name") if _PRINCIPAL_CACHE else None
 
@@ -886,7 +890,7 @@ async def _refresh_seat_registration(
             # announcement.)
             _SEAT_REVERT_NOTICE = None
     except Exception as e:
-        if requested is not None and isinstance(e, PrimaryUnreachable):
+        if requested is not None and isinstance(e, (PrimaryUnreachable, StandbyReadError)):
             raise
         # Best-effort: the next heartbeat retries. A transient server blip must
         # not cost this session its address, and must not stop the refresh —
@@ -2171,7 +2175,8 @@ async def memory_status() -> str:
     try:
         result = await _client.health()
         if standby_line(result):
-            return await _standby_status(result)
+            output = await _standby_status(result)
+            return f"{output}\n{warning}" if warning else output
         checks = result.get("checks", {})
         status = result.get("status", "unknown")
         # VER-1: two honest lines. The SERVER's version comes from /health on
@@ -2251,7 +2256,9 @@ async def memory_status() -> str:
         if warning:
             lines.append(warning)
         return "\n".join(lines)
-    except StandbyReadError:
+    except StandbyReadError as e:
+        if warning:
+            raise StandbyReadError(f"{e}\n{warning}") from None
         raise
     except Exception as e:
         message = (
@@ -2874,6 +2881,8 @@ async def memory_ack(
                 raise
             head = f"Acked {', '.join(acked)} as {reader_identity}"
             return _append_guidance(f"{head}\nStopped at {mid}: {exc}", result)
+        except StandbyReadError:
+            raise
         except Exception as e:
             failed.append(f"{mid}: {e}")
     if not acked:
@@ -3091,7 +3100,7 @@ async def memory_inbox_archive(
             reader_identity=reader_identity,
             project_dir=project_dir or None,
         )
-    except PrimaryUnreachable:
+    except (PrimaryUnreachable, StandbyReadError):
         raise
     except Exception as e:
         return f"Archive failed: {e}"
@@ -3146,6 +3155,8 @@ async def memory_resolve(
                 raise
             lines.append(f"- Remaining messages: {exc}")
             break
+        except StandbyReadError:
+            raise
         except Exception as exc:
             if len(ids) == 1:
                 return f"Resolve failed: {exc}"
@@ -3210,7 +3221,7 @@ async def memory_resolve_thread(
             reader_identity=reader_identity,
             project_dir=project_dir or None,
         )
-    except PrimaryUnreachable:
+    except (PrimaryUnreachable, StandbyReadError):
         raise
     except Exception as e:
         return f"Resolve-thread failed: {e}"

@@ -2,6 +2,7 @@ import asyncio
 import email.utils
 import ipaddress
 import logging
+import re
 import socket
 from datetime import datetime, timezone
 
@@ -59,6 +60,7 @@ _STANDBY_URL_WARNING = (
     "Standby fallback disabled. ENGRAM_STANDBY_API_URL requires HTTPS "
     "or HTTP with a loopback, 100.64.0.0/10, or .ts.net host."
 )
+_UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
 
 
 def _allowed_standby_url(value: str) -> bool:
@@ -91,33 +93,17 @@ class StandbyReadError(RuntimeError):
     pass
 
 
-class _StandbyResult(dict):
-    """A response obtained through the configured fallback for this call."""
+def _is_standby(result: object) -> bool:
+    return isinstance(result, dict) and result.get("standby") is True
 
 
 def standby_line(result: dict) -> str:
-    if not isinstance(result, _StandbyResult):
+    if not _is_standby(result):
         return ""
-    return f"Read from standby (data_as_of: {result.get('data_as_of') or 'unknown'})\n"
-
-
-def _decode_response(resp: httpx.Response) -> dict:
-    # Preserve the server's guidance in a refusal instead of dropping its body.
-    if resp.status_code >= 400:
-        detail = ""
-        try:
-            body = resp.json()
-            if isinstance(body, dict):
-                detail = str(body.get("detail") or "").strip()
-        except Exception:
-            pass
-        if detail:
-            raise httpx.HTTPStatusError(
-                f"{resp.status_code}: {detail}",
-                request=resp.request, response=resp,
-            )
-    resp.raise_for_status()
-    return resp.json()
+    stamp = result.get("data_as_of")
+    if not isinstance(stamp, str) or not _UTC_STAMP.fullmatch(stamp):
+        stamp = "unknown"
+    return f"Read from standby (data_as_of: {stamp})\n"
 
 
 def _note_auth_failure(status: int, path: str) -> None:
@@ -132,6 +118,48 @@ def _note_auth_ok() -> None:
     global _AUTH_FAILURES
     if _AUTH_FAILURES:
         _AUTH_FAILURES = 0
+
+
+def _record_primary_response(resp: httpx.Response, path: str) -> None:
+    _record_server_time(resp)
+    if resp.status_code in (401, 403):
+        _note_auth_failure(resp.status_code, path)
+    else:
+        _note_auth_ok()
+
+
+def _decode_response(resp: httpx.Response, *, primary_path: str | None) -> dict:
+    try:
+        body = resp.json()
+    except ValueError:
+        if primary_path is None:
+            raise StandbyReadError("Invalid standby response (data_as_of: unknown)") from None
+        _record_primary_response(resp, primary_path)
+        resp.raise_for_status()
+        raise
+
+    if _is_standby(body):
+        if not resp.is_success:
+            code = body.get("code") or f"HTTP {resp.status_code}"
+            detail = body.get("detail")
+            message = f"{code}: {detail}" if detail else str(code)
+            raise StandbyReadError(standby_line(body) + message)
+        return body
+    if primary_path is None:
+        raise StandbyReadError("Invalid standby response (data_as_of: unknown)")
+
+    # Only live primary responses update the clock and auth state used by
+    # primary-only presence and watch operations.
+    _record_primary_response(resp, primary_path)
+    if resp.status_code >= 400 and isinstance(body, dict):
+        detail = str(body.get("detail") or "").strip()
+        if detail:
+            raise httpx.HTTPStatusError(
+                f"{resp.status_code}: {detail}",
+                request=resp.request, response=resp,
+            )
+    resp.raise_for_status()
+    return body
 
 
 def auth_health() -> tuple[int, int | None, str | None]:
@@ -238,14 +266,7 @@ class MemoryClient:
                     return await self._request_standby(self._standby, method, path, **kwargs)
             await asyncio.sleep(0.5)
 
-        # Only live primary responses can update the clock and auth state used
-        # by primary-only presence and watch operations.
-        _record_server_time(resp)
-        if resp.status_code in (401, 403):
-            _note_auth_failure(resp.status_code, path)
-        else:
-            _note_auth_ok()
-        return _decode_response(resp)
+        return _decode_response(resp, primary_path=path)
 
     async def _request_standby(
         self, standby: httpx.AsyncClient, method: str, path: str, **kwargs,
@@ -265,19 +286,7 @@ class MemoryClient:
             resp = await standby.request(method, path, **kwargs)
         except httpx.RequestError:
             raise StandbyReadError("Standby request failed (data_as_of: unknown)") from None
-        try:
-            result = resp.json()
-        except ValueError:
-            result = None
-        if not isinstance(result, dict) or result.get("standby") is not True or "data_as_of" not in result:
-            raise StandbyReadError("Invalid standby response (data_as_of: unknown)")
-        result = _StandbyResult(result)
-        if not resp.is_success:
-            code = result.get("code") or f"HTTP {resp.status_code}"
-            detail = result.get("detail")
-            message = f"{code}: {detail}" if detail else code
-            raise StandbyReadError(standby_line(result) + message)
-        return result
+        return _decode_response(resp, primary_path=None)
 
     async def store(
         self,

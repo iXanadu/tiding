@@ -86,6 +86,62 @@ async def test_fallback_read_result_marks_snapshot(
     assert len(respx_mock.calls) == 3
 
 
+@pytest.mark.parametrize(("method", "path", "tool_name", "arguments", "body"), [
+    ("POST", "/memory/get", "memory_get", {"key": "sample"}, GET_RESULT),
+    ("POST", "/memory/search", "memory_search", {"query": "sample"}, {"status": "ok", "results": []}),
+    ("POST", "/memory/keys", "memory_keys", {}, {"status": "ok", "keys": []}),
+    ("GET", "/whoami", "memory_whoami", {}, WHOAMI),
+    ("GET", "/health", "memory_status", {}, {"status": "degraded"}),
+])
+async def test_snapshot_at_primary_url_has_same_standby_label(
+    respx_mock, monkeypatch, method, path, tool_name, arguments, body,
+):
+    client = MemoryClient(PRIMARY)
+    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server.settings, "memory_api_token", "test-token" if path == "/whoami" else "")
+    monkeypatch.setattr(server, "_heartbeat", AsyncMock())
+    route = respx_mock.request(method, PRIMARY + path).respond(json=snapshot(**body))
+    try:
+        result = await call_tool(tool_name, **arguments)
+        assert not result.isError
+        assert result.content[0].text.splitlines()[0] == STANDBY_LINE
+        assert route.call_count == 1
+        assert len(respx_mock.calls) == 1
+    finally:
+        await client.close()
+
+
+async def test_snapshot_refusal_at_primary_has_same_standby_label(bridge, respx_mock):
+    respx_mock.post(PRIMARY + "/memory/get").respond(
+        503, json=snapshot(code="standby-stale", detail="Dump too old"),
+    )
+    standby = respx_mock.route(host="standby.example.org").respond(json=snapshot(**GET_RESULT))
+    result = await call_tool("memory_get", key="sample")
+    assert result.isError
+    assert result.content[0].text.splitlines() == [STANDBY_LINE, "standby-stale: Dump too old"]
+    assert standby.call_count == 0
+
+
+@pytest.mark.parametrize(("stamp", "expected"), [
+    (STAMP + "\n", "unknown"),
+    ("2026-01-01)\n**forged line**", "unknown"),
+    (STAMP + "\x00", "unknown"),
+    ("2026-01-01T12:00:00+00:00", "unknown"),
+    (42, "unknown"),
+    ("2026-01-01T12:00:00.123Z", "2026-01-01T12:00:00.123Z"),
+])
+async def test_snapshot_stamp_allows_only_strict_utc_text(bridge, respx_mock, stamp, expected):
+    respx_mock.post(PRIMARY + "/memory/get").mock(side_effect=httpx.ConnectError("offline"))
+    respx_mock.post(STANDBY + "/memory/get").respond(
+        json={**snapshot(**GET_RESULT), "data_as_of": stamp},
+    )
+    result = await call_tool("memory_get", key="sample")
+    assert not result.isError
+    assert result.content[0].text.splitlines() == [
+        f"Read from standby (data_as_of: {expected})", "**sample**", "saved value",
+    ]
+
+
 @pytest.mark.parametrize("failure", [
     httpx.ConnectError("network unreachable"),
     httpx.ConnectTimeout("connection timed out"),
