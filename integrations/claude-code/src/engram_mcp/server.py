@@ -12,9 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+from mcp import types
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
-from engram_mcp.client import MemoryClient, last_server_time_iso
+from engram_mcp.client import (
+    MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
+)
 from engram_mcp.client import AUTH_REFUSAL_LIMIT, auth_health, auth_is_refused
 from engram_mcp.config import CONFIG_SOURCE, settings
 from engram_mcp.identity import (
@@ -24,6 +28,7 @@ from engram_mcp.identity import (
     INBOX_IDENTITY_ENV,
     SESSION_KEY_ENV,
     _is_valid_seat,
+    _normalize_seat,
     admin_was_fallback,
     compute_identity,
     current_seat,
@@ -212,11 +217,16 @@ async def _get_principal_name() -> str | None:
     if now < _PRINCIPAL_RETRY_AT:
         return None
     try:
-        _PRINCIPAL_CACHE = await _client.whoami()
+        # This lookup also runs inside write tools. Cache only primary identity.
+        result = await _client.whoami(allow_standby=False)
     except Exception:
         _PRINCIPAL_CACHE = None
         _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
         return None
+    if standby_line(result):
+        _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
+        return None
+    _PRINCIPAL_CACHE = result
     _PRINCIPAL_FETCHED = True
     return _PRINCIPAL_CACHE.get("name") if _PRINCIPAL_CACHE else None
 
@@ -226,6 +236,8 @@ async def _resolve_partition_with_identity(
     project_dir: str | None,
     user_id_override: str | None = None,
     project_override: str | None = None,
+    *,
+    skip_principal_lookup: bool = False,
 ):
     """Wrap partition resolution with identity auto-write / ambiguous raise.
 
@@ -248,7 +260,10 @@ async def _resolve_partition_with_identity(
     if effective_scope == "project" and not both_overridden:
         if effective_dir and Path(effective_dir).is_absolute():
             ensure_project_identity(effective_dir)  # side effect: returns cfg name or raises
-    principal_name = await _get_principal_name() if effective_scope == "project" else None
+    # Project reads pass an explicit writer or '*' either way. With fallback
+    # enabled they can proceed without waiting on another primary request.
+    needs_principal = effective_scope == "project" and not skip_principal_lookup
+    principal_name = await _get_principal_name() if needs_principal else None
     resolved_scope, resolved_user_id, resolved_project = resolve_partition(
         scope or None,
         settings.memory_default_scope,
@@ -468,11 +483,13 @@ def _append_guidance(body: str, result: dict) -> str:
     addressing help is how it gets skimmed past.
     """
     guidance = result.get("guidance") if isinstance(result, dict) else None
-    alert = (_server_time_line() + _auth_health_banner()
-             + _wake_stream_banner()
-             + _seat_collision_banner() + _seat_revert_banner()
-             + _seat_rename_banner() + _identity_override_banner()
-             + _admin_fallback_banner() + _seat_claim_health_banner())
+    alert = standby_line(result)
+    if not alert:
+        alert = (_server_time_line() + _auth_health_banner()
+                 + _wake_stream_banner()
+                 + _seat_collision_banner() + _seat_revert_banner()
+                 + _seat_rename_banner() + _identity_override_banner()
+                 + _admin_fallback_banner() + _seat_claim_health_banner())
     advisory = _advisories(result)
     if advisory:
         body = f"{body}\n\n{advisory}"
@@ -617,7 +634,24 @@ def _get_version() -> str:
 
 VERSION = _get_version()
 
-mcp = FastMCP(
+
+class _EngramMCP(FastMCP):
+    async def call_tool(self, name: str, arguments: dict):
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            # FastMCP prefixes raised exceptions with the tool name. These
+            # errors carry their own text, including the standby stamp on line 1.
+            error = exc.__cause__
+            if not isinstance(error, (PrimaryUnreachable, StandbyReadError)):
+                raise
+            return types.CallToolResult(
+                isError=True,
+                content=[types.TextContent(type="text", text=str(error))],
+            )
+
+
+mcp = _EngramMCP(
     "claude-memory",
     instructions=(
         "Persistent semantic memory for AI agents (engram). Use it to remember and "
@@ -643,7 +677,10 @@ mcp = FastMCP(
     ),
 )
 
-_client = MemoryClient(settings.memory_api_url, settings.memory_api_token)
+_client = MemoryClient(
+    settings.memory_api_url, settings.memory_api_token,
+    standby_url=settings.engram_standby_api_url,
+)
 
 # --- Presence auto-heartbeat (MSG-4) --------------------------------------
 # Every tool call self-reports "running" for this session, throttled. The
@@ -853,6 +890,8 @@ async def _refresh_seat_registration(
             # announcement.)
             _SEAT_REVERT_NOTICE = None
     except Exception as e:
+        if requested is not None and isinstance(e, (PrimaryUnreachable, StandbyReadError)):
+            raise
         # Best-effort: the next heartbeat retries. A transient server blip must
         # not cost this session its address, and must not stop the refresh —
         # but it is COUNTED, not swallowed whole (BRIDGE-1): a persistent
@@ -1446,6 +1485,7 @@ async def memory_search(
             project_dir or None,
             user_id_override=user_id or None,
             project_override=project or None,
+            skip_principal_lookup=_client.standby_configured,
         )
     except AmbiguousIdentity as e:
         return _identity_error_message(e)
@@ -1462,7 +1502,8 @@ async def memory_search(
     # search from the token's read permissions (single source of truth). A CSV
     # value narrows to an explicit subset.
     read_ns = [ns.strip() for ns in settings.memory_read_namespaces.split(",") if ns.strip()]
-    await _heartbeat(project_dir or None)
+    if not _client.standby_configured:
+        await _heartbeat(project_dir or None)
     result = await _client.search(
         query=query,
         namespaces=read_ns or None,
@@ -1486,7 +1527,12 @@ async def memory_search(
         snippet_lines=SEARCH_SNIPPET_LINES,
     )
 
-    banner_text = _server_time_line() + _wake_stream_banner() + _seat_collision_banner(project_dir or None) + _render_inbox_banner(result.get("inbox_banner"))
+    standby = standby_line(result)
+    banner_text = ""
+    if not standby:
+        if _client.standby_configured:
+            await _heartbeat(project_dir or None)
+        banner_text = _server_time_line() + _wake_stream_banner() + _seat_collision_banner(project_dir or None) + _render_inbox_banner(result.get("inbox_banner"))
 
     if result.get("status") != "ok" or not result.get("results"):
         # SEC-9: this early return used to DROP the server's advisories, so a
@@ -1502,7 +1548,7 @@ async def memory_search(
         recency = _format_recency(mem.get("created_at"))
         age = f" · {recency}" if recency else ""
         lines.append(f"**{mem['key']}**{tags}{score}{age}\n{mem['value']}")
-    return banner_text + "\n\n---\n\n".join(lines)
+    return standby + banner_text + "\n\n---\n\n".join(lines)
 
 
 @mcp.tool()
@@ -1541,6 +1587,7 @@ async def memory_keys(
             project_dir or None,
             user_id_override=user_id or None,
             project_override=project or None,
+            skip_principal_lookup=_client.standby_configured,
         )
     except AmbiguousIdentity as e:
         return _identity_error_message(e)
@@ -1549,7 +1596,8 @@ async def memory_keys(
     if resolved_scope == "project" and not caller_pinned_writer:
         user_id = "*"
     read_ns = [ns.strip() for ns in settings.memory_read_namespaces.split(",") if ns.strip()]
-    await _heartbeat(project_dir or None)
+    if not _client.standby_configured:
+        await _heartbeat(project_dir or None)
     result = await _client.keys(
         prefix=prefix,
         namespaces=read_ns or None,
@@ -1560,8 +1608,11 @@ async def memory_keys(
         project_dir=project_dir or None,
     )
 
+    standby = standby_line(result)
+    if _client.standby_configured and not standby:
+        await _heartbeat(project_dir or None)
     if result.get("status") != "ok":
-        return f"Key listing failed: {result}"
+        return standby + f"Key listing failed: {result}"
     keys = result.get("keys", [])
     total = result.get("total", len(keys))
     where = f"scope={resolved_scope}" + (f", project={project}" if project else "")
@@ -1569,7 +1620,7 @@ async def memory_keys(
         # SEC-9 discipline: an empty enumeration IS a definitive answer, but
         # only for the partition actually searched — name it.
         return (
-            f"No keys matching prefix {prefix!r} ({where}, "
+            standby + f"No keys matching prefix {prefix!r} ({where}, "
             f"user_id={user_id}). This listing is deterministic — unlike "
             f"search, an empty result here proves absence in this partition."
         )
@@ -1603,7 +1654,7 @@ async def memory_keys(
     head = f"{total} key(s) matching prefix {prefix!r} ({where})"
     if len(keys) < total:
         head += f" — SHOWING FIRST {len(keys)}; raise limit for the rest"
-    return head + ":\n" + "\n".join(lines)
+    return standby + head + ":\n" + "\n".join(lines)
 
 
 @mcp.tool()
@@ -1630,6 +1681,7 @@ async def memory_get(
             project_dir or None,
             user_id_override=user_id or None,
             project_override=project or None,
+            skip_principal_lookup=_client.standby_configured,
         )
     except AmbiguousIdentity as e:
         return _identity_error_message(e)
@@ -1649,6 +1701,7 @@ async def memory_get(
         project=project,
         project_dir=project_dir or None,
     )
+    standby = standby_line(result)
     if result["status"] == "not_found":
         # The miss may be a PARTITION miss — the server now says so
         # (`partition_warnings`); dropping that here would recreate the
@@ -1663,7 +1716,7 @@ async def memory_get(
     wrote = ""
     if user_id == "*" and mem.get("user_id"):
         wrote = f"\nWritten by: {mem['user_id']}"
-    return f"**{mem['key']}**{tags}{stored}{wrote}\n{mem['value']}"
+    return standby + f"**{mem['key']}**{tags}{stored}{wrote}\n{mem['value']}"
 
 
 @mcp.tool()
@@ -1933,7 +1986,7 @@ async def memory_take_seat(
 
     try:
         previous_env = (os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower()
-        seat = take_seat(name)
+        seat = _normalize_seat(name)
     except ValueError as e:
         return f"Error: {e}"
 
@@ -1945,9 +1998,18 @@ async def memory_take_seat(
     # reversal. Claiming here (with the runtime flag) makes the registry
     # move the registration, so continuity returns THIS seat from now on —
     # and a refusal surfaces in this very response instead of never.
-    globals()["_SEAT_CLAIMED"] = False
-    await _claim_seat(project_dir or None)
-    final = current_seat() or seat
+    if _client.standby_configured:
+        # When the registry is unreachable, leave the existing local seat
+        # intact. Best-effort heartbeat claims still retry separately.
+        final = await _refresh_seat_registration(project_dir or None, requested=seat)
+        if final is None:
+            globals()["_SEAT_CLAIMED"] = False
+            final = take_seat(seat)
+    else:
+        take_seat(seat)
+        globals()["_SEAT_CLAIMED"] = False
+        await _claim_seat(project_dir or None)
+        final = current_seat() or seat
     if final != seat:
         # Server refused the name (held by another live session) and the
         # bridge reverted so bridge, watcher and registry agree. Loud, and
@@ -2078,9 +2140,28 @@ async def _project_rename_line(project_dir: str) -> str | None:
     return None
 
 
+def _standby_status(health: dict, identity: dict | None, identity_error: Exception | None) -> str:
+    lines = [
+        standby_line(health).rstrip("\n"),
+        f"Memory service: {health.get('status', 'unknown')}",
+        f"Bridge build: {VERSION} (this process, fixed at bridge start)",
+    ]
+    for name, version in health.get("extensions", {}).items():
+        lines.append(f"  {name}: {version}")
+    if identity_error:
+        lines.append(f"Identity unavailable. {identity_error}")
+    if identity is not None:
+        source = standby_line(identity).rstrip("\n")
+        if source != lines[0]:
+            lines.append(source)
+        lines.append(f"Principal: {identity.get('name')}")
+    return "\n".join(lines)
+
+
 @mcp.tool()
 async def memory_status() -> str:
     """Check the health of the memory service and show connection status."""
+    warning = _client.standby_warning
     launcher_line = ""
     if _LAUNCHER_SEAT is not None:
         launcher_line = (
@@ -2090,6 +2171,25 @@ async def memory_status() -> str:
         )
     try:
         result = await _client.health()
+        if standby_line(result):
+            identity = identity_error = None
+            primary_answered = False
+            if settings.memory_api_token:
+                try:
+                    identity = await _client.whoami()
+                except httpx.HTTPStatusError:
+                    # A primary refusal still proves the primary answered.
+                    primary_answered = True
+                except (StandbyReadError, httpx.HTTPError) as exc:
+                    identity_error = exc
+                else:
+                    primary_answered = not standby_line(identity)
+            if primary_answered:
+                result = await _client.health(allow_standby=False)
+                identity = None
+            if standby_line(result):
+                output = _standby_status(result, identity, identity_error)
+                return f"{output}\n{warning}" if warning else output
         checks = result.get("checks", {})
         status = result.get("status", "unknown")
         # VER-1: two honest lines. The SERVER's version comes from /health on
@@ -2166,12 +2266,20 @@ async def memory_status() -> str:
         rename_line = await _project_rename_line(os.getcwd())
         if rename_line:
             lines.append(rename_line)
+        if warning:
+            lines.append(warning)
         return "\n".join(lines)
+    except StandbyReadError as e:
+        if warning:
+            raise StandbyReadError(f"{e}\n{warning}") from None
+        raise
     except Exception as e:
         message = (
             f"Memory service unreachable: {_server_guidance(str(e))}\n"
             f"Bridge build: {VERSION} (this process)"
         )
+        if warning:
+            message += f"\n{warning}"
         return f"{message}\n{launcher_line}" if launcher_line else message
 
 
@@ -2200,8 +2308,20 @@ async def memory_whoami(project_dir: str = "") -> str:
         )
     try:
         who = await _client.whoami()
+    except StandbyReadError:
+        raise
     except Exception as e:
         return f"Could not resolve identity (is the token valid / server reachable?): {e}"
+    standby = standby_line(who)
+    if standby:
+        read = ", ".join(who.get("read_namespaces", [])) or "(none)"
+        write = ", ".join(who.get("write_namespaces", [])) or "(none)"
+        return (
+            standby
+            + f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})\n"
+            + f"Snapshot read grants: {read}\n"
+            + f"Snapshot write grants on primary: {write}"
+        )
     lines = [
         f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})",
         f"Server: {settings.memory_api_url}",
@@ -2769,6 +2889,13 @@ async def memory_ack(
                 project_dir=project_dir or None,
             )
             acked.append(result.get("id") or mid)
+        except PrimaryUnreachable as exc:
+            if not acked:
+                raise
+            head = f"Acked {', '.join(acked)} as {reader_identity}"
+            return _append_guidance(f"{head}\nStopped at {mid}: {exc}", result)
+        except StandbyReadError:
+            raise
         except Exception as e:
             failed.append(f"{mid}: {e}")
     if not acked:
@@ -2986,6 +3113,8 @@ async def memory_inbox_archive(
             reader_identity=reader_identity,
             project_dir=project_dir or None,
         )
+    except (PrimaryUnreachable, StandbyReadError):
+        raise
     except Exception as e:
         return f"Archive failed: {e}"
     head = f"Archived {result['id']}"
@@ -3034,6 +3163,13 @@ async def memory_resolve(
                 reader_identity=reader_identity,
                 project_dir=project_dir or None,
             )
+        except PrimaryUnreachable as exc:
+            if not resolved:
+                raise
+            lines.append(f"- Remaining messages: {exc}")
+            break
+        except StandbyReadError:
+            raise
         except Exception as exc:
             if len(ids) == 1:
                 return f"Resolve failed: {exc}"
@@ -3098,6 +3234,8 @@ async def memory_resolve_thread(
             reader_identity=reader_identity,
             project_dir=project_dir or None,
         )
+    except (PrimaryUnreachable, StandbyReadError):
+        raise
     except Exception as e:
         return f"Resolve-thread failed: {e}"
     n = result.get("resolved", 0)

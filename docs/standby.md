@@ -5,6 +5,26 @@ serves memory get, search, and keys, plus `/health`, `/whoami`, and
 `/namespaces`. Keep every client's `memory_api_url` pointed at the primary.
 Use a separate standby address for clients that support read fallback.
 
+For the MCP bridge, set `ENGRAM_STANDBY_API_URL=https://standby.example.org`
+in the bridge environment or its selected identity file. Leave it empty to
+disable fallback. The bridge sends the same bearer token to both addresses.
+Use a trusted standby on the private network. The standby URL must use HTTPS.
+HTTP is also accepted for loopback hosts, IPv4 addresses in `100.64.0.0/10`,
+and hostnames ending in `.ts.net`. An invalid standby URL disables fallback
+and produces a warning at bridge startup and in `memory_status`.
+
+Each call starts at the primary. Only connection failures allow a read from
+the standby. With fallback enabled, connection attempts have a five-second
+timeout. Read timeouts and HTTP errors stay on the primary. The fallback
+covers memory get, search, keys, and whoami. Status uses only `/health` and
+`/whoami` in fallback mode. Search leaves out inbox addressing. Each fallback
+result starts with the snapshot's `data_as_of` timestamp. A snapshot from the
+primary URL carries the same label. Missing or invalid timestamps display as
+`unknown`. Get, keys, and search require the primary for the `inbox`,
+`presence`, `seat`, and `wake` scopes. Get and keys also require the primary
+for inbox addresses. Those requests, writes, mail, and session operations
+report `primary unreachable` when they cannot connect.
+
 ## Before first start
 
 - Run the same server commit and pinned embedding model as the primary.
