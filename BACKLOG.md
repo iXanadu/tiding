@@ -676,24 +676,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
-- **TAKE-SEAT-LAUNCHED-1** *(DEGRADING, owner ruling 2026-11-24)* A
-  session that a launcher started can rename its own seat, and the
-  collision banner tells it to. Its launcher and its manager keep the
-  first name. OWNER RULING: a session a launcher started can never
-  rename itself and the rename tool refuses; sessions started by hand
-  keep the tool. One case stays allowed for a launched session: taking
-  the name its launcher assigned (a repair in use today). The banner
-  stops printing the rename command to a launched session. A launched
-  session is recognised by the session key its launcher injects (present
-  on every harness, per the launcher owner). Bridge change: one sweep
-  per box, effective at each session's next start. It fixes the seat the
-  store registered, not the launcher's assignment, so it does not wait
-  for SEAT-ASSIGN-2.
-  · Status: ruled; order drafted 2026-11-24 (`order/TAKE-SEAT-LAUNCHED-1`
-  in project memory), paper-attacked and revised, not released: it waits
-  on the launcher owner's answers to two questions · Root: bridge banner and rename tool
-  · Found: peer report
-
 - **SEAT-ASSIGN-2** *(DEGRADING, measured 2026-11-23; finishes the owner
   ruling of 2026-09-22, "seats are assigned, not claimed")*
   `class:two-validations-disagree` **A seat a launcher assigns is not

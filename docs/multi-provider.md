@@ -227,17 +227,19 @@ bridge that is seated while its watcher is not is the worst state available:
 the roster shows the session correctly seated and it silently never wakes —
 a failure with no symptom.
 
-**Re-seating mid-session.** A session that learns it is co-working can take a
-seat at runtime with `memory_take_seat` — useful when nothing seated it at
-launch. That moves the *bridge* instantly, but the watcher is a separate
-process that resolved its identity at start, which would leave exactly the
-split state above.
+**Re-seating mid-session.** Hand-started sessions can use `memory_take_seat`
+to take a distinct seat when co-working. If the bridge starts with a nonblank
+`ENGRAM_SESSION_KEY`, the tool can take only the name the launcher assigned in
+`ENGRAM_INBOX_IDENTITY`. A launched Codex session whose registered seat is
+outside the numbered Codex format may also request `<its project>-codex-<n>`.
+Use ASCII decimal digits for `n`, starting at 2 with no leading zeros. A
+launched session keeps its registered seat if the server refuses and tells
+its manager.
 
-When the launcher injects `ENGRAM_SESSION_KEY` (a per-session value, stable
-across respawn, never pid-derived), the seat is also recorded to a file keyed
-on it, and **the watcher re-reads that file every poll** — so a re-seat
-propagates within one poll interval with no restart and no re-arm step. The
-split state becomes impossible rather than documented.
+The bridge records the seat in a file keyed by the session key. For a launched
+session it writes the requested seat only after the server grants it. The
+watcher re-reads the file every poll, so the seat propagates within one poll
+interval without restarting or re-arming the watcher.
 
 Without a session key there is no file, both sides fall back to start-time
 resolution, and `memory_take_seat` says so plainly (the bridge-spawned

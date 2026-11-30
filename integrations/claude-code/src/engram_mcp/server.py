@@ -2,10 +2,12 @@
 
 import asyncio
 import os
+import re
 import sys
 import subprocess
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,12 +22,15 @@ from engram_mcp.identity import (
     SHARED_ROLE_IDENTITIES,
     qualify_admin_target,
     INBOX_IDENTITY_ENV,
+    SESSION_KEY_ENV,
+    _is_valid_seat,
     admin_was_fallback,
     compute_identity,
     current_seat,
     derive_project_name,
     hostname,
     identity_override_notice,
+    read_seat_file,
     reader_to_address,
     record_session_process,
     remember_project_dir,
@@ -92,6 +97,52 @@ def _own_project() -> str:
     anchor: anything a per-call argument can move is not an identity.
     """
     return derive_project_name(identity_anchor_dir())
+
+
+@dataclass(frozen=True)
+class _LauncherSeat:
+    session_key: str
+    assigned_name: str | None
+    provider: str | None
+    project: str
+
+    def allows_codex_repair(self, name: str, registered: str | None) -> bool:
+        # Before the first grant, a restarted bridge may already own a
+        # numbered seat in the registry. Wait for continuity to establish it.
+        if self.provider != "codex" or registered is None:
+            return False
+        if re.fullmatch(r".+-codex-[1-9][0-9]*", registered):
+            return False
+        prefix = f"{self.project}-codex-"
+        return name.startswith(prefix) and bool(
+            re.fullmatch(r"[2-9]|[1-9][0-9]+", name[len(prefix):])
+        )
+
+
+def _read_launcher_seat() -> _LauncherSeat | None:
+    key = (os.environ.get(SESSION_KEY_ENV) or "").strip().lower()
+    if not key:
+        return None
+    return _LauncherSeat(
+        session_key=key,
+        assigned_name=(os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower() or None,
+        provider=os.environ.get("ENGRAM_PROVIDER"),
+        project=_own_project(),
+    )
+
+
+_LAUNCHER_SEAT = _read_launcher_seat()
+# The repair eligibility check and the server grant must see the same
+# registration, even when the background heartbeat or another tool is due.
+_LAUNCHED_CLAIM_LOCK = asyncio.Lock()
+
+
+def _keep_launched_seat() -> str:
+    seat = _EXIT_NOTICE.get("seat")
+    if seat:
+        return f"Keep your registered seat {seat!r}."
+    return "Registered seat: none. Keep your current address."
+
 
 _SEAT_COLLISION: dict | None = None  # set/cleared by _heartbeat from server responses
 
@@ -308,6 +359,19 @@ def _strip_leaked_markup(body: str, subject: str) -> tuple[str, str, str]:
 # errors on either side. Matching a suffix means the failure mode inverts: a new
 # advisory shows up unbidden rather than vanishing unnoticed.
 _ADVISORY_SUFFIX = "_warnings"
+_SEAT_ACTION = re.compile(
+    r"\b(?:memory_take_seat|relaunch\w*)\b"
+    r"|\b(?:pick|choose|take|use)\b[^\n.?!]*\b(?:different|new|another)\s+(?:seat|name)\b"
+    r"|\brename\s+(?:your(?:self|\s+(?:inbox\s+)?(?:seat|name|identity))|this\s+session)\b",
+    re.IGNORECASE,
+)
+
+
+def _server_guidance(text: str) -> str:
+    """Replace seat-changing instructions for launched sessions."""
+    if _LAUNCHER_SEAT is not None and _SEAT_ACTION.search(text):
+        return f"{_keep_launched_seat()} Tell your manager."
+    return text
 
 
 def _advisories(result: dict) -> str:
@@ -327,7 +391,7 @@ def _advisories(result: dict) -> str:
             continue
         if isinstance(items, str):
             items = [items]
-        lines.extend(f"⚠️  {item}" for item in items if item)
+        lines.extend(f"⚠️  {_server_guidance(str(item))}" for item in items if item)
     return "\n".join(lines)
 
 
@@ -414,7 +478,7 @@ def _append_guidance(body: str, result: dict) -> str:
         body = f"{body}\n\n{advisory}"
     if not guidance:
         return alert + body
-    return f"{alert}{body}\n\n---\n{_compact_guidance(guidance)}"
+    return f"{alert}{body}\n\n---\n{_compact_guidance(_server_guidance(guidance))}"
 
 
 # Shown once per session: a committed .engram.cfg declaration that the launch
@@ -440,6 +504,11 @@ def _seat_revert_banner() -> str:
     takes a different seat."""
     if not _SEAT_REVERT_NOTICE:
         return ""
+    if _LAUNCHER_SEAT is not None:
+        return (
+            f"⛔ RUNTIME SEAT NOT REGISTERED — {_keep_launched_seat()} "
+            "Tell your manager.\n\n"
+        )
     return (
         f"⛔ RUNTIME SEAT NOT REGISTERED — {_SEAT_REVERT_NOTICE}\n"
         f"Your bridge and watcher were reverted to the registered seat so all "
@@ -504,6 +573,12 @@ def _admin_fallback_banner() -> str:
     except Exception:
         return ""
     _ADMIN_FALLBACK_ANNOUNCED = True
+    if _LAUNCHER_SEAT is not None:
+        return (
+            "ℹ️ ADDRESSING: this session resolved to the shared 'admin' identity "
+            "because its directory declares no project. If you expected a project "
+            "address, tell your manager.\n\n"
+        )
     return (
         "ℹ️ ADDRESSING: this session resolved to the shared 'admin' identity "
         "because its directory declares no project (no .engram.cfg, not under "
@@ -611,6 +686,16 @@ _SEAT_RENAME_ANNOUNCED = False
 
 
 async def _claim_seat(project_dir: str | None) -> None:
+    if _LAUNCHER_SEAT is None:
+        await _refresh_seat_registration(project_dir)
+        return
+    async with _LAUNCHED_CLAIM_LOCK:
+        await _refresh_seat_registration(project_dir)
+
+
+async def _refresh_seat_registration(
+    project_dir: str | None, *, requested: str | None = None,
+) -> str | None:
     """Claim — and REFRESH — this session's unique inbox address.
 
     Runs on every heartbeat (which is itself throttled), not once per session.
@@ -637,7 +722,7 @@ async def _claim_seat(project_dir: str | None) -> None:
     name). The registry is an upgrade over that fallback, never a dependency of
     it: a session must never fail to start because the address service is down.
     """
-    global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR
+    global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
     session_key = resolve_session_key()
     if not session_key:
         # Nothing to key on — keep the locally-resolved seat FOR NOW. Not
@@ -651,15 +736,18 @@ async def _claim_seat(project_dir: str | None) -> None:
         # The SEAT's project is this session's own project (anchor), never
         # the project of the memory call that triggered the heartbeat.
         project = _own_project()
-        reader_identity, _ = compute_identity(project_dir or None)
-        preferred = reader_identity.split("@", 1)[0]
+        if requested is None:
+            reader_identity, _ = compute_identity(project_dir or None)
+            preferred = reader_identity.split("@", 1)[0]
+        else:
+            preferred = requested
         # ID-2: a runtime seat (memory_take_seat) is a DECLARATION, not a
         # preference — the server moves the registration to it, so continuity
         # returns the seat this session is actually on instead of the one it
         # used to hold. Without the flag, the registry answered with the old
         # seat and the branch below reverted the file the agent just wrote —
         # the tool and the heartbeat fighting, with the loser never told.
-        runtime = current_seat() is not None
+        runtime = requested is not None or current_seat() is not None
         # LANE-2b (claim half of bridge reinterpretation): the implicit lane
         # string — `<project>-<provider>`, what launchers inject — is a
         # MAILBOX, not a seat preference. Post-reservation, offering it as
@@ -688,6 +776,7 @@ async def _claim_seat(project_dir: str | None) -> None:
             runtime_seat=runtime,
         )
         granted = (resp.get("seat") or "").strip().lower()
+        previously_registered = _EXIT_NOTICE.get("seat")
         # EXIT-NOTICE-1: remember what to say goodbye AS. Refreshed on every
         # claim, so a runtime re-seat is followed without any re-arm.
         if granted:
@@ -709,6 +798,19 @@ async def _claim_seat(project_dir: str | None) -> None:
         _SEAT_CLAIMED = True
         _SEAT_CLAIM_FAILURES = 0
         _SEAT_LAST_CLAIM_ERROR = None
+        if requested is not None:
+            # A launched tool call sends the preference without staging it in
+            # memory or the watcher file. A refused runtime move normally
+            # returns the same registration. If the registry allocated a seat
+            # in the meantime (e.g. a tool beat the first heartbeat), follow
+            # that grant as with an ordinary allocation.
+            if granted and (granted == requested or granted != previously_registered):
+                take_seat(granted)
+            _SEAT_REVERT_NOTICE = (
+                f"The requested seat {requested!r} was not available."
+                if granted and granted != requested else None
+            )
+            return granted or None
         if granted and granted != preferred:
             # Writing the seat file is what carries the grant to the watcher:
             # it re-resolves identity every poll and seat-file outranks env, so
@@ -719,7 +821,7 @@ async def _claim_seat(project_dir: str | None) -> None:
                 # session) and we just reverted to the granted seat so bridge,
                 # watcher and registry agree. Consistent — but it must never
                 # be silent: surface it on the next tool result.
-                globals()["_SEAT_REVERT_NOTICE"] = (
+                _SEAT_REVERT_NOTICE = (
                     resp.get("warning")
                     or f"runtime seat was not registered; reverted to "
                        f"'{granted}'."
@@ -749,14 +851,14 @@ async def _claim_seat(project_dir: str | None) -> None:
             # every later claim sends preferred == granted — the notice can
             # never go stale, and the once-flag already limits it to a single
             # announcement.)
-            globals()["_SEAT_REVERT_NOTICE"] = None
+            _SEAT_REVERT_NOTICE = None
     except Exception as e:
         # Best-effort: the next heartbeat retries. A transient server blip must
         # not cost this session its address, and must not stop the refresh —
         # but it is COUNTED, not swallowed whole (BRIDGE-1): a persistent
         # streak surfaces via _seat_claim_health_banner and memory_status.
         _SEAT_CLAIM_FAILURES += 1
-        _SEAT_LAST_CLAIM_ERROR = f"{type(e).__name__}: {e}"
+        _SEAT_LAST_CLAIM_ERROR = _server_guidance(f"{type(e).__name__}: {e}")
 
 
 def _auth_health_banner() -> str:
@@ -1172,13 +1274,27 @@ def _seat_collision_banner(project_dir: str | None = None) -> str:
     if not _SEAT_COLLISION:
         _SHOWN_ONCE.discard("banner:collision")
         return ""
+    n = _SEAT_COLLISION.get("live_sessions", 2)
+    provs = ", ".join(_SEAT_COLLISION.get("providers", [])) or "unknown"
+    if _LAUNCHER_SEAT is not None:
+        guidance = (
+            f"{_keep_launched_seat()} If this banner still appears after 8 minutes, "
+            "tell your manager in one message."
+        )
+        if not _first_time("banner:collision"):
+            return f"⛔ SEAT COLLISION — {n} live sessions ({provs}). {guidance}\n\n"
+        return (
+            f"⛔ SEAT COLLISION — {n} live sessions share one inbox identity "
+            f"(providers: {provs}).\n"
+            "Sessions sharing an identity share ack-state and cannot message "
+            "or wake each other.\n"
+            f"{guidance}\n\n"
+        )
     try:
         reader_identity, _ = compute_identity(project_dir or None)
         seat = reader_identity.split("@", 1)[0]
     except Exception:
         seat = "<this identity>"
-    n = _SEAT_COLLISION.get("live_sessions", 2)
-    provs = ", ".join(_SEAT_COLLISION.get("providers", [])) or "unknown"
     if not _first_time("banner:collision"):
         return (
             f"\u26d4 SEAT COLLISION \u2014 {n} live sessions on '{seat}' ({provs}); "
@@ -1273,7 +1389,7 @@ async def memory_store(
     # SEC-7: the server reports fields it ignored (almost always a typo'd
     # option). One visible line here is the whole point of the feature.
     if result.get("warning"):
-        head = f"⚠ {result['warning']}\n{head}"
+        head = f"⚠ {_server_guidance(str(result['warning']))}\n{head}"
     # Advisory fields (`*_warnings`) — e.g. "you just forked a key another
     # writer holds". This tool builds its own reply string, so unlike the
     # tools that return the raw result it must ask for advisories EXPLICITLY.
@@ -1747,6 +1863,40 @@ async def memory_supersede(
     )
 
 
+async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: str) -> str:
+    async with _LAUNCHED_CLAIM_LOCK:
+        registered = _EXIT_NOTICE.get("seat")
+        seat = (name or "").strip().lower()
+        assigned = seat == launcher.assigned_name
+        if not assigned and not launcher.allows_codex_repair(name, registered):
+            return (
+                "⛔ SEAT NOT TAKEN (seat_fixed_by_launcher) — A launcher fixed this seat. "
+                f"{_keep_launched_seat()} Tell your manager."
+            )
+        if not _is_valid_seat(seat):
+            return f"⛔ Invalid seat name. {_keep_launched_seat()} Tell your manager."
+
+        granted = await _refresh_seat_registration(project_dir or None, requested=seat)
+        if granted is None:
+            return (
+                f"⚠ Could not confirm registration for {seat!r}. "
+                f"{_keep_launched_seat()} Tell your manager."
+            )
+        if granted != seat:
+            label = "Assigned name" if assigned else "Requested Codex repair seat"
+            return (
+                f"⛔ SEAT NOT TAKEN — {label} {seat!r} was not available. "
+                f"{_keep_launched_seat()} Tell your manager."
+            )
+        watcher = "Your watcher follows the seat file on its next poll."
+        if read_seat_file() != granted:
+            watcher = "⚠ The watcher could not read this seat from its seat file. Tell your manager."
+        return (
+            f"Seat taken: you are now addressed as '{granted}@{hostname()}'.\n"
+            f"✅ Registered server-side. {watcher}"
+        )
+
+
 @mcp.tool()
 async def memory_take_seat(
     name: str,
@@ -1754,27 +1904,33 @@ async def memory_take_seat(
 ) -> str:
     """Take a distinct inbox seat for THIS session, mid-session.
 
-    Use when you learn you are CO-WORKING — another agent session is live in
-    this same project folder. Without distinct seats both sessions resolve to
-    one identity: they share read-state and, because each one's mail looks like
-    its own echo, they cannot wake each other at all.
+    A launched session may take only its assigned name, except a Codex session
+    whose registered seat is not yet a numbered codex seat may take
+    <its project>-codex-<n>. Sessions started by hand use the tool as before.
+
+    Hand-started sessions can use this when another agent session is live in
+    the same project folder. Without distinct seats they share read-state and
+    cannot wake each other because each one's mail looks like its own echo.
 
     You keep the project's group address, so project-wide broadcasts still
     reach you. You additionally get a private address only you receive.
 
     Your wake stream follows the seat by itself: the bridge-spawned watcher
     re-reads this session's seat file every poll (~45s) and re-claims under
-    the new name — nothing to arm, nothing to restart. The response says
-    whether that file could be written; in the rare no-session-key case the
-    watcher cannot follow a runtime seat and the response says so plainly
-    (prefer relaunching with ENGRAM_INBOX_IDENTITY=<seat> then).
+    the new name — nothing to arm, nothing to restart. For a hand-started
+    session with no resolvable session key, the response explains why the
+    watcher cannot follow a runtime seat.
 
     Args:
-        name: The seat to take, e.g. "meidura-audit". Discriminate by ROLE
-            where you can; provider ("-grok", "-claude") when that is the real
-            distinction. Get peers' seats from memory_roster, never guess.
+        name: The seat to take. For Codex repair, n is an ASCII decimal
+            number of 2 or higher without leading zeros. For a hand-started
+            session, distinguish by role or provider (e.g. "example-audit").
+            Get peers' seats from memory_roster, never guess.
         project_dir: Your working directory path (required for identity).
     """
+    if _LAUNCHER_SEAT is not None:
+        return await _take_launched_seat(_LAUNCHER_SEAT, name, project_dir)
+
     try:
         previous_env = (os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower()
         seat = take_seat(name)
@@ -1925,6 +2081,13 @@ async def _project_rename_line(project_dir: str) -> str | None:
 @mcp.tool()
 async def memory_status() -> str:
     """Check the health of the memory service and show connection status."""
+    launcher_line = ""
+    if _LAUNCHER_SEAT is not None:
+        launcher_line = (
+            "  seat fixed by a launcher "
+            f"(session key: {_LAUNCHER_SEAT.session_key!r}, "
+            f"assigned name: {_LAUNCHER_SEAT.assigned_name or 'none'})"
+        )
     try:
         result = await _client.health()
         checks = result.get("checks", {})
@@ -1961,6 +2124,8 @@ async def memory_status() -> str:
             )
         else:
             lines.append("  seat claim: not yet attempted")
+        if launcher_line:
+            lines.append(launcher_line)
         # watch-claim v2: the wake stream's attach point. The one act left to
         # the agent (where a Monitor tool exists) is running this command; a
         # session that never attaches stays honestly UNHELD in the register.
@@ -2003,7 +2168,11 @@ async def memory_status() -> str:
             lines.append(rename_line)
         return "\n".join(lines)
     except Exception as e:
-        return f"Memory service unreachable: {e}\nBridge build: {VERSION} (this process)"
+        message = (
+            f"Memory service unreachable: {_server_guidance(str(e))}\n"
+            f"Bridge build: {VERSION} (this process)"
+        )
+        return f"{message}\n{launcher_line}" if launcher_line else message
 
 
 @mcp.tool()
