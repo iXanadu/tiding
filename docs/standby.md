@@ -8,7 +8,10 @@ Use a separate standby address for clients that support read fallback.
 For the MCP bridge, set `ENGRAM_STANDBY_API_URL=https://standby.example.org`
 in the bridge environment or its selected identity file. Leave it empty to
 disable fallback. The bridge sends the same bearer token to both addresses.
-Use a trusted standby on the private network.
+Use a trusted standby on the private network. The standby URL must use HTTPS.
+HTTP is also accepted for loopback hosts, IPv4 addresses in `100.64.0.0/10`,
+and hostnames ending in `.ts.net`. An invalid standby URL disables fallback
+and produces a warning at bridge startup and in `memory_status`.
 
 Each call starts at the primary. Only connection failures allow a read from
 the standby. With fallback enabled, connection attempts have a five-second

@@ -2160,6 +2160,7 @@ async def _standby_status(health: dict) -> str:
 @mcp.tool()
 async def memory_status() -> str:
     """Check the health of the memory service and show connection status."""
+    warning = _client.standby_warning
     launcher_line = ""
     if _LAUNCHER_SEAT is not None:
         launcher_line = (
@@ -2247,6 +2248,8 @@ async def memory_status() -> str:
         rename_line = await _project_rename_line(os.getcwd())
         if rename_line:
             lines.append(rename_line)
+        if warning:
+            lines.append(warning)
         return "\n".join(lines)
     except StandbyReadError:
         raise
@@ -2255,6 +2258,8 @@ async def memory_status() -> str:
             f"Memory service unreachable: {_server_guidance(str(e))}\n"
             f"Bridge build: {VERSION} (this process)"
         )
+        if warning:
+            message += f"\n{warning}"
         return f"{message}\n{launcher_line}" if launcher_line else message
 
 

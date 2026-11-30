@@ -11,3 +11,6 @@
 
 NOTICE:[Hh]omedog\.com                  # legal attribution — the copyright holder must be named
 README.md:[Hh]omedog\.com               # same notice, restated in the licence history section
+docs/standby.md:100\.64\.0\.0/10         # public RFC 6598 allocation used as a URL policy
+integrations/claude-code/src/engram_mcp/client.py:100\.64\.0\.0/10  # public RFC 6598 allocation
+integrations/claude-code/tests/test_standby.py:100\.64\.0\.0:8920  # first address in the public RFC 6598 allocation

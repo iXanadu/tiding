@@ -12,7 +12,7 @@ from engram_mcp.client import MemoryClient, PrimaryUnreachable
 from engram_mcp.config import Settings
 
 PRIMARY = "http://primary.example.org"
-STANDBY = "http://standby.example.org"
+STANDBY = "https://standby.example.org"
 STAMP = "2026-01-01T12:00:00Z"
 STANDBY_LINE = f"Read from standby (data_as_of: {STAMP})"
 GET_RESULT = {"status": "ok", "memory": {"key": "sample", "value": "saved value"}}
@@ -334,6 +334,51 @@ async def test_unconfigured_client_preserves_primary_retry_and_error(respx_mock,
         assert primary.call_count == 2
         assert primary.calls.last.request.extensions["timeout"]["connect"] == 30.0
         assert standby.call_count == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost:8920", "http://127.0.0.1:8920", "http://[::1]:8920",
+    "http://backup.example.ts.net", "http://100.64.0.0:8920", STANDBY,
+])
+async def test_standby_url_accepts_https_and_allowed_http_hosts(url, respx_mock, monkeypatch):
+    monkeypatch.setattr(client_module, "asyncio", SimpleNamespace(sleep=AsyncMock()))
+    respx_mock.post(PRIMARY + "/memory/get").mock(side_effect=httpx.ConnectError("offline"))
+    route = respx_mock.post(url + "/memory/get").respond(json=snapshot(**GET_RESULT))
+    client = MemoryClient(PRIMARY, "test-token", standby_url=url)
+    try:
+        assert await client.get("sample", "fleet", "shared", "global") == snapshot(**GET_RESULT)
+        assert route.call_count == 1
+        assert client.standby_warning is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("url", [
+    "http://standby.example.org", "http://100.128.0.1",
+    "http://backup.example.ts.net.example.org", "http://localhost@standby.example.org",
+    "ftp://standby.example.org", "https:/standby.example.org",
+])
+async def test_invalid_standby_url_disables_fallback_and_warns_once(
+    url, respx_mock, monkeypatch, caplog,
+):
+    monkeypatch.setattr(client_module, "asyncio", SimpleNamespace(sleep=AsyncMock()))
+    primary = respx_mock.get(PRIMARY + "/health").mock(side_effect=httpx.ConnectError("offline"))
+    client = MemoryClient(PRIMARY, "test-token", standby_url=url)
+    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_watcher_attach_command", lambda: None)
+    monkeypatch.setattr(server, "_project_rename_line", AsyncMock(return_value=None))
+    try:
+        assert not client.standby_configured
+        assert "Standby fallback disabled" in await server.memory_status()
+        assert all(call.request.url.host == "primary.example.org" for call in respx_mock.calls)
+        primary.respond(json={"status": "ok"})
+        assert "Standby fallback disabled" in await server.memory_status()
+        warnings = [record.getMessage() for record in caplog.records
+                    if "Standby fallback disabled" in record.getMessage()]
+        assert len(warnings) == 1
+        assert url not in warnings[0]
     finally:
         await client.close()
 

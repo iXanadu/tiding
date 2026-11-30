@@ -1,5 +1,7 @@
 import asyncio
 import email.utils
+import ipaddress
+import logging
 import socket
 from datetime import datetime, timezone
 
@@ -52,6 +54,32 @@ AUTH_REFUSAL_LIMIT = 3
 _CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout)
 _FALLBACK_CONNECT_TIMEOUT = 5.0
 _PRIMARY_ONLY_SCOPES = {"inbox", "presence", "seat", "wake"}
+_TAILSCALE_IPV4 = ipaddress.ip_network("100.64.0.0/10")
+_STANDBY_URL_WARNING = (
+    "Standby fallback disabled. ENGRAM_STANDBY_API_URL requires HTTPS "
+    "or HTTP with a loopback, 100.64.0.0/10, or .ts.net host."
+)
+
+
+def _allowed_standby_url(value: str) -> bool:
+    try:
+        url = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    host = url.host.lower().removesuffix(".")
+    if not host:
+        return False
+    if url.scheme == "https":
+        return True
+    if url.scheme != "http":
+        return False
+    if host == "localhost" or host.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip in _TAILSCALE_IPV4
 
 
 class PrimaryUnreachable(RuntimeError):
@@ -132,7 +160,12 @@ class MemoryClient:
         *, standby_url: str = "",
     ):
         self.base_url = base_url.rstrip("/")
-        standby_url = standby_url.strip().rstrip("/")
+        standby_url = standby_url.strip()
+        self.standby_warning = None
+        if standby_url and not _allowed_standby_url(standby_url):
+            self.standby_warning = _STANDBY_URL_WARNING
+            logging.getLogger(__name__).warning(self.standby_warning)
+            standby_url = ""
         headers = {"X-Engram-Machine": socket.gethostname().split(".")[0].lower()}
         if api_token:
             headers["Authorization"] = f"Bearer {api_token}"
@@ -145,7 +178,7 @@ class MemoryClient:
         self._standby = None
         if standby_url:
             self._standby = httpx.AsyncClient(
-                base_url=standby_url, headers=headers, timeout=timeout,
+                base_url=standby_url.rstrip("/"), headers=headers, timeout=timeout,
             )
 
     @property
