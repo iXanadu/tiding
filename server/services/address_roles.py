@@ -46,7 +46,9 @@ def _norm(v: str | None) -> str:
 
 async def refresh(force: bool = False) -> None:
     global _holder_of, _loaded_at
-    if not force and _loaded_at and time.monotonic() - _loaded_at < CACHE_TTL_SECONDS:
+    if not force and (settings.standby_mode or (
+        _loaded_at and time.monotonic() - _loaded_at < CACHE_TTL_SECONDS
+    )):
         return
     pool = await get_pool()
     async with pool.acquire() as conn:

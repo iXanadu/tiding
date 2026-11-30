@@ -1,5 +1,7 @@
 import logging
 import os
+from pathlib import Path
+from urllib.parse import quote, urlencode
 
 from pydantic_settings import BaseSettings
 
@@ -141,6 +143,13 @@ class Settings(BaseSettings):
     # Require principal-based auth (Phase 2 enforcement; reserved in Phase 1)
     require_auth: bool = False
 
+    standby_mode: bool = False
+    standby_stamp_path: Path | None = None
+    standby_restore_marker: Path | None = None
+    standby_stale_warn_seconds: int = 2 * 60 * 60
+    standby_stale_hard_seconds: int = 7 * 24 * 60 * 60
+    standby_torch_threads: int = 1
+
     # Log warnings for unauthenticated requests (dry-run before flipping require_auth)
     warn_unauthed: bool = False
 
@@ -222,6 +231,11 @@ class Settings(BaseSettings):
 
     @property
     def dsn(self) -> str:
+        if self.standby_mode and self.db_host.startswith("/"):
+            params = {"host": self.db_host, "port": self.db_port, "user": self.db_user}
+            if self.db_password:
+                params["password"] = self.db_password
+            return f"postgresql:///{quote(self.db_name, safe='')}?{urlencode(params)}"
         if self.db_password:
             return f"postgresql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
         return f"postgresql://{self.db_user}@{self.db_host}:{self.db_port}/{self.db_name}"

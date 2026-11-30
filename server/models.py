@@ -139,6 +139,11 @@ class MemorySearchRequest(_ProjectAliasedRequest):
     # (item.status == "superseded"), for audit/history reads.
     include_superseded: bool = False
 
+    @field_validator("listen_set", "reader_identity", mode="before")
+    @classmethod
+    def discard_standby_mail_fields(cls, v):
+        return None if settings.standby_mode else v
+
     @field_validator("query", mode="before")
     @classmethod
     def query_not_empty(cls, v):

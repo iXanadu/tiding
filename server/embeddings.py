@@ -45,8 +45,27 @@ def _encode(inputs):
     return result
 
 
+def _load_standby_model() -> SentenceTransformer:
+    torch.set_num_threads(settings.standby_torch_threads)
+    return SentenceTransformer(
+        settings.embed_model,
+        trust_remote_code=True,
+        revision=settings.embed_model_revision or None,
+        device="cpu",
+        local_files_only=True,
+    )
+
+
 async def init_client() -> None:
     global _model
+    if settings.standby_mode:
+        try:
+            _model = await asyncio.to_thread(_load_standby_model)
+        except Exception as exc:
+            raise RuntimeError(
+                "Standby requires a loadable embedding model already on disk"
+            ) from exc
+        return
     _model = await asyncio.to_thread(
         lambda: SentenceTransformer(
             settings.embed_model,
@@ -62,12 +81,33 @@ async def close_client() -> None:
     _model = None
 
 
+async def _encode_standby(text: str):
+    """Keep the shared model locked until a timed-out request's worker exits."""
+    lock = _encode_lock
+    await lock.acquire()
+    try:
+        future = asyncio.get_running_loop().run_in_executor(None, _encode, text)
+    except BaseException:
+        lock.release()
+        raise
+
+    def release(done):
+        lock.release()
+        if not done.cancelled():
+            done.exception()
+
+    future.add_done_callback(release)
+    return await asyncio.shield(future)
+
+
 async def embed(text: str) -> np.ndarray:
     """Get embedding vector for a text string. Returns 768-dim numpy array."""
     if _model is None:
         raise RuntimeError("Embedding client not initialized")
     if not text or not text.strip():
         raise ValueError("Cannot embed empty text")
+    if settings.standby_mode:
+        return np.array(await _encode_standby(text), dtype=np.float32)
     async with _encode_lock:
         # show_progress_bar=False, and it is not cosmetic. sentence-transformers
         # defaults tqdm ON, so EVERY embed wrote a progress bar to stderr —

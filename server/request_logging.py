@@ -35,7 +35,8 @@ def _clip(value):
 
 class RequestLogMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        if not settings.request_log_enabled or not should_log(request.url.path):
+        if (settings.standby_mode or not settings.request_log_enabled
+                or not should_log(request.url.path)):
             return await call_next(request)
 
         started = time.perf_counter()
