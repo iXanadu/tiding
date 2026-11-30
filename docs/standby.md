@@ -15,8 +15,11 @@ Use a separate standby address for clients that support read fallback.
   user with PostgreSQL peer authentication and a matching role.
 - Give the standby role `CONNECT` only to the named live copy, `USAGE` on its
   `public` schema, and `SELECT` on its tables. Keep it outside the owner and
-  writer roles. The role's default transaction mode should be read-only.
-  The server also sets read-only mode on its own database connections.
+  writer roles. Remove table writes, `CREATE` on `public`, `UPDATE` and
+  `USAGE` on public sequences, and `EXECUTE` on volatile public functions
+  outside extensions. Check inherited and `PUBLIC` grants. The role's default
+  transaction mode should be read-only. The server also restores that
+  default when it returns a connection to the pool.
 - Prepare the extensions `vector` and `pg_trgm` when provisioning the
   database. Extension versions appear on health. A different pgvector
   version is allowed and can change approximate search ranking.
@@ -60,18 +63,21 @@ Standby mode defaults to off. The following conditions prevent it from starting.
 - Principal enforcement is disabled. `ENGRAM_REQUIRE_AUTH=true` is
   mandatory. A legacy API token and `ENGRAM_ALLOW_INSECURE_BIND` do not
   satisfy this gate.
-- The configured database is unavailable, the role can insert, update,
-  delete, or truncate a table in `public`, or it lacks the required read
-  access. The connection checks effective privileges through catalog reads.
+- The configured database is unavailable, the role lacks required read
+  access, or any write privileges described above remain. The connection
+  checks effective privileges through catalog reads.
 - The restored schema does not match the server's expected tables, column
   types, and required indexes, or it lacks a required extension. The
   standby runs without schema creation or migrations.
 - The pinned model cannot load from the service user's local files.
-- The restore marker is present, the stamp is missing or malformed, or the
-  standby settings are invalid.
+- The restored copy contains a principal password hash or request log rows.
+- The restore marker is present, the stamp is missing, malformed, or more
+  than five minutes in the future, or the standby settings are invalid.
 
 The operator owns the one-way restore from the primary to the standby.
 Never restore the standby copy onto the primary.
+Restore only into a separate database and swap by rename. Never restore
+into the live database.
 
 1. Restore into an incoming database using the operator's restore role.
    Set up the read role, strip password hashes, and exclude request log
@@ -94,8 +100,8 @@ on new connections. Keep the marker present if a swap stops halfway.
 Every JSON response includes `standby: true` and `data_as_of`, from the
 restore job's stamp. Health also reports `extensions`. The restore marker
 uses the last cached stamp, even if the operator is replacing the stamp
-file. A missing or invalid stamp after startup yields `data_as_of: null`
-and is treated as hard stale.
+file. A missing, invalid, or excessively future-dated stamp after startup
+yields `data_as_of: null` and is treated as hard stale.
 
 At `STALE_WARN` (two hours by default), the health body's `status` becomes
 `degraded` and reads continue. At `STALE_HARD` (seven days by default),
@@ -106,7 +112,7 @@ unauthenticated health check can still report the age of a valid stamp.
 | --- | --- | --- |
 | 403 | `standby-read-only` | Operation or scope unavailable on the standby |
 | 503 | `standby-restoring` | Restore marker present |
-| 503 | `standby-unavailable` | Database unavailable or reconnect validation failed |
+| 503 | `standby-unavailable` | Database or read failure, reconnect validation failed, or the read handler exceeded eight seconds |
 | 503 | `standby-stale` | Hard age limit exceeded or the dump stamp is invalid |
 
 Writes, admin and principal management, mail and its signal endpoint,
