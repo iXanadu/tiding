@@ -676,6 +676,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
+- **VER-ARCHIVE-1** *(DEGRADING, found 2026-12-01 at the first standby
+  install)* `class:absence-vs-failure` /health reads its commit with
+  `git rev-parse`, so an install from a source archive reports sha
+  "unknown". The standby rule "same commit as the primary" then cannot be
+  checked from /health; today the install directory name is the only
+  record. Fix: an optional build-stamp file or setting that /health reports
+  when git is absent, and the standby refuses to start without one.
+  · Status: OPEN · Root: server/routers/health.py:16 · Found: standby install
+
 - **TEST-STANDBY-SKIP-1** *(DEGRADING, found 2026-11-30)*
   `class:absence-vs-failure` The standby tests skip unless the test
   database settings are passed in the environment; the dev `.env` does
