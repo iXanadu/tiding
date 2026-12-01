@@ -725,9 +725,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   loudly, never renumbered; (3) assignment for the remaining harnesses.
   Absorbs IDENT-DIVERGE-1 (the silent disagreement at start). Same
   family as WATCH-GRANT-CONSISTENCY-1.
-  · Status: OPEN, order not written; joint with the launcher owner, who
-  goes first · Root: bridge identity resolution and claim path · Found:
-  peer report and this session's own start
+  · Status: OPEN, draft order rev 0 sent to the launcher owner for
+  comment 2026-12-01 (`draft/SEAT-ASSIGN-2` in project memory); release
+  waits on the launcher's step 1 · Root: bridge identity resolution and
+  claim path · Found: peer report and this session's own start
 
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
