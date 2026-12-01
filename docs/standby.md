@@ -44,8 +44,10 @@ report `primary unreachable` when they cannot connect.
   database. Extension versions appear on health. A different pgvector
   version is allowed and can change approximate search ranking.
 - Null every `principals.password_hash` in the restored copy. Restore the
-  `request_log` table with its data excluded. Encrypt the standby host's
-  disk. The copy retains the primary's bcrypt and SHA-256 token verifiers
+  `request_log` table with its data excluded. Disk encryption on the
+  standby host is the operator's risk decision: the copy is a full copy of
+  the store, so weigh it as you would any other copy of the primary's data.
+  The copy retains the primary's bcrypt and SHA-256 token verifiers
   so its high-entropy tokens work against the restored principals. Revisit
   this setup before using any lower-entropy principal credential.
 
