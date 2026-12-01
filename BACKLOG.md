@@ -685,6 +685,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   when git is absent, and the standby refuses to start without one.
   · Status: OPEN · Root: server/routers/health.py:16 · Found: standby install
 
+- **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
+  the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
+  rule and the standby read fallback, the fallback it most needs. When it
+  is online: pull and reinstall the bridge there, add the standby address
+  to its identity files, and check that it can reach the standby.
+  · Status: OPEN · Root: rollout · Found: sweep
+
 - **TEST-STANDBY-SKIP-1** *(DEGRADING, found 2026-11-30)*
   `class:absence-vs-failure` The standby tests skip unless the test
   database settings are passed in the environment; the dev `.env` does
@@ -1387,14 +1394,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   let it become permanent clutter.
 
 ## Needs-decision
-
-- **STANDBY-1** Read-only standby is built, reviewed, installed and
-  drilled (2026-12-01): reads fall back to it when the primary cannot be
-  reached. Remaining: network access to the standby from every client
-  host, not only the primary's own host, and the fallback setting on
-  those hosts. Then close.
-  [Operator guide](docs/standby.md) · Order: `order/STANDBY-1` in project memory.
-  · Status: OPEN (operator network step) · Root: rollout · Found: drill
 
 - **GROUP-WAKE-1** *(measured 2026-09-25; owner chose **A** on 2026-10-07:
   "likely important once everything else is stable" — build after the
