@@ -1388,10 +1388,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
-- **STANDBY-1** Finish read-only standby release. Remaining work includes
-  server review, bridge fallback review, and operator acceptance
-  of the restore and service installation.
+- **STANDBY-1** Read-only standby is built, reviewed, installed and
+  drilled (2026-12-01): reads fall back to it when the primary cannot be
+  reached. Remaining: network access to the standby from every client
+  host, not only the primary's own host, and the fallback setting on
+  those hosts. Then close.
   [Operator guide](docs/standby.md) · Order: `order/STANDBY-1` in project memory.
+  · Status: OPEN (operator network step) · Root: rollout · Found: drill
 
 - **GROUP-WAKE-1** *(measured 2026-09-25; owner chose **A** on 2026-10-07:
   "likely important once everything else is stable" — build after the
