@@ -979,14 +979,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   supplies) reaches the seat register as well as mail. One order covers
   this item and INBOX-READ-SCOPE-1 (`order/INBOX-LIFECYCLE-AUTHZ-1` in
   project memory). Built through four review rounds on a local branch that
-  is deliberately not pushed until it ships. Open before it can ship: one
-  rule (who holds a seat name that has records under two projects) has no
-  safe wording yet (a fifth wording, drafted 2026-11-24, reads the owning
-  project off an allocator-made seat name; it has not been attacked on
-  paper and is not in the order), and the last build has had a source
-  review but no independent attack pass. The branch must also take in
-  the COLLISION-REISSUE-1 change (same two server files) before its next
-  build. Ships behind a three-mode switch (off, report,
+  is deliberately not pushed until it ships. The one rule without safe
+  wording (who holds a seat name that has records under two projects)
+  now has one: it held on paper on 2026-12-01 after five more rounds, and
+  it is in the order (rev 9). Next: a fresh build that first takes in
+  everything main gained since the branch, then review and an
+  independent attack pass. Enforce also waits on the launcher naming
+  seats by project rather than by folder. Ships behind a three-mode switch (off, report,
   enforce), report first. Next steps are in project memory
   (`startup/next`).
 
