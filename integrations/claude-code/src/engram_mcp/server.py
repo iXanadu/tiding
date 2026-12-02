@@ -15,6 +15,7 @@ import httpx
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.server import Settings as FastMCPSettings
 
 from engram_mcp.client import (
     MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
@@ -636,6 +637,17 @@ VERSION = _get_version()
 
 
 class _EngramMCP(FastMCP):
+    def __init__(self, *args, **kwargs):
+        # FastMCP constructs Settings internally and defaults to the launch
+        # directory's .env. Disable that source while constructing our server.
+        config = FastMCPSettings.model_config
+        env_file = config["env_file"]
+        config["env_file"] = None
+        try:
+            super().__init__(*args, **kwargs)
+        finally:
+            config["env_file"] = env_file
+
     async def call_tool(self, name: str, arguments: dict):
         try:
             return await super().call_tool(name, arguments)
