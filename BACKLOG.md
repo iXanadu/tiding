@@ -638,6 +638,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **WATCH-RECLAIM-1** *(DEGRADING, reported by the box admin 2026-12-01,
+  not yet measured here)* `class:absence-vs-failure` After a watcher logs
+  "DISPLACED — another watcher holds this seat", the bridge respawns it
+  about every 6 minutes. Each respawn attaches its consumer but never
+  claims, so the seat reads `NOT COVERED (state=unheld)` for hours while a
+  reader is attached, and every respawn re-sends the estate-survey. The
+  reporting bridge predated the current server build (possible version
+  skew). Mail still queues; only the wake is lost. Also asked: send the
+  estate-survey once per seat per day, not once per attach.
+  · Status: OPEN · Root: bridge watcher supervisor / claim path · Found: admin seat
+
 - **IDLE-CPU-1** *(DEGRADING, residual; main fix shipped 2026-11-11)* The
   long-poll's full-inbox rescan is fixed (`since` pushed into SQL + composite
   index): rows read dropped 69-94% and idle CPU fell from pinned to mostly
@@ -700,6 +711,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   read the same settings conftest uses, or fail instead of skipping
   when they are missing.
   · Status: OPEN · Root: tests/test_standby.py · Found: PM suite run
+
+- **TEST-STANDBY-ISOLATION-1** *(DEGRADING, found 2026-12-02)*
+  `class:two-validations-disagree` The bridge suite reads the machine's
+  real identity file. On a box whose identity configures a standby URL,
+  two variants of `test_hand_started_runtime_seat_still_stages_before_claim`
+  fail, and they pass with `ENGRAM_STANDBY_API_URL=` set. The result
+  depends on the box, not the code. Fix: the bridge conftest clears the
+  standby setting (or points the identity file at a fixture).
+  · Status: OPEN · Root: integrations/claude-code/tests (conftest) · Found: builder suite run
 
 - **TAKE-SEAT-NORM-1** *(DEGRADING, review note 2026-11-30)* The launched
   Codex repair compares the requested name and the provider value without
