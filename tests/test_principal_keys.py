@@ -257,7 +257,7 @@ async def test_concurrent_key_operations_conflict(client, monkeypatch, principal
 
 async def test_duplicate_supplied_token_rolls_back_principal(client, principals):
     _, admin = await principals("admin", is_admin=True)
-    original, token = await principals("original")
+    original, token = await principals("original", token=f"external-{uuid4().hex}")
     clone_name = original["name"] + "-clone"
     response = await client.post("/admin/principals", headers=bearer(admin), json={
         "name": clone_name, "type": "agent", "token": token,
@@ -265,6 +265,11 @@ async def test_duplicate_supplied_token_rolls_back_principal(client, principals)
     assert response.status_code == 409 and token not in response.text
     assert await ps.get_principal(clone_name) is None
     assert (await ps.get_principal_by_token(token))["name"] == original["name"]
+
+    refused = await client.post("/admin/principals", headers=bearer(admin), json={
+        "name": clone_name, "type": "agent", "token": admin,
+    })
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == "raw_token_refused"
 
 
 async def test_non_owner_cannot_create_protected_relay_with_a_key(client, monkeypatch, principals):
