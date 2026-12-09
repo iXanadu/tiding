@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import secrets
 import time
+from collections.abc import Collection
 from uuid import UUID
 
 import asyncpg
@@ -470,10 +471,48 @@ async def revoke_key(principal, name, actor) -> dict:
 
 # --- Alias operations ---
 
-async def add_alias(principal_name: str, alias: str, source: str) -> dict | None:
-    """Add or reassign an alias. Returns alias dict or None if principal not found."""
+class ProtectedAliasError(Exception):
+    pass
+
+
+async def _matching_protected_alias_targets(
+    conn, alias: str, principal_names: Collection[str],
+) -> set[str]:
+    rows = await conn.fetch(
+        """
+        SELECT p.name, a.alias
+        FROM principals p JOIN principal_aliases a ON a.principal_id = p.id
+        WHERE p.name = ANY($1::text[])
+        """,
+        list(principal_names),
+    )
+    return {row["name"] for row in rows if row["alias"].strip().lower() == alias}
+
+
+async def protected_alias_targets(alias: str, principal_names: Collection[str]) -> set[str]:
+    if not principal_names:
+        return set()
     pool = await get_pool()
     async with pool.acquire() as conn:
+        return await _matching_protected_alias_targets(conn, alias, principal_names)
+
+
+async def add_alias(
+    principal_name: str, alias: str, source: str, *,
+    reserved_principals: Collection[str] = (),
+) -> dict | None:
+    """Add or reassign an alias. Returns alias dict or None if principal not found."""
+    pool = await get_pool()
+    canonical = alias.strip().lower()
+    async with pool.acquire() as conn, conn.transaction():
+        # Serialize reservations across spelling and source, including first inserts.
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"principal-alias/{canonical}",
+        )
+        if reserved_principals and await _matching_protected_alias_targets(
+            conn, canonical, reserved_principals,
+        ):
+            raise ProtectedAliasError
         principal = await conn.fetchrow(
             "SELECT id FROM principals WHERE name = $1", principal_name
         )

@@ -310,7 +310,7 @@ async def test_non_owner_cannot_reactivate_protected_principal(
     name = (relay if protect_relay else owner)["name"]
     path = f"/admin/principals/{name}"
 
-    assert (await client.delete(path, headers=bearer(admin_token))).status_code == 200
+    assert (await client.delete(path, headers=bearer(owner_token))).status_code == 200
     response = await client.patch(path, headers=bearer(admin_token), json={"active": True})
     assert response.status_code == 403
     assert (await ps.get_principal(name))["active"] is False
@@ -320,6 +320,129 @@ async def test_non_owner_cannot_reactivate_protected_principal(
         response = await client.patch(path, headers=bearer(owner_token), json={"active": True})
         assert response.status_code == 200 and response.json()["active"] is True
         assert (await ps.get_principal_by_token(relay_token))["name"] == name
+
+
+async def stored_principal_state(db_pool, name):
+    async with db_pool.acquire() as conn:
+        principal = await conn.fetchrow("SELECT * FROM principals WHERE name = $1", name)
+        keys = await conn.fetch(
+            "SELECT * FROM principal_keys WHERE principal_id = $1 ORDER BY id", principal["id"],
+        )
+        aliases = await conn.fetch(
+            "SELECT * FROM principal_aliases WHERE principal_id = $1 ORDER BY id", principal["id"],
+        )
+    return principal, keys, aliases
+
+
+@pytest_asyncio.fixture
+async def protected_principals(monkeypatch, principals):
+    owner, owner_token = await principals("owner", is_admin=True)
+    relay, _ = await principals("relay", is_admin=True)
+    _, admin_token = await principals("admin", is_admin=True)
+    agent, _ = await principals("agent", is_admin=True)
+    monkeypatch.setattr(settings, "owner_principal_name", owner["name"])
+    monkeypatch.setattr(settings, "owner_relay_principals", relay["name"])
+    return owner["name"], relay["name"], agent["name"], bearer(owner_token), bearer(admin_token)
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "body"),
+    [
+        pytest.param("PATCH", "", {"active": True}, id="reactivate"),
+        pytest.param("PATCH", "", {"active": False}, id="disable"),
+        pytest.param("PATCH", "", {"is_admin": False}, id="admin"),
+        pytest.param("PATCH", "", {"password": "placeholder-password"}, id="password"),
+        pytest.param("PATCH", "", {"read_namespaces": ["sample"]}, id="read-grants"),
+        pytest.param("PATCH", "", {"write_namespaces": ["sample"]}, id="write-grants"),
+        pytest.param("DELETE", "", None, id="delete"),
+        pytest.param("POST", "/token", None, id="default-token"),
+        pytest.param("POST", "/keys", {"name": "phone"}, id="issue-key"),
+        pytest.param("POST", "/keys/laptop/rotate", None, id="rotate-key"),
+        pytest.param("DELETE", "/keys/laptop", None, id="revoke-key"),
+        pytest.param("POST", "/aliases", None, id="add-alias"),
+        pytest.param("DELETE", "/aliases", None, id="remove-alias"),
+    ],
+)
+@pytest.mark.parametrize("target_kind", ["owner-alias", "relay-name"])
+async def test_protected_principal_mutations(
+    client, db_pool, protected_principals, target_kind, method, suffix, body,
+):
+    owner, relay, agent, owner_headers, admin_headers = protected_principals
+    target = owner if target_kind == "owner-alias" else relay
+    target_alias = f"{target}-nickname"
+    await ps.add_alias(target, target_alias, "test")
+    path_name = target_alias if target_kind == "owner-alias" else target
+    root = "/admin/principals/"
+    for name in (target, agent):
+        if suffix.startswith("/keys/laptop"):
+            await ps.issue_key(await ps.get_principal(name), "laptop", None)
+        if method == "DELETE" and suffix == "/aliases":
+            await ps.add_alias(name, f"{name}-extra", "test")
+    target_body = {"alias": f"{target}-extra", "source": "test"} if suffix == "/aliases" else body
+    control_body = {"alias": f"{agent}-extra", "source": "test"} if suffix == "/aliases" else body
+
+    path = root + f"%20{path_name.upper()}%20" + suffix
+    before = await stored_principal_state(db_pool, target)
+    denied = await client.request(method, path, headers=admin_headers, json=target_body)
+    assert await stored_principal_state(db_pool, target) == before
+    assert denied.status_code == 403
+
+    allowed = await client.request(method, path, headers=owner_headers, json=target_body)
+    assert allowed.status_code == 200
+    control = await client.request(method, root + agent + suffix, headers=admin_headers, json=control_body)
+    assert control.status_code == 200
+
+
+@pytest.mark.parametrize("target_kind", ["owner", "inactive-relay"])
+@pytest.mark.parametrize("alias_kind", ["name", "existing-alias", "alias-variant"])
+async def test_protected_alias_values(
+    client, db_pool, protected_principals, target_kind, alias_kind,
+):
+    owner, relay, agent, owner_headers, admin_headers = protected_principals
+    target = owner if target_kind == "owner" else relay
+    if target_kind == "inactive-relay":
+        await ps.deactivate_principal(relay)
+    alias = f"{target}-nickname"
+    await ps.add_alias(target, alias, "test")
+    bodies = {
+        "name": {"alias": f" {target.upper()} ", "source": "test"},
+        "existing-alias": {"alias": alias, "source": "test"},
+        "alias-variant": {"alias": f" {alias.upper()} ", "source": "other"},
+    }
+    path = f"/admin/principals/{agent}/aliases"
+    protected_before = await stored_principal_state(db_pool, target)
+    agent_before = await stored_principal_state(db_pool, agent)
+
+    denied = await client.post(path, headers=admin_headers, json=bodies[alias_kind])
+    assert await stored_principal_state(db_pool, target) == protected_before
+    assert await stored_principal_state(db_pool, agent) == agent_before
+    assert denied.status_code == 403
+
+    allowed = await client.post(path, headers=owner_headers, json=bodies[alias_kind])
+    assert allowed.status_code == 200
+    assert allowed.json()["principal_id"] == str(agent_before[0]["id"])
+    control = await client.post(path, headers=admin_headers, json={
+        "alias": f"{agent}-nickname", "source": "test",
+    })
+    assert control.status_code == 200
+
+
+async def test_protected_principals_in_open_mode(client, db_pool, monkeypatch, protected_principals):
+    owner, _, agent, owner_headers, _ = protected_principals
+    monkeypatch.setattr(settings, "require_auth", False)
+    root = "/admin/principals"
+    owner_path = f"{root}/{owner}"
+    before = await stored_principal_state(db_pool, owner)
+    create = await client.post(root, json={"name": owner, "type": "human"})
+    patch = await client.patch(owner_path, json={"read_namespaces": ["sample"]})
+    assert create.status_code == patch.status_code == 403
+    assert create.json() == patch.json()
+    assert await stored_principal_state(db_pool, owner) == before
+    assert (await client.get(owner_path)).status_code == 200
+    assert (await client.get(f"{owner_path}/keys")).status_code == 200
+    body = {"read_namespaces": ["sample"]}
+    assert (await client.patch(owner_path, headers=owner_headers, json=body)).status_code == 200
+    assert (await client.patch(f"{root}/{agent}", json=body)).status_code == 200
 
 
 async def test_principal_patch_cannot_rename_to_a_protected_name(client, monkeypatch, principals):
