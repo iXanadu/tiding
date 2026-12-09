@@ -459,7 +459,8 @@ async def test_principal_patch_cannot_rename_to_a_protected_name(client, monkeyp
     assert (await ps.get_principal(admin["name"]))["active"] is True
 
 
-async def test_migration_is_idempotent_and_cannot_restore_retired_default(client, db_pool, principals):
+@pytest.mark.parametrize("action", ["revoke", "rotate"])
+async def test_migration_is_idempotent_and_cannot_restore_retired_default(client, db_pool, principals, action):
     _, admin = await principals("admin", is_admin=True)
     name = f"key-migrate-{uuid4().hex[:8]}"
     token = "fixture-migration-token"
@@ -477,14 +478,34 @@ async def test_migration_is_idempotent_and_cannot_restore_retired_default(client
                 "SELECT name, token_hash, token_lookup FROM principal_keys WHERE principal_id = $1",
                 principal_id,
             )
+            legacy = await conn.fetchrow(
+                "SELECT token_hash, token_lookup FROM principals WHERE id = $1", principal_id,
+            )
         assert [tuple(key) for key in keys] == [("default", hashed, lookup)]
+        assert tuple(legacy) == (None, None)
         assert (await client.get("/whoami", headers=bearer(token))).status_code == 200
-        assert (await client.delete(f"/admin/principals/{name}/keys/default", headers=bearer(admin))).status_code == 200
+        principal_path = f"/admin/principals/{name}"
+        if action == "revoke":
+            result = await client.delete(f"{principal_path}/keys/default", headers=bearer(admin))
+        else:
+            result = await client.post(f"{principal_path}/token", headers=bearer(admin))
+        assert result.status_code == 200
         async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE principals SET token_hash = $2, token_lookup = $3 WHERE id = $1",
+                principal_id, hashed, lookup,
+            )
             await conn.execute(db._render_migrate_sql())
             assert await conn.fetchval("SELECT count(*) FROM principal_keys WHERE principal_id = $1", principal_id) == 1
+            legacy = await conn.fetchrow(
+                "SELECT token_hash, token_lookup FROM principals WHERE id = $1", principal_id,
+            )
+        assert tuple(legacy) == (None, None)
         assert (await client.get("/whoami", headers=bearer(token))).status_code == 401
-        assert not (await ps.get_principal(name))["has_token"]
+        assert (await ps.get_principal(name))["has_token"] is (action == "rotate")
+        if action == "rotate":
+            replacement = await client.get("/whoami", headers=bearer(result.json()["raw_token"]))
+            assert replacement.status_code == 200
     finally:
         async with db_pool.acquire() as conn:
             await conn.execute(

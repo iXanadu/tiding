@@ -424,9 +424,7 @@ BEGIN
         user_id = COALESCE(owner, 'unknown')
     WHERE scope = 'project' AND project IS NULL;
 
-    -- Add token_lookup column if missing (indexed token auth; existing
-    -- rows backfill lazily on their next successful scan-match). The index
-    -- is created unconditionally after — covers fresh AND upgraded DBs.
+    -- Pre-lookup databases need this column before the default-key copy.
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_name = 'principals' AND column_name = 'token_lookup'
@@ -495,6 +493,13 @@ BEGIN
     FROM principals p
     WHERE p.token_hash IS NOT NULL
       AND NOT EXISTS (
+          SELECT 1 FROM principal_keys k WHERE k.principal_id = p.id AND k.name = 'default'
+      );
+
+    UPDATE principals p
+    SET token_hash = NULL, token_lookup = NULL
+    WHERE (p.token_hash IS NOT NULL OR p.token_lookup IS NOT NULL)
+      AND EXISTS (
           SELECT 1 FROM principal_keys k WHERE k.principal_id = p.id AND k.name = 'default'
       );
 END $$;
