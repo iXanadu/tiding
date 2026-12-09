@@ -690,13 +690,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   recovery path when the bootstrap admin collides with an existing principal
   name. Detail: `report/key-multi-1-build`.
 
-- **BRIDGE-TEST-HANDSEAT-1** *(DEGRADING, found 2026-12-09 on bcf108a and
-  later)* `test_hand_started_runtime_seat_still_stages_before_claim` fails
-  in both parametrizations: `memory_take_seat` reports registration PENDING
-  ("no session key or server unreachable") although the test patches
-  `derive_session_key`. The bridge suite is 631/633 on main; the shipped
-  bridge is unchanged by KEY-MULTI-1.
-
 - **WAKE-NOTE-DEFANG-1** *(DEGRADING, security review 2026-12-09)* The
   free-text `note` field on wake lines is not passed through the fence's
   defang step. Wakes carry no owner verdict, so it cannot grant owner
