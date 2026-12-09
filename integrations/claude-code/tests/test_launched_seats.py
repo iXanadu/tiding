@@ -22,6 +22,7 @@ def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_SEAT_RENAME_NOTICE", None)
     monkeypatch.setattr(srv, "_SEAT_RENAME_ANNOUNCED", False)
     monkeypatch.setattr(srv, "_SHOWN_ONCE", set())
+    monkeypatch.setattr(srv._client, "_standby", None)
     monkeypatch.setenv("ENGRAM_SEATS_DIR", str(tmp_path / "seats"))
 
     def start(*, key="test-launch", assigned="proj-claude-2", provider="claude",
