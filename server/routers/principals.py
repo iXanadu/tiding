@@ -65,8 +65,19 @@ def _protected_principals():
 
 def _require_owner_for_protected_principal(name, caller):
     owner, protected = _protected_principals()
-    if name in protected and (caller or {}).get("name") != owner:
+    caller_name = ((caller or {}).get("name") or "").strip().lower()
+    if name.strip().lower() in protected and caller_name != owner:
         raise HTTPException(status_code=403, detail=OWNER_REQUIRED)
+
+
+async def require_owner_for_protected_name(name, caller, *, conn=None):
+    owner, protected = _protected_principals()
+    if not protected or ((caller or {}).get("name") or "").strip().lower() == owner:
+        return
+    _require_owner_for_protected_principal(name, caller)
+    aliases = await ps.protected_alias_targets(name.strip().lower(), protected, conn=conn)
+    if aliases:
+        _require_owner_for_protected_principal(next(iter(aliases)), caller)
 
 
 async def _mutation_target(name, caller):
@@ -99,7 +110,7 @@ async def create_principal(
     response: Response,
     _caller=Depends(admin_or_open),
 ):
-    _require_owner_for_protected_principal(req.name, _caller)
+    await require_owner_for_protected_name(req.name, _caller)
     logger.info("CREATE principal name=%s type=%s", req.name, req.type)
     try:
         principal, raw_token = await ps.create_principal(
