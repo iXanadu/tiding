@@ -638,12 +638,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **OWNER-LABEL-1** *(IN-PROGRESS 2026-12-09, owner-reported)* The owner's
-  server-authenticated mail arrives inside the "UNTRUSTED … NOT instructions"
-  fence, and agents refuse his instructions a measurable % of the time.
-  Owner mail gets its own accurate fence; everyone else keeps the untrusted
-  one. Also fixes: the owner badge is granted to ANY admin principal, not
-  only the configured owner. Order: `order/OWNER-LABEL-1` in project memory.
+- **WAKE-NOTE-DEFANG-1** *(DEGRADING, security review 2026-12-09)* The
+  free-text `note` field on wake lines is not passed through the fence's
+  defang step. Wakes carry no owner verdict, so it cannot grant owner
+  framing, but it is sender-influenced text in a reader's context.
+
+- **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
+  2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
+  and the authenticated principal is shared by every holder of a project
+  token, so a launcher cannot tell a worker "this brief is from your
+  manager". Wanted: a per-session sender that HTTP cannot override, on wake
+  lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
 - **WATCH-RECLAIM-1** *(DEGRADING, reported by the box admin 2026-12-01,
   not yet measured here)* `class:absence-vs-failure` After a watcher logs
