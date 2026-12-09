@@ -20,7 +20,11 @@ from server.config import settings
 from server.services.request_log import record_request, should_log
 from server.services.mail_signal import redact_path
 from server.token_format import contains_raw_token
-from server.write_validation import RAW_TOKEN_REFUSAL, has_raw_token_metadata, is_write_request
+from server.write_validation import (
+    RAW_TOKEN_REFUSAL,
+    has_raw_token_query_or_provenance,
+    is_write_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +43,11 @@ def _clip(value):
 class RequestLogMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.scope["path"]
+        log_path = redact_path(path)
         if (not settings.standby_mode and is_write_request(request.method, path)
-                and has_raw_token_metadata(request)):
+                and (contains_raw_token(log_path) or has_raw_token_query_or_provenance(request))):
             return JSONResponse({"detail": RAW_TOKEN_REFUSAL}, status_code=422)
 
-        log_path = redact_path(path)
         machine = request.headers.get("x-engram-machine")
         project = request.headers.get("x-engram-project")
         if (settings.standby_mode or not settings.request_log_enabled

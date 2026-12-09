@@ -34,9 +34,7 @@ def is_write_request(method: str, path: str) -> bool:
     return method in {"PUT", "PATCH", "DELETE"}
 
 
-def has_raw_token_metadata(request: Request) -> bool:
-    if contains_raw_token(request.scope["path"]):
-        return True
+def has_raw_token_query_or_provenance(request: Request) -> bool:
     if any(
         contains_raw_token(name) or contains_raw_token(value)
         for name, value in request.query_params.multi_items()
