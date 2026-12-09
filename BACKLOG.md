@@ -638,12 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **KEY-PROTECT-1** *(security, IN-PROGRESS 2026-12-09; outside counsel
-  finding, PM-confirmed)* The owner's account can be changed by another admin:
-  only create, re-activate and key operations check for the owner. Edits,
-  disable and delete must be owner-only too. Order `order/key-protect-1` in
-  project memory.
-
 - **KEY-REVOKE-LONGPOLL-1** *(DEGRADING, outside counsel 2026-12-09)* A
   long-poll inbox wait opened before a key is revoked keeps delivering new
   mail for up to its timeout (300 s); auth is checked once at request entry.
@@ -659,12 +653,19 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 - **KEY-NAME-NORMALIZE-1** *(DEGRADING, outside counsel 2026-12-09)* The
   owner-protection check compares raw names; normalize the target and caller
-  names the way auth does. Not reachable through the API today.
+  names the way auth does. Not reachable through the API today. Also:
+  alias and name checks use strip and lower only, no Unicode folding.
 
 - **OWNER-SIGNAL-ESTATE-1** *(DEGRADING, outside counsel 2026-12-09)* A
   non-owner admin can reissue the owner's mail signal and transfer custody of
   the owner's memories through the admin API. Same owner-only rule as
   KEY-PROTECT-1, other routes.
+
+- **OWNER-ALIAS-NAME-1** *(DEGRADING, KEY-PROTECT-1 security review N1)*
+  A non-owner admin can create a new principal whose name equals one of the
+  owner's aliases. The owner's account is unchanged, but lookups by that name
+  now find the new principal. Creating under a protected alias should be
+  owner-only, like creating under a protected name.
 
 - **BOOTSTRAP-COLLISION-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N2)* No
   recovery path when the bootstrap admin collides with an existing principal

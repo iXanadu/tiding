@@ -55,13 +55,35 @@ class PrincipalRoute(APIRoute):
 
 router = APIRouter(prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute)
 KeyPath = Annotated[str, Path(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
+OWNER_REQUIRED = "This operation requires the configured owner."
+
+
+def _protected_principals():
+    owner = (settings.owner_principal_name or "").strip().lower()
+    return owner, {owner} | owner_relay_names() if owner else set()
 
 
 def _require_owner_for_protected_principal(name, caller):
-    owner = (settings.owner_principal_name or "").strip().lower()
-    if owner and (name == owner or name in owner_relay_names()):
-        if (caller or {}).get("name") != owner:
-            raise HTTPException(status_code=403, detail="This operation requires the configured owner.")
+    owner, protected = _protected_principals()
+    if name in protected and (caller or {}).get("name") != owner:
+        raise HTTPException(status_code=403, detail=OWNER_REQUIRED)
+
+
+async def _mutation_target(name, caller):
+    _, protected = _protected_principals()
+    canonical = name.strip().lower()
+    if canonical in protected:
+        _require_owner_for_protected_principal(canonical, caller)
+        return canonical
+
+    aliases = await ps.protected_alias_targets(canonical, protected)
+    if not aliases or await ps.get_principal(name) is not None:
+        return name
+    target = next(iter(aliases))
+    _require_owner_for_protected_principal(target, caller)
+    if len(aliases) > 1:
+        raise HTTPException(status_code=409, detail="Principal alias is ambiguous.")
+    return target
 
 
 async def _key_target(name):
@@ -129,8 +151,7 @@ async def update_principal(
     req: PrincipalUpdate,
     _caller=Depends(admin_or_open),
 ):
-    if req.active is True:
-        _require_owner_for_protected_principal(name, _caller)
+    name = await _mutation_target(name, _caller)
     updated = await ps.update_principal(
         name=name,
         is_admin=req.is_admin,
@@ -166,6 +187,7 @@ async def deactivate_principal(
     name: str,
     _caller=Depends(admin_or_open),
 ):
+    name = await _mutation_target(name, _caller)
     result = await ps.deactivate_principal(name)
     if not result:
         raise HTTPException(status_code=404, detail=f"Principal '{name}' not found or already inactive.")
@@ -183,7 +205,7 @@ async def regenerate_token(
     response: Response,
     _caller=Depends(admin_or_open),
 ):
-    _require_owner_for_protected_principal(name, _caller)
+    name = await _mutation_target(name, _caller)
     _, raw = await ps.rotate_key(await _key_target(name), "default", _caller)
     response.headers["Cache-Control"] = "no-store"
     return TokenResponse(status="ok", principal_name=name, raw_token=raw)
@@ -198,7 +220,7 @@ async def list_keys(name: str, caller=Depends(admin_or_open)):
 @router.post("/{name}/keys", response_model=PrincipalKeyTokenResponse)
 async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
                     caller=Depends(admin_or_open)):
-    _require_owner_for_protected_principal(name, caller)
+    name = await _mutation_target(name, caller)
     if req.name == "default":
         raise HTTPException(status_code=422, detail="The default key name is reserved.")
     key, raw = await ps.issue_key(await _key_target(name), req.name, caller)
@@ -209,7 +231,7 @@ async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
 @router.post("/{name}/keys/{key_name}/rotate", response_model=PrincipalKeyTokenResponse)
 async def rotate_key(name: str, key_name: KeyPath, response: Response,
                      caller=Depends(admin_or_open)):
-    _require_owner_for_protected_principal(name, caller)
+    name = await _mutation_target(name, caller)
     if key_name == "default":
         raise HTTPException(status_code=422, detail="Rotate the default key via /token.")
     key, raw = await ps.rotate_key(await _key_target(name), key_name, caller)
@@ -219,7 +241,7 @@ async def rotate_key(name: str, key_name: KeyPath, response: Response,
 
 @router.delete("/{name}/keys/{key_name}", response_model=PrincipalKeyResponse)
 async def revoke_key(name: str, key_name: KeyPath, caller=Depends(admin_or_open)):
-    _require_owner_for_protected_principal(name, caller)
+    name = await _mutation_target(name, caller)
     key = await ps.revoke_key(await _key_target(name), key_name, caller)
     return PrincipalKeyResponse(**key)
 
@@ -230,7 +252,16 @@ async def add_alias(
     req: AliasCreate,
     _caller=Depends(admin_or_open),
 ):
-    alias = await ps.add_alias(name, req.alias, req.source)
+    target = await _mutation_target(name, _caller)
+    _require_owner_for_protected_principal(req.alias.lower(), _caller)
+    owner, protected = _protected_principals()
+    try:
+        alias = await ps.add_alias(
+            target, req.alias, req.source,
+            reserved_principals=protected if (_caller or {}).get("name") != owner else (),
+        )
+    except ps.ProtectedAliasError:
+        raise HTTPException(status_code=403, detail=OWNER_REQUIRED) from None
     if not alias:
         raise HTTPException(status_code=404, detail=f"Principal '{name}' not found.")
     return AliasResponse(**alias)
@@ -254,8 +285,7 @@ async def remove_alias(
     req: AliasCreate,
     _caller=Depends(admin_or_open),
 ):
-    # Scope to the principal named in the path — without it, this endpoint
-    # could delete an alias belonging to a DIFFERENT principal (alias hijack).
+    name = await _mutation_target(name, _caller)
     removed = await ps.remove_alias(req.alias, req.source, principal_name=name)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Alias not found.")
