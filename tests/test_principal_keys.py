@@ -484,11 +484,11 @@ async def test_migration_is_idempotent_and_cannot_restore_retired_default(client
         assert [tuple(key) for key in keys] == [("default", hashed, lookup)]
         assert tuple(legacy) == (None, None)
         assert (await client.get("/whoami", headers=bearer(token))).status_code == 200
-        key_path = f"/admin/principals/{name}/keys/default"
+        principal_path = f"/admin/principals/{name}"
         if action == "revoke":
-            result = await client.delete(key_path, headers=bearer(admin))
+            result = await client.delete(f"{principal_path}/keys/default", headers=bearer(admin))
         else:
-            result = await client.post(f"{key_path}/rotate", headers=bearer(admin))
+            result = await client.post(f"{principal_path}/token", headers=bearer(admin))
         assert result.status_code == 200
         async with db_pool.acquire() as conn:
             await conn.execute(
