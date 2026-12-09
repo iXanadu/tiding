@@ -159,6 +159,17 @@ async def test_project_spelling_another_family_keeps_only_exact_seat(
         assert await claim(client, actors["peer"], reg) == seat
         wanted = f"{project}-codex-2"
         assert await claim(client, actors["holder"], dict(claim_data(project), preferred_seat=wanted)) == wanted
+        home_lane = f"{project}-codex"
+        await db_pool.execute(
+            "INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata) "
+            "VALUES ($1, $2, 'legacy', 'seat', '_registry', $3, "
+            "jsonb_build_object('claimant_principal', $4::text))",
+            settings.primary_namespace, f"seat/{home_lane}", foreign, f"{project}-peer",
+        )
+        lane_message = await send(client, actors["reader"], home_lane)
+        assert [item["id"] for item in (
+            await inbox(client, actors["holder"], [home_lane])
+        )["messages"]] == [lane_message]
         message = await send(client, actors["reader"], seat)
         shared = [foreign, lane, f"{foreign}@{host}", f"{lane}@{host}",
                   f"machine:{host}", f"{seat}@{host}"]

@@ -201,10 +201,9 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     for seat in seats:
         name = seat["seat"]
         project = seat["project"]
-        exact_seats.setdefault(name, [])
         if name in reserved or seat_homes.home_refusal(name, project, homes):
             continue
-        exact_seats[name].append(seat)
+        exact_seats.setdefault(name, []).append(seat)
         if seat["claimant"] != policy.name:
             continue
         host = (seat["host"] or "").lower()
