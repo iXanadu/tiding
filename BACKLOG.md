@@ -641,6 +641,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - **KEY-NAME-NORMALIZE-1** *(DEGRADING, outside counsel 2026-12-09)* Alias
   and name checks use strip and lower only. Unicode folding remains open.
 
+- **SECRET-SCAN-1** *(DEGRADING, security, found 2026-12-09)*
+  `class:unsafe-default` Memory writes accept values containing raw engram
+  tokens; nothing checks at write time, and a stored token is readable by
+  everyone with read access to that partition. Refuse or redact
+  token-shaped strings on store, set and send. Detail in project memory.
+
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace
