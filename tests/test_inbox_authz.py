@@ -39,6 +39,8 @@ async def secured_inbox(client, db_pool, monkeypatch):
             await conn.execute("DELETE FROM memories WHERE project = $1 OR user_id LIKE $2",
                                prefix, prefix + "%")
             await conn.execute("DELETE FROM seat_claimants WHERE project = $1", prefix)
+            await conn.execute("DELETE FROM seat_homes WHERE seat LIKE $1", prefix + "%")
+            await conn.execute("DELETE FROM seat_merge_snapshots WHERE seat LIKE $1", prefix + "%")
 
 
 def claim_data(project):
@@ -612,7 +614,7 @@ async def test_rightful_project_claim_and_inbox_survive_an_unrelated_seat_record
     client, project, actors = secured_inbox
     other = f"{project}-unrelated"
     data = claim_data(project)
-    seat = data["preferred_seat"]
+    seat = data["preferred_seat"] = f"{project}-codex-2"
     stale = dict(claim_data(other), preferred_seat=seat)
     try:
         monkeypatch.setattr(settings, "inbox_authz_mode", "report")
@@ -645,12 +647,12 @@ async def test_rightful_project_claim_and_inbox_survive_an_unrelated_seat_record
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parked", [False, True])
-async def test_oldest_live_seat_keeps_name_against_longer_project_prefix(
+async def test_ordinal_home_outlasts_a_foreign_project_claim(
     secured_inbox, db_pool, monkeypatch, parked,
 ):
     client, project, actors = secured_inbox
-    longer = f"{project}-tools"
-    seat = f"{longer}-seat"
+    longer = f"{project}-codex"
+    seat = f"{project}-codex-2"
     incumbent = dict(claim_data(project), preferred_seat=seat)
     rival = dict(claim_data(longer), preferred_seat=seat)
     try:
@@ -660,7 +662,7 @@ async def test_oldest_live_seat_keeps_name_against_longer_project_prefix(
         response = await client.post("/session/claim", headers=actors["peer"], json=rival)
         assert response.status_code == 200, response.text
         assert response.json()["seat"] != seat
-        assert response.json()["refusal_code"] == "seat_address_collision"
+        assert response.json()["refusal_code"] == "seat_home_mismatch"
         await client.post("/session/release", headers=actors["peer"], json={
             key: rival[key] for key in ("project", "session_key", "session_nonce")
         })
@@ -675,10 +677,12 @@ async def test_oldest_live_seat_keeps_name_against_longer_project_prefix(
         refused = await inbox(client, actors["peer"], [seat])
         assert refused["refused_addresses"] == [seat]
         await db_pool.execute(
-            "UPDATE memories SET last_used_at = NOW() - INTERVAL '1 day' WHERE key = $1",
-            f"seat/{seat}",
+            "UPDATE memories SET last_used_at = NOW() - INTERVAL '1 day' "
+            "WHERE key = $1 AND project = $2",
+            f"seat/{seat}", project,
         )
-        assert (await inbox(client, actors["holder"], [seat]))["refused_addresses"] == [seat]
+        assert [entry["id"] for entry in (await inbox(client, actors["holder"], [seat]))["messages"]] == [message]
+        assert (await inbox(client, actors["peer"], [seat]))["refused_addresses"] == [seat]
         assert [entry["id"] for entry in (await inbox(client, actors["admin"], [seat]))["messages"]] == [message]
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)

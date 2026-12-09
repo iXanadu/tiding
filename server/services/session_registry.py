@@ -43,6 +43,7 @@ from fastapi import HTTPException
 
 from server.db import get_pool
 from server.dependencies import check_namespace_access
+from server.services import project_alias, seat_homes
 from server.services.inbox_authz import Decision, lock_names, principal_addresses, seat_attempt
 from server.services.memory_service import (
     ASK_INTENTS,
@@ -173,7 +174,7 @@ GENERATED_KEY_PREFIX = "auto-"
 # live client-side today; they join this predicate if/when groups are
 # registered server-side. Admin raw-row writes (PATCH /admin/memories) sit
 # outside the allocator by design and are the operator's own hands.
-LANE_PROVIDERS = {"claude", "grok", "codex", "cursor", "gpt"}
+LANE_PROVIDERS = seat_homes.LANE_PROVIDERS
 
 
 def is_reserved_root(seat: str, project: str) -> bool:
@@ -630,41 +631,33 @@ async def _breathing_at(conn, seats: list[str], project: str,
     return out
 
 
-async def seat_record_is_live(conn, row, now: datetime) -> bool:
-    """Use the register's heartbeat and presence windows, with death taking precedence."""
-    if row["last_used_at"] is None or _cert_is_for_this_occupant(row, exact_nonce=True):
-        return False
-    if (now - row["last_used_at"]).total_seconds() < SEAT_LIVE_SECONDS:
-        return True
-    return await _presence_is_fresh(conn, row["seat"], row["project"])
-
-
-async def _claim_collision(conn, seat: str, project: str) -> bool:
-    """Do not allocate reserved names or names already live in another project."""
+async def _claim_home_refusal(conn, seat: str, project: str) -> str | None:
     if "@" in seat or seat.startswith("machine:") or await principal_addresses(conn, [seat]):
-        return True
-    rows = await conn.fetch(
-        """
-        SELECT $5::text AS seat, project, metadata, created_at, last_used_at FROM memories
-        WHERE namespace = $1 AND scope = $2 AND key = $3 AND project <> $4
-        """,
-        SEAT_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", project, seat,
-    )
-    now = datetime.now(timezone.utc)
-    for row in rows:
-        if await seat_record_is_live(conn, row, now):
-            return True
-    return False
+        return "seat_address_collision"
+    homes = {} if seat_homes.spelled_project(seat) else await seat_homes.stored_homes(conn, [seat])
+    return seat_homes.home_refusal(seat, project, homes)
+
+
+def _known_root_blocks(seat: str, project: str, roots: set[str], checking: bool) -> bool:
+    if seat not in roots:
+        return False
+    spelled = seat_homes.spelled_project(seat) if checking else None
+    return spelled is None or project_alias.canonical(spelled) != project
 
 
 async def _seat_mail_history(conn, seat: str, project: str):
-    return await conn.fetchrow(
+    rows = await conn.fetch(
         """
         SELECT claimant, mail_blocked FROM seat_claimants
-        WHERE namespace = $1 AND seat = $2 AND project = $3
+        WHERE namespace = $1 AND seat = $2 AND project = ANY($3::text[])
         """,
-        SEAT_NAMESPACE, seat, project,
+        SEAT_NAMESPACE, seat, project_alias.family(project),
     )
+    if len(rows) == 1:
+        return rows[0]
+    if rows:
+        return {"claimant": None, "mail_blocked": True}
+    return None
 
 
 async def _inheritance_would_be_refused(conn, seat: str, project: str, authz: Decision,
@@ -807,8 +800,13 @@ async def seat_claim(
     Returns ``{seat, is_new, reclaimed_from, warning, renamed_from}``.
     """
     project = (project or "").strip().lower()
-    provider = (provider or "claude").strip().lower()
     preferred = (preferred_seat or "").strip().lower() or None
+    checking = bool(authz and authz.checking)
+    if checking:
+        if not seat_homes.PROVIDER_TOKEN.fullmatch(provider or ""):
+            authz.refuse("provider-not-single-token", preferred)
+        project = project_alias.canonical(project)
+    provider = (provider or "claude").strip().lower()
 
     # Deliberate role-sharing stays shared. ``admin`` is one identity worn by
     # maintenance sessions on several boxes on purpose; allocating them apart
@@ -855,7 +853,6 @@ async def seat_claim(
     grace_cutoff = now - timedelta(seconds=SEAT_GRACE_SECONDS)
 
     pool = await get_pool()
-    checking = bool(authz and authz.checking)
     async with pool.acquire() as conn, AsyncExitStack() as transaction:
         # Step 8: the project root registers itself on first contact. Every
         # session claims, so this IS the census; claims are heartbeat-
@@ -919,7 +916,14 @@ async def seat_claim(
                 held_names.append(preferred)
             async with seat_attempt(conn, authz, held_names) as keep:
                 if checking:
-                    held_rows = await _claim_rows(conn, project, session_key, checking=True)
+                    refreshed = await _claim_rows(conn, project, session_key, checking=True)
+                    held_rows = []
+                    for row in refreshed:
+                        name = row["key"].removeprefix("seat/")
+                        reason = await _claim_home_refusal(conn, name, project)
+                        if reason and authz.refuse(reason, name, partial=True):
+                            continue
+                        held_rows.append(row)
                 if held_rows:
                         base = f"{project}-{provider}"
                         # A runtime-taken seat outranks any allocated row this session
@@ -954,10 +958,10 @@ async def seat_claim(
                         if authz and authz.checking and not authz.admin and not owns_held:
                             authz.refuse("seat_claimant_required", held_seat)
                         held_mail_block = checking and bool(held_md.get("inherited_mail_blocked"))
-                        if checking and not claimant:
+                        if checking:
                             history = await _seat_mail_history(conn, held_seat, project)
                             if history and (history["mail_blocked"] or
-                                            history["claimant"] not in (None, caller)):
+                                            (not claimant and history["claimant"] not in (None, caller))):
                                 held_mail_block = True
                         superseded = list(held_md.get("superseded_nonces") or [])
                         same_process = (
@@ -1044,7 +1048,9 @@ async def seat_claim(
                                 # per the audit amendment.
                                 if (is_reserved_lane(preferred, project)
                                         or is_reserved_root(preferred, project)
-                                        or preferred in await _fetch_known_roots(conn)):
+                                        or _known_root_blocks(
+                                            preferred, project, await _fetch_known_roots(conn), checking,
+                                        )):
                                     # Prefixes are shipped strings (WIRE-1: deployed
                                     # readers may match them) — lanes keep the exact
                                     # prefix that shipped; roots get their own.
@@ -1074,8 +1080,9 @@ async def seat_claim(
                                 blocked = False
                                 report_mail_block = False
                                 if authz and authz.checking:
-                                    if await _claim_collision(conn, preferred, project):
-                                        blocked = authz.refuse("seat_address_collision", preferred, partial=True)
+                                    reason = await _claim_home_refusal(conn, preferred, project)
+                                    if reason:
+                                        blocked = authz.refuse(reason, preferred, partial=True)
                                     if await _inheritance_would_be_refused(conn, preferred, project, authz):
                                         refuse_inheritance = authz.refuse(
                                             "seat_claimant_required", preferred, partial=True,
@@ -1120,6 +1127,8 @@ async def seat_claim(
                                         )
                                         moved = True
                                 if moved:
+                                    if checking:
+                                        await seat_homes.record_grant(conn, preferred, project)
                                     if report_mail_block:
                                         authz.record_seat_mail_block(preferred)
                                     # Free the old name — unless it still holds
@@ -1213,6 +1222,8 @@ async def seat_claim(
                                     SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
                                     project, row["key"],
                                 )
+                            if checking:
+                                await seat_homes.record_grant(conn, seat, project)
                             keep()
                             return {"seat": seat, "is_new": False,
                                     "reclaimed_from": None, "warning": warning,
@@ -1263,13 +1274,19 @@ async def seat_claim(
             # lane, so first occupants allocate from `<base>-2` upward.
             if (is_reserved_lane(seat, project)
                     or is_reserved_root(seat, project)
-                    or seat in known_roots):
+                    or _known_root_blocks(seat, project, known_roots, checking)):
                 if seat == distinct_preferred:
                     parked_reason = _PARKED_REASON_TEXT["reserved-root"] \
                         if not is_reserved_lane(seat, project) \
                         else _PARKED_REASON_TEXT["reserved-lane"]
                 continue
             async with seat_attempt(conn, authz, [seat]) as keep:
+                if checking:
+                    reason = await _claim_home_refusal(conn, seat, project)
+                    if reason and authz.refuse(reason, seat, partial=True):
+                        if seat == distinct_preferred:
+                            parked_reason = f"{reason}: the requested name belongs elsewhere"
+                        continue
                 # The runtime flag marks a DELIBERATELY-CHOSEN name. It applies
                 # only when the granted candidate IS the requested name — a
                 # fallback to base/ordinal is an allocation, not a choice.
@@ -1383,10 +1400,6 @@ async def seat_claim(
                 report_mail_block = False
                 prior = _md(row)
                 if authz and authz.checking:
-                    if await _claim_collision(conn, seat, project):
-                        if authz.refuse("seat_address_collision", seat, partial=True):
-                            parked_reason = "seat_address_collision: that name conflicts with another address"
-                            continue
                     if await _inheritance_would_be_refused(
                         conn, seat, project, authz, bare_has_mail=holds_mail,
                     ):
@@ -1397,6 +1410,8 @@ async def seat_claim(
                         meta["inherited_mail_blocked"] = True
                 if row is None:
                     if await _try_insert(conn, seat, project, meta, checking=checking):
+                        if checking:
+                            await seat_homes.record_grant(conn, seat, project)
                         # LANE-4: a newly allocated occupant may inherit the
                         # lane's read-cursor (succession) — see
                         # _apply_lane_inheritance for the conditions.
@@ -1432,6 +1447,8 @@ async def seat_claim(
                                    else live_cutoff)
                 if await _try_takeover(conn, seat, project, meta,
                                        older_than=takeover_cutoff):
+                    if checking:
+                        await seat_homes.record_grant(conn, seat, project)
                     await _apply_lane_inheritance(conn, seat, project, provider,
                                                   host, session_key)
                     if report_mail_block:
@@ -1508,6 +1525,11 @@ async def death_certify(
     spawner's view of a session IS the stable key.
     """
     project = (project or "").strip().lower()
+    if authz and authz.checking:
+        declared_project = project
+        project = project_alias.canonical(project)
+        if lane == f"{declared_project}-{provider}":
+            lane = f"{project}-{provider}"
     idem = session_key or f"{seat}|{died_at.isoformat()}"
     key = f"{DEATH_SCOPE}/{idem}"
     meta = {
@@ -1851,6 +1873,8 @@ async def seat_release(session_key: str, project: str,
     current holder at Stop time (that would authorise the stale caller).
     """
     project = (project or "").strip().lower()
+    if authz and authz.checking:
+        project = project_alias.canonical(project)
     nonce = (session_nonce or "").strip() or None
     declared = (evidence or "").strip().lower() or None
     if declared is None:

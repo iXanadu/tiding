@@ -10,6 +10,7 @@ from threading import Lock
 from fastapi import HTTPException
 
 from server.config import settings
+from server.services import project_alias, seat_homes
 
 logger = logging.getLogger(__name__)
 REPORT_LIMIT = 200
@@ -145,18 +146,6 @@ async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]
     return reserved
 
 
-async def _seat_address_record(conn, rows, now: datetime):
-    if len(rows) == 1:
-        return rows[0]
-    from server.services.session_registry import seat_record_is_live
-
-    current = (row for row in rows if row["active"])
-    for row in sorted(current, key=lambda row: (row["created_at"], row["project"])):
-        if await seat_record_is_live(conn, row, now):
-            return row
-    return None
-
-
 async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
@@ -164,7 +153,6 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     if not policy.name or not addresses:
         return set()
     from server.auth import is_owner_relay
-    from server.services.project_alias import family
 
     if is_owner_relay(policy.principal):
         owner = settings.owner_principal_name.strip().lower()
@@ -178,15 +166,13 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
                metadata->>'provider' AS provider,
                metadata->>'claimant_principal' AS claimant, true AS active,
                (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
-                h.claimant IS DISTINCT FROM metadata->>'claimant_principal')) AS mail_blocked,
-               metadata, created_at, last_used_at
+                h.claimant IS DISTINCT FROM metadata->>'claimant_principal')) AS mail_blocked
         FROM memories m LEFT JOIN seat_claimants h
           ON h.namespace = m.namespace AND h.seat = substr(m.key, 6) AND h.project = m.project
         WHERE m.namespace = $1 AND m.scope = 'seat'
           AND (m.key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
         UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, h.mail_blocked,
-               NULL, NULL, NULL
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, h.mail_blocked
         FROM seat_claimants h
         WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
           AND NOT EXISTS (
@@ -197,55 +183,66 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         """,
         namespace, [f"seat/{a}" for a in bare], policy.name, bare,
     )
-    families = {seat["project"]: family(seat["project"]) for seat in seats
-                if seat["claimant"] == policy.name and seat["active"]}
-    words = set(bare).union(addresses)
+    families = {seat["project"]: project_alias.family(seat["project"]) for seat in seats
+                if seat["claimant"] == policy.name}
+    words = set(bare).union(addresses, (seat["seat"] for seat in seats))
     for seat in seats:
-        if seat["claimant"] == policy.name and seat["active"]:
+        if seat["claimant"] == policy.name:
             words.update(families[seat["project"]])
             if seat["host"]:
                 words.add(seat["host"].lower())
     reserved = await principal_addresses(conn, list(words))
+    role_names = {name for name in words if name not in reserved and not seat_homes.spelled_project(name)}
+    homes = await seat_homes.stored_homes(conn, role_names)
 
     exact_seats = {}
     shared = set()
     exact_only = set()
     for seat in seats:
-        host = (seat["host"] or "").lower()
-        exact_seats.setdefault(seat["seat"], []).append(seat)
-        if seat["claimant"] != policy.name or not seat["active"]:
-            continue
+        name = seat["seat"]
         project = seat["project"]
-        lane = f"{project}-{seat['provider']}" if seat["provider"] else None
-        names = families[project]
-        if host in reserved or any(name in reserved for name in names):
-            exact_only.add((seat["seat"], project))
+        exact_seats.setdefault(name, [])
+        if name in reserved or seat_homes.home_refusal(name, project, homes):
             continue
-        shared.update(names)
-        if lane:
-            shared.add(lane)
+        exact_seats[name].append(seat)
+        if seat["claimant"] != policy.name:
+            continue
+        host = (seat["host"] or "").lower()
+        family = families[project]
+        if host in reserved or any(
+            member in reserved or seat_homes.home_refusal(member, project, {})
+            for member in family
+        ):
+            exact_only.add((name, project))
+            continue
+        if not seat["active"]:
+            continue
+        channels = set(family)
+        if seat["provider"]:
+            channels.update(f"{member}-{seat['provider']}" for member in family)
+        channels = {channel for channel in channels
+                    if channel not in reserved and not seat_homes.home_refusal(channel, project, homes)}
+        shared.update(channels)
         if host:
-            shared.update(f"{name}@{host}" for name in names)
+            shared.update(f"{channel}@{host}" for channel in channels)
             shared.add(f"machine:{host}")
-            if lane:
-                shared.add(f"{lane}@{host}")
 
     holds = set()
-    selected = {}
-    now = datetime.now(timezone.utc)
     for address in addresses:
         base, _, host = address.partition("@")
         if base == policy.name or base in reserved or address in reserved:
             if base == policy.name or reserved.get(base, reserved.get(address)) == {policy.name}:
                 holds.add(address)
         elif base in exact_seats:
-            if base not in selected:
-                selected[base] = await _seat_address_record(conn, exact_seats[base], now)
-            row = selected[base]
-            if (row is not None and row["claimant"] == policy.name
-                and not row["mail_blocked"]
-                and (not host or (host == (row["host"] or "").lower()
-                                  and (base, row["project"]) not in exact_only))):
+            rows = exact_seats[base]
+            active = [row for row in rows if row["active"]]
+            candidates = active or rows
+            if len(candidates) != 1:
+                continue
+            row = candidates[0]
+            if (row["claimant"] == policy.name and not row["mail_blocked"]
+                    and (not host or (host == (row["host"] or "").lower()
+                                      and (base, row["project"]) not in exact_only))):
                 holds.add(address)
         elif address in shared:
             holds.add(address)

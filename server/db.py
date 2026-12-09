@@ -112,6 +112,23 @@ FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
                    AND (NEW.metadata->>'claimant_principal' IS NOT NULL
                         OR NEW.metadata->>'inherited_mail_blocked' = 'true'))
 EXECUTE FUNCTION remember_seat_claimant();
+REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM PUBLIC;
+
+CREATE TABLE IF NOT EXISTS seat_homes (
+    namespace TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    project TEXT,
+    PRIMARY KEY (namespace, seat)
+);
+
+CREATE TABLE IF NOT EXISTS seat_merge_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    removed JSONB NOT NULL,
+    survivor JSONB NOT NULL,
+    history JSONB
+);
 
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
 CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);

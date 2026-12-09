@@ -513,7 +513,7 @@ Small-limit reads always return the **newest** N, oldest-first for reading.
 
 ### Inbox authorization rollout
 
-Set `ENGRAM_INBOX_AUTHZ_MODE` to `report` (default), `enforce`, or `off`.
+Set `ENGRAM_INBOX_AUTHZ_MODE` to `off` (default), `report`, or `enforce`.
 `GET /health` reports the active mode in `inbox_authz_mode`.
 
 - `report` evaluates the policy and preserves legacy request behavior.
@@ -546,6 +546,33 @@ claim with both the registered session key and nonce. The server logs that
 first attribution. A closed or unattested legacy seat grants no authority
 through its provider, the shape of its name, or any claimed reader label.
 Its sender can still act on the messages they sent, and admins retain access.
+
+A seat ending in `-claude`, `-grok`, `-codex`, `-cursor`, or `-gpt`, with
+an optional ordinal of 2 or higher, belongs to the project spelled by the
+rest of its name. Project aliases share that home. Other flat seat names
+receive a stored role home on their first grant in report or enforce. A role
+home survives release and death. On entry into report or enforce, role names
+without a home are backfilled from seat records and retained history. Names
+with records in multiple project families become contested. Enforce allocates
+another seat for a contested or foreign home.
+
+On entry into report or enforce, duplicate records within a project family
+merge into the oldest record, preserving its creation time and claimant
+history. A mailbox block on any history in that family survives the merge.
+Claims, releases, and death certificates then use the canonical project.
+A project named after another family's ordinal or lane gives its occupants
+access through their exact seats only.
+
+In report or enforce, the admin report includes `seat_homes`,
+`contested_seats`, `seat_merge_snapshots`, and `home_refused_seats`.
+An admin can set a role home with
+`PUT /admin/inbox-authz/seat-homes/{seat}?project={project}` or clear an
+uncontested role home by omitting the project. Changes enter the audit log.
+Off mode leaves stored homes untouched.
+
+Provider names used on new claims must be single tokens of lowercase letters
+and digits in enforce mode. Report records other provider names and accepts
+the request. Unlisted single-token providers allocate role names.
 
 A seat claim that report mode grants despite an inherited-mail refusal
 records the new claimant and saves a durable mark for the seat name and
@@ -589,7 +616,10 @@ server.
 | `seat_credentials_private` | Seat listings redact credentials for other principals. |
 | `seat_occupant_mismatch` | A death certificate must name the current occupant and match its nonce when it has one. |
 | `seat_write_required` | A death certificate requires write access to the registry namespace. |
-| `seat_address_collision` | The seat name conflicts with a different project's seat or another address type. |
+| `seat_address_collision` | The seat name is reserved for another address type. |
+| `seat_home_mismatch` | The seat name belongs to a different project family. |
+| `seat_home_contested` | A role name has conflicting project history and awaits an administrator. |
+| `provider-not-single-token` | The claim provider must use lowercase letters and digits only. |
 | `protocol_scope_requires_endpoint` | Mail and registry records are written through their dedicated endpoints. |
 
 ### Handled: was that ask ever answered?

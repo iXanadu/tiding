@@ -6,6 +6,7 @@ import uuid
 
 from server.services.identity import admin_listen_expansion
 from server.services import address_roles
+from server.services.project_alias import canonical as canonical_project
 from server.services.project_alias import expand_listen_set
 from server.services.project_alias import family as project_alias_family
 from server.services.project_alias import refresh as project_alias_refresh
@@ -2369,7 +2370,8 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
               AND project = $4 AND key = $5
             """,
             PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
-            project, f"seat/{identity}",
+            canonical_project(project) if settings.inbox_authz_mode != "off" else project,
+            f"seat/{identity}",
         )
     return True
 
@@ -2408,7 +2410,7 @@ async def presence_farewell(identity: str, project: str,
                 SELECT metadata->>'claimant_principal' FROM memories
                 WHERE namespace = $1 AND scope = $2 AND project = $3 AND key = $4
                 """,
-                INBOX_NAMESPACE, SEAT_SCOPE, project, f"seat/{identity}",
+                INBOX_NAMESPACE, SEAT_SCOPE, canonical_project(project), f"seat/{identity}",
             )
             if not authz.name or owner != authz.name:
                 authz.refuse("seat_claimant_required", identity)

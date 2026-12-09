@@ -40,7 +40,7 @@ from server.services.memory_service import (
     estate_transfer,
 )
 from server.services.principal_service import get_principal
-from server.services import inbox_authz, mail_signal
+from server.services import inbox_authz, mail_signal, seat_homes
 from server.services import address_roles, project_alias
 from server.services.admin_service import (
     bulk_delete,
@@ -60,8 +60,24 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 async def inbox_authz_report(_caller=Depends(require_admin)):
     return {
         **inbox_authz.report_snapshot(),
+        **await seat_homes.report(),
         "mail_blocked_seats": await inbox_authz.report_mail_blocked_seats(),
     }
+
+
+@router.put("/inbox-authz/seat-homes/{seat}")
+async def update_seat_home(seat: str, project: str | None = Query(None),
+                           caller=Depends(require_admin)):
+    seat = seat.strip().lower()
+    if not seat:
+        raise HTTPException(422, detail="seat must be non-empty")
+    if project is not None:
+        try:
+            project = project_alias.validate_project_name(project)
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+    await seat_homes.change_home(seat, project, caller)
+    return {"status": "ok"}
 
 
 @router.get("/memories", response_model=MemoryListResponse)

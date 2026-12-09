@@ -10,20 +10,20 @@ import pytest
 from server.config import settings
 from server.services import address_roles, project_alias
 
+# Counts include asyncpg transaction and pool-reset statements.
+# Release and get use the presence and owner-label behavior from 80baaca.
 BASELINE_SHA = "2edc396"
-# Recorded by this test against a clean archive of BASELINE_SHA. These
-# counts include asyncpg transaction and pool-reset statements.
 BASELINE_COUNTS = {
     "claim": 10, "renew": 6, "send": 15, "list": 7,
-    "ack": 4, "resolve": 4, "archive": 7, "release": 7,
+    "ack": 4, "resolve": 4, "archive": 7, "release": 8,
 }
-# SHA-256 of the exact SQL strings from BASELINE_SHA, including whitespace.
+# SHA-256 of the exact off-mode SQL strings, including whitespace.
 BASELINE_INBOX_QUERY_SHA256 = [
     "62dfde35acd0ddb4831d4ca4d2439aeddcd4d02799e9f360b11c60036a899090",  # list
     "b05d1fac5c0796d8f0edcd43e92c5f6f5c279076f8a256159964a12ae65bb8cc",  # cursor list
     "79f861cb1548a996387a185c04aa7c788e91d5d2ddf3df578dfc73637f482663",  # unread count
     "f8181bbaf216aff56e4adad7604953696712ec09fc57512981c8295739ae2dcb",  # unread by sender
-    "ee5bb8c79e563eaa6737ee6b3c94a9298fd4ab8a14b3442ad11a641e691b29cd",  # get
+    "56e4192ea5ef94b04724e6e4ba79593898cb515fe6196dcad43e2d83d1ae63c6",  # get
     "66f8e43ea3b0bd54ce749b250e4a99a45f16b96ee5f5c669508ac8d2020156c9",  # stale sweep
 ]
 
@@ -196,6 +196,7 @@ async def test_long_poll_authorizes_addresses_once_across_database_rounds(
         settings.primary_namespace,
     ])
     try:
+        assert (await client.get("/health")).status_code == 200
         with record_statements(monkeypatch) as statements:
             response = await client.post("/memory/inbox/wait",
                                          headers={"Authorization": f"Bearer {token}"},
