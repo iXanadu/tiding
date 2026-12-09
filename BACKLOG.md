@@ -644,6 +644,28 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   disable and delete must be owner-only too. Order `order/key-protect-1` in
   project memory.
 
+- **KEY-REVOKE-LONGPOLL-1** *(DEGRADING, outside counsel 2026-12-09)* A
+  long-poll inbox wait opened before a key is revoked keeps delivering new
+  mail for up to its timeout (300 s); auth is checked once at request entry.
+
+- **KEY-LEGACY-COLUMNS-1** *(DEGRADING, outside counsel 2026-12-09)* The
+  legacy token columns on principals are never cleared after the named-key
+  migration, so a code-only rollback revives a revoked or rotated default
+  key. Clear them, or document that rollback must restore the database too.
+
+- **KEY-LEGACY-SCAN-1** *(DEGRADING, outside counsel 2026-12-09; one such row
+  in prod)* The legacy no-lookup scan does not skip inactive principals, so
+  every unknown token pays an extra bcrypt check against that row forever.
+
+- **KEY-NAME-NORMALIZE-1** *(DEGRADING, outside counsel 2026-12-09)* The
+  owner-protection check compares raw names; normalize the target and caller
+  names the way auth does. Not reachable through the API today.
+
+- **OWNER-SIGNAL-ESTATE-1** *(DEGRADING, outside counsel 2026-12-09)* A
+  non-owner admin can reissue the owner's mail signal and transfer custody of
+  the owner's memories through the admin API. Same owner-only rule as
+  KEY-PROTECT-1, other routes.
+
 - **BOOTSTRAP-COLLISION-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N2)* No
   recovery path when the bootstrap admin collides with an existing principal
   name. Detail: `report/key-multi-1-build`.
