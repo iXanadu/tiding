@@ -1720,7 +1720,10 @@ async def memory_get(
         # measured 2026-08-10 trap where "not found" meant "owned by grok".
         return _append_guidance(f"No memory found with key '{key}'", result)
     mem = result["memory"]
-    tags = f"\nTags: {mem['tags']}" if mem.get("tags") else ""
+    is_inbox = (mem.get("scope") or resolved_scope).lower() == "inbox"
+    display_key = _defang(mem["key"]) if is_inbox else mem["key"]
+    tag_value = mem.get("tags") or ""
+    tags = f"\nTags: {_defang(tag_value) if is_inbox else tag_value}" if tag_value else ""
     recency = _format_recency(mem.get("created_at"))
     stored = f"\nStored: {recency}" if recency else ""
     # Provenance rides the result on cross-writer reads: which agent wrote
@@ -1728,7 +1731,13 @@ async def memory_get(
     wrote = ""
     if user_id == "*" and mem.get("user_id"):
         wrote = f"\nWritten by: {mem['user_id']}"
-    return standby + f"**{mem['key']}**{tags}{stored}{wrote}\n{mem['value']}"
+    value = mem["value"]
+    if is_inbox:
+        owner_message = mem.get("owner_message") is True
+        if owner_message:
+            wrote += f"\n{_owner_badge(mem)}"
+        value = _fence_body(value, owner_message=owner_message)
+    return standby + f"**{display_key}**{tags}{stored}{wrote}\n{value}"
 
 
 @mcp.tool()
@@ -2379,13 +2388,6 @@ async def memory_whoami(project_dir: str = "") -> str:
     return "\n".join(lines)
 
 
-# Untrusted-content defense (prompt-injection / badge forgery). A message body
-# and subject are chosen by the SENDER; without this, a body containing
-# "✓ VERIFIED OWNER" or a fake "**inbox/…**\nFrom: …" block renders
-# indistinguishably from engram's own server-stamped framing, letting a hostile
-# peer counterfeit an owner directive into a reading agent's context. The real
-# badge is emitted by THIS function from the server-verified `authority` field;
-# these helpers make sure sender-supplied text can't reproduce it.
 # How many lines of a memory a SEARCH hit returns before the server truncates
 # it (with an explicit marker + the memory_get call for the rest). Generous by
 # design: most memories fit under it and are unaffected; only the large ones —
@@ -2394,52 +2396,39 @@ SEARCH_SNIPPET_LINES = 60
 
 # Fence helpers live in fence.py (shared with the watcher, WAKE-BODY-1).
 from engram_mcp.fence import (  # noqa: E402
-    _HEADER_LINE_RE, _ZWSP, _defang, _fence_body, _neutralize_framing,
+    _defang, _fence_body, _owner_badge,
 )
 
 
 def _format_inbox_message(m: dict) -> str:
+    owner_message = m.get("owner_message") is True
     sender = _defang(m.get("from_") or "unknown")
     subject = _defang(m.get("subject") or "(no subject)")
-    thread = f" [thread: {m['thread_id']}]" if m.get("thread_id") else ""
-    # MSG-1 sender verification, visible in this render surface: authority +
-    # from_principal are SERVER-stamped from the sender's token — the `From:`
-    # label is self-asserted and may be freely chosen by peers. The badge is
-    # emitted HERE from the verified field; sender text is defanged so it can't
-    # counterfeit this line.
+    thread = f" [thread: {_defang(m['thread_id'])}]" if m.get("thread_id") else ""
     relayed_from = (m.get("relayed_from") or "").strip()
     if relayed_from:
-        # RELAY-1: an envelope field the server honors only from an
-        # admin-token sender (the huddle relay). Lead the From line with
-        # the AUTHOR and name the transport; the server has already refused
-        # `authority` for relayed words, so no owner badge can appear here
-        # even though the owner's token carried the message. The
-        # self-asserted label is shown only when it disagrees with the
-        # author, so a body line "[huddle relay · from X]" has nothing to
-        # add and nothing to counterfeit.
         sender = _defang(relayed_from)
         label = (m.get("from_") or "").strip()
         via = _defang(m.get("from_principal") or "relay")
-        if m.get("authority"):
-            # The relay carried the OWNER's own words (author == sending
-            # principal): the server kept authority, and so does the render.
-            badge = f" ✓ VERIFIED OWNER ({via}) [via relay]"
+        if owner_message:
+            badge = f" {_owner_badge(m)}"
         else:
             badge = f" [via relay · sent by {via}; authority: none]"
         if label and label.lower() != relayed_from.lower():
             badge += f" (label: {_defang(label)})"
-    elif m.get("authority"):
-        badge = f" ✓ VERIFIED OWNER ({_defang(m.get('from_principal') or '')})"
+    elif owner_message:
+        badge = f" {_owner_badge(m)}"
     elif m.get("from_principal"):
         badge = f" [peer: {_defang(m.get('from_principal') or '')}]"
     else:
         badge = " [unverified]"
     intent = f"\nIntent: {m['intent']}" if m.get("intent") else ""
     header = (
-        f"**{m['id']}**{thread}\nFrom: {sender}{badge}{_origin(m)}  →  {m['to']}"
+        f"**{_defang(m['id'])}**{thread}\nFrom: {sender}{badge}{_origin(m)}  →  {_defang(m['to'])}"
         f"\nSubject: {subject}{intent}{_age_line(m)}"
     )
-    return f"{header}\n\n{_fence_body(m.get('body', ''))}"
+    body = _fence_body(m.get('body', ''), owner_message=owner_message)
+    return f"{header}\n\n{body}"
 
 
 #: Model sources that are read from a harness's own record. Anything else is

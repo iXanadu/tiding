@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from server.db import get_pool
 from server.models import MemoryListItem, NamespaceStats
+from server.services.memory_service import INBOX_NAMESPACE, INBOX_SCOPE, inbox_owner_message
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +90,13 @@ async def list_memories(
             offset,
         )
 
-    items = [
-        MemoryListItem(
+    items = []
+    for r in rows:
+        metadata = json.loads(r["metadata"]) if r["metadata"] else None
+        owner_message = None
+        if r["scope"] == INBOX_SCOPE and r["namespace"] == INBOX_NAMESPACE:
+            owner_message = inbox_owner_message(metadata or {})
+        items.append(MemoryListItem(
             namespace=r["namespace"],
             key=r["key"],
             value=r["value"],
@@ -101,11 +107,10 @@ async def list_memories(
             created_at=r["created_at"],
             last_used_at=r["last_used_at"],
             expires_at=r["expires_at"],
-            metadata=json.loads(r["metadata"]) if r["metadata"] else None,
+            metadata=metadata,
             owner=r["owner"],
-        )
-        for r in rows
-    ]
+            owner_message=owner_message,
+        ))
     return total, items
 
 

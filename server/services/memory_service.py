@@ -563,7 +563,7 @@ async def memory_get(
         else:
             row = await conn.fetchrow(
                 """
-                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at
+                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at, metadata
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND user_id IS NOT DISTINCT FROM $4
@@ -595,6 +595,9 @@ async def memory_get(
                     project,
                 )
             item = dict(row)
+            metadata = item.pop("metadata", None)
+            if scope == INBOX_SCOPE and namespace == INBOX_NAMESPACE:
+                item["owner_message"] = inbox_owner_message(_inbox_metadata(metadata))
             # MEM-4: hand back the version so a caller that intends to
             # read-modify-write this value can pass it as if_match.
             item["version"] = compute_version(item.get("value"))
@@ -1267,10 +1270,30 @@ async def supersede_stamp(
 #
 # This reuses the existing table, indexes, and auth — no schema migration.
 
+def _inbox_metadata(metadata: str | dict | None) -> dict:
+    return (json.loads(metadata) if isinstance(metadata, str) else metadata) or {}
+
+
+def inbox_owner_message(metadata: dict) -> bool:
+    """Verify the author using provenance from the inbox send path."""
+    from server.auth import owner_relay_names
+
+    owner = (settings.owner_principal_name or "").strip().lower()
+    sender = (metadata.get("from_principal") or "").strip().lower()
+    author = (metadata.get("relayed_from") or "").strip().lower()
+    if not owner or not sender or metadata.get("kind") != "inbox":
+        return False
+    if not author:
+        return sender == owner
+    return (
+        author == owner
+        and metadata.get("authority") is True
+        and (sender == owner or sender in owner_relay_names())
+    )
+
+
 def _row_to_inbox_message(row: dict) -> InboxMessage:
-    md = row.get("metadata") or {}
-    if isinstance(md, str):
-        md = json.loads(md)
+    md = _inbox_metadata(row.get("metadata"))
     created_at = row["created_at"]
     age_hours = None
     is_stale = False
@@ -1284,6 +1307,7 @@ def _row_to_inbox_message(row: dict) -> InboxMessage:
         from_=md.get("from"),
         from_principal=md.get("from_principal"),
         authority=bool(md.get("authority", False)),
+        owner_message=inbox_owner_message(md),
         relayed_from=md.get("relayed_from"),
         # MSG-10 stored `machine` but never surfaced it, so a five-box fleet
         # still could not see which box a message came from — the same
@@ -1347,11 +1371,7 @@ async def inbox_send(
     metadata = {
         "kind": "inbox",
         "from": from_,
-        # Server-derived provenance (never client-settable): the authenticated
-        # principal that actually sent this, and whether it is an owner. `from`
-        # above is the self-asserted label; these are the verified truth the
-        # render layer distinguishes (MSG-1/MSG-2). A worker holding the shared
-        # project token cannot forge `authority` — only an owner principal can.
+        # Authenticated sender and legacy admin/relay authority. `from` is a display label.
         "from_principal": from_principal,
         "authority": bool(authority),
         # RELAY-1: the author, when an admin-token relay sent this for them.
