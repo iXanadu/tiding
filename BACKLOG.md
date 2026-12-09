@@ -661,6 +661,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the owner's memories through the admin API. Same owner-only rule as
   KEY-PROTECT-1, other routes.
 
+- **AUTHZ-REPORT-ADDR-1** *(DEGRADING, found 2026-12-09, blocks the
+  enforce decision)* The inbox-authz report counts would-refuse reads per
+  principal and endpoint but does not record WHICH address was not held,
+  so the operator cannot tell a real cross-seat read from a session's own
+  lane or machine address before switching to enforce. First 1.5 h in
+  report: about 950 would-refuse reads across seat agents and hosted
+  assistants. Record the refused address (or its kind) in the report.
+
 - **ADMIN-SCOPE-1** *(DEGRADING, found 2026-12-09)* Admin is all or
   nothing. A service that only needs to manage keys (the companion app's
   key-management routes) must hold a full admin key. Add a narrower grant,
