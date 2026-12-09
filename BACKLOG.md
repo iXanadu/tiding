@@ -800,11 +800,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   prove its occupancy) and on launcher changes outside this repo. Design
   note in project memory (`design/SEAT-EXHAUST-1`).
 
-- **IDLE-CPU-TESTS-1** *(DEGRADING, review note)* The equivalence tests for
-  the `since`-in-SQL change use distinct timestamps on one address. Add
-  tied timestamps across the LIMIT boundary, multiple addresses, non-UTC
-  offsets, and a wake backlog above 50.
-
 - **OWN-BYPASS-1** *(BLOCKING, data integrity; measured 2026-10-07 from
   the audit trail of a 2026-09-30 incident)* A non-admin principal wrote a
   project key in ANOTHER writer's partition while that writer's row was live

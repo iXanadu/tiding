@@ -156,6 +156,55 @@ async def test_wake_list_fresh_respects_since(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_cursor_edges_ties_offsets_addresses_and_wake_backlog(client, db_pool):
+    """IDLE-CPU-TESTS-1: tied timestamps across the LIMIT boundary, several
+    addresses, non-UTC cursor offsets, and a wake backlog above 50."""
+    await _cleanup(db_pool)
+    other = "idlecpu-probe-2"
+    tied = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+    for i, to in enumerate([ADDR, other, ADDR, other]):
+        r = await client.post("/memory/send", json={
+            "to": to, "body": f"tie-{i}", "from_": "peer@elsewhere"})
+        await _backdate(db_pool, r.json()["id"], tied)
+    for i, to in enumerate([ADDR, other]):
+        r = await client.post("/memory/send", json={
+            "to": to, "body": f"new-{i}", "from_": "peer@elsewhere"})
+        await _backdate(db_pool, r.json()["id"], tied + timedelta(minutes=i + 1))
+
+    kw = dict(listen_set=[ADDR, other], reader_identity=f"{ADDR}@m",
+              unread_only=True, newest_first=True)
+    plus5 = timezone(timedelta(hours=5))
+    minus8 = timezone(timedelta(hours=-8))
+    at_tie = tied.astimezone(plus5)
+    before_tie = (tied - timedelta(seconds=1)).astimezone(minus8)
+
+    after = await inbox_list(**kw, limit=50, created_after=at_tie)
+    assert sorted(m.body for m in after) == ["new-0", "new-1"]
+    every = await inbox_list(**kw, limit=50, created_after=before_tie)
+    assert sorted(m.body for m in every) == sorted(
+        ["tie-0", "tie-1", "tie-2", "tie-3", "new-0", "new-1"])
+
+    for limit in (1, 2, 3, 4, 5):
+        old_way = [m.id for m in await inbox_list(**kw, limit=limit)
+                   if m.created_at > before_tie]
+        new_way = [m.id for m in await inbox_list(
+            **kw, limit=limit, created_after=before_tie)]
+        assert new_way == old_way, limit
+
+    old = datetime.now(timezone.utc) - timedelta(minutes=30)
+    for i in range(55):
+        r = await client.post("/memory/wake", json={
+            "to": ADDR, "ref": f"huddle/old-{i}", "from_": "p"})
+        await _backdate(db_pool, r.json()["ids"][0], old)
+    r = await client.post("/memory/wake", json={
+        "to": ADDR, "ref": "huddle/fresh", "from_": "p"})
+    since = (datetime.now(timezone.utc) - timedelta(minutes=1)).astimezone(minus8)
+    fresh = await wake_list_fresh([ADDR], since=since, reader_identity=f"{ADDR}@m")
+    assert [w["ref"] for w in fresh] == ["huddle/fresh"]
+    await _cleanup(db_pool)
+
+
+@pytest.mark.asyncio
 async def test_created_at_index_is_in_the_schema(db_pool):
     async with db_pool.acquire() as conn:
         idx = await conn.fetchval(
