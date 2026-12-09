@@ -47,8 +47,8 @@ report `primary unreachable` when they cannot connect.
   `request_log` table with its data excluded. Disk encryption on the
   standby host is the operator's risk decision: the copy is a full copy of
   the store, so weigh it as you would any other copy of the primary's data.
-  The copy retains the primary's bcrypt and SHA-256 token verifiers
-  so its high-entropy tokens work against the restored principals. Revisit
+  The copy includes `principal_keys` and its lookup index. The standby
+  verifies the copied keys without updating their last-used times. Revisit
   this setup before using any lower-entropy principal credential.
 
 Use these settings as a starting point.

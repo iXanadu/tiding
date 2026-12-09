@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Annotated
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -593,10 +594,19 @@ class PrincipalCreate(BaseModel):
 class PrincipalUpdate(BaseModel):
     is_admin: bool | None = None
     password: str | None = None
-    token: str | None = None
     read_namespaces: list[str] | None = None
     write_namespaces: list[str] | None = None
     active: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_immutable_fields(cls, value):
+        if isinstance(value, dict):
+            if "token" in value:
+                raise ValueError("Use the token rotation endpoint.")
+            if "name" in value:
+                raise ValueError("Principal names cannot be changed.")
+        return value
 
 
 class PrincipalResponse(BaseModel):
@@ -621,6 +631,7 @@ class WhoamiResponse(PrincipalResponse):
     # instead of leaving it to convention. A bridge session's seat may differ.
     inbox_address: str
     listen_set: list[str]
+    key_name: str | None = None
 
 
 class PrincipalListResponse(BaseModel):
@@ -664,6 +675,29 @@ class TokenResponse(BaseModel):
     status: str
     principal_name: str
     raw_token: str
+
+
+PRINCIPAL_KEY_NAME_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,62}$"
+
+
+class PrincipalKeyCreate(BaseModel):
+    name: Annotated[str, Field(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
+
+
+class PrincipalKeyResponse(BaseModel):
+    name: str
+    created_at: datetime
+    last_used_at: datetime | None
+    active: bool
+
+
+class PrincipalKeyListResponse(BaseModel):
+    status: str
+    keys: list[PrincipalKeyResponse]
+
+
+class PrincipalKeyTokenResponse(TokenResponse):
+    key: PrincipalKeyResponse
 
 
 class NamespacesResponse(BaseModel):

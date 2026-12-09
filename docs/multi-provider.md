@@ -104,6 +104,32 @@ listed. All four worked on the first live Grok onboarding — the only stumble
 was addressing (it guessed an address instead of asking the roster; the
 roster exists precisely so no agent has to guess).
 
+## Give a machine its own key
+
+Set `ENGRAM_PRINCIPAL` to the existing principal, `ENGRAM_KEY_NAME` to the
+machine's key name, and `ENGRAM_IDENTITY` to a new local identity filename.
+Both names use lowercase ASCII letters, digits, `.`, `_` or `-`, start with
+a letter or digit, and have at most 63 characters. `default` is reserved for
+the principal's legacy key. Set `ENGRAM_API_URL` to the primary's HTTPS URL
+or local HTTP URL. Provide the admin credential through `ENGRAM_ADMIN_TOKEN`
+or `ENGRAM_ADMIN_TOKEN_FILE` (a file containing the bare token), then run
+`scripts/issue-principal-key.py`. It creates a `0600` file in
+`~/.config/engram/identities/` and refuses to overwrite an existing file.
+Use the same `ENGRAM_IDENTITY` in the machine's bridge configuration.
+Use `ENGRAM_ADMIN_TOKEN_FILE` in a script that runs with shell tracing (`set -x`).
+On a fresh install, create the owner principal before setting `ENGRAM_OWNER_PRINCIPAL_NAME`.
+
+Plan a full primary restart for the named-key migration. Stop all old
+primary workers before starting the new release so every worker uses the
+same credential store. Restore a post-migration snapshot for the standby.
+
+The admin principal API lists, rotates, and revokes keys by name. Rotation
+or revocation takes effect at the next principal authentication on the
+primary and after the next successful restore on the standby, where the
+hard snapshot age limit also applies. If you revoke the reserved `default`
+key, issue a replacement under a new name. The shared `ENGRAM_API_TOKEN` in
+enrichment mode is a separate credential rotated through the environment.
+
 ## A second session in the same folder (seats)
 
 **If you run one agent per folder, nothing here changes and nothing is

@@ -26,6 +26,7 @@ from server.services import address_roles, memory_service, project_alias
 
 READER = {"Authorization": "Bearer fixture-reader"}
 LEGACY = {"Authorization": "Bearer fixture-legacy"}
+NAMED = {"Authorization": "Bearer fixture-named"}
 INACTIVE = {"Authorization": "Bearer fixture-inactive"}
 ADMIN = {"Authorization": "Bearer fixture-admin"}
 READ_BODY = {"namespace": "sample", "scope": "shared"}
@@ -45,14 +46,13 @@ class DisposableDatabases:
             options["server_settings"] = {"default_transaction_read_only": "off"}
         return await asyncpg.connect(database=name, **options)
 
-    async def create(self, suffix, *, value="original copy", active=True):
+    async def create(self, suffix, *, value="original copy", active=True, named_active=True):
         name = f"{self.prefix}_{suffix}"
         await self.admin.execute(f'CREATE DATABASE "{name}"')
         self.names.add(name)
         conn = await self.connect(name, control=True)
         try:
             await conn.execute(db.SCHEMA_SQL)
-            await conn.execute(db._render_migrate_sql())
             for token, principal, is_admin, enabled in (
                 ("fixture-reader", "reader", False, active),
                 ("fixture-legacy", "legacy", False, True),
@@ -68,6 +68,16 @@ class DisposableDatabases:
                     ) VALUES ($1, 'agent', $2, $3, $4, $5, $6)
                 """, principal, is_admin, ["*"] if is_admin else ["sample"],
                     enabled, token_hash, lookup)
+            await conn.execute(db._render_migrate_sql())
+            named_raw = b"fixture-named"
+            await conn.execute(
+                """
+                INSERT INTO principal_keys (principal_id, name, token_hash, token_lookup, active)
+                SELECT id, 'laptop', $1, $2, $3 FROM principals WHERE name = 'legacy'
+                """,
+                bcrypt.hashpw(named_raw, bcrypt.gensalt(rounds=4)).decode(),
+                hashlib.sha256(named_raw).hexdigest(), named_active,
+            )
             await conn.execute("""
                 INSERT INTO memories (namespace, key, value, scope, user_id, embedding, search_text)
                 SELECT namespace, 'sample/key', $1, 'shared', 'global',
@@ -277,6 +287,7 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         assert await control.fetchval("SELECT current_setting('default_transaction_read_only')") == "on"
         assert not await control.fetchval("SELECT has_table_privilege('memories', 'UPDATE')")
         before = await control.fetch("SELECT id, last_used_at FROM memories ORDER BY id")
+        keys_before = await control.fetch("SELECT id, token_lookup, last_used_at FROM principal_keys ORDER BY id")
 
         async def unexpected_banner(*args, **kwargs):
             pytest.fail("standby search tried to compute an inbox banner")
@@ -325,6 +336,9 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
 
             active = await client.get("/whoami", headers=LEGACY)
             assert active.status_code == 200 and marked(active, expected_stamp)["name"] == "legacy"
+            assert active.json()["key_name"] == "default"
+            named = await client.get("/whoami", headers=NAMED)
+            assert named.status_code == 200 and marked(named, expected_stamp)["key_name"] == "laptop"
             for headers in ({}, INACTIVE, {"Authorization": f"Bearer {settings.api_token}"}):
                 invalid = await client.get("/whoami", headers=headers)
                 assert invalid.status_code == 401
@@ -356,6 +370,9 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         assert await control.fetch("SELECT id, last_used_at FROM memories ORDER BY id") == before
         assert await control.fetchval("SELECT count(*) FROM request_log") == 0
         assert await control.fetchval("SELECT token_lookup FROM principals WHERE name = 'legacy'") is None
+        assert await control.fetch(
+            "SELECT id, token_lookup, last_used_at FROM principal_keys ORDER BY id"
+        ) == keys_before
         assert not await control.fetchval("SELECT EXISTS (SELECT 1 FROM principals WHERE name = '_bootstrap')")
     finally:
         await control.close()
@@ -389,6 +406,7 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         ("old-schema", "schema mismatch in public.principals"),
         ("wrong-type", "schema mismatch in public.request_log"),
         ("missing-index", "missing required indexes"),
+        ("missing-key-index", "missing required indexes"),
         ("password-hash", "password_hash"),
         ("request-history", "request_log"),
     ],
@@ -442,6 +460,7 @@ async def test_standby_refuses_unsafe_startup(
         "old-schema": "ALTER TABLE principals DROP COLUMN updated_at",
         "wrong-type": "ALTER TABLE request_log ALTER COLUMN duration_ms TYPE text",
         "missing-index": "DROP INDEX idx_principals_token_lookup",
+        "missing-key-index": "DROP INDEX idx_principal_keys_lookup",
     }
     if defect in changes:
         conn = await databases.connect(name, control=True)
@@ -764,7 +783,7 @@ async def test_standby_refuses_in_flight_read_and_recovers_after_database_rename
 ):
     configure, stamp, _, marker = configure_standby
     live = await databases.create("live")
-    incoming = await databases.create("incoming", value="replacement copy", active=False)
+    incoming = await databases.create("incoming", value="replacement copy", active=False, named_active=False)
     await databases.make_read_only(live)
     await databases.make_read_only(incoming)
     configure(databases, live)
@@ -783,6 +802,7 @@ async def test_standby_refuses_in_flight_read_and_recovers_after_database_rename
         body = {**READ_BODY, "key": "sample/key"}
         response = await client.post("/memory/get", json=body, headers=READER)
         assert marked(response, original)["memory"]["value"] == "original copy"
+        assert (await client.get("/whoami", headers=NAMED)).status_code == 200
 
         pending = asyncio.create_task(client.post(
             "/memory/search", json={**READ_BODY, "query": "original copy"}, headers=READER,
@@ -815,6 +835,8 @@ async def test_standby_refuses_in_flight_read_and_recovers_after_database_rename
             response = await client.get("/whoami", headers=READER)
             assert response.status_code == 401
             assert "invalid or inactive" in marked(response, replacement)["detail"].lower()
+            assert (await client.get("/whoami", headers=NAMED)).status_code == 401
+            assert (await client.get("/whoami", headers=LEGACY)).status_code == 200
             assert app.state.standby.snapshot.pool is not original_pool
         finally:
             finish_encoding.set()

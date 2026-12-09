@@ -32,6 +32,7 @@ async def test_bootstrap_creates_admin_when_enforced(db_pool):
             found = await ps.get_principal_by_token("bootstrap-test-token")
             assert found is not None
             assert found["name"] == "_bootstrap"
+            assert found["key_name"] == "default"
     finally:
         await _cleanup_principal("_bootstrap")
 

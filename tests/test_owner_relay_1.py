@@ -12,39 +12,44 @@ would make a leak cost the whole store. A relay principal instead:
 import pytest
 
 from server.config import settings
+from server.services import principal_service as ps
 from server.services.memory_service import INBOX_NAMESPACE
 
 RELAY = "or1-relay"
+OWNER = "or1-owner"
 
 
 @pytest.fixture
 async def relay(client, db_pool, monkeypatch):
-    monkeypatch.setattr(settings, "owner_principal_name", "owner")
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM principals WHERE name = ANY($1::text[])", [RELAY, OWNER])
+        await conn.execute(
+            "DELETE FROM memories WHERE scope='inbox' AND value LIKE 'or1-%'")
+    _, owner_token = await ps.create_principal(name=OWNER, type="agent", is_admin=True)
+    monkeypatch.setattr(settings, "owner_principal_name", OWNER)
     monkeypatch.setattr(settings, "owner_relay_principals", RELAY)
-    async with db_pool.acquire() as conn:
-        await conn.execute("DELETE FROM principals WHERE name = $1", RELAY)
-        await conn.execute(
-            "DELETE FROM memories WHERE scope='inbox' AND value LIKE 'or1-%'")
-    r = await client.post("/admin/principals", json={
-        "name": RELAY, "type": "agent",
-        "read_namespaces": [INBOX_NAMESPACE],
-        "write_namespaces": [INBOX_NAMESPACE],
-    })
-    assert r.status_code in (200, 201), r.text
-    yield {"Authorization": f"Bearer {r.json()['raw_token']}"}
-    async with db_pool.acquire() as conn:
-        await conn.execute("DELETE FROM principals WHERE name = $1", RELAY)
-        await conn.execute(
-            "DELETE FROM memories WHERE scope='inbox' AND value LIKE 'or1-%'")
+    try:
+        r = await client.post("/admin/principals", headers={"Authorization": f"Bearer {owner_token}"}, json={
+            "name": RELAY, "type": "agent",
+            "read_namespaces": [INBOX_NAMESPACE],
+            "write_namespaces": [INBOX_NAMESPACE],
+        })
+        assert r.status_code in (200, 201), r.text
+        yield {"Authorization": f"Bearer {r.json()['raw_token']}"}
+    finally:
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM principals WHERE name = ANY($1::text[])", [RELAY, OWNER])
+            await conn.execute(
+                "DELETE FROM memories WHERE scope='inbox' AND value LIKE 'or1-%'")
 
 
 @pytest.mark.asyncio
 async def test_relay_reads_only_the_owners_inbox(client, relay):
     r = await client.post("/memory/inbox", headers=relay,
-                          json={"listen_set": ["owner", "owner@hosta"]})
+                          json={"listen_set": [OWNER, f"{OWNER}@hosta"]})
     assert r.status_code == 200, r.text
     r = await client.post("/memory/inbox", headers=relay,
-                          json={"listen_set": ["owner", "or1-someone"]})
+                          json={"listen_set": [OWNER, "or1-someone"]})
     assert r.status_code == 403, r.text
     assert "or1-someone" in r.json()["detail"]
 
@@ -71,7 +76,7 @@ async def test_relay_send_is_the_owners_word_and_only_the_owners(client, relay, 
         # a forged author is replaced, never honoured
         "relayed_from": "or1-somebody-else"})
     assert r.status_code == 200, r.text
-    assert any("replaced with 'owner'" in w
+    assert any(f"replaced with '{OWNER}'" in w
                for w in (r.json().get("recipient_warnings") or [])), r.json()
     async with db_pool.acquire() as conn:
         md = await conn.fetchval(
@@ -79,10 +84,10 @@ async def test_relay_send_is_the_owners_word_and_only_the_owners(client, relay, 
             "AND value LIKE 'or1-hello%'")
     import json as _j
     md = _j.loads(md) if isinstance(md, str) else md
-    assert md["relayed_from"] == "owner"
+    assert md["relayed_from"] == OWNER
     assert md["authority"] is True
     assert md["from_principal"] == RELAY
-    assert md["from"] == "owner"
+    assert md["from"] == OWNER
     assert "owner_message" not in md
     response = await client.post("/memory/inbox", json={"listen_set": ["or1-agent"]})
     assert response.status_code == 200, response.text
