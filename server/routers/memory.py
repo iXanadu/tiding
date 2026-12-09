@@ -59,6 +59,7 @@ from server.models import (
 )
 from server.services.audit_service import audit
 from server.services import mail_signal
+from server.services.principal_service import is_principal_credential_active
 from server.services.identity import (
     ADMIN_FLEET,
     autocorrect_address,
@@ -114,7 +115,7 @@ from server.services.memory_service import (
 )
 
 from server.services.inbox_authz import Decision, decision, inbox_read_scope
-from server.auth import is_owner_relay  # noqa: E402
+from server.auth import invalid_token_detail, is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -1638,7 +1639,8 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
     if req.reader_identity:
         own.add(req.reader_identity.strip().lower())
     poll_every = 2.0
-    refresh_at = started if policy.checking else float("inf")
+    credential = getattr(request.state, "principal_credential", None)
+    refresh_at = started if policy.checking or credential is not None else float("inf")
     allowed, refused = listen_set, []
     try:
         while True:
@@ -1646,8 +1648,11 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
             if now >= refresh_at:
                 # Age starts before the lookup. Never keep a connection across a sleep.
                 refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
-                async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
-                    allowed, refused, _ = scope
+                if credential is not None and not await is_principal_credential_active(credential):
+                    raise HTTPException(status_code=401, detail=invalid_token_detail())
+                if policy.checking:
+                    async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
+                        allowed, refused, _ = scope
             msgs = []
             if monotonic() < refresh_at:
                 msgs = await inbox_list(
