@@ -112,7 +112,7 @@ async def test_update_principal(db_pool):
     try:
         await ps.create_principal(name="test-update", type="human")
 
-        updated, _ = await ps.update_principal(
+        updated = await ps.update_principal(
             "test-update",
             is_admin=True,
             read_namespaces=["fleet", "beast"],
@@ -210,10 +210,9 @@ async def test_cached_token_dies_on_deactivate(db_pool, count_checkpw):
 @pytest.mark.asyncio
 async def test_cached_token_dies_on_rotation(db_pool, count_checkpw):
     try:
-        _, old = await ps.create_principal(name="test-token-cache-rot", type="agent")
+        principal, old = await ps.create_principal(name="test-token-cache-rot", type="agent")
         assert await ps.get_principal_by_token(old) is not None
-        new, _ = await ps.generate_token()
-        await ps.update_principal("test-token-cache-rot", token=new)
+        _, new = await ps.rotate_key(principal, "default", None)
         assert await ps.get_principal_by_token(old) is None
         assert (await ps.get_principal_by_token(new))["name"] == "test-token-cache-rot"
     finally:
@@ -369,7 +368,10 @@ async def test_token_lookup_populated_on_create(db_pool):
         pool = await ps.get_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT token_lookup FROM principals WHERE name = 'tl-create'"
+                """
+                SELECT k.token_lookup FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+                WHERE p.name = 'tl-create' AND k.name = 'default'
+                """
             )
         assert row["token_lookup"] == ps._token_lookup(raw_token)
         # Indexed fast path resolves
@@ -384,19 +386,30 @@ async def test_legacy_row_without_lookup_still_auths_and_backfills(db_pool):
     """Rows created before token_lookup existed: scan path matches, then
     backfills the lookup key so the next auth is indexed."""
     try:
-        _, raw_token = await ps.create_principal(name="tl-legacy", type="agent")
+        from server.db import _render_migrate_sql
+
+        raw_token = "legacy-fixture-secret"
+        hashed = await ps._hash_token(raw_token)
         pool = await ps.get_pool()
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE principals SET token_lookup = NULL WHERE name = 'tl-legacy'"
+                "INSERT INTO principals (name, type, token_hash) VALUES ('tl-legacy', 'agent', $1)",
+                hashed,
             )
+            await conn.execute(_render_migrate_sql())
         found = await ps.get_principal_by_token(raw_token)
         assert found and found["name"] == "tl-legacy"
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT token_lookup FROM principals WHERE name = 'tl-legacy'"
+                """
+                SELECT k.token_lookup, k.token_hash, p.token_lookup AS legacy_lookup
+                FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+                WHERE p.name = 'tl-legacy' AND k.name = 'default'
+                """
             )
         assert row["token_lookup"] == ps._token_lookup(raw_token)
+        assert row["token_hash"] == hashed
+        assert row["legacy_lookup"] is None
     finally:
         await _cleanup_principal("tl-legacy")
 
@@ -404,18 +417,25 @@ async def test_legacy_row_without_lookup_still_auths_and_backfills(db_pool):
 @pytest.mark.asyncio
 async def test_token_rotation_updates_lookup(db_pool):
     try:
-        await ps.create_principal(name="tl-rotate", type="agent")
-        updated, raw = await ps.update_principal("tl-rotate", token="rotated-test-credential")
-        assert raw == "rotated-test-credential"
-        found = await ps.get_principal_by_token("rotated-test-credential")
+        principal, previous = await ps.create_principal(name="tl-rotate", type="agent")
+        updated, raw = await ps.rotate_key(principal, "default", None)
+        assert updated["name"] == "default"
+        assert raw != previous
+        async with db_pool.acquire() as conn:
+            lookup = await conn.fetchval(
+                "SELECT token_lookup FROM principal_keys WHERE principal_id = $1", principal["id"],
+            )
+        assert lookup == ps._token_lookup(raw)
+        found = await ps.get_principal_by_token(raw)
         assert found and found["name"] == "tl-rotate"
     finally:
         await _cleanup_principal("tl-rotate")
 
 
 @pytest.mark.asyncio
-async def test_unknown_token_is_indexed_miss(db_pool):
+async def test_unknown_token_is_indexed_miss(db_pool, count_checkpw):
     assert await ps.get_principal_by_token("engram_no-such-token") is None
+    assert count_checkpw["n"] == 0
 
 
 @pytest.mark.asyncio

@@ -42,23 +42,26 @@ SCHEMA_COLUMNS = {
     "principals": "id:uuid name type is_admin:boolean token_hash token_lookup password_hash "
                   "read_namespaces:text[] write_namespaces:text[] active:boolean "
                   "created_at:timestamptz updated_at:timestamptz",
+    "principal_keys": "id:uuid principal_id:uuid name token_hash token_lookup "
+                      "created_at:timestamptz last_used_at:timestamptz active:boolean",
     "principal_aliases": "id:uuid principal_id:uuid alias source",
     "consent_grants": "id:uuid granter_id:uuid grantee_id:uuid granted_at:timestamptz "
                       "expires_at:timestamptz revoked_at:timestamptz",
     "audit_log": "id:uuid principal_id:uuid action target_principal_id:uuid detail created_at:timestamptz",
     "request_log": "id:bigint principal auth_source method path status:integer duration_ms:integer "
-                   "via_public:boolean machine project created_at:timestamptz",
+                   "via_public:boolean machine project principal_key created_at:timestamptz",
     "mail_signal": "id:bigint address principal key_hash issued_by created_at:timestamptz "
                    "revoked_at:timestamptz last_polled_at:timestamptz poll_count:bigint",
     "project_aliases": "old_name new_name created_by created_at:timestamptz",
     "address_roles": "role holder assigned_by assigned_at:timestamptz",
     "address_role_history": "id:bigint role holder assigned_by assigned_at:timestamptz ended_at:timestamptz",
 }
-READ_TABLES = ["memories", "principals", "project_aliases", "address_roles", "request_log"]
+READ_TABLES = ["memories", "principals", "principal_keys", "project_aliases", "address_roles", "request_log"]
 REQUIRED_INDEXES = {
     "idx_memories_embedding_hnsw",
     "idx_memories_search_text_trgm",
     "idx_principals_token_lookup",
+    "idx_principal_keys_lookup",
     "memories_namespace_key_scope_user_id_project_key",
 }
 

@@ -90,6 +90,21 @@ CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (id)
 -- CREATE TABLE no-ops, so an index here would reference the column before
 -- the migration adds it.
 
+CREATE TABLE IF NOT EXISTS principal_keys (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    principal_id    UUID NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL CHECK (name ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
+    token_hash      TEXT NOT NULL,
+    token_lookup    TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_used_at    TIMESTAMPTZ,
+    active          BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_lookup ON principal_keys (token_lookup);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_active_name
+    ON principal_keys (principal_id, name) WHERE active;
+CREATE INDEX IF NOT EXISTS idx_principal_keys_history ON principal_keys (principal_id, name);
+
 CREATE TABLE IF NOT EXISTS principal_aliases (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     principal_id        UUID NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
@@ -214,6 +229,7 @@ MIGRATE_SQL = """
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS via_public BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS project TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS principal_key TEXT;
 CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at);
 DO $$
@@ -370,23 +386,60 @@ BEGIN
             UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project);
     END IF;
 END $$;
+
+LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+DECLARE
+    conflicting_names TEXT;
+BEGIN
+    WITH verifiers AS (
+        SELECT p.name, p.token_lookup
+        FROM principals p
+        WHERE p.token_hash IS NOT NULL AND p.token_lookup IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM principal_keys k WHERE k.principal_id = p.id AND k.name = 'default'
+          )
+        UNION ALL
+        SELECT p.name, k.token_lookup
+        FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+        WHERE k.token_lookup IS NOT NULL
+    ), conflicts AS (
+        SELECT token_lookup FROM verifiers GROUP BY token_lookup HAVING COUNT(*) > 1
+    )
+    SELECT string_agg(DISTINCT name, ', ' ORDER BY name) INTO conflicting_names
+    FROM verifiers JOIN conflicts USING (token_lookup);
+
+    IF conflicting_names IS NOT NULL THEN
+        RAISE EXCEPTION 'Duplicate principal token lookups for: %', conflicting_names;
+    END IF;
+
+    INSERT INTO principal_keys (principal_id, name, token_hash, token_lookup, created_at)
+    SELECT p.id, 'default', p.token_hash, p.token_lookup, p.created_at
+    FROM principals p
+    WHERE p.token_hash IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM principal_keys k WHERE k.principal_id = p.id AND k.name = 'default'
+      );
+END $$;
 """
 
 
 async def init_pool() -> asyncpg.Pool:
     global pool
-    pool = await asyncpg.create_pool(
+    primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
         min_size=2,
         max_size=10,
         init=_init_connection,
     )
-    async with pool.acquire() as conn:
-        # SCHEMA_SQL first (CREATE TABLE IF NOT EXISTS — no-op on existing
-        # DBs, creates current shape on fresh ones). MIGRATE_SQL then alters
-        # in place to handle upgrades from older schemas.
-        await conn.execute(SCHEMA_SQL)
-        await conn.execute(_render_migrate_sql())
+    try:
+        async with primary_pool.acquire() as conn, conn.transaction():
+            await conn.execute(SCHEMA_SQL)
+            await conn.execute(_render_migrate_sql())
+    except BaseException:
+        await primary_pool.close()
+        raise
+    pool = primary_pool
     return pool
 
 

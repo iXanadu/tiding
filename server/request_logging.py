@@ -53,6 +53,7 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
             principal = getattr(request.state, "principal", None)
             await record_request(
                 principal=(principal or {}).get("name") if principal else None,
+                principal_key=getattr(request.state, "principal_key", None),
                 auth_source=getattr(request.state, "auth_source", None),
                 method=request.method,
                 # PATH ONLY — url.path excludes the query string by

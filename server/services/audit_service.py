@@ -46,21 +46,22 @@ async def audit(
 ) -> None:
     """Append one row to the write trail. Never raises."""
     try:
-        record = dict(detail)
-        if principal and principal.get("name"):
-            record["by"] = principal["name"]
         pool = await get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO audit_log (principal_id, action,
-                                       target_principal_id, detail)
-                VALUES ($1, $2, $3, $4)
-                """,
-                principal.get("id") if principal else None,
-                action,
-                target_principal_id,
-                json.dumps(record, separators=(",", ":"), default=str),
-            )
+            await write_audit(conn, action, principal, detail, target_principal_id)
     except Exception:
         logger.warning("audit write failed for action=%s", action, exc_info=True)
+
+
+async def write_audit(conn, action, principal, detail, target_principal_id):
+    record = dict(detail)
+    if principal and principal.get("name"):
+        record["by"] = principal["name"]
+    await conn.execute(
+        """
+        INSERT INTO audit_log (principal_id, action, target_principal_id, detail)
+        VALUES ($1, $2, $3, $4)
+        """,
+        (principal or {}).get("id"), action, target_principal_id,
+        json.dumps(record, separators=(",", ":"), default=str),
+    )

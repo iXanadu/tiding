@@ -1,15 +1,26 @@
 """Principal CRUD endpoints. Gated by admin_or_open (same pattern as /admin/*)."""
 
 import logging
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
+from server.auth import owner_relay_names
+from server.config import settings
 from server.dependencies import admin_or_open
 from server.models import (
+    PRINCIPAL_KEY_NAME_PATTERN,
     AliasCreate,
     AliasResponse,
     PrincipalCreate,
     PrincipalCreateResponse,
+    PrincipalKeyCreate,
+    PrincipalKeyListResponse,
+    PrincipalKeyResponse,
+    PrincipalKeyTokenResponse,
     PrincipalListResponse,
     PrincipalResponse,
     PrincipalUpdate,
@@ -20,14 +31,54 @@ from server.services.audit_service import audit
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin/principals", tags=["principals"])
+
+class PrincipalRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_principal_request(request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                raise HTTPException(
+                    status_code=422, detail=[
+                        {"msg": error["msg"], "type": error["type"]} for error in exc.errors()
+                    ],
+                ) from None
+            except (ps.KeyConflictError, ps.TokenConflictError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ps.KeyNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
+
+        return handle_principal_request
+
+
+router = APIRouter(prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute)
+KeyPath = Annotated[str, Path(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
+
+
+def _check_key_operator(name, caller):
+    owner = (settings.owner_principal_name or "").strip().lower()
+    if owner and (name == owner or name in owner_relay_names()):
+        if (caller or {}).get("name") != owner:
+            raise HTTPException(status_code=403, detail="Only the owner can change this principal's keys.")
+
+
+async def _key_target(name):
+    principal = await ps.get_principal(name)
+    if principal is None:
+        raise HTTPException(status_code=404, detail="Principal not found.")
+    return principal
 
 
 @router.post("", response_model=PrincipalCreateResponse)
 async def create_principal(
     req: PrincipalCreate,
+    response: Response,
     _caller=Depends(admin_or_open),
 ):
+    if req.type == "agent" or req.token:
+        _check_key_operator(req.name, _caller)
     logger.info("CREATE principal name=%s type=%s", req.name, req.type)
     try:
         principal, raw_token = await ps.create_principal(
@@ -39,11 +90,9 @@ async def create_principal(
             read_namespaces=req.read_namespaces,
             write_namespaces=req.write_namespaces,
         )
-    except Exception as e:
-        if "unique" in str(e).lower() or "duplicate" in str(e).lower():
-            raise HTTPException(status_code=409, detail=f"Principal '{req.name}' already exists.")
-        logger.exception("create_principal failed")
-        raise HTTPException(status_code=500, detail="internal error — see server logs")
+    except asyncpg.UniqueViolationError:
+        raise HTTPException(status_code=409, detail="Principal already exists.") from None
+    response.headers["Cache-Control"] = "no-store"
     return PrincipalCreateResponse(
         status="ok",
         principal=PrincipalResponse(**principal),
@@ -81,11 +130,10 @@ async def update_principal(
     req: PrincipalUpdate,
     _caller=Depends(admin_or_open),
 ):
-    updated, _ = await ps.update_principal(
+    updated = await ps.update_principal(
         name=name,
         is_admin=req.is_admin,
         password=req.password,
-        token=req.token,
         read_namespaces=req.read_namespaces,
         write_namespaces=req.write_namespaces,
         active=req.active,
@@ -102,7 +150,7 @@ async def update_principal(
             "fields": sorted(
                 f for f, v in (
                     ("is_admin", req.is_admin), ("password", req.password),
-                    ("token", req.token), ("read_namespaces", req.read_namespaces),
+                    ("read_namespaces", req.read_namespaces),
                     ("write_namespaces", req.write_namespaces), ("active", req.active),
                 ) if v is not None
             ),
@@ -131,22 +179,48 @@ async def deactivate_principal(
 @router.post("/{name}/token", response_model=TokenResponse)
 async def regenerate_token(
     name: str,
+    response: Response,
     _caller=Depends(admin_or_open),
 ):
-    raw, _ = await ps.generate_token()
-    updated, _ = await ps.update_principal(name=name, token=raw)
-    if not updated:
-        raise HTTPException(status_code=404, detail=f"Principal '{name}' not found.")
-    # THE row that was missing. A rotation is the event whose date nobody
-    # could answer during the 2026-08-16 incident. The raw token is NEVER
-    # recorded — only that a rotation happened, by whom, and when.
-    await audit(
-        action="principal.token_regenerate",
-        principal=_caller,
-        detail={"target": name},
-        target_principal_id=updated.get("id"),
-    )
+    _check_key_operator(name, _caller)
+    _, raw = await ps.rotate_key(await _key_target(name), "default", _caller)
+    response.headers["Cache-Control"] = "no-store"
     return TokenResponse(status="ok", principal_name=name, raw_token=raw)
+
+
+@router.get("/{name}/keys", response_model=PrincipalKeyListResponse)
+async def list_keys(name: str, caller=Depends(admin_or_open)):
+    keys = await ps.list_keys(await _key_target(name), caller)
+    return PrincipalKeyListResponse(status="ok", keys=keys)
+
+
+@router.post("/{name}/keys", response_model=PrincipalKeyTokenResponse)
+async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
+                    caller=Depends(admin_or_open)):
+    _check_key_operator(name, caller)
+    if req.name == "default":
+        raise HTTPException(status_code=422, detail="The default key name is reserved.")
+    key, raw = await ps.issue_key(await _key_target(name), req.name, caller)
+    response.headers["Cache-Control"] = "no-store"
+    return PrincipalKeyTokenResponse(status="ok", principal_name=name, key=key, raw_token=raw)
+
+
+@router.post("/{name}/keys/{key_name}/rotate", response_model=PrincipalKeyTokenResponse)
+async def rotate_key(name: str, key_name: KeyPath, response: Response,
+                     caller=Depends(admin_or_open)):
+    _check_key_operator(name, caller)
+    if key_name == "default":
+        raise HTTPException(status_code=422, detail="Rotate the default key via /token.")
+    key, raw = await ps.rotate_key(await _key_target(name), key_name, caller)
+    response.headers["Cache-Control"] = "no-store"
+    return PrincipalKeyTokenResponse(status="ok", principal_name=name, key=key, raw_token=raw)
+
+
+@router.delete("/{name}/keys/{key_name}", response_model=PrincipalKeyResponse)
+async def revoke_key(name: str, key_name: KeyPath, caller=Depends(admin_or_open)):
+    _check_key_operator(name, caller)
+    key = await ps.revoke_key(await _key_target(name), key_name, caller)
+    return PrincipalKeyResponse(**key)
 
 
 @router.post("/{name}/aliases", response_model=AliasResponse)

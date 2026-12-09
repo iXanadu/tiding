@@ -638,12 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **KEY-MULTI-1** *(IN-PROGRESS 2026-12-09, owner GO)* A principal can hold
-  only one token, so rotating it forces every machine that uses it to switch
-  at once, and one machine cannot be revoked alone. Build: several named keys
-  per principal, each issued, rotated and revoked on its own; permissions stay
-  on the principal. Order: `order/KEY-MULTI-1` in project memory.
-
 - **WAKE-NOTE-DEFANG-1** *(DEGRADING, security review 2026-12-09)* The
   free-text `note` field on wake lines is not passed through the fence's
   defang step. Wakes carry no owner verdict, so it cannot grant owner
