@@ -661,6 +661,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the owner's memories through the admin API. Same owner-only rule as
   KEY-PROTECT-1, other routes.
 
+- **ADMIN-SCOPE-1** *(DEGRADING, found 2026-12-09)* Admin is all or
+  nothing. A service that only needs to manage keys (the companion app's
+  key-management routes) must hold a full admin key. Add a narrower grant,
+  e.g. key management for unprotected principals only, then move that
+  service's key to it.
+
 - **OWNER-ALIAS-NAME-1** *(DEGRADING, KEY-PROTECT-1 security review N1)*
   A non-owner admin can create a new principal whose name equals one of the
   owner's aliases. The owner's account is unchanged, but lookups by that name
