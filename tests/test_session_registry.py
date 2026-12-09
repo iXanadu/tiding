@@ -75,10 +75,10 @@ async def test_three_same_provider_sessions_get_three_addresses(client, db_pool)
 
 @pytest.mark.asyncio
 async def test_concurrent_claims_never_collide(client, db_pool):
-    """The allocator is a compare-and-swap on the existing UNIQUE constraint.
+    """Concurrent callers get distinct seats from the same candidate list.
 
-    No advisory locks: concurrent inserts on one candidate are serialised by
-    the index, the loser advances to the next ordinal.
+    Report and enforce coordinate the mail check and write per candidate.
+    The unique index handles concurrent inserts in off mode.
     """
     await _clear(db_pool)
     results = await asyncio.gather(

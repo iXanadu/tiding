@@ -61,4 +61,5 @@ async def health():
         "version": SERVER_VERSION,
         "sha": SERVER_SHA,
         "started_at": SERVER_STARTED_AT,
+        "inbox_authz_mode": settings.inbox_authz_mode,
     }

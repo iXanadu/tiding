@@ -1,0 +1,211 @@
+"""Measure top-level PostgreSQL statements issued by inbox request paths."""
+
+from contextlib import contextmanager
+from hashlib import sha256
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+from server.config import settings
+from server.services import address_roles, project_alias
+
+# Counts include asyncpg transaction and pool-reset statements.
+# Release and get use the presence and owner-label behavior from 80baaca.
+BASELINE_SHA = "2edc396"
+BASELINE_COUNTS = {
+    "claim": 10, "renew": 6, "send": 15, "list": 7,
+    "ack": 4, "resolve": 4, "archive": 7, "release": 8,
+}
+# SHA-256 of the exact off-mode SQL strings, including whitespace.
+BASELINE_INBOX_QUERY_SHA256 = [
+    "62dfde35acd0ddb4831d4ca4d2439aeddcd4d02799e9f360b11c60036a899090",  # list
+    "b05d1fac5c0796d8f0edcd43e92c5f6f5c279076f8a256159964a12ae65bb8cc",  # cursor list
+    "79f861cb1548a996387a185c04aa7c788e91d5d2ddf3df578dfc73637f482663",  # unread count
+    "f8181bbaf216aff56e4adad7604953696712ec09fc57512981c8295739ae2dcb",  # unread by sender
+    "56e4192ea5ef94b04724e6e4ba79593898cb515fe6196dcad43e2d83d1ae63c6",  # get
+    "66f8e43ea3b0bd54ce749b250e4a99a45f16b96ee5f5c669508ac8d2020156c9",  # stale sweep
+]
+
+
+@contextmanager
+def record_statements(monkeypatch, *, exact=False):
+    statements = []
+    with monkeypatch.context() as patch:
+        for method in ("execute", "fetch", "fetchrow", "fetchval"):
+            original = getattr(asyncpg.Connection, method)
+
+            async def counted(self, sql, *args, _original=original, **kwargs):
+                statements.append(sql if exact else " ".join(sql.split()))
+                return await _original(self, sql, *args, **kwargs)
+
+            patch.setattr(asyncpg.Connection, method, counted)
+        yield statements
+
+
+@pytest.mark.asyncio
+async def test_off_matches_base_request_statement_counts(client, db_pool, monkeypatch):
+    if hasattr(settings, "inbox_authz_mode"):
+        monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    project = f"sql-count-{uuid4().hex[:12]}"
+    target = f"{project}-seat"
+    counts = {}
+    await project_alias.refresh(force=True)
+    await address_roles.refresh(force=True)
+
+    async def call(name, path, payload):
+        with record_statements(monkeypatch) as statements:
+            response = await client.post(path, json=payload)
+        assert response.status_code == 200, response.text
+        assert not any("pg_advisory_xact_lock(" in sql or "pg_advisory_lock(" in sql
+                       for sql in statements)
+        counts[name] = len(statements)
+        return response.json()
+
+    claim = {"session_key": f"{project}-key", "session_nonce": f"{project}-nonce",
+             "project": project, "provider": "codex", "preferred_seat": target}
+    try:
+        assert (await call("claim", "/session/claim", claim))["seat"] == target
+        assert (await call("renew", "/session/claim", claim))["seat"] == target
+        message = (await call("send", "/memory/send", {
+            "to": target, "body": "Statement count sample",
+        }))["id"]
+        await call("list", "/memory/inbox", {"listen_set": [target], "reader_identity": target,
+                                             "mark_delivered": True})
+        await call("ack", f"/memory/inbox/{message}/ack", {"reader_identity": target})
+        await call("resolve", f"/memory/inbox/{message}/resolve", {"reader_identity": target})
+        await call("archive", f"/memory/inbox/{message}/archive", {"reader_identity": target})
+        await call("release", "/session/release", {
+            name: claim[name] for name in ("project", "session_key", "session_nonce")
+        })
+        assert counts == BASELINE_COUNTS, BASELINE_SHA
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
+                              project, target)
+
+
+@pytest.mark.asyncio
+async def test_off_inbox_query_text_matches_base(client, db_pool, monkeypatch):
+    from server.services import memory_service
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    await project_alias.refresh(force=True)
+    await address_roles.refresh(force=True)
+    target = f"sql-text-{uuid4().hex[:12]}"
+    payload = {"listen_set": [target], "reader_identity": target}
+    with record_statements(monkeypatch, exact=True) as statements:
+        for path, body in (
+            ("/memory/inbox", payload),
+            ("/memory/inbox/wait", dict(payload, timeout_seconds=0)),
+        ):
+            response = await client.post(path, json=body)
+            assert response.status_code == 200, response.text
+        await memory_service.inbox_unread_count([target], target)
+        response = await client.post("/memory/inbox/unread-summary", json=payload)
+        assert response.status_code == 200, response.text
+        response = await client.post("/memory/get", json={
+            "namespace": settings.primary_namespace, "scope": "inbox", "user_id": target,
+            "key": f"inbox/{uuid4()}",
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "not_found"
+        await memory_service.inbox_autoresolve_stale(batch_size=0)
+    query_starts = (
+        "SELECT key, value, user_id, metadata, created_at FROM (", "SELECT count(*)",
+        "SELECT COALESCE(metadata->>'from'", "SELECT namespace, key, value, scope, user_id",
+        "UPDATE memories SET metadata = COALESCE",
+    )
+    captured = [sql for sql in statements if " ".join(sql.split()).startswith(query_starts)]
+    assert [sha256(sql.encode()).hexdigest() for sql in captured] == BASELINE_INBOX_QUERY_SHA256
+
+
+@pytest.mark.asyncio
+async def test_unrelated_seat_claims_and_message_updates_do_not_wait(client, db_pool, monkeypatch):
+    import asyncio
+
+    from server.services.inbox_authz import lock_names
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    project = f"lock-scope-{uuid4().hex[:12]}"
+    other = f"{project}-other"
+    target = f"{project}-seat"
+    try:
+        async with db_pool.acquire() as conn, conn.transaction():
+            await lock_names(conn, "seat", [other])
+            response = await asyncio.wait_for(client.post("/session/claim", json={
+                "session_key": f"{project}-session", "project": project,
+                "provider": "codex", "preferred_seat": target,
+            }), timeout=3)
+            assert response.status_code == 200, response.text
+            assert response.json()["seat"] == target
+        first, second = [
+            (await client.post("/memory/send", json={"to": target, "body": f"Sample {i}"})).json()["id"]
+            for i in range(2)
+        ]
+        async with db_pool.acquire() as conn, conn.transaction():
+            await conn.fetchval("SELECT id FROM memories WHERE key = $1 FOR UPDATE", first)
+            response = await asyncio.wait_for(client.post(f"/memory/inbox/{second}/ack", json={
+                "reader_identity": target,
+            }), timeout=3)
+            assert response.status_code == 200, response.text
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
+                              project, target)
+
+
+@pytest.mark.asyncio
+async def test_routine_seat_listing_only_counts_redactions(client, db_pool, monkeypatch, caplog):
+    from collections import Counter, defaultdict, deque
+
+    from server.services import inbox_authz, session_registry
+
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    monkeypatch.setattr(inbox_authz, "_counts", Counter())
+    monkeypatch.setattr(inbox_authz, "_recent",
+                        defaultdict(lambda: deque(maxlen=inbox_authz.REPORT_LIMIT)))
+    project = f"routine-list-{uuid4().hex[:12]}"
+    try:
+        await session_registry.seat_claim(project, project, "codex")
+        for _ in range(1000):
+            response = await client.post("/session/seats", json={"project": project})
+            assert response.status_code == 200
+        decision = inbox_authz.decision("/memory/inbox/resolve", {"name": "sample"})
+        assert decision.refuse("inbox_party_required", "sample-id") is False
+        report = inbox_authz.report_snapshot()
+        assert [row["endpoint"] for row in report["recent"]] == ["/memory/inbox/resolve"]
+        assert report["counts"] == [
+            {"endpoint": "/memory/inbox/resolve", "reason": "inbox_party_required", "count": 1},
+            {"endpoint": "/session/seats", "reason": "seat_credentials_private", "count": 1000},
+        ]
+        assert not any("seat_credentials_private" in record.getMessage()
+                       for record in caplog.records)
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
+
+
+@pytest.mark.asyncio
+async def test_long_poll_authorizes_addresses_once_across_database_rounds(
+    client, db_pool, monkeypatch,
+):
+    from server.services.principal_service import create_principal
+
+    monkeypatch.setattr(settings, "require_auth", True)
+    monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+    principal = f"poll-count-{uuid4().hex[:12]}"
+    _, token = await create_principal(principal, "agent", read_namespaces=[
+        settings.primary_namespace,
+    ])
+    try:
+        assert (await client.get("/health")).status_code == 200
+        with record_statements(monkeypatch) as statements:
+            response = await client.post("/memory/inbox/wait",
+                                         headers={"Authorization": f"Bearer {token}"},
+                                         json={"listen_set": [principal],
+                                               "timeout_seconds": 4.1})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "timeout"
+        assert sum("FROM seat_claimants h" in sql for sql in statements) == 1
+        assert sum("FROM principal_aliases a" in sql for sql in statements) == 1
+        assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) >= 3
+    finally:
+        await db_pool.execute("DELETE FROM principals WHERE name = $1", principal)

@@ -1045,22 +1045,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   in the inbox lifecycle path; the documented rule and the enforced rule
   differ. Detail in project memory (`vuln/INBOX-LIFECYCLE-AUTHZ-1`) until
   it ships. Design it together with SEAT-EXHAUST-1.
-  · Status: IN-PROGRESS since 2026-11-23, NOT SHIPPED. Build round 3
-  (criterion 29) started 2026-12-09 on branch authz-1. A review of the
-  whole lifecycle and seat-authority path ran before any build and widened
-  the scope: the same root (the server believes identity fields the caller
-  supplies) reaches the seat register as well as mail. One order covers
-  this item and INBOX-READ-SCOPE-1 (`order/INBOX-LIFECYCLE-AUTHZ-1` in
-  project memory). Built through four review rounds on a local branch that
-  is deliberately not pushed until it ships. The one rule without safe
-  wording (who holds a seat name that has records under two projects)
-  now has one: it held on paper on 2026-12-01 after five more rounds, and
-  it is in the order (rev 9). Next: a fresh build that first takes in
-  everything main gained since the branch, then review and an
-  independent attack pass. Enforce also waits on the launcher naming
-  seats by project rather than by folder. Ships behind a three-mode switch (off, report,
-  enforce), report first. Next steps are in project memory
-  (`startup/next`).
+  · Status: SHIPPED IN REPORT MODE 2026-12-09 (code default off; production
+  sets report and counts would-refuse cases without refusing). Remaining:
+  read the admin report, then switch production to enforce. Enforce waits
+  on the launcher naming seats by project rather than by folder, and on the
+  owner being told first. Per-session proof of seat ownership is separate
+  (TOKEN-BIND-1).
 
 - **TOKEN-BIND-1** *(DEGRADING, security, found 2026-11-23 by the same
   review)* `class:two-validations-disagree` A token identifies a principal

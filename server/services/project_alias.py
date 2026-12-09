@@ -51,6 +51,7 @@ CACHE_TTL_SECONDS = 30.0
 # old_name -> new_name, as stored (one hop). Resolution follows chains.
 _aliases: dict[str, str] = {}
 _loaded_at: float = 0.0
+_revision = 0
 
 
 def _norm(name: str | None) -> str:
@@ -68,7 +69,7 @@ def validate_project_name(name: str) -> str:
 
 async def refresh(force: bool = False) -> None:
     """Reload the alias map when stale (or always, with ``force``)."""
-    global _aliases, _loaded_at
+    global _aliases, _loaded_at, _revision
     # Standby refreshes once per validated dump, before it accepts requests.
     if not force and (settings.standby_mode or (
         _loaded_at and time.monotonic() - _loaded_at < CACHE_TTL_SECONDS
@@ -77,8 +78,15 @@ async def refresh(force: bool = False) -> None:
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("SELECT old_name, new_name FROM project_aliases")
-    _aliases = {r["old_name"]: r["new_name"] for r in rows}
+    aliases = {r["old_name"]: r["new_name"] for r in rows}
+    if aliases != _aliases:
+        _aliases = aliases
+        _revision += 1
     _loaded_at = time.monotonic()
+
+
+def revision() -> int:
+    return _revision
 
 
 def canonical(name: str | None) -> str | None:

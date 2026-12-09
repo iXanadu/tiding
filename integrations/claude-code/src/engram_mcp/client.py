@@ -152,7 +152,10 @@ def _decode_response(resp: httpx.Response, *, primary_path: str | None) -> dict:
     # primary-only presence and watch operations.
     _record_primary_response(resp, primary_path)
     if resp.status_code >= 400 and isinstance(body, dict):
-        detail = str(body.get("detail") or "").strip()
+        raw_detail = body.get("detail")
+        if isinstance(raw_detail, dict) and isinstance(raw_detail.get("code"), str):
+            raw_detail = raw_detail["code"]
+        detail = str(raw_detail or "").strip()
         if detail:
             raise httpx.HTTPStatusError(
                 f"{resp.status_code}: {detail}",

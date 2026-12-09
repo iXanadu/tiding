@@ -106,6 +106,7 @@ class DisposableDatabases:
                 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM CURRENT_USER;
                 REVOKE CREATE ON SCHEMA public FROM CURRENT_USER, PUBLIC, pg_database_owner;
                 REVOKE UPDATE, USAGE ON ALL SEQUENCES IN SCHEMA public FROM CURRENT_USER, PUBLIC;
+                REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM CURRENT_USER;
             """)
         finally:
             await conn.close()

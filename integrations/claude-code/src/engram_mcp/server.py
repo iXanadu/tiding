@@ -3133,8 +3133,9 @@ async def memory_resolve(
 
     Unlike archive (a global hard-hide for noise/mistakes), resolve records
     who closed the thread and when, and the message stays retrievable via
-    memory_inbox(unread_only=False) / include_resolved. Either party in a
-    thread may resolve. Use this to drain finished threads — shipped work,
+    memory_inbox(unread_only=False) / include_resolved. In enforce mode, you
+    must be the authenticated sender, the recipient address holder, or an
+    admin. Use this to drain finished threads — shipped work,
     FYIs whose loop is closed, wrong-session noise — so inboxes don't pile
     up as stale-but-open. Keep only threads that still need you to act.
 
@@ -3214,10 +3215,9 @@ async def memory_resolve_thread(
     says the room is over. An agent read exactly that and divided work with a
     counterparty that had been dead for 42 hours.
 
-    Only YOUR copies are touched. A fan-out lands one row per recipient, so
-    resolving is a statement about your handling of the thread, not a claim
-    over everyone else's inbox — your peers must drain their own. Resolved
-    mail is kept and stays retrievable via memory_inbox(include_resolved=True).
+    In enforce mode, the server uses the authenticated principal to select
+    the recipient addresses it holds. A fan-out lands one row per recipient.
+    Resolved mail stays retrievable via memory_inbox(include_resolved=True).
 
     Idempotent: an unknown or already-drained thread returns 0, so it is safe
     to call without checking first.

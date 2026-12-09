@@ -53,6 +53,83 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw ON memories
     USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64);
 CREATE INDEX IF NOT EXISTS idx_memories_key ON memories (key);
+
+-- Durable claimant of a flat inbox address. Active seat rows may be deleted
+-- at release or renamed, but mail can still be addressed to the old seat.
+CREATE TABLE IF NOT EXISTS seat_claimants (
+    namespace TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    project TEXT NOT NULL,
+    claimant TEXT,
+    host TEXT,
+    mail_blocked BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (namespace, seat, project)
+);
+
+ALTER TABLE seat_claimants ADD COLUMN IF NOT EXISTS host TEXT;
+ALTER TABLE seat_claimants ADD COLUMN IF NOT EXISTS mail_blocked BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE seat_claimants ALTER COLUMN claimant DROP NOT NULL;
+
+-- Retain marks written by earlier versions before an off-mode renewal can erase them.
+INSERT INTO seat_claimants (namespace, seat, project, mail_blocked)
+SELECT DISTINCT namespace, substr(key, 6), project, true FROM memories
+WHERE scope = 'seat' AND project IS NOT NULL AND metadata->>'inherited_mail_blocked' = 'true'
+ON CONFLICT (namespace, seat, project) DO UPDATE SET mail_blocked = true
+WHERE NOT seat_claimants.mail_blocked;
+
+CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- Death stamps and unchanged claim renewals have nothing to persist.
+    IF TG_OP = 'UPDATE' AND
+       (OLD.namespace, OLD.key, OLD.project, OLD.metadata->>'claimant_principal',
+        OLD.metadata->>'host', OLD.metadata->>'inherited_mail_blocked') IS NOT DISTINCT FROM
+       (NEW.namespace, NEW.key, NEW.project, NEW.metadata->>'claimant_principal',
+        NEW.metadata->>'host', NEW.metadata->>'inherited_mail_blocked') THEN
+        RETURN NEW;
+    END IF;
+    INSERT INTO seat_claimants (namespace, seat, project, claimant, host, mail_blocked)
+    VALUES (NEW.namespace, substr(NEW.key, 6), NEW.project,
+            CASE WHEN NEW.metadata->>'inherited_mail_blocked' IS DISTINCT FROM 'true'
+                 THEN NEW.metadata->>'claimant_principal' END,
+            CASE WHEN NEW.metadata->>'inherited_mail_blocked' IS DISTINCT FROM 'true'
+                 THEN NEW.metadata->>'host' END,
+            COALESCE(NEW.metadata->>'inherited_mail_blocked' = 'true', false))
+    ON CONFLICT (namespace, seat, project) DO UPDATE
+        SET claimant = CASE WHEN EXCLUDED.mail_blocked THEN seat_claimants.claimant
+                            ELSE EXCLUDED.claimant END,
+            host = CASE WHEN EXCLUDED.mail_blocked THEN seat_claimants.host ELSE EXCLUDED.host END,
+            mail_blocked = EXCLUDED.mail_blocked
+        WHERE seat_claimants.mail_blocked IS DISTINCT FROM EXCLUDED.mail_blocked
+           OR (NOT EXCLUDED.mail_blocked AND (seat_claimants.claimant, seat_claimants.host)
+               IS DISTINCT FROM (EXCLUDED.claimant, EXCLUDED.host));
+    RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER remember_seat_claimant
+AFTER INSERT OR UPDATE OF metadata ON memories
+FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
+                   AND (NEW.metadata->>'claimant_principal' IS NOT NULL
+                        OR NEW.metadata->>'inherited_mail_blocked' = 'true'))
+EXECUTE FUNCTION remember_seat_claimant();
+REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM PUBLIC;
+
+CREATE TABLE IF NOT EXISTS seat_homes (
+    namespace TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    project TEXT,
+    PRIMARY KEY (namespace, seat)
+);
+
+CREATE TABLE IF NOT EXISTS seat_merge_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    removed JSONB NOT NULL,
+    survivor JSONB NOT NULL,
+    history JSONB
+);
+
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
 CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories (namespace);

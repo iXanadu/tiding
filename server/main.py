@@ -19,7 +19,7 @@ from server.routers import (
     principals,
     session,
 )
-from server.services import address_roles, project_alias
+from server.services import address_roles, project_alias, seat_homes
 from server.services.cleanup_task import (
     expiration_cleanup_loop,
     inbox_autoresolve_loop,
@@ -192,6 +192,7 @@ async def lifespan(app: FastAPI):
     if settings.warn_unauthed:
         logger.info("WARN MODE: unauthenticated requests will be logged")
     await init_pool()
+    await seat_homes.prepare_mode(startup=True)
     await init_client()
     logger.info("Database pool and embedding client ready")
 
@@ -233,6 +234,7 @@ app = FastAPI(
 )
 
 app.add_middleware(PrincipalAuthMiddleware)
+app.add_middleware(seat_homes.SeatHomeTransitionMiddleware)
 # Operator config, empty by default (ENGRAM_CORS_ORIGINS). Was hardcoded to
 # https://claude.ai for an integration that never shipped — see config.py.
 # Registered only when an origin is actually configured, so the default server

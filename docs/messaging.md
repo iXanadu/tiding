@@ -493,7 +493,8 @@ Messages are coordination, not knowledge — they should *drain*:
 - `ack` — read it, per-reader (others still see it unread).
 - `reply` — answers *and* acks; threads automatically.
 - `resolve` — close the loop; the thread leaves everyone's default view
-  (kept, retrievable with `include_resolved`). Either party may resolve.
+  (kept, retrievable with `include_resolved`). In enforce mode, the server
+  accepts the authenticated sender, the recipient address holder, or an admin.
 - **`resolve-thread`** — drain a whole room in one call
   (`POST /memory/inbox/resolve-thread` with `thread_id` + `listen_set`).
   Closing a room and leaving its mail `open` is how a finished conversation
@@ -503,12 +504,123 @@ Messages are coordination, not knowledge — they should *drain*:
   in practice nothing gets drained. Scoped to **your own copies** — a fan-out
   lands one row per recipient, so one participant tidying up must not hide
   mail its peers haven't read. Idempotent: an unknown or already-drained
-  thread returns `0`, so a closer can call it unconditionally.
+  thread returns `0` within the addresses the caller holds.
 - `supersede` — sender revises; the old message marks itself replaced.
 - **Staleness** — unhandled mail older than 72h is flagged "verify before
   acting" — annotated, never auto-deleted.
 
 Small-limit reads always return the **newest** N, oldest-first for reading.
+
+### Inbox authorization rollout
+
+Set `ENGRAM_INBOX_AUTHZ_MODE` to `off` (default), `report`, or `enforce`.
+`GET /health` reports the active mode in `inbox_authz_mode`.
+
+- `report` evaluates the policy and preserves legacy request behavior.
+  Counters start when the process starts and record one would-refuse decision
+  per request. `GET /admin/inbox-authz/report` shows `counting_since`, totals
+  by endpoint and reason, the breakdown by principal, and up to 200 recent
+  records per endpoint, reason, and principal. The server logs each counted
+  decision with its time, principal, endpoint, reason, and available target
+  ID. Routine seat listings that would redact foreign session keys are the
+  exception. They update the count alone. Session keys remain visible to
+  every caller who can list seats in report mode. A direct lookup by session
+  key still produces a recent record. A process restart drops the counters
+  and recent records. Administrators can find durable mailbox blocks under
+  `mail_blocked_seats`, which reads retained seat history.
+- `enforce` applies the restrictions below. Full policy refusals return 403
+  with `{"detail":{"code":"<reason>"}}`. For mixed-address reads the API still
+  returns authorized results, with optional `refused_addresses` and
+  `refusal_code`. Thread resolution and credential redaction can return an
+  optional `refusal_code` alongside successful work.
+- `off` restores the legacy request paths. Additional claimant checks,
+  actor attribution, and authorization locks are disabled. Renewing a live
+  seat in off mode can remove the claimant and block from the live row's
+  metadata. Retained claimant history and durable mailbox blocks survive
+  off-mode renewals, releases, and reclaims.
+
+A new authenticated seat claim records its principal. Release and death leave
+the last claimant available for mail addressed to the closed seat. An existing
+live seat without claimant metadata can establish ownership by repeating its
+claim with both the registered session key and nonce. The server logs that
+first attribution. A closed or unattested legacy seat grants no authority
+through its provider, the shape of its name, or any claimed reader label.
+Its sender can still act on the messages they sent, and admins retain access.
+
+A seat ending in `-claude`, `-grok`, `-codex`, `-cursor`, or `-gpt`, with
+an optional ordinal of 2 or higher, belongs to the project spelled by the
+rest of its name. Project aliases share that home. Other flat seat names
+receive a stored role home on their first grant in report or enforce. A role
+home survives release and death. On entry into report or enforce, role names
+without a home are backfilled from seat records and retained history. Names
+with records in multiple project families become contested. Enforce allocates
+another seat for a contested or foreign home.
+
+On entry into report or enforce, duplicate records within a project family
+merge into the oldest record, preserving its creation time and claimant
+history. A mailbox block on any history in that family survives the merge.
+Claims, releases, and death certificates then use the canonical project.
+A project named after another family's ordinal or lane gives its occupants
+access through their exact seats only.
+
+In report or enforce, the admin report includes `seat_homes`,
+`contested_seats`, `seat_merge_snapshots`, and `home_refused_seats`.
+An admin can set a role home with
+`PUT /admin/inbox-authz/seat-homes/{seat}?project={project}` or clear an
+uncontested role home by omitting the project. Changes enter the audit log.
+Off mode leaves stored homes untouched.
+
+Provider names used on new claims must be single tokens of lowercase letters
+and digits in enforce mode. Report records other provider names and accepts
+the request. Unlisted single-token providers allocate role names.
+
+A seat claim that report mode grants despite an inherited-mail refusal
+records the new claimant and saves a durable mark for the seat name and
+project. Its report record identifies the seat as `mail_blocked_seat`. In
+enforce mode a durable mark or a different principal in retained claimant
+history blocks access to all mail addressed to that seat, including new
+mail. The claimant can still renew, release, or file a death certificate.
+Lane, project, and machine access follow their usual rules. An accepted
+fresh claim clears the mark when made by the previous recorded claimant, by
+an admin, or when the name has no open mail.
+
+A live seat with empty history and no durable mark re-attests fully with its
+registered session key and nonce. This also applies to a claim made during
+off mode when the server has no evidence of another claimant or refusal.
+
+A principal holds its own name, its registered aliases, and the seat, lane,
+project, and machine addresses backed by its recorded claims. The server
+uses the registered host for machine and host-qualified addresses.
+During a long-poll request, the server refreshes address permissions at most
+once every 30 seconds and discards results based on permissions 30 seconds old
+or older. Losing an address stops delivery through that wait within 30 seconds.
+Project and host supplied at claim time are assertions carried by the claim.
+Verifying those assertions independently is tracked under TOKEN-BIND-1.
+An admin can access all addresses. An owner-relay token remains scoped to the
+owner's mail and cannot archive mail, act as an admin, or use session routes.
+
+The original sending principal may supersede a message. The authenticated
+sender or a recipient address holder may acknowledge, resolve, or archive it.
+Only a recipient holder's ack qualifies an open message for stale auto-resolve
+in enforce mode. A claimed identity label can be retained for per-reader
+display. Actor attribution comes from the principal authenticated by the
+server.
+
+| Code | Enforced rule |
+| --- | --- |
+| `inbox_party_required` | Message access or mutation requires the authenticated sender or a recipient address holder. |
+| `inbox_sender_required` | Supersede requires the message's original sending principal. |
+| `inbox_address_not_held` | Recipient-scoped reads and thread resolution require a recorded address association. |
+| `wake_recipient_not_sendable` | The wake destination must pass mail recipient validation. |
+| `seat_claimant_required` | Seat operations and inheritance require the recorded claimant or an admin. |
+| `seat_credentials_private` | Seat listings redact credentials for other principals. |
+| `seat_occupant_mismatch` | A death certificate must name the current occupant and match its nonce when it has one. |
+| `seat_write_required` | A death certificate requires write access to the registry namespace. |
+| `seat_address_collision` | The seat name is reserved for another address type. |
+| `seat_home_mismatch` | The seat name belongs to a different project family. |
+| `seat_home_contested` | A role name has conflicting project history and awaits an administrator. |
+| `provider-not-single-token` | The claim provider must use lowercase letters and digits only. |
+| `protocol_scope_requires_endpoint` | Mail and registry records are written through their dedicated endpoints. |
 
 ### Handled: was that ask ever answered?
 

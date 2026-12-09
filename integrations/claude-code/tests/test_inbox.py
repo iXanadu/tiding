@@ -767,10 +767,14 @@ async def test_memory_resolve_batch_deduplicates_and_forwards_guidance_once(resp
     assert result.count(guidance) == 1
 
 
+@pytest.mark.parametrize(("detail", "reason"), [
+    ({"code": "inbox_party_required"}, "inbox_party_required"),
+    ("Legacy refusal\nwith two lines", "Legacy refusal with two lines"),
+])
 @respx.mock(base_url="http://localhost:8920")
-async def test_memory_resolve_batch_continues_after_a_denial(respx_mock):
+async def test_memory_resolve_batch_continues_after_a_denial(respx_mock, detail, reason):
     denied = respx_mock.post("/memory/inbox/inbox/denied/resolve").mock(
-        return_value=httpx.Response(403, json={"detail": "Only a party\nmay resolve"})
+        return_value=httpx.Response(403, json={"detail": detail})
     )
     allowed = respx_mock.post("/memory/inbox/inbox/m1/resolve").mock(
         return_value=httpx.Response(200, json={"id": "inbox/m1"})
@@ -784,7 +788,7 @@ async def test_memory_resolve_batch_continues_after_a_denial(respx_mock):
 
     assert denied.call_count == allowed.call_count == 1
     assert "Resolved 1 of 2 as engram@hosta" in result.splitlines()
-    assert "- Failed inbox/denied (403: Only a party may resolve)" in result.splitlines()
+    assert f"- Failed inbox/denied (403: {reason})" in result.splitlines()
     assert "- Resolved inbox/m1" in result.splitlines()
 
 
@@ -820,7 +824,7 @@ async def test_memory_resolve_batch_omits_guidance_after_partial_failure(respx_m
         return_value=httpx.Response(200, json={"id": "inbox/ok", "guidance": guidance})
     )
     respx_mock.post("/memory/inbox/inbox/denied/resolve").mock(
-        return_value=httpx.Response(403, json={"detail": "Only a party may resolve"})
+        return_value=httpx.Response(403, json={"detail": {"code": "inbox_party_required"}})
     )
 
     result = await memory_resolve(
