@@ -638,17 +638,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **OWNER-PRINCIPAL-DELETE-1** *(DEGRADING, KEY-MULTI-1 security review r2,
-  N3)* A non-owner admin can DELETE the configured owner principal. KEY-MULTI-1
-  guards creation and reactivation of owner principals only. Detail:
-  `security/key-multi-1-r2` in project memory.
-
-- **PROTECTED-PRINCIPAL-CRUD-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N1)*
-  Extend the owner-principal guard to every principal mutation (update,
-  key changes), not just create and reactivate. Related: a disabled owner
-  cannot reactivate itself through the admin API because its own key no
-  longer authenticates; the recovery path is a replacement under a new name.
-  Detail: `report/key-multi-1-build`.
+- **KEY-PROTECT-1** *(security, IN-PROGRESS 2026-12-09; outside counsel
+  finding, PM-confirmed)* The owner's account can be changed by another admin:
+  only create, re-activate and key operations check for the owner. Edits,
+  disable and delete must be owner-only too. Order `order/key-protect-1` in
+  project memory.
 
 - **BOOTSTRAP-COLLISION-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N2)* No
   recovery path when the bootstrap admin collides with an existing principal
