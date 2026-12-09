@@ -1028,7 +1028,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   in the inbox lifecycle path; the documented rule and the enforced rule
   differ. Detail in project memory (`vuln/INBOX-LIFECYCLE-AUTHZ-1`) until
   it ships. Design it together with SEAT-EXHAUST-1.
-  · Status: IN-PROGRESS since 2026-11-23, NOT SHIPPED. A review of the
+  · Status: IN-PROGRESS since 2026-11-23, NOT SHIPPED. Build round 3
+  (criterion 29) started 2026-12-09 on branch authz-1. A review of the
   whole lifecycle and seat-authority path ran before any build and widened
   the scope: the same root (the server believes identity fields the caller
   supplies) reaches the seat register as well as mail. One order covers
