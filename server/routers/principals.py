@@ -57,11 +57,11 @@ router = APIRouter(prefix="/admin/principals", tags=["principals"], route_class=
 KeyPath = Annotated[str, Path(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
 
 
-def _check_key_operator(name, caller):
+def _require_owner_for_protected_principal(name, caller):
     owner = (settings.owner_principal_name or "").strip().lower()
     if owner and (name == owner or name in owner_relay_names()):
         if (caller or {}).get("name") != owner:
-            raise HTTPException(status_code=403, detail="Only the owner can change this principal's keys.")
+            raise HTTPException(status_code=403, detail="This operation requires the configured owner.")
 
 
 async def _key_target(name):
@@ -77,8 +77,7 @@ async def create_principal(
     response: Response,
     _caller=Depends(admin_or_open),
 ):
-    if req.type == "agent" or req.token:
-        _check_key_operator(req.name, _caller)
+    _require_owner_for_protected_principal(req.name, _caller)
     logger.info("CREATE principal name=%s type=%s", req.name, req.type)
     try:
         principal, raw_token = await ps.create_principal(
@@ -130,6 +129,8 @@ async def update_principal(
     req: PrincipalUpdate,
     _caller=Depends(admin_or_open),
 ):
+    if req.active is True:
+        _require_owner_for_protected_principal(name, _caller)
     updated = await ps.update_principal(
         name=name,
         is_admin=req.is_admin,
@@ -182,7 +183,7 @@ async def regenerate_token(
     response: Response,
     _caller=Depends(admin_or_open),
 ):
-    _check_key_operator(name, _caller)
+    _require_owner_for_protected_principal(name, _caller)
     _, raw = await ps.rotate_key(await _key_target(name), "default", _caller)
     response.headers["Cache-Control"] = "no-store"
     return TokenResponse(status="ok", principal_name=name, raw_token=raw)
@@ -197,7 +198,7 @@ async def list_keys(name: str, caller=Depends(admin_or_open)):
 @router.post("/{name}/keys", response_model=PrincipalKeyTokenResponse)
 async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
                     caller=Depends(admin_or_open)):
-    _check_key_operator(name, caller)
+    _require_owner_for_protected_principal(name, caller)
     if req.name == "default":
         raise HTTPException(status_code=422, detail="The default key name is reserved.")
     key, raw = await ps.issue_key(await _key_target(name), req.name, caller)
@@ -208,7 +209,7 @@ async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
 @router.post("/{name}/keys/{key_name}/rotate", response_model=PrincipalKeyTokenResponse)
 async def rotate_key(name: str, key_name: KeyPath, response: Response,
                      caller=Depends(admin_or_open)):
-    _check_key_operator(name, caller)
+    _require_owner_for_protected_principal(name, caller)
     if key_name == "default":
         raise HTTPException(status_code=422, detail="Rotate the default key via /token.")
     key, raw = await ps.rotate_key(await _key_target(name), key_name, caller)
@@ -218,7 +219,7 @@ async def rotate_key(name: str, key_name: KeyPath, response: Response,
 
 @router.delete("/{name}/keys/{key_name}", response_model=PrincipalKeyResponse)
 async def revoke_key(name: str, key_name: KeyPath, caller=Depends(admin_or_open)):
-    _check_key_operator(name, caller)
+    _require_owner_for_protected_principal(name, caller)
     key = await ps.revoke_key(await _key_target(name), key_name, caller)
     return PrincipalKeyResponse(**key)
 

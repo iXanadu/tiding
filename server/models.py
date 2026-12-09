@@ -600,9 +600,12 @@ class PrincipalUpdate(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def reject_token_update(cls, value):
-        if isinstance(value, dict) and "token" in value:
-            raise ValueError("Use the token rotation endpoint.")
+    def reject_immutable_fields(cls, value):
+        if isinstance(value, dict):
+            if "token" in value:
+                raise ValueError("Use the token rotation endpoint.")
+            if "name" in value:
+                raise ValueError("Principal names cannot be changed.")
         return value
 
 

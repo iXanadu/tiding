@@ -280,6 +280,62 @@ async def test_non_owner_cannot_create_protected_relay_with_a_key(client, monkey
     assert await ps.get_principal(relay) is None
 
 
+@pytest.mark.parametrize("protect_relay", [False, True], ids=["owner", "relay"])
+async def test_non_owner_cannot_create_tokenless_protected_principal(
+    client, monkeypatch, principals, protect_relay,
+):
+    admin, token = await principals("admin", is_admin=True)
+    owner_name = admin["name"] + "-owner"
+    relay_name = admin["name"] + "-relay"
+    monkeypatch.setattr(settings, "owner_principal_name", owner_name)
+    monkeypatch.setattr(settings, "owner_relay_principals", relay_name)
+    name = relay_name if protect_relay else owner_name
+
+    response = await client.post("/admin/principals", headers=bearer(token), json={
+        "name": name.upper(), "type": "human",
+    })
+    assert response.status_code == 403
+    assert await ps.get_principal(name) is None
+
+
+@pytest.mark.parametrize("protect_relay", [False, True], ids=["owner", "relay"])
+async def test_non_owner_cannot_reactivate_protected_principal(
+    client, monkeypatch, principals, protect_relay,
+):
+    owner, owner_token = await principals("owner", is_admin=True)
+    relay, relay_token = await principals("relay")
+    _, admin_token = await principals("admin", is_admin=True)
+    monkeypatch.setattr(settings, "owner_principal_name", owner["name"])
+    monkeypatch.setattr(settings, "owner_relay_principals", relay["name"])
+    name = (relay if protect_relay else owner)["name"]
+    path = f"/admin/principals/{name}"
+
+    assert (await client.delete(path, headers=bearer(admin_token))).status_code == 200
+    response = await client.patch(path, headers=bearer(admin_token), json={"active": True})
+    assert response.status_code == 403
+    assert (await ps.get_principal(name))["active"] is False
+    assert await ps.get_principal_by_token(relay_token if protect_relay else owner_token) is None
+
+    if protect_relay:
+        response = await client.patch(path, headers=bearer(owner_token), json={"active": True})
+        assert response.status_code == 200 and response.json()["active"] is True
+        assert (await ps.get_principal_by_token(relay_token))["name"] == name
+
+
+async def test_principal_patch_cannot_rename_to_a_protected_name(client, monkeypatch, principals):
+    admin, admin_token = await principals("admin", is_admin=True)
+    name = admin["name"] + "-relay"
+    monkeypatch.setattr(settings, "owner_principal_name", admin["name"] + "-owner")
+    monkeypatch.setattr(settings, "owner_relay_principals", name)
+
+    response = await client.patch(f"/admin/principals/{admin['name']}", headers=bearer(admin_token), json={
+        "name": name, "active": False,
+    })
+    assert response.status_code == 422
+    assert await ps.get_principal(name) is None
+    assert (await ps.get_principal(admin["name"]))["active"] is True
+
+
 async def test_migration_is_idempotent_and_cannot_restore_retired_default(client, db_pool, principals):
     _, admin = await principals("admin", is_admin=True)
     name = f"key-migrate-{uuid4().hex[:8]}"

@@ -116,12 +116,18 @@ or `ENGRAM_ADMIN_TOKEN_FILE` (a file containing the bare token), then run
 `scripts/issue-principal-key.py`. It creates a `0600` file in
 `~/.config/engram/identities/` and refuses to overwrite an existing file.
 Use the same `ENGRAM_IDENTITY` in the machine's bridge configuration.
+Use `ENGRAM_ADMIN_TOKEN_FILE` in a script that runs with shell tracing (`set -x`).
 On a fresh install, create the owner principal before setting `ENGRAM_OWNER_PRINCIPAL_NAME`.
+
+Plan a full primary restart for the named-key migration. Stop all old
+primary workers before starting the new release so every worker uses the
+same credential store. Restore a post-migration snapshot for the standby.
 
 The admin principal API lists, rotates, and revokes keys by name. Rotation
 or revocation takes effect at the next principal authentication on the
 primary and after the next successful restore on the standby, where the
-hard snapshot age limit also applies. The shared `ENGRAM_API_TOKEN` in
+hard snapshot age limit also applies. If you revoke the reserved `default`
+key, issue a replacement under a new name. The shared `ENGRAM_API_TOKEN` in
 enrichment mode is a separate credential rotated through the environment.
 
 ## A second session in the same folder (seats)
