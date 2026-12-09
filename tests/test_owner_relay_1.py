@@ -83,6 +83,12 @@ async def test_relay_send_is_the_owners_word_and_only_the_owners(client, relay, 
     assert md["authority"] is True
     assert md["from_principal"] == RELAY
     assert md["from"] == "owner"
+    assert "owner_message" not in md
+    response = await client.post("/memory/inbox", json={"listen_set": ["or1-agent"]})
+    assert response.status_code == 200, response.text
+    message, = response.json()["messages"]
+    assert message["id"] == r.json()["id"]
+    assert message["owner_message"] is True
 
 
 @pytest.mark.asyncio

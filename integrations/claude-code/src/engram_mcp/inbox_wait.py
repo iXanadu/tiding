@@ -38,7 +38,7 @@ import httpx
 
 from engram_mcp.client import MemoryClient
 from engram_mcp.config import settings
-from engram_mcp.fence import _fence_body
+from engram_mcp.fence import _defang, _fence_body, _owner_badge
 from engram_mcp.identity import (
     compute_identity,
     derive_project_name,
@@ -383,6 +383,19 @@ def _emit_wake(w: dict) -> None:
 WAKE_BODY_CAP = 4000
 
 
+def _mail_wake_header(msg: dict) -> dict:
+    header = {
+        "id": _defang(msg.get("id")),
+        "from": _defang(msg.get("from") or msg.get("from_")),
+        "subject": _defang(msg.get("subject", "")),
+    }
+    if msg.get("owner_message") is True:
+        header["sender_badge"] = _owner_badge(msg)
+    elif msg.get("authority") is True and msg.get("from_principal"):
+        header["sender_badge"] = f"[peer: {_defang(msg['from_principal'])}]"
+    return header
+
+
 def _emit(msg: dict) -> None:
     """Print one compact JSON line per new message (Monitor → one wake each)."""
     raw = msg.get("body") or ""
@@ -390,10 +403,8 @@ def _emit(msg: dict) -> None:
     _out(
         json.dumps(
             {
-                "id": msg.get("id"),
-                "from": msg.get("from") or msg.get("from_"),
-                "subject": msg.get("subject", ""),
-                "thread_id": msg.get("thread_id"),
+                **_mail_wake_header(msg),
+                "thread_id": _defang(msg.get("thread_id")),
                 "created_at": msg.get("created_at"),
                 "intent": msg.get("intent"),
                 "body_truncated": truncated,
@@ -401,10 +412,7 @@ def _emit(msg: dict) -> None:
                 # (Claude Code's Monitor shows ~500 chars, then "…(truncated)"),
                 # and a cut must take the body's tail — never the id, sender,
                 # intent or the flag that says whether the body is whole.
-                # Fenced as DATA: a body is the sender's words, and a wake line
-                # lands in the reader's context — unfenced, one agent's orders
-                # to a third party read as the reader's own (CURSOR-ROOMBLIND-1).
-                "body": _fence_body(raw[:WAKE_BODY_CAP]),
+                "body": _fence_body(raw[:WAKE_BODY_CAP], owner_message=msg.get("owner_message") is True),
             },
             separators=(",", ":"),
         ),
@@ -576,10 +584,9 @@ def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
                             "unread_count": a["unread_count"],
                             "oldest_at": a["oldest_at"],
                             "newest_at": a["newest_at"],
-                            "top_senders": sorted(
-                                a["senders"], key=a["senders"].get,
-                                reverse=True,
-                            )[:3],
+                            "top_senders": [_defang(sender) for sender in sorted(
+                                a["senders"], key=a["senders"].get, reverse=True,
+                            )[:3]],
                         }
                         for to, a in per_addr.items()
                     },
@@ -601,9 +608,7 @@ def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
                         "memory_inbox"
                     ),
                     "count": len(authority),
-                    "id": newest.get("id"),
-                    "from": newest.get("from") or newest.get("from_"),
-                    "subject": newest.get("subject", ""),
+                    **_mail_wake_header(newest),
                     "created_at": newest.get("created_at"),
                 },
                 separators=(",", ":"),

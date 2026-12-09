@@ -189,6 +189,7 @@ class MemoryItem(BaseModel):
     # MEM-3 lifecycle. None = live (every pre-lifecycle row). "superseded"
     # appears only on include_superseded reads — default search excludes them.
     status: str | None = None
+    owner_message: bool | None = None  # server verdict for inbox rows
 
 
 class InboxBanner(BaseModel):
@@ -395,6 +396,7 @@ class MemoryListItem(BaseModel):
     expires_at: datetime | None = None
     metadata: dict | None = None
     owner: str | None = None
+    owner_message: bool | None = None  # server verdict for inbox rows
 
 
 class MemoryUpdateRequest(_NamespacedRequest):
@@ -783,7 +785,8 @@ class InboxMessage(BaseModel):
     # self-asserted label; these two are derived from the authenticated token
     # and cannot be spoofed by the client.
     from_principal: str | None = None  # which principal actually sent it (None = unverified/legacy/anon)
-    authority: bool = False            # the sending principal is an owner (is_admin)
+    authority: bool = False            # legacy admin/relay authority
+    owner_message: bool = False        # configured owner's own words
     # RELAY-1: the AUTHOR when an admin-token relay sent this on someone's
     # behalf. Set ⇒ `from_principal` is the relay's principal (who sent),
     # `relayed_from` is whose words these are, and `authority` is False

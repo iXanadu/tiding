@@ -2083,7 +2083,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (`frontdoor/`). DEPLOYED and independently reviewed (cross-model PASS at
   461e77e). First client connected 2026-10-29. Remaining: audit refresh and the
   library revocation endpoint; consider a per-URI callback allow-list and a
-  global (not per-IP) passphrase limit. CIMD is still untested. Runbook and
+  global (not per-IP) passphrase limit. CIMD is still untested. Apply
+  owner-message framing to the remote inbox tool. Runbook and
   the KV-consistency limits are in `frontdoor/README.md`.
 
 - **ASSIST-1** *(owner GO 2026-11-15; repo half shipped, relay proven in

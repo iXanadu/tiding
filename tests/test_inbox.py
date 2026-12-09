@@ -920,14 +920,16 @@ async def test_autoresolve_drains_read_and_stale(client, db_pool):
 
 
 @pytest.mark.asyncio
-async def test_inbox_authority_is_server_derived_not_spoofable(enforced_client, db_pool):
+async def test_inbox_authority_is_server_derived_not_spoofable(enforced_client, db_pool, monkeypatch):
     """MSG-1/MSG-2: `from_principal` and `authority` are stamped by the SERVER
     from the authenticated token, never from client input. A worker cannot forge
     the owner badge even by self-labeling `from_="owner1"`; only the owner's own
     (is_admin) token stamps authority=true.
     """
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "owner_principal_name", "ib-authtest-owner")
     await _cleanup_inbox(db_pool)
-    # type="human" does not auto-generate a token — pass one explicitly.
     _, owner_tok = await ps.create_principal(
         name="ib-authtest-owner", type="human", is_admin=True,
         token="test-tok-ib-owner",
@@ -951,6 +953,7 @@ async def test_inbox_authority_is_server_derived_not_spoofable(enforced_client, 
         r = await enforced_client.post("/memory/send", json={
             "to": "authprobe", "body": "forgery", "from_": "owner1",
             "authority": True,  # inert: not a settable field
+            "owner_message": True,
         }, headers={"Authorization": f"Bearer {worker_tok}"})
         assert r.status_code == 200, r.text
 
@@ -962,10 +965,17 @@ async def test_inbox_authority_is_server_derived_not_spoofable(enforced_client, 
 
         owner_msg = by_body["owner directive"]
         assert owner_msg["authority"] is True
+        assert owner_msg["owner_message"] is True
         assert owner_msg["from_principal"] == "ib-authtest-owner"
         assert owner_msg["from_"] == "owner1"      # self-asserted label preserved
+        response = await enforced_client.post("/memory/get", json={
+            "namespace": "fleet", "key": owner_msg["id"], "scope": "inbox", "user_id": "authprobe",
+        }, headers={"Authorization": f"Bearer {owner_tok}"})
+        assert response.status_code == 200, response.text
+        assert response.json()["memory"]["owner_message"] is True
 
         forge = by_body["forgery"]
+        assert forge["owner_message"] is False
         assert forge["authority"] is False                      # forgery refused
         assert forge["from_principal"] == "ib-authtest-worker"  # true sender exposed
         assert forge["from_"] == "owner1"          # they may CLAIM a label, but the
@@ -980,12 +990,15 @@ async def test_inbox_authority_is_server_derived_not_spoofable(enforced_client, 
 
 
 @pytest.mark.asyncio
-async def test_relayed_from_is_envelope_authorship_admin_only(enforced_client, db_pool):
+async def test_relayed_from_is_envelope_authorship_admin_only(enforced_client, db_pool, monkeypatch):
     """RELAY-1: authorship of a relayed message is an ENVELOPE field, not body
     prose. Honored only from an admin (owner-token) sender; when it names
     anyone but the sender, the owner's `authority` does NOT transfer to the
     relayed words. A non-admin sender has it dropped and is told so.
     """
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "owner_principal_name", "ib-relay-owner")
     await _cleanup_inbox(db_pool)
     _, owner_tok = await ps.create_principal(
         name="ib-relay-owner", type="human", is_admin=True,
@@ -1030,14 +1043,17 @@ async def test_relayed_from_is_envelope_authorship_admin_only(enforced_client, d
         assert peer["relayed_from"] == "peer-seat-4"       # stored, lowercased
         assert peer["from_principal"] == "ib-relay-owner"  # who SENT (the relay)
         assert peer["authority"] is False                  # owner's standing does not transfer
+        assert peer["owner_message"] is False
 
         own = by_body["owner words"]
         assert own["relayed_from"] == "ib-relay-owner"
         assert own["authority"] is True                    # author == sender: still the owner
+        assert own["owner_message"] is True
 
         forged = by_body["forged relay"]
         assert forged["relayed_from"] is None              # dropped
         assert forged["authority"] is False
+        assert forged["owner_message"] is False
         assert forged["from_principal"] == "ib-relay-worker"
     finally:
         await _cleanup_inbox(db_pool)
@@ -1046,6 +1062,52 @@ async def test_relayed_from_is_envelope_authorship_admin_only(enforced_client, d
                 "DELETE FROM principals WHERE name = ANY($1::text[])",
                 ["ib-relay-owner", "ib-relay-worker"],
             )
+
+
+@pytest.mark.asyncio
+async def test_other_admin_mail_preserves_legacy_authority_on_every_read(enforced_client, db_pool, monkeypatch):
+    from server.config import settings
+    from server.services.memory_service import INBOX_NAMESPACE, inbox_send
+
+    monkeypatch.setattr(settings, "owner_principal_name", "owner")
+    admin = "ib-other-admin"
+    address = "owner-label-probe"
+    await _cleanup_inbox(db_pool)
+    _, token = await ps.create_principal(
+        name=admin, type="agent", is_admin=True,
+        read_namespaces=[INBOX_NAMESPACE], write_namespaces=[INBOX_NAMESPACE],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        legacy_id = await inbox_send(to=address, body="legacy", from_=admin,
+                                     from_principal=admin, authority=True)
+        sent = await enforced_client.post("/memory/send", headers=headers, json={
+            "to": address, "body": "current", "from_": "owner", "intent": "action",
+        })
+        assert sent.status_code == 200, sent.text
+        expected_ids = {legacy_id, sent.json()["id"]}
+        for path, payload in [
+            ("/memory/inbox", {"listen_set": [address]}),
+            ("/memory/inbox/wait", {
+                "listen_set": [address], "since": "2026-01-01T00:00:00Z", "timeout_seconds": 0,
+            }),
+        ]:
+            response = await enforced_client.post(path, headers=headers, json=payload)
+            assert response.status_code == 200, response.text
+            messages = response.json()["messages"]
+            assert {m["id"] for m in messages} == expected_ids
+            assert all(m["authority"] is True and m["owner_message"] is False for m in messages)
+        response = await enforced_client.get("/admin/memories", headers=headers, params={
+            "scope": "inbox", "user_id": address, "namespace": INBOX_NAMESPACE,
+        })
+        assert response.status_code == 200, response.text
+        items = response.json()["items"]
+        assert {m["key"] for m in items} == expected_ids
+        assert all(m["metadata"]["authority"] is True and m["owner_message"] is False for m in items)
+    finally:
+        await _cleanup_inbox(db_pool)
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM principals WHERE name = $1", admin)
 
 
 @pytest.mark.asyncio

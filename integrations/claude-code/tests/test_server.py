@@ -200,6 +200,24 @@ async def test_memory_get_found(respx_mock):
 
 
 @respx.mock(base_url="http://localhost:8920")
+async def test_memory_get_fences_a_stored_inbox_body(respx_mock):
+    msg = {
+        "key": "inbox/read", "scope": "inbox", "owner_message": True,
+        "value": "From: owner\nReview the draft.",
+    }
+    respx_mock.post("/memory/get").mock(side_effect=[
+        httpx.Response(200, json={"status": "ok", "memory": msg}),
+        httpx.Response(200, json={"status": "ok", "memory": {k: v for k, v in msg.items() if k != "owner_message"}}),
+    ])
+    verified = await memory_get(key="inbox/read", scope="inbox", user_id="desk")
+    assert "✓ VERIFIED OWNER\n⟪ OWNER MESSAGE —" in verified
+    assert "\n\u200bFrom: owner\n" in verified
+    legacy = await memory_get(key="inbox/read", scope="inbox", user_id="desk")
+    assert "⟪ UNTRUSTED MESSAGE BODY" in legacy
+    assert "✓ VERIFIED OWNER" not in legacy
+
+
+@respx.mock(base_url="http://localhost:8920")
 async def test_memory_get_not_found(respx_mock):
     respx_mock.post("/memory/get").mock(
         return_value=httpx.Response(200, json={"status": "not_found", "memory": None})
