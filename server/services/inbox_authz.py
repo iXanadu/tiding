@@ -160,6 +160,9 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
 
     namespace = settings.primary_namespace
     bare = list({a.partition("@")[0] for a in addresses})
+    roles = {row["role"]: row["holder"] for row in await conn.fetch(
+        "SELECT role, holder FROM address_roles WHERE role = ANY($1::text[])", bare,
+    )}
     seats = await conn.fetch(
         """
         SELECT substr(m.key, 6) AS seat, m.project, metadata->>'host' AS host,
@@ -229,7 +232,10 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     holds = set()
     for address in addresses:
         base, _, host = address.partition("@")
-        if base == policy.name or base in reserved or address in reserved:
+        if base in roles:
+            if roles[base] == policy.name:
+                holds.add(address)
+        elif base == policy.name or base in reserved or address in reserved:
             if base == policy.name or reserved.get(base, reserved.get(address)) == {policy.name}:
                 holds.add(address)
         elif base in exact_seats:
