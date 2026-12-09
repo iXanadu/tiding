@@ -489,9 +489,13 @@ async def _matching_protected_alias_targets(
     return {row["name"] for row in rows if row["alias"].strip().lower() == alias}
 
 
-async def protected_alias_targets(alias: str, principal_names: Collection[str]) -> set[str]:
+async def protected_alias_targets(
+    alias: str, principal_names: Collection[str], *, conn: asyncpg.Connection | None = None,
+) -> set[str]:
     if not principal_names:
         return set()
+    if conn is not None:
+        return await _matching_protected_alias_targets(conn, alias, principal_names)
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await _matching_protected_alias_targets(conn, alias, principal_names)

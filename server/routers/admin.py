@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from server.config import settings
 from server.dependencies import admin_or_open, require_admin
+from server.routers.principals import require_owner_for_protected_name
 from server.services.audit_service import audit
 from server.models import (
     BulkDeleteRequest,
@@ -305,6 +306,8 @@ async def estate_transfer_endpoint(
     (supersede is already open to successors); this moves only the right to
     destroy, deliberately, once, on the operator's word.
     """
+    await require_owner_for_protected_name(req.from_principal, _caller)
+    await require_owner_for_protected_name(req.to_principal, _caller)
     heir = await get_principal(req.to_principal.strip().lower())
     if heir is None:
         raise HTTPException(
@@ -491,6 +494,8 @@ async def issue_mail_signal(
 ):
     address = req.address.strip().lower()
     principal_name = (req.principal or address).strip().lower()
+    await require_owner_for_protected_name(address.partition("@")[0], caller)
+    await require_owner_for_protected_name(principal_name, caller)
     principal = await get_principal(principal_name)
     if principal is None or not principal.get("active"):
         raise HTTPException(
@@ -506,6 +511,9 @@ async def issue_mail_signal(
         address=address,
         principal=principal_name,
         issued_by=(caller or {}).get("name") if caller else None,
+        authorize_existing=lambda name, conn: require_owner_for_protected_name(
+            name, caller, conn=conn,
+        ),
     )
     await audit(
         "mail_signal.issue", caller,
@@ -541,7 +549,13 @@ async def revoke_mail_signal(
     address: str,
     caller=Depends(admin_or_open),
 ):
-    revoked = await mail_signal.revoke_signal(address)
+    await require_owner_for_protected_name(address.partition("@")[0], caller)
+    revoked = await mail_signal.revoke_signal(
+        address,
+        authorize_existing=lambda name, conn: require_owner_for_protected_name(
+            name, caller, conn=conn,
+        ),
+    )
     await audit("mail_signal.revoke", caller,
                 {"address": address.strip().lower(), "revoked": revoked})
     logger.info("MAIL SIGNAL revoked address=%s count=%s", address, revoked)

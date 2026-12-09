@@ -26,6 +26,9 @@ Two semantics worth knowing before changing anything here:
 import hashlib
 import secrets
 import time
+from collections.abc import Awaitable, Callable
+
+from asyncpg import Connection
 
 from server.db import get_pool
 from server.services.memory_service import (
@@ -42,6 +45,7 @@ KEY_PREFIX = "sig_"
 # 10-15s, so this only ever bites a runaway loop or someone hammering a key.
 MIN_POLL_INTERVAL_S = 2.0
 _last_poll: dict[str, float] = {}
+SignalAuthorization = Callable[[str, Connection], Awaitable[None]]
 
 
 def is_signal_path(path: str) -> bool:
@@ -99,8 +103,27 @@ def _row(r) -> dict:
     }
 
 
+async def _authorize_signal_change(
+    conn: Connection, address: str, authorize_existing: SignalAuthorization | None,
+) -> None:
+    # Serialize issue and revoke even when the address has no signal row yet.
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"mail-signal/{address}",
+    )
+    if authorize_existing is not None:
+        rows = await conn.fetch(
+            "SELECT DISTINCT principal FROM mail_signal "
+            "WHERE address = $1 AND revoked_at IS NULL",
+            address,
+        )
+        for row in rows:
+            await authorize_existing(row["principal"], conn)
+
+
 async def issue_signal(
-    address: str, principal: str, issued_by: str | None,
+    address: str, principal: str, issued_by: str | None, *,
+    authorize_existing: SignalAuthorization | None = None,
 ) -> tuple[dict, str]:
     """Issue a new key for ``address``, revoking any live one (rotation).
 
@@ -111,6 +134,7 @@ async def issue_signal(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await _authorize_signal_change(conn, address, authorize_existing)
             await conn.execute(
                 "UPDATE mail_signal SET revoked_at = NOW() "
                 "WHERE address = $1 AND revoked_at IS NULL",
@@ -127,14 +151,18 @@ async def issue_signal(
     return _row(r), raw_key
 
 
-async def revoke_signal(address: str) -> int:
+async def revoke_signal(
+    address: str, *, authorize_existing: SignalAuthorization | None = None,
+) -> int:
     """Revoke every live key for ``address``. Returns how many were live."""
+    address = address.strip().lower()
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        await _authorize_signal_change(conn, address, authorize_existing)
         result = await conn.execute(
             "UPDATE mail_signal SET revoked_at = NOW() "
             "WHERE address = $1 AND revoked_at IS NULL",
-            address.strip().lower(),
+            address,
         )
     try:
         return int(result.split()[-1])
