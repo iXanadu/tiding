@@ -661,9 +661,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the owner's memories through the admin API. Same owner-only rule as
   KEY-PROTECT-1, other routes.
 
-- **AUTHZ-ROLE-HOLD-1** *(DEFECT, IN-PROGRESS 2026-12-09; harmless in report
-  mode)* held_addresses ignores address_roles, so enforce would refuse a role's
-  assigned holder on its own role address. Order: order/authz-role-hold-1.
+- **BRIDGE-TEST-SEAT-1** *(DEGRADING, found 2026-12-09)* Bridge test
+  test_hand_started_runtime_seat_still_stages_before_claim fails (2 params) on
+  this box at 80baaca and later, in a clean env too: take_seat reports
+  registration PENDING (no session key) where the test expects
+  "Registered server-side". Not caused by recent merges; cause unknown
+  (likely host state the test reads).
 
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
