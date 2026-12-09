@@ -193,14 +193,16 @@ PLIST
 
     echo "Installed LaunchDaemon: $PLIST_PATH"
 
-    # Log rotation: launchd appends to logs/engram.{log,err} forever without
-    # this. newsyslog: rotate at 10MB, keep 5, gzip (J flag).
-    sudo tee /etc/newsyslog.d/engram.conf > /dev/null <<NSL
-# logfilename                          [owner:group]      mode count size when flags
-${APP_DIR}/logs/engram.log             ${RUN_USER}:staff  644  5     10240 *    J
-${APP_DIR}/logs/engram.err             ${RUN_USER}:staff  644  5     10240 *    J
-NSL
-    echo "Installed log rotation: /etc/newsyslog.d/engram.conf"
+    # Log rotation (LOG-ROTATE-1): copy-truncate on an hourly timer. A rename
+    # rule (newsyslog) leaves the server writing to a deleted file until it
+    # restarts, because launchd holds the log files open.
+    sudo rm -f /etc/newsyslog.d/engram.conf
+    ROTATE_PLIST="$HOME/Library/LaunchAgents/com.engram.log-rotate.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
+    sed "s#/opt/srv/engram#${APP_DIR}#g" "$APP_DIR/launchd/com.engram.log-rotate.plist" > "$ROTATE_PLIST"
+    launchctl bootout "gui/$(id -u)" "$ROTATE_PLIST" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$ROTATE_PLIST"
+    echo "Installed log rotation: $ROTATE_PLIST"
     echo ""
     echo "=== Install Complete ==="
     echo ""

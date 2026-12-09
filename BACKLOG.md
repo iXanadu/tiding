@@ -800,24 +800,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   prove its occupancy) and on launcher changes outside this repo. Design
   note in project memory (`design/SEAT-EXHAUST-1`).
 
-- **LOG-ROTATE-1** *(DEGRADING, measured 2026-11-16)* After the log
-  rotation of 2026-11-11 the server's stdout (the access log) kept writing
-  to the rotated, now-deleted file: the running process holds fd 1 on an
-  unlinked inode, so the live log path stays empty. Fix: rotate with
-  copy-truncate, or signal the service to reopen. A restart does NOT fix
-  it (measured 2026-11-23: the service restarted on 2026-11-21, the next
-  size-triggered rotation came under 12 hours later, and fd 1 was on an
-  unlinked inode again). The rotation rule renames the file and tells
-  nobody, so it recurs on every rotation. The error log is on the same
-  rule and will go the same way at its next rotation. There is no
-  one-line rotation-config fix: the rotation tool can only rename and
-  signal, and the server does not reopen its output on a signal. Both
-  descriptors are open in append mode (measured), so copy-then-truncate
-  is safe. FIX SHAPE: a rotate script the service owns (copy, truncate,
-  compress, keep N) on a timer, shipped with the service templates, and
-  the rename rule removed in the same step. Per-caller load is still
-  answerable from `request_log`.
-
 - **IDLE-CPU-TESTS-1** *(DEGRADING, review note)* The equivalence tests for
   the `since`-in-SQL change use distinct timestamps on one address. Add
   tied timestamps across the LIMIT boundary, multiple addresses, non-UTC

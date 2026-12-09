@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- LOG-ROTATE-1: hourly copy-truncate rotation of the service logs.
+         Replaces the newsyslog rename rule, which left the server writing
+         to a deleted file after every rotation. Runs as the user that owns
+         the log files. Install (scripts/install.sh does this):
+           cp launchd/com.engram.log-rotate.plist ~/Library/LaunchAgents/
+           launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.engram.log-rotate.plist -->
+    <key>Label</key>
+    <string>com.engram.log-rotate</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/srv/engram/scripts/rotate-logs.sh</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>StandardOutPath</key>
+    <string>/tmp/engram-log-rotate.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/engram-log-rotate.log</string>
+</dict>
+</plist>
