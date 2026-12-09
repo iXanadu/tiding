@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from urllib.parse import unquote
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,6 +27,7 @@ from server.services.cleanup_task import (
     request_log_prune_loop,
 )
 from server.standby import StandbyMiddleware, standby_lifespan
+from server.token_format import contains_raw_token
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper()),
@@ -76,7 +78,8 @@ class _RedactSignalKey(logging.Filter):
     uvicorn.access records carry the request path (with query) as args[2] of
     (client_addr, method, full_path, http_version, status_code). The key is
     the credential for a login-free route, so it is masked here the same way
-    the request_log middleware masks it. Never drops a record.
+    the request_log middleware masks it. Drop records that would expose a
+    credential elsewhere in the URL.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -84,6 +87,8 @@ class _RedactSignalKey(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
             redacted = redact_path(args[2])
+            if contains_raw_token(unquote(redacted)):
+                return False
             if redacted is not args[2]:
                 record.args = args[:2] + (redacted,) + args[3:]
         return True

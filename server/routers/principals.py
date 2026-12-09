@@ -6,7 +6,6 @@ from typing import Annotated
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
 
 from server.auth import owner_relay_names
 from server.config import settings
@@ -28,11 +27,12 @@ from server.models import (
 )
 from server.services import principal_service as ps
 from server.services.audit_service import audit
+from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
 
 
-class PrincipalRoute(APIRoute):
+class PrincipalRoute(TokenCheckedRoute):
     def get_route_handler(self):
         handle = super().get_route_handler()
 

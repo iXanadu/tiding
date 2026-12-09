@@ -40,10 +40,11 @@ from server.services.session_registry import (
     seat_list,
     seat_release,
 )
+from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/session", tags=["session"])
+router = APIRouter(prefix="/session", tags=["session"], route_class=TokenCheckedRoute)
 
 
 @router.post("/claim", response_model=SeatClaimResponse)

@@ -24,7 +24,6 @@ Two semantics worth knowing before changing anything here:
   ``inbox_unread_count`` so the number agrees with what the agent will see.
 """
 import hashlib
-import secrets
 import time
 from collections.abc import Awaitable, Callable
 
@@ -36,10 +35,10 @@ from server.services.memory_service import (
     INBOX_OPEN,
     INBOX_SCOPE,
 )
+from server.token_format import SIGNAL_KEY_PREFIX, generate_raw_token
 
 SIGNAL_PATH_PREFIX = "/memory/signal/"
 REDACTED_PATH = SIGNAL_PATH_PREFIX + "<redacted>"
-KEY_PREFIX = "sig_"
 
 # One poll per key per this many seconds; a hook is told to poll every
 # 10-15s, so this only ever bites a runaway loop or someone hammering a key.
@@ -69,7 +68,7 @@ def redact_path(path: str) -> str:
 
 
 def generate_key() -> str:
-    return KEY_PREFIX + secrets.token_urlsafe(32)
+    return generate_raw_token(SIGNAL_KEY_PREFIX)
 
 
 def hash_key(raw_key: str) -> str:
@@ -190,7 +189,7 @@ async def lookup_signal(raw_key: str) -> dict | None:
     too, with no second step to forget. The caller turns every None into the
     same 404, so the response never says which of those it was.
     """
-    if not raw_key.startswith(KEY_PREFIX):
+    if not raw_key.startswith(SIGNAL_KEY_PREFIX):
         return None
     pool = await get_pool()
     async with pool.acquire() as conn:

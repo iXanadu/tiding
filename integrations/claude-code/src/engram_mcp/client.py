@@ -154,7 +154,9 @@ def _decode_response(resp: httpx.Response, *, primary_path: str | None) -> dict:
     if resp.status_code >= 400 and isinstance(body, dict):
         raw_detail = body.get("detail")
         if isinstance(raw_detail, dict) and isinstance(raw_detail.get("code"), str):
-            raw_detail = raw_detail["code"]
+            code = raw_detail["code"]
+            message = raw_detail.get("message")
+            raw_detail = f"{code}: {message}" if isinstance(message, str) and message else code
         detail = str(raw_detail or "").strip()
         if detail:
             raise httpx.HTTPStatusError(
