@@ -825,12 +825,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   neither the length of one id nor the number of ids in a list. Both are
   as the reviewer reported them; not re-measured since.
 
-- **NAIVE-CURSOR-1** *(DEGRADING, found in IDLE-CPU-1 review)* The inbox
-  wait request accepts a `since` without a UTC offset. The SQL side reads
-  it as server-local time while the Python post-filter raises on
-  naive-vs-aware comparison, so the same bad input either errors or times
-  out depending on the data. Normalize to UTC or reject with 422.
-
 - **IDLE-CPU-TESTS-1** *(DEGRADING, review note)* The equivalence tests for
   the `since`-in-SQL change use distinct timestamps on one address. Add
   tied timestamps across the LIMIT boundary, multiple addresses, non-UTC

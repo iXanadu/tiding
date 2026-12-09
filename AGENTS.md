@@ -36,7 +36,7 @@ Generic semantic memory service for AI agents. FastAPI + pgvector + in-process s
 ## Commands
 
 - Run server: `uvicorn server.main:app --host 0.0.0.0 --port 8920`
-- Run server tests: `pytest tests/ -v` (auto-isolates to `engram_test` DB; conftest creates it on first run with pgvector + pg_trgm)
+- Run server tests: `pytest tests/ -v` (auto-isolates to `engram_test` DB; conftest creates it on first run with pgvector + pg_trgm). Requires `ENGRAM_TEST_DB_PORT` (plus `_HOST`/`_USER`/`_PASSWORD` as needed) pointing at a disposable Postgres; without it the suite exits (TEST-PG-2)
 - Run MCP tests: `cd integrations/claude-code && PYENV_VERSION=cc-memory-3.12 pytest tests/ -v`
 - Health check: `curl http://localhost:8920/health`
 

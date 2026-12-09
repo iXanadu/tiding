@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -970,6 +970,13 @@ class InboxWaitRequest(BaseModel):
     timeout_seconds: float = 30.0   # capped server-side
     since: datetime | None = None   # only mail newer than this; default = request arrival
     include_fyi: bool = False       # fyi is informational: excluded from wakes by default
+
+    @field_validator("since")
+    @classmethod
+    def since_is_utc(cls, v):
+        # NAIVE-CURSOR-1: SQL read a naive value as server-local time while the
+        # Python filter raised on it. A value with no offset means UTC.
+        return v.replace(tzinfo=timezone.utc) if v is not None and v.tzinfo is None else v
 
     @field_validator("timeout_seconds")
     @classmethod

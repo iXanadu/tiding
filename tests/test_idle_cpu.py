@@ -76,6 +76,22 @@ async def test_wait_ignores_unread_mail_older_than_since(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_wait_reads_a_naive_since_as_utc(client, db_pool):
+    """NAIVE-CURSOR-1: a since with no offset means UTC, not server-local."""
+    await _cleanup(db_pool)
+    r = await client.post("/memory/send", json={
+        "to": ADDR, "body": "recent", "from_": "peer@elsewhere"})
+    assert r.status_code == 200
+    naive = (datetime.now(timezone.utc) - timedelta(minutes=5)).replace(tzinfo=None)
+    r = await client.post("/memory/inbox/wait", json={
+        "listen_set": [ADDR], "reader_identity": f"{ADDR}@m",
+        "timeout_seconds": 1, "since": naive.isoformat()})
+    assert r.status_code == 200, r.text
+    assert [m["body"] for m in r.json()["messages"]] == ["recent"]
+    await _cleanup(db_pool)
+
+
+@pytest.mark.asyncio
 async def test_inbox_list_created_after(client, db_pool):
     await _cleanup(db_pool)
     base = datetime.now(timezone.utc) - timedelta(hours=2)
