@@ -818,13 +818,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the rename rule removed in the same step. Per-caller load is still
   answerable from `request_log`.
 
-- **RESOLVE-BATCH-2** *(DEGRADING, two notes from the review of the batch
-  resolve tool, 2026-11-20, pinned 2026-11-23)* (a) When a single message
-  id is resolved through the bridge and the server refuses, the server's
-  error text is passed to the caller unprocessed. (b) The tool caps
-  neither the length of one id nor the number of ids in a list. Both are
-  as the reviewer reported them; not re-measured since.
-
 - **IDLE-CPU-TESTS-1** *(DEGRADING, review note)* The equivalence tests for
   the `since`-in-SQL change use distinct timestamps on one address. Add
   tied timestamps across the LIMIT boundary, multiple addresses, non-UTC

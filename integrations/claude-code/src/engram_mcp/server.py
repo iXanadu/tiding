@@ -2844,14 +2844,36 @@ async def memory_inbox(
     return _append_guidance(head, result)
 
 
+MAX_BATCH_IDS = 200
+MAX_MESSAGE_ID_LEN = 128
+
+
 def _parse_inbox_message_ids(message_id: str) -> dict[str, bool]:
-    """Map each distinct ID to its validity, in input order."""
+    """Map each distinct ID to its validity, in input order. An over-long ID
+    is kept only as a shortened, invalid key (RESOLVE-BATCH-2)."""
     parts = (message_id or "").replace(",", "\n").splitlines()
-    return {
-        mid: mid.isprintable() and not any(char.isspace() for char in mid)
-        for mid in map(str.strip, parts)
-        if mid
-    }
+    ids: dict[str, bool] = {}
+    for mid in map(str.strip, parts):
+        if not mid:
+            continue
+        if len(mid) > MAX_MESSAGE_ID_LEN:
+            ids[mid[:MAX_MESSAGE_ID_LEN] + "…"] = False
+        else:
+            ids[mid] = mid.isprintable() and not any(char.isspace() for char in mid)
+    return ids
+
+
+def _batch_error(ids: dict[str, bool]) -> str | None:
+    if not ids:
+        return "Error: 'message_id' is required."
+    if len(ids) > MAX_BATCH_IDS:
+        return f"Error: at most {MAX_BATCH_IDS} message IDs per call (got {len(ids)})."
+    return None
+
+
+def _server_error_text(exc: Exception) -> str:
+    """Server error text reaches the caller's context: one line, defanged, capped."""
+    return _defang(" ".join(str(exc).splitlines()))[:500]
 
 
 @mcp.tool()
@@ -2874,8 +2896,8 @@ async def memory_ack(
     """
     reader_identity, _ = compute_identity(project_dir or None)
     ids = _parse_inbox_message_ids(message_id)
-    if not ids:
-        return "Error: 'message_id' is required."
+    if error := _batch_error(ids):
+        return error
     acked: list[str] = []
     failed: list[str] = []
     result: dict = {}
@@ -2898,7 +2920,7 @@ async def memory_ack(
         except StandbyReadError:
             raise
         except Exception as e:
-            failed.append(f"{mid}: {e}")
+            failed.append(f"{mid}: {_server_error_text(e)}")
     if not acked:
         return "Ack failed: " + "; ".join(failed)
     head = f"Acked {', '.join(acked)} as {reader_identity}"
@@ -3148,8 +3170,8 @@ async def memory_resolve(
         project_dir: Your working directory path (required for identity)
     """
     ids = _parse_inbox_message_ids(message_id)
-    if not ids:
-        return "Error: 'message_id' is required."
+    if error := _batch_error(ids):
+        return error
 
     reader_identity, _ = compute_identity(project_dir or None)
     lines: list[str] = []
@@ -3174,9 +3196,8 @@ async def memory_resolve(
             raise
         except Exception as exc:
             if len(ids) == 1:
-                return f"Resolve failed: {exc}"
-            reason = " ".join(str(exc).splitlines())
-            lines.append(f"- Failed {mid} ({reason})")
+                return f"Resolve failed: {_server_error_text(exc)}"
+            lines.append(f"- Failed {mid} ({_server_error_text(exc)})")
         else:
             resolved += 1
             lines.append(f"- Resolved {mid}")
