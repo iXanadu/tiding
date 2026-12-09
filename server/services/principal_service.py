@@ -5,6 +5,7 @@ import hashlib
 import secrets
 import time
 from collections.abc import Collection
+from dataclasses import dataclass, field
 from uuid import UUID
 
 import asyncpg
@@ -186,6 +187,26 @@ def reset_verified_cache() -> None:
     _verified.clear()
 
 
+@dataclass(frozen=True)
+class PrincipalCredential:
+    key_id: UUID
+    token_hash: str = field(repr=False)
+
+
+async def is_principal_credential_active(credential: PrincipalCredential) -> bool:
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+                WHERE k.id = $1 AND k.token_hash = $2 AND k.active AND p.active
+            )
+            """,
+            credential.key_id, credential.token_hash,
+        )
+
+
 async def get_principal_by_token(raw_token: str) -> dict | None:
     pool = await get_pool()
     lookup = _token_lookup(raw_token)
@@ -205,7 +226,8 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
                 FROM principal_keys k JOIN principals legacy ON legacy.id = k.principal_id
                 WHERE NOT EXISTS (SELECT 1 FROM indexed)
                   AND k.token_lookup IS NULL AND k.active AND k.name = 'default'
-                  AND legacy.token_lookup IS NULL AND legacy.token_hash = k.token_hash
+                  AND legacy.active AND legacy.token_lookup IS NULL
+                  AND legacy.token_hash = k.token_hash
             ) k JOIN principals p ON p.id = k.principal_id
             """,
             lookup,
@@ -256,7 +278,11 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
                 return None
             if row["key_lookup"] is None:
                 _remember_verified(lookup, row["key_hash"])
-    return {**_principal_dict(row), "key_name": row["key_name"]}
+    return {
+        **_principal_dict(row),
+        "key_name": row["key_name"],
+        "_credential": PrincipalCredential(row["key_id"], row["key_hash"]),
+    }
 
 
 async def _verify_legacy_key(rows, raw_token: str):

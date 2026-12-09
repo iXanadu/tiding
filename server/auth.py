@@ -53,6 +53,10 @@ def _relay_route_allowed(method: str, path: str) -> bool:
             and path.endswith(_RELAY_INBOX_ACTIONS))
 
 
+def invalid_token_detail() -> str:
+    return "Invalid or inactive token." if settings.require_auth else "Invalid API token."
+
+
 class PrincipalAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Always allow exempt paths without auth (/static: the dashboard's
@@ -90,16 +94,9 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         from server.services.principal_service import get_principal_by_token
         principal = await get_principal_by_token(token)
         if principal:
-            request.state.principal = principal
-            request.state.principal_key = principal["key_name"]
-            request.state.auth_source = "principal"
-            refused = (self._refuse_admin_on_public(request, principal)
-                       or self._fence_owner_relay(request, principal))
-            if refused is not None:
-                return refused
-            return await call_next(request)
+            return await self._accept_principal(request, call_next, principal)
 
-        return self._reject(request, "Invalid or inactive token.")
+        return self._reject(request, invalid_token_detail())
 
     async def _enrich(self, request: Request, call_next, token: str | None):
         """Enrichment mode: identify principal if possible, fall back to legacy token check."""
@@ -121,14 +118,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         from server.services.principal_service import get_principal_by_token
         principal = await get_principal_by_token(token)
         if principal:
-            request.state.principal = principal
-            request.state.principal_key = principal["key_name"]
-            request.state.auth_source = "principal"
-            refused = (self._refuse_admin_on_public(request, principal)
-                       or self._fence_owner_relay(request, principal))
-            if refused is not None:
-                return refused
-            return await call_next(request)
+            return await self._accept_principal(request, call_next, principal)
 
         # Fall back to legacy ENGRAM_API_TOKEN comparison
         if settings.api_token and token == settings.api_token:
@@ -138,7 +128,18 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             request.state.auth_source = "legacy"
             return await call_next(request)
 
-        return self._reject(request, "Invalid API token.")
+        return self._reject(request, invalid_token_detail())
+
+    async def _accept_principal(self, request, call_next, principal):
+        request.state.principal_credential = principal.pop("_credential")
+        request.state.principal = principal
+        request.state.principal_key = principal["key_name"]
+        request.state.auth_source = "principal"
+        refused = (self._refuse_admin_on_public(request, principal)
+                   or self._fence_owner_relay(request, principal))
+        if refused is not None:
+            return refused
+        return await call_next(request)
 
     def _refuse_admin_on_public(self, request: Request, principal: dict | None):
         """PUBLIC-SURFACE-2: an admin credential must not work from the open

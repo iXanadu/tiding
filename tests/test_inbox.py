@@ -1,5 +1,8 @@
 """Integration tests for the inbox (inter-session messaging) endpoints."""
 
+import asyncio
+from uuid import uuid4
+
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -1369,6 +1372,72 @@ async def test_inbox_wait_returns_new_mail_and_filters(client, db_pool):
     })
     assert r.status_code == 422
     await _cleanup_inbox(db_pool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "authz_mode", "require_auth"),
+    [("revoke", "off", False), ("deactivate", "enforce", True), ("rotate", "report", True)],
+)
+async def test_inbox_wait_rejects_invalidated_credential(
+    client, db_pool, monkeypatch, change, authz_mode, require_auth,
+):
+    from server.config import settings
+    from server.routers import memory
+    from server.services.memory_service import INBOX_NAMESPACE, inbox_send
+
+    monkeypatch.setattr(settings, "require_auth", require_auth)
+    monkeypatch.setattr(settings, "inbox_authz_mode", authz_mode)
+    ttl = 0.25
+    clock = 100.0
+    monkeypatch.setattr(memory, "_INBOX_WAIT_AUTHZ_TTL", ttl)
+    monkeypatch.setattr(memory, "monotonic", lambda: clock)
+    polling, resume = asyncio.Event(), asyncio.Event()
+    original_list = memory.inbox_list
+
+    async def pause_first_read(**kwargs):
+        if not polling.is_set():
+            polling.set()
+            await resume.wait()
+        return await original_list(**kwargs)
+
+    monkeypatch.setattr(memory, "inbox_list", pause_first_read)
+    name = f"wait-auth-{uuid4().hex[:12]}"
+    principal, _ = await ps.create_principal(
+        name=name, type="agent", read_namespaces=[INBOX_NAMESPACE],
+    )
+    wait = None
+    try:
+        _, token = await ps.issue_key(principal, "wait", None)
+        headers = {"Authorization": f"Bearer {token}"}
+        path = "/memory/inbox/wait"
+        payload = {"listen_set": [name], "timeout_seconds": 300}
+        wait = asyncio.create_task(client.post(path, headers=headers, json=payload))
+        await asyncio.wait_for(polling.wait(), timeout=5)
+        if change == "revoke":
+            await ps.revoke_key(principal, "wait", None)
+        elif change == "rotate":
+            await ps.rotate_key(principal, "wait", None)
+        else:
+            assert await ps.deactivate_principal(name)
+        await inbox_send(to=name, body="Mail after the credential changed", from_="test-sender")
+        clock += ttl
+        resume.set()
+
+        response = await asyncio.wait_for(wait, timeout=5)
+        fresh = await client.post(path, headers=headers, json=dict(payload, timeout_seconds=0))
+        assert response.status_code == fresh.status_code == 401
+        assert response.json() == fresh.json()
+        assert "messages" not in response.json()
+    finally:
+        if wait is not None and not wait.done():
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+        await db_pool.execute(
+            "DELETE FROM memories WHERE namespace = $1 AND scope = 'inbox' AND user_id = $2",
+            INBOX_NAMESPACE, name,
+        )
+        await db_pool.execute("DELETE FROM principals WHERE name = $1", name)
 
 
 # --- IB-6: unread_only must never lose unacked mail to the LIMIT window ---

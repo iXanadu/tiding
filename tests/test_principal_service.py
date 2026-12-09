@@ -1,5 +1,7 @@
 """Tests for principal service: CRUD, tokens, passwords, aliases."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from server.services import principal_service as ps
@@ -412,6 +414,37 @@ async def test_legacy_row_without_lookup_still_auths_and_backfills(db_pool):
         assert row["legacy_lookup"] is None
     finally:
         await _cleanup_principal("tl-legacy")
+
+
+@pytest.mark.asyncio
+async def test_inactive_legacy_principal_skips_bcrypt(db_pool, monkeypatch):
+    from server.db import _render_migrate_sql
+
+    name = "tl-legacy-inactive"
+    raw_token, hashed = await ps.generate_token()
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO principals (name, type, token_hash, active)"
+                " VALUES ($1, 'agent', $2, FALSE)",
+                name, hashed,
+            )
+            await conn.execute(_render_migrate_sql())
+            assert await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+                    WHERE p.name = $1 AND k.active AND k.token_lookup IS NULL
+                )
+                """,
+                name,
+            )
+        check_password = AsyncMock(wraps=ps._check_password)
+        monkeypatch.setattr(ps, "_check_password", check_password)
+        assert await ps.get_principal_by_token(raw_token) is None
+        assert all(call.args[1] != hashed for call in check_password.await_args_list)
+    finally:
+        await _cleanup_principal(name)
 
 
 @pytest.mark.asyncio

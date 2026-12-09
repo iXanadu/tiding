@@ -638,18 +638,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **KEY-REVOKE-LONGPOLL-1** *(DEGRADING, outside counsel 2026-12-09)* A
-  long-poll inbox wait opened before a key is revoked keeps delivering new
-  mail for up to its timeout (300 s); auth is checked once at request entry.
-
 - **KEY-LEGACY-COLUMNS-1** *(DEGRADING, outside counsel 2026-12-09)* The
   legacy token columns on principals are never cleared after the named-key
   migration, so a code-only rollback revives a revoked or rotated default
   key. Clear them, or document that rollback must restore the database too.
-
-- **KEY-LEGACY-SCAN-1** *(DEGRADING, outside counsel 2026-12-09; one such row
-  in prod)* The legacy no-lookup scan does not skip inactive principals, so
-  every unknown token pays an extra bcrypt check against that row forever.
 
 - **KEY-NAME-NORMALIZE-1** *(DEGRADING, outside counsel 2026-12-09)* Alias
   and name checks use strip and lower only. Unicode folding remains open.
