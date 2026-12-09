@@ -818,19 +818,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the rename rule removed in the same step. Per-caller load is still
   answerable from `request_log`.
 
-- **VER-BOOT-1** *(DEGRADING, measured 2026-11-23)*
-  `class:absence-vs-failure` After a cold boot of the host, `/health`
-  serves `"sha": "unknown"` for the whole life of the process. The hash is
-  computed once at import by shelling out to git with a 5-second timeout,
-  and any failure is swallowed into the string `unknown`. The same command
-  from the same directory as the same user succeeds once the host is up,
-  so the boot-time call failed or timed out; which one is not known,
-  because nothing is logged. Cost: "is my fix live?" cannot be answered
-  from `/health` after a reboot, which is the question the field exists
-  for. Fix shape: log the failure with its reason; retry lazily on a later
-  `/health` call while the value is `unknown`, or read the hash from a
-  file the deploy step writes.
-
 - **RESOLVE-BATCH-2** *(DEGRADING, two notes from the review of the batch
   resolve tool, 2026-11-20, pinned 2026-11-23)* (a) When a single message
   id is resolved through the bridge and the server refuses, the server's

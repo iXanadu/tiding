@@ -1,3 +1,4 @@
+import logging
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,9 +9,33 @@ from server.config import settings
 from server.db import get_pool
 from server.embeddings import check_health as check_embeddings
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
 
 SERVER_VERSION = "0.2.0"
+
+
+def _head_commit(root: Path) -> str:
+    """Resolve HEAD from the git files directly. A git subprocess at host boot
+    can fail where file reads do not (VER-BOOT-1)."""
+    gitdir = root / ".git"
+    if gitdir.is_file():  # a worktree: ".git" names the real git dir
+        gitdir = (root / gitdir.read_text().split(":", 1)[1].strip()).resolve()
+    common = gitdir
+    if (gitdir / "commondir").is_file():
+        common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve()
+    head = (gitdir / "HEAD").read_text().strip()
+    if not head.startswith("ref: "):
+        return head
+    ref = head[5:]
+    for base in (gitdir, common):
+        if (base / ref).is_file():
+            return (base / ref).read_text().strip()
+    packed = common / "packed-refs"
+    for line in packed.read_text().splitlines() if packed.is_file() else []:
+        if line.endswith(" " + ref):
+            return line.split(" ", 1)[0]
+    raise LookupError(f"ref {ref} not found")
 
 
 def _server_sha() -> str:
@@ -20,18 +45,22 @@ def _server_sha() -> str:
     this. (VER-1, 2026-08-22: until now /health served no version at all, and
     the bridge's memory_status printed its OWN import-time hash labelled
     "Server version" — two readers on two days concluded a deploy had not
-    landed when it had.)"""
+    landed when it had.) Never recomputed later: a pulled but not restarted
+    tree must not report code the process is not running."""
+    root = Path(__file__).resolve().parents[2]
     try:
-        root = Path(__file__).resolve().parents[2]
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=root,
-            stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+        sha = _head_commit(root)[:7]
+    except Exception as exc:
+        logger.warning("VER-BOOT-1: cannot read the git HEAD of %s: %r", root, exc)
+        return "unknown"
+    try:
         dirty = subprocess.check_output(
             ["git", "status", "--porcelain", "--untracked-files=no"], cwd=root,
             stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
-        return f"{sha}-dirty" if dirty else sha
-    except Exception:
-        return "unknown"
+    except Exception as exc:
+        logger.warning("VER-BOOT-1: git status failed in %s: %r", root, exc)
+        return f"{sha}-unverified"
+    return f"{sha}-dirty" if dirty else sha
 
 
 SERVER_SHA = _server_sha()
