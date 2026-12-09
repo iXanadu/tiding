@@ -736,24 +736,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   to its identity files, and check that it can reach the standby.
   · Status: OPEN · Root: rollout · Found: sweep
 
-- **TEST-STANDBY-SKIP-1** *(DEGRADING, found 2026-11-30)*
-  `class:absence-vs-failure` The standby tests skip unless the test
-  database settings are passed in the environment; the dev `.env` does
-  not count. A plain `pytest tests/` on a dev checkout reports 27 skips
-  and exit 0, so a broken standby mode can pass a careless run. Fix:
-  read the same settings conftest uses, or fail instead of skipping
-  when they are missing.
-  · Status: OPEN · Root: tests/test_standby.py · Found: PM suite run
-
-- **TEST-STANDBY-ISOLATION-1** *(DEGRADING, found 2026-12-02)*
-  `class:two-validations-disagree` The bridge suite reads the machine's
-  real identity file. On a box whose identity configures a standby URL,
-  two variants of `test_hand_started_runtime_seat_still_stages_before_claim`
-  fail, and they pass with `ENGRAM_STANDBY_API_URL=` set. The result
-  depends on the box, not the code. Fix: the bridge conftest clears the
-  standby setting (or points the identity file at a fixture).
-  · Status: OPEN · Root: integrations/claude-code/tests (conftest) · Found: builder suite run
-
 - **TAKE-SEAT-NORM-1** *(DEGRADING, review note 2026-11-30)* The launched
   Codex repair compares the requested name and the provider value without
   normalising case or whitespace, so "Codex" or a mixed-case repair name is

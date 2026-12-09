@@ -126,9 +126,9 @@ class DisposableDatabases:
 
 @pytest_asyncio.fixture
 async def databases():
-    host, port = settings.test_db_host, settings.test_db_port
-    if not host or not port:
-        pytest.skip("standby tests require explicit settings for a disposable PostgreSQL instance")
+    host, port = settings.test_db_host or settings.db_host, settings.test_db_port
+    if not port:
+        pytest.fail("standby tests require ENGRAM_TEST_DB_PORT for a disposable PostgreSQL instance")
     options = {
         "host": host, "port": port, "user": settings.test_db_user or settings.db_user,
         "password": settings.test_db_password or None,
