@@ -669,11 +669,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   recovery path when the bootstrap admin collides with an existing principal
   name. Detail: `report/key-multi-1-build`.
 
-- **WAKE-NOTE-DEFANG-1** *(DEGRADING, security review 2026-12-09)* The
-  free-text `note` field on wake lines is not passed through the fence's
-  defang step. Wakes carry no owner verdict, so it cannot grant owner
-  framing, but it is sender-influenced text in a reader's context.
-
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project
