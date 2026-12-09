@@ -638,6 +638,29 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **OWNER-PRINCIPAL-DELETE-1** *(DEGRADING, KEY-MULTI-1 security review r2,
+  N3)* A non-owner admin can DELETE the configured owner principal. KEY-MULTI-1
+  guards creation and reactivation of owner principals only. Detail:
+  `security/key-multi-1-r2` in project memory.
+
+- **PROTECTED-PRINCIPAL-CRUD-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N1)*
+  Extend the owner-principal guard to every principal mutation (update,
+  key changes), not just create and reactivate. Related: a disabled owner
+  cannot reactivate itself through the admin API because its own key no
+  longer authenticates; the recovery path is a replacement under a new name.
+  Detail: `report/key-multi-1-build`.
+
+- **BOOTSTRAP-COLLISION-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N2)* No
+  recovery path when the bootstrap admin collides with an existing principal
+  name. Detail: `report/key-multi-1-build`.
+
+- **BRIDGE-TEST-HANDSEAT-1** *(DEGRADING, found 2026-12-09 on bcf108a and
+  later)* `test_hand_started_runtime_seat_still_stages_before_claim` fails
+  in both parametrizations: `memory_take_seat` reports registration PENDING
+  ("no session key or server unreachable") although the test patches
+  `derive_session_key`. The bridge suite is 631/633 on main; the shipped
+  bridge is unchanged by KEY-MULTI-1.
+
 - **WAKE-NOTE-DEFANG-1** *(DEGRADING, security review 2026-12-09)* The
   free-text `note` field on wake lines is not passed through the fence's
   defang step. Wakes carry no owner verdict, so it cannot grant owner
