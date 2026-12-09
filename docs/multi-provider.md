@@ -104,6 +104,32 @@ listed. All four worked on the first live Grok onboarding — the only stumble
 was addressing (it guessed an address instead of asking the roster; the
 roster exists precisely so no agent has to guess).
 
+## Give a machine its own key
+
+Set `ENGRAM_PRINCIPAL` to the existing principal, `ENGRAM_KEY_NAME` to the
+machine's key name, and `ENGRAM_IDENTITY` to a new local identity filename.
+Both names use lowercase ASCII letters, digits, `.`, `_` or `-`, start with
+a letter or digit, and have at most 63 characters. `default` is reserved for
+the principal's legacy key. Set `ENGRAM_API_URL` to the primary's HTTPS URL
+or local HTTP URL. Provide the admin credential through `ENGRAM_ADMIN_TOKEN`
+or `ENGRAM_ADMIN_TOKEN_FILE` (a file containing the bare token), then run
+`scripts/issue-principal-key.py`. It creates a `0600` file in
+`~/.config/engram/identities/` and refuses to overwrite an existing file.
+Use the same `ENGRAM_IDENTITY` in the machine's bridge configuration.
+Use `ENGRAM_ADMIN_TOKEN_FILE` in a script that runs with shell tracing (`set -x`).
+On a fresh install, create the owner principal before setting `ENGRAM_OWNER_PRINCIPAL_NAME`.
+
+Plan a full primary restart for the named-key migration. Stop all old
+primary workers before starting the new release so every worker uses the
+same credential store. Restore a post-migration snapshot for the standby.
+
+The admin principal API lists, rotates, and revokes keys by name. Rotation
+or revocation takes effect at the next principal authentication on the
+primary and after the next successful restore on the standby, where the
+hard snapshot age limit also applies. If you revoke the reserved `default`
+key, issue a replacement under a new name. The shared `ENGRAM_API_TOKEN` in
+enrichment mode is a separate credential rotated through the environment.
+
 ## A second session in the same folder (seats)
 
 **If you run one agent per folder, nothing here changes and nothing is
@@ -227,17 +253,19 @@ bridge that is seated while its watcher is not is the worst state available:
 the roster shows the session correctly seated and it silently never wakes —
 a failure with no symptom.
 
-**Re-seating mid-session.** A session that learns it is co-working can take a
-seat at runtime with `memory_take_seat` — useful when nothing seated it at
-launch. That moves the *bridge* instantly, but the watcher is a separate
-process that resolved its identity at start, which would leave exactly the
-split state above.
+**Re-seating mid-session.** Hand-started sessions can use `memory_take_seat`
+to take a distinct seat when co-working. If the bridge starts with a nonblank
+`ENGRAM_SESSION_KEY`, the tool can take only the name the launcher assigned in
+`ENGRAM_INBOX_IDENTITY`. A launched Codex session whose registered seat is
+outside the numbered Codex format may also request `<its project>-codex-<n>`.
+Use ASCII decimal digits for `n`, starting at 2 with no leading zeros. A
+launched session keeps its registered seat if the server refuses and tells
+its manager.
 
-When the launcher injects `ENGRAM_SESSION_KEY` (a per-session value, stable
-across respawn, never pid-derived), the seat is also recorded to a file keyed
-on it, and **the watcher re-reads that file every poll** — so a re-seat
-propagates within one poll interval with no restart and no re-arm step. The
-split state becomes impossible rather than documented.
+The bridge records the seat in a file keyed by the session key. For a launched
+session it writes the requested seat only after the server grants it. The
+watcher re-reads the file every poll, so the seat propagates within one poll
+interval without restarting or re-arming the watcher.
 
 Without a session key there is no file, both sides fall back to start-time
 resolution, and `memory_take_seat` says so plainly (the bridge-spawned

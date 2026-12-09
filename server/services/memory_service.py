@@ -567,7 +567,7 @@ async def memory_get(
         else:
             row = await conn.fetchrow(
                 f"""
-                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at{sender_column}
+                SELECT namespace, key, value, scope, user_id, project, tags, tags_search, created_at, metadata{sender_column}
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND user_id IS NOT DISTINCT FROM $4
@@ -593,18 +593,22 @@ async def memory_get(
             if not allowed:
                 authz.refuse("inbox_party_required", key)
         if row:
-            await conn.execute(
-                """UPDATE memories SET last_used_at = NOW()
-                   WHERE namespace = $1 AND key = $2 AND scope = $3
-                     AND user_id IS NOT DISTINCT FROM $4
-                     AND project IS NOT DISTINCT FROM $5""",
-                namespace,
-                key,
-                scope,
-                user_id,
-                project,
-            )
+            if not settings.standby_mode:
+                await conn.execute(
+                    """UPDATE memories SET last_used_at = NOW()
+                       WHERE namespace = $1 AND key = $2 AND scope = $3
+                         AND user_id IS NOT DISTINCT FROM $4
+                         AND project IS NOT DISTINCT FROM $5""",
+                    namespace,
+                    key,
+                    scope,
+                    user_id,
+                    project,
+                )
             item = dict(row)
+            metadata = item.pop("metadata", None)
+            if scope == INBOX_SCOPE and namespace == INBOX_NAMESPACE:
+                item["owner_message"] = inbox_owner_message(_inbox_metadata(metadata))
             # MEM-4: hand back the version so a caller that intends to
             # read-modify-write this value can pass it as if_match.
             item["version"] = compute_version(item.get("value"))
@@ -708,7 +712,8 @@ async def memory_search(
                     status=row["lifecycle_status"],
                 )
             )
-            keys_to_update.setdefault(row["namespace"], []).append(row["key"])
+            if not settings.standby_mode:
+                keys_to_update.setdefault(row["namespace"], []).append(row["key"])
 
         for ns, keys in keys_to_update.items():
             await conn.execute(
@@ -1276,10 +1281,30 @@ async def supersede_stamp(
 #
 # This reuses the existing table, indexes, and auth — no schema migration.
 
+def _inbox_metadata(metadata: str | dict | None) -> dict:
+    return (json.loads(metadata) if isinstance(metadata, str) else metadata) or {}
+
+
+def inbox_owner_message(metadata: dict) -> bool:
+    """Verify the author using provenance from the inbox send path."""
+    from server.auth import owner_relay_names
+
+    owner = (settings.owner_principal_name or "").strip().lower()
+    sender = (metadata.get("from_principal") or "").strip().lower()
+    author = (metadata.get("relayed_from") or "").strip().lower()
+    if not owner or not sender or metadata.get("kind") != "inbox":
+        return False
+    if not author:
+        return sender == owner
+    return (
+        author == owner
+        and metadata.get("authority") is True
+        and (sender == owner or sender in owner_relay_names())
+    )
+
+
 def _row_to_inbox_message(row: dict) -> InboxMessage:
-    md = row.get("metadata") or {}
-    if isinstance(md, str):
-        md = json.loads(md)
+    md = _inbox_metadata(row.get("metadata"))
     created_at = row["created_at"]
     age_hours = None
     is_stale = False
@@ -1293,6 +1318,7 @@ def _row_to_inbox_message(row: dict) -> InboxMessage:
         from_=md.get("from"),
         from_principal=md.get("from_principal"),
         authority=bool(md.get("authority", False)),
+        owner_message=inbox_owner_message(md),
         relayed_from=md.get("relayed_from"),
         # MSG-10 stored `machine` but never surfaced it, so a five-box fleet
         # still could not see which box a message came from — the same
@@ -1357,11 +1383,7 @@ async def inbox_send(
     metadata = {
         "kind": "inbox",
         "from": from_,
-        # Server-derived provenance (never client-settable): the authenticated
-        # principal that actually sent this, and whether it is an owner. `from`
-        # above is the self-asserted label; these are the verified truth the
-        # render layer distinguishes (MSG-1/MSG-2). A worker holding the shared
-        # project token cannot forge `authority` — only an owner principal can.
+        # Authenticated sender and legacy admin/relay authority. `from` is a display label.
         "from_principal": from_principal,
         "authority": bool(authority),
         # RELAY-1: the author, when an admin-token relay sent this for them.
@@ -2072,17 +2094,31 @@ async def presence_update(
     """
     identity = identity.lower()
     project = project.lower()
-    now = datetime.now(timezone.utc)
     key = f"presence/{identity}"
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        # SEAT-8: refresh and lock the seat before locking presence, in the same
+        # order as release and death certification. A heartbeat must merge
+        # into the nonce map after any preceding retirement has committed.
+        seat_row = await conn.fetchrow(
+            """
+            UPDATE memories SET last_used_at = NOW()
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3
+              AND project = $4 AND key = $5
+            RETURNING metadata
+            """,
+            PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
+            project, f"seat/{identity}",
+        )
         prior = await conn.fetchrow(
             """
             SELECT metadata FROM memories
             WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND key = $4
+            FOR UPDATE
             """,
             PRESENCE_NAMESPACE, PRESENCE_SCOPE, project, key,
         )
+        now = datetime.now(timezone.utc)
         prior_md = {}
         if prior and prior["metadata"]:
             prior_md = prior["metadata"]
@@ -2092,15 +2128,6 @@ async def presence_update(
         # corpses, not rivals. Read them here so the collision check below
         # cannot count a restarted session's dead predecessor as a second live
         # session — the false positive that fired on EVERY restart.
-        seat_row = await conn.fetchrow(
-            """
-            SELECT metadata FROM memories
-            WHERE namespace = $1 AND scope = $2 AND user_id = $3
-              AND project = $4 AND key = $5
-            """,
-            PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
-            project, f"seat/{identity}",
-        )
         superseded = _superseded_from_seat(seat_row["metadata"] if seat_row else None)
         # Merge this beat into the pruned nonce map. Legacy clients (no nonce)
         # don't participate in collision tracking but keep normal presence.
@@ -2230,27 +2257,6 @@ async def presence_update(
             """,
             value, json.dumps(metadata),
             PRESENCE_NAMESPACE, PRESENCE_SCOPE, project, key,
-        )
-        # SEAT-8: a presence heartbeat is THE liveness signal, so the seat row
-        # must inherit it. Without this the seat kept its own clock — set once
-        # at claim time and never refreshed — and the two disagreed about the
-        # same session: observed live 2026-07-24, the roster reporting a
-        # session fresh at 374s while its seat read is_live=false and
-        # reclaimable=true, at which point a new session could have been
-        # granted an address a running one still held.
-        #
-        # Server-side on purpose: the client-side refresh only reaches a
-        # session once its bridge restarts, so it cannot rescue the sessions
-        # already running. This one takes effect for every heartbeating
-        # session the moment it deploys.
-        await conn.execute(
-            """
-            UPDATE memories SET last_used_at = NOW()
-            WHERE namespace = $1 AND scope = $2 AND user_id = $3
-              AND project = $4 AND key = $5
-            """,
-            PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
-            project, f"seat/{identity}",
         )
         if updated == "UPDATE 0":
             embedding = await embed(value)
@@ -2627,7 +2633,11 @@ async def roster_list(
             continue
         ident = r["key"].removeprefix("presence/")
         fresh = _fresh_sessions(md, now, superseded_by_ident.get(ident))
-        live = max(len(fresh), 1)
+        # Legacy presence without nonces still counts as one. A release or
+        # certificate that removed the last tracked nonce establishes zero.
+        live = len(fresh)
+        if live == 0 and not md.get("retired_sessions"):
+            live = 1
         watcher_alive, watcher_seen = _watcher_state(md, now)
         # FACTS, NEVER VERDICTS (decision/roster-should-report-facts-not-
         # judgments, 2026-07-27; `state` dropped from the payload 2026-08-01).

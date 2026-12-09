@@ -762,15 +762,7 @@ def _write_seat_file(seat: str) -> str | None:
         return None
 
 
-def take_seat(name: str) -> str:
-    """Set this session's inbox seat at runtime. Returns the normalized seat.
-
-    Normalizing here rather than at the call site is deliberate: seats are
-    matched by exact string against listen_sets and participant lists, so a
-    seat that only compares equal after someone else remembers to lowercase it
-    is a seat that silently fails to receive mail.
-    """
-    global _SESSION_SEAT
+def _normalize_seat(name: str) -> str:
     name = (name or "").strip().lower()
     if not name:
         raise ValueError("seat name is required")
@@ -779,6 +771,13 @@ def take_seat(name: str) -> str:
             "seat must be lowercase letters, digits, dot, underscore or hyphen "
             "(it is matched as an exact inbox address)"
         )
+    return name
+
+
+def take_seat(name: str) -> str:
+    """Set this session's inbox seat at runtime. Returns the normalized seat."""
+    global _SESSION_SEAT
+    name = _normalize_seat(name)
     _SESSION_SEAT = name
     _write_seat_file(name)
     return name
@@ -796,14 +795,7 @@ def assert_local_seat(name: str) -> str:
     that process.
     """
     global _SESSION_SEAT
-    name = (name or "").strip().lower()
-    if not name:
-        raise ValueError("seat name is required")
-    if not _is_valid_seat(name):
-        raise ValueError(
-            "seat must be lowercase letters, digits, dot, underscore or hyphen "
-            "(it is matched as an exact inbox address)"
-        )
+    name = _normalize_seat(name)
     _SESSION_SEAT = name
     return name
 

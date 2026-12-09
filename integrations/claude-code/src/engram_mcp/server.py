@@ -2,17 +2,24 @@
 
 import asyncio
 import os
+import re
 import sys
 import subprocess
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+from mcp import types
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.server import Settings as FastMCPSettings
 
-from engram_mcp.client import MemoryClient, last_server_time_iso
+from engram_mcp.client import (
+    MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
+)
 from engram_mcp.client import AUTH_REFUSAL_LIMIT, auth_health, auth_is_refused
 from engram_mcp.config import CONFIG_SOURCE, settings
 from engram_mcp.identity import (
@@ -20,12 +27,16 @@ from engram_mcp.identity import (
     SHARED_ROLE_IDENTITIES,
     qualify_admin_target,
     INBOX_IDENTITY_ENV,
+    SESSION_KEY_ENV,
+    _is_valid_seat,
+    _normalize_seat,
     admin_was_fallback,
     compute_identity,
     current_seat,
     derive_project_name,
     hostname,
     identity_override_notice,
+    read_seat_file,
     reader_to_address,
     record_session_process,
     remember_project_dir,
@@ -92,6 +103,52 @@ def _own_project() -> str:
     anchor: anything a per-call argument can move is not an identity.
     """
     return derive_project_name(identity_anchor_dir())
+
+
+@dataclass(frozen=True)
+class _LauncherSeat:
+    session_key: str
+    assigned_name: str | None
+    provider: str | None
+    project: str
+
+    def allows_codex_repair(self, name: str, registered: str | None) -> bool:
+        # Before the first grant, a restarted bridge may already own a
+        # numbered seat in the registry. Wait for continuity to establish it.
+        if self.provider != "codex" or registered is None:
+            return False
+        if re.fullmatch(r".+-codex-[1-9][0-9]*", registered):
+            return False
+        prefix = f"{self.project}-codex-"
+        return name.startswith(prefix) and bool(
+            re.fullmatch(r"[2-9]|[1-9][0-9]+", name[len(prefix):])
+        )
+
+
+def _read_launcher_seat() -> _LauncherSeat | None:
+    key = (os.environ.get(SESSION_KEY_ENV) or "").strip().lower()
+    if not key:
+        return None
+    return _LauncherSeat(
+        session_key=key,
+        assigned_name=(os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower() or None,
+        provider=os.environ.get("ENGRAM_PROVIDER"),
+        project=_own_project(),
+    )
+
+
+_LAUNCHER_SEAT = _read_launcher_seat()
+# The repair eligibility check and the server grant must see the same
+# registration, even when the background heartbeat or another tool is due.
+_LAUNCHED_CLAIM_LOCK = asyncio.Lock()
+
+
+def _keep_launched_seat() -> str:
+    seat = _EXIT_NOTICE.get("seat")
+    if seat:
+        return f"Keep your registered seat {seat!r}."
+    return "Registered seat: none. Keep your current address."
+
 
 _SEAT_COLLISION: dict | None = None  # set/cleared by _heartbeat from server responses
 
@@ -161,11 +218,16 @@ async def _get_principal_name() -> str | None:
     if now < _PRINCIPAL_RETRY_AT:
         return None
     try:
-        _PRINCIPAL_CACHE = await _client.whoami()
+        # This lookup also runs inside write tools. Cache only primary identity.
+        result = await _client.whoami(allow_standby=False)
     except Exception:
         _PRINCIPAL_CACHE = None
         _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
         return None
+    if standby_line(result):
+        _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
+        return None
+    _PRINCIPAL_CACHE = result
     _PRINCIPAL_FETCHED = True
     return _PRINCIPAL_CACHE.get("name") if _PRINCIPAL_CACHE else None
 
@@ -175,6 +237,8 @@ async def _resolve_partition_with_identity(
     project_dir: str | None,
     user_id_override: str | None = None,
     project_override: str | None = None,
+    *,
+    skip_principal_lookup: bool = False,
 ):
     """Wrap partition resolution with identity auto-write / ambiguous raise.
 
@@ -197,7 +261,10 @@ async def _resolve_partition_with_identity(
     if effective_scope == "project" and not both_overridden:
         if effective_dir and Path(effective_dir).is_absolute():
             ensure_project_identity(effective_dir)  # side effect: returns cfg name or raises
-    principal_name = await _get_principal_name() if effective_scope == "project" else None
+    # Project reads pass an explicit writer or '*' either way. With fallback
+    # enabled they can proceed without waiting on another primary request.
+    needs_principal = effective_scope == "project" and not skip_principal_lookup
+    principal_name = await _get_principal_name() if needs_principal else None
     resolved_scope, resolved_user_id, resolved_project = resolve_partition(
         scope or None,
         settings.memory_default_scope,
@@ -308,6 +375,19 @@ def _strip_leaked_markup(body: str, subject: str) -> tuple[str, str, str]:
 # errors on either side. Matching a suffix means the failure mode inverts: a new
 # advisory shows up unbidden rather than vanishing unnoticed.
 _ADVISORY_SUFFIX = "_warnings"
+_SEAT_ACTION = re.compile(
+    r"\b(?:memory_take_seat|relaunch\w*)\b"
+    r"|\b(?:pick|choose|take|use)\b[^\n.?!]*\b(?:different|new|another)\s+(?:seat|name)\b"
+    r"|\brename\s+(?:your(?:self|\s+(?:inbox\s+)?(?:seat|name|identity))|this\s+session)\b",
+    re.IGNORECASE,
+)
+
+
+def _server_guidance(text: str) -> str:
+    """Replace seat-changing instructions for launched sessions."""
+    if _LAUNCHER_SEAT is not None and _SEAT_ACTION.search(text):
+        return f"{_keep_launched_seat()} Tell your manager."
+    return text
 
 
 def _advisories(result: dict) -> str:
@@ -327,7 +407,7 @@ def _advisories(result: dict) -> str:
             continue
         if isinstance(items, str):
             items = [items]
-        lines.extend(f"⚠️  {item}" for item in items if item)
+        lines.extend(f"⚠️  {_server_guidance(str(item))}" for item in items if item)
     return "\n".join(lines)
 
 
@@ -404,17 +484,19 @@ def _append_guidance(body: str, result: dict) -> str:
     addressing help is how it gets skimmed past.
     """
     guidance = result.get("guidance") if isinstance(result, dict) else None
-    alert = (_server_time_line() + _auth_health_banner()
-             + _wake_stream_banner()
-             + _seat_collision_banner() + _seat_revert_banner()
-             + _seat_rename_banner() + _identity_override_banner()
-             + _admin_fallback_banner() + _seat_claim_health_banner())
+    alert = standby_line(result)
+    if not alert:
+        alert = (_server_time_line() + _auth_health_banner()
+                 + _wake_stream_banner()
+                 + _seat_collision_banner() + _seat_revert_banner()
+                 + _seat_rename_banner() + _identity_override_banner()
+                 + _admin_fallback_banner() + _seat_claim_health_banner())
     advisory = _advisories(result)
     if advisory:
         body = f"{body}\n\n{advisory}"
     if not guidance:
         return alert + body
-    return f"{alert}{body}\n\n---\n{_compact_guidance(guidance)}"
+    return f"{alert}{body}\n\n---\n{_compact_guidance(_server_guidance(guidance))}"
 
 
 # Shown once per session: a committed .engram.cfg declaration that the launch
@@ -440,6 +522,11 @@ def _seat_revert_banner() -> str:
     takes a different seat."""
     if not _SEAT_REVERT_NOTICE:
         return ""
+    if _LAUNCHER_SEAT is not None:
+        return (
+            f"⛔ RUNTIME SEAT NOT REGISTERED — {_keep_launched_seat()} "
+            "Tell your manager.\n\n"
+        )
     return (
         f"⛔ RUNTIME SEAT NOT REGISTERED — {_SEAT_REVERT_NOTICE}\n"
         f"Your bridge and watcher were reverted to the registered seat so all "
@@ -504,6 +591,12 @@ def _admin_fallback_banner() -> str:
     except Exception:
         return ""
     _ADMIN_FALLBACK_ANNOUNCED = True
+    if _LAUNCHER_SEAT is not None:
+        return (
+            "ℹ️ ADDRESSING: this session resolved to the shared 'admin' identity "
+            "because its directory declares no project. If you expected a project "
+            "address, tell your manager.\n\n"
+        )
     return (
         "ℹ️ ADDRESSING: this session resolved to the shared 'admin' identity "
         "because its directory declares no project (no .engram.cfg, not under "
@@ -542,7 +635,35 @@ def _get_version() -> str:
 
 VERSION = _get_version()
 
-mcp = FastMCP(
+
+class _EngramMCP(FastMCP):
+    def __init__(self, *args, **kwargs):
+        # FastMCP constructs Settings internally and defaults to the launch
+        # directory's .env. Disable that source while constructing our server.
+        config = FastMCPSettings.model_config
+        env_file = config["env_file"]
+        config["env_file"] = None
+        try:
+            super().__init__(*args, **kwargs)
+        finally:
+            config["env_file"] = env_file
+
+    async def call_tool(self, name: str, arguments: dict):
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            # FastMCP prefixes raised exceptions with the tool name. These
+            # errors carry their own text, including the standby stamp on line 1.
+            error = exc.__cause__
+            if not isinstance(error, (PrimaryUnreachable, StandbyReadError)):
+                raise
+            return types.CallToolResult(
+                isError=True,
+                content=[types.TextContent(type="text", text=str(error))],
+            )
+
+
+mcp = _EngramMCP(
     "claude-memory",
     instructions=(
         "Persistent semantic memory for AI agents (engram). Use it to remember and "
@@ -568,7 +689,10 @@ mcp = FastMCP(
     ),
 )
 
-_client = MemoryClient(settings.memory_api_url, settings.memory_api_token)
+_client = MemoryClient(
+    settings.memory_api_url, settings.memory_api_token,
+    standby_url=settings.engram_standby_api_url,
+)
 
 # --- Presence auto-heartbeat (MSG-4) --------------------------------------
 # Every tool call self-reports "running" for this session, throttled. The
@@ -611,6 +735,16 @@ _SEAT_RENAME_ANNOUNCED = False
 
 
 async def _claim_seat(project_dir: str | None) -> None:
+    if _LAUNCHER_SEAT is None:
+        await _refresh_seat_registration(project_dir)
+        return
+    async with _LAUNCHED_CLAIM_LOCK:
+        await _refresh_seat_registration(project_dir)
+
+
+async def _refresh_seat_registration(
+    project_dir: str | None, *, requested: str | None = None,
+) -> str | None:
     """Claim — and REFRESH — this session's unique inbox address.
 
     Runs on every heartbeat (which is itself throttled), not once per session.
@@ -637,7 +771,7 @@ async def _claim_seat(project_dir: str | None) -> None:
     name). The registry is an upgrade over that fallback, never a dependency of
     it: a session must never fail to start because the address service is down.
     """
-    global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR
+    global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
     session_key = resolve_session_key()
     if not session_key:
         # Nothing to key on — keep the locally-resolved seat FOR NOW. Not
@@ -651,15 +785,18 @@ async def _claim_seat(project_dir: str | None) -> None:
         # The SEAT's project is this session's own project (anchor), never
         # the project of the memory call that triggered the heartbeat.
         project = _own_project()
-        reader_identity, _ = compute_identity(project_dir or None)
-        preferred = reader_identity.split("@", 1)[0]
+        if requested is None:
+            reader_identity, _ = compute_identity(project_dir or None)
+            preferred = reader_identity.split("@", 1)[0]
+        else:
+            preferred = requested
         # ID-2: a runtime seat (memory_take_seat) is a DECLARATION, not a
         # preference — the server moves the registration to it, so continuity
         # returns the seat this session is actually on instead of the one it
         # used to hold. Without the flag, the registry answered with the old
         # seat and the branch below reverted the file the agent just wrote —
         # the tool and the heartbeat fighting, with the loser never told.
-        runtime = current_seat() is not None
+        runtime = requested is not None or current_seat() is not None
         # LANE-2b (claim half of bridge reinterpretation): the implicit lane
         # string — `<project>-<provider>`, what launchers inject — is a
         # MAILBOX, not a seat preference. Post-reservation, offering it as
@@ -688,6 +825,7 @@ async def _claim_seat(project_dir: str | None) -> None:
             runtime_seat=runtime,
         )
         granted = (resp.get("seat") or "").strip().lower()
+        previously_registered = _EXIT_NOTICE.get("seat")
         # EXIT-NOTICE-1: remember what to say goodbye AS. Refreshed on every
         # claim, so a runtime re-seat is followed without any re-arm.
         if granted:
@@ -709,6 +847,19 @@ async def _claim_seat(project_dir: str | None) -> None:
         _SEAT_CLAIMED = True
         _SEAT_CLAIM_FAILURES = 0
         _SEAT_LAST_CLAIM_ERROR = None
+        if requested is not None:
+            # A launched tool call sends the preference without staging it in
+            # memory or the watcher file. A refused runtime move normally
+            # returns the same registration. If the registry allocated a seat
+            # in the meantime (e.g. a tool beat the first heartbeat), follow
+            # that grant as with an ordinary allocation.
+            if granted and (granted == requested or granted != previously_registered):
+                take_seat(granted)
+            _SEAT_REVERT_NOTICE = (
+                f"The requested seat {requested!r} was not available."
+                if granted and granted != requested else None
+            )
+            return granted or None
         if granted and granted != preferred:
             # Writing the seat file is what carries the grant to the watcher:
             # it re-resolves identity every poll and seat-file outranks env, so
@@ -719,7 +870,7 @@ async def _claim_seat(project_dir: str | None) -> None:
                 # session) and we just reverted to the granted seat so bridge,
                 # watcher and registry agree. Consistent — but it must never
                 # be silent: surface it on the next tool result.
-                globals()["_SEAT_REVERT_NOTICE"] = (
+                _SEAT_REVERT_NOTICE = (
                     resp.get("warning")
                     or f"runtime seat was not registered; reverted to "
                        f"'{granted}'."
@@ -749,14 +900,16 @@ async def _claim_seat(project_dir: str | None) -> None:
             # every later claim sends preferred == granted — the notice can
             # never go stale, and the once-flag already limits it to a single
             # announcement.)
-            globals()["_SEAT_REVERT_NOTICE"] = None
+            _SEAT_REVERT_NOTICE = None
     except Exception as e:
+        if requested is not None and isinstance(e, (PrimaryUnreachable, StandbyReadError)):
+            raise
         # Best-effort: the next heartbeat retries. A transient server blip must
         # not cost this session its address, and must not stop the refresh —
         # but it is COUNTED, not swallowed whole (BRIDGE-1): a persistent
         # streak surfaces via _seat_claim_health_banner and memory_status.
         _SEAT_CLAIM_FAILURES += 1
-        _SEAT_LAST_CLAIM_ERROR = f"{type(e).__name__}: {e}"
+        _SEAT_LAST_CLAIM_ERROR = _server_guidance(f"{type(e).__name__}: {e}")
 
 
 def _auth_health_banner() -> str:
@@ -1172,13 +1325,27 @@ def _seat_collision_banner(project_dir: str | None = None) -> str:
     if not _SEAT_COLLISION:
         _SHOWN_ONCE.discard("banner:collision")
         return ""
+    n = _SEAT_COLLISION.get("live_sessions", 2)
+    provs = ", ".join(_SEAT_COLLISION.get("providers", [])) or "unknown"
+    if _LAUNCHER_SEAT is not None:
+        guidance = (
+            f"{_keep_launched_seat()} If this banner still appears after 8 minutes, "
+            "tell your manager in one message."
+        )
+        if not _first_time("banner:collision"):
+            return f"⛔ SEAT COLLISION — {n} live sessions ({provs}). {guidance}\n\n"
+        return (
+            f"⛔ SEAT COLLISION — {n} live sessions share one inbox identity "
+            f"(providers: {provs}).\n"
+            "Sessions sharing an identity share ack-state and cannot message "
+            "or wake each other.\n"
+            f"{guidance}\n\n"
+        )
     try:
         reader_identity, _ = compute_identity(project_dir or None)
         seat = reader_identity.split("@", 1)[0]
     except Exception:
         seat = "<this identity>"
-    n = _SEAT_COLLISION.get("live_sessions", 2)
-    provs = ", ".join(_SEAT_COLLISION.get("providers", [])) or "unknown"
     if not _first_time("banner:collision"):
         return (
             f"\u26d4 SEAT COLLISION \u2014 {n} live sessions on '{seat}' ({provs}); "
@@ -1273,7 +1440,7 @@ async def memory_store(
     # SEC-7: the server reports fields it ignored (almost always a typo'd
     # option). One visible line here is the whole point of the feature.
     if result.get("warning"):
-        head = f"⚠ {result['warning']}\n{head}"
+        head = f"⚠ {_server_guidance(str(result['warning']))}\n{head}"
     # Advisory fields (`*_warnings`) — e.g. "you just forked a key another
     # writer holds". This tool builds its own reply string, so unlike the
     # tools that return the raw result it must ask for advisories EXPLICITLY.
@@ -1330,6 +1497,7 @@ async def memory_search(
             project_dir or None,
             user_id_override=user_id or None,
             project_override=project or None,
+            skip_principal_lookup=_client.standby_configured,
         )
     except AmbiguousIdentity as e:
         return _identity_error_message(e)
@@ -1346,7 +1514,8 @@ async def memory_search(
     # search from the token's read permissions (single source of truth). A CSV
     # value narrows to an explicit subset.
     read_ns = [ns.strip() for ns in settings.memory_read_namespaces.split(",") if ns.strip()]
-    await _heartbeat(project_dir or None)
+    if not _client.standby_configured:
+        await _heartbeat(project_dir or None)
     result = await _client.search(
         query=query,
         namespaces=read_ns or None,
@@ -1370,7 +1539,12 @@ async def memory_search(
         snippet_lines=SEARCH_SNIPPET_LINES,
     )
 
-    banner_text = _server_time_line() + _wake_stream_banner() + _seat_collision_banner(project_dir or None) + _render_inbox_banner(result.get("inbox_banner"))
+    standby = standby_line(result)
+    banner_text = ""
+    if not standby:
+        if _client.standby_configured:
+            await _heartbeat(project_dir or None)
+        banner_text = _server_time_line() + _wake_stream_banner() + _seat_collision_banner(project_dir or None) + _render_inbox_banner(result.get("inbox_banner"))
 
     if result.get("status") != "ok" or not result.get("results"):
         # SEC-9: this early return used to DROP the server's advisories, so a
@@ -1386,7 +1560,7 @@ async def memory_search(
         recency = _format_recency(mem.get("created_at"))
         age = f" · {recency}" if recency else ""
         lines.append(f"**{mem['key']}**{tags}{score}{age}\n{mem['value']}")
-    return banner_text + "\n\n---\n\n".join(lines)
+    return standby + banner_text + "\n\n---\n\n".join(lines)
 
 
 @mcp.tool()
@@ -1425,6 +1599,7 @@ async def memory_keys(
             project_dir or None,
             user_id_override=user_id or None,
             project_override=project or None,
+            skip_principal_lookup=_client.standby_configured,
         )
     except AmbiguousIdentity as e:
         return _identity_error_message(e)
@@ -1433,7 +1608,8 @@ async def memory_keys(
     if resolved_scope == "project" and not caller_pinned_writer:
         user_id = "*"
     read_ns = [ns.strip() for ns in settings.memory_read_namespaces.split(",") if ns.strip()]
-    await _heartbeat(project_dir or None)
+    if not _client.standby_configured:
+        await _heartbeat(project_dir or None)
     result = await _client.keys(
         prefix=prefix,
         namespaces=read_ns or None,
@@ -1444,8 +1620,11 @@ async def memory_keys(
         project_dir=project_dir or None,
     )
 
+    standby = standby_line(result)
+    if _client.standby_configured and not standby:
+        await _heartbeat(project_dir or None)
     if result.get("status") != "ok":
-        return f"Key listing failed: {result}"
+        return standby + f"Key listing failed: {result}"
     keys = result.get("keys", [])
     total = result.get("total", len(keys))
     where = f"scope={resolved_scope}" + (f", project={project}" if project else "")
@@ -1453,7 +1632,7 @@ async def memory_keys(
         # SEC-9 discipline: an empty enumeration IS a definitive answer, but
         # only for the partition actually searched — name it.
         return (
-            f"No keys matching prefix {prefix!r} ({where}, "
+            standby + f"No keys matching prefix {prefix!r} ({where}, "
             f"user_id={user_id}). This listing is deterministic — unlike "
             f"search, an empty result here proves absence in this partition."
         )
@@ -1487,7 +1666,7 @@ async def memory_keys(
     head = f"{total} key(s) matching prefix {prefix!r} ({where})"
     if len(keys) < total:
         head += f" — SHOWING FIRST {len(keys)}; raise limit for the rest"
-    return head + ":\n" + "\n".join(lines)
+    return standby + head + ":\n" + "\n".join(lines)
 
 
 @mcp.tool()
@@ -1514,6 +1693,7 @@ async def memory_get(
             project_dir or None,
             user_id_override=user_id or None,
             project_override=project or None,
+            skip_principal_lookup=_client.standby_configured,
         )
     except AmbiguousIdentity as e:
         return _identity_error_message(e)
@@ -1533,13 +1713,17 @@ async def memory_get(
         project=project,
         project_dir=project_dir or None,
     )
+    standby = standby_line(result)
     if result["status"] == "not_found":
         # The miss may be a PARTITION miss — the server now says so
         # (`partition_warnings`); dropping that here would recreate the
         # measured 2026-08-10 trap where "not found" meant "owned by grok".
         return _append_guidance(f"No memory found with key '{key}'", result)
     mem = result["memory"]
-    tags = f"\nTags: {mem['tags']}" if mem.get("tags") else ""
+    is_inbox = (mem.get("scope") or resolved_scope).lower() == "inbox"
+    display_key = _defang(mem["key"]) if is_inbox else mem["key"]
+    tag_value = mem.get("tags") or ""
+    tags = f"\nTags: {_defang(tag_value) if is_inbox else tag_value}" if tag_value else ""
     recency = _format_recency(mem.get("created_at"))
     stored = f"\nStored: {recency}" if recency else ""
     # Provenance rides the result on cross-writer reads: which agent wrote
@@ -1547,7 +1731,13 @@ async def memory_get(
     wrote = ""
     if user_id == "*" and mem.get("user_id"):
         wrote = f"\nWritten by: {mem['user_id']}"
-    return f"**{mem['key']}**{tags}{stored}{wrote}\n{mem['value']}"
+    value = mem["value"]
+    if is_inbox:
+        owner_message = mem.get("owner_message") is True
+        if owner_message:
+            wrote += f"\n{_owner_badge(mem)}"
+        value = _fence_body(value, owner_message=owner_message)
+    return standby + f"**{display_key}**{tags}{stored}{wrote}\n{value}"
 
 
 @mcp.tool()
@@ -1747,6 +1937,40 @@ async def memory_supersede(
     )
 
 
+async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: str) -> str:
+    async with _LAUNCHED_CLAIM_LOCK:
+        registered = _EXIT_NOTICE.get("seat")
+        seat = (name or "").strip().lower()
+        assigned = seat == launcher.assigned_name
+        if not assigned and not launcher.allows_codex_repair(name, registered):
+            return (
+                "⛔ SEAT NOT TAKEN (seat_fixed_by_launcher) — A launcher fixed this seat. "
+                f"{_keep_launched_seat()} Tell your manager."
+            )
+        if not _is_valid_seat(seat):
+            return f"⛔ Invalid seat name. {_keep_launched_seat()} Tell your manager."
+
+        granted = await _refresh_seat_registration(project_dir or None, requested=seat)
+        if granted is None:
+            return (
+                f"⚠ Could not confirm registration for {seat!r}. "
+                f"{_keep_launched_seat()} Tell your manager."
+            )
+        if granted != seat:
+            label = "Assigned name" if assigned else "Requested Codex repair seat"
+            return (
+                f"⛔ SEAT NOT TAKEN — {label} {seat!r} was not available. "
+                f"{_keep_launched_seat()} Tell your manager."
+            )
+        watcher = "Your watcher follows the seat file on its next poll."
+        if read_seat_file() != granted:
+            watcher = "⚠ The watcher could not read this seat from its seat file. Tell your manager."
+        return (
+            f"Seat taken: you are now addressed as '{granted}@{hostname()}'.\n"
+            f"✅ Registered server-side. {watcher}"
+        )
+
+
 @mcp.tool()
 async def memory_take_seat(
     name: str,
@@ -1754,30 +1978,36 @@ async def memory_take_seat(
 ) -> str:
     """Take a distinct inbox seat for THIS session, mid-session.
 
-    Use when you learn you are CO-WORKING — another agent session is live in
-    this same project folder. Without distinct seats both sessions resolve to
-    one identity: they share read-state and, because each one's mail looks like
-    its own echo, they cannot wake each other at all.
+    A launched session may take only its assigned name, except a Codex session
+    whose registered seat is not yet a numbered codex seat may take
+    <its project>-codex-<n>. Sessions started by hand use the tool as before.
+
+    Hand-started sessions can use this when another agent session is live in
+    the same project folder. Without distinct seats they share read-state and
+    cannot wake each other because each one's mail looks like its own echo.
 
     You keep the project's group address, so project-wide broadcasts still
     reach you. You additionally get a private address only you receive.
 
     Your wake stream follows the seat by itself: the bridge-spawned watcher
     re-reads this session's seat file every poll (~45s) and re-claims under
-    the new name — nothing to arm, nothing to restart. The response says
-    whether that file could be written; in the rare no-session-key case the
-    watcher cannot follow a runtime seat and the response says so plainly
-    (prefer relaunching with ENGRAM_INBOX_IDENTITY=<seat> then).
+    the new name — nothing to arm, nothing to restart. For a hand-started
+    session with no resolvable session key, the response explains why the
+    watcher cannot follow a runtime seat.
 
     Args:
-        name: The seat to take, e.g. "meidura-audit". Discriminate by ROLE
-            where you can; provider ("-grok", "-claude") when that is the real
-            distinction. Get peers' seats from memory_roster, never guess.
+        name: The seat to take. For Codex repair, n is an ASCII decimal
+            number of 2 or higher without leading zeros. For a hand-started
+            session, distinguish by role or provider (e.g. "example-audit").
+            Get peers' seats from memory_roster, never guess.
         project_dir: Your working directory path (required for identity).
     """
+    if _LAUNCHER_SEAT is not None:
+        return await _take_launched_seat(_LAUNCHER_SEAT, name, project_dir)
+
     try:
         previous_env = (os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower()
-        seat = take_seat(name)
+        seat = _normalize_seat(name)
     except ValueError as e:
         return f"Error: {e}"
 
@@ -1789,9 +2019,18 @@ async def memory_take_seat(
     # reversal. Claiming here (with the runtime flag) makes the registry
     # move the registration, so continuity returns THIS seat from now on —
     # and a refusal surfaces in this very response instead of never.
-    globals()["_SEAT_CLAIMED"] = False
-    await _claim_seat(project_dir or None)
-    final = current_seat() or seat
+    if _client.standby_configured:
+        # When the registry is unreachable, leave the existing local seat
+        # intact. Best-effort heartbeat claims still retry separately.
+        final = await _refresh_seat_registration(project_dir or None, requested=seat)
+        if final is None:
+            globals()["_SEAT_CLAIMED"] = False
+            final = take_seat(seat)
+    else:
+        take_seat(seat)
+        globals()["_SEAT_CLAIMED"] = False
+        await _claim_seat(project_dir or None)
+        final = current_seat() or seat
     if final != seat:
         # Server refused the name (held by another live session) and the
         # bridge reverted so bridge, watcher and registry agree. Loud, and
@@ -1922,11 +2161,56 @@ async def _project_rename_line(project_dir: str) -> str | None:
     return None
 
 
+def _standby_status(health: dict, identity: dict | None, identity_error: Exception | None) -> str:
+    lines = [
+        standby_line(health).rstrip("\n"),
+        f"Memory service: {health.get('status', 'unknown')}",
+        f"Bridge build: {VERSION} (this process, fixed at bridge start)",
+    ]
+    for name, version in health.get("extensions", {}).items():
+        lines.append(f"  {name}: {version}")
+    if identity_error:
+        lines.append(f"Identity unavailable. {identity_error}")
+    if identity is not None:
+        source = standby_line(identity).rstrip("\n")
+        if source != lines[0]:
+            lines.append(source)
+        lines.append(f"Principal: {identity.get('name')}")
+    return "\n".join(lines)
+
+
 @mcp.tool()
 async def memory_status() -> str:
     """Check the health of the memory service and show connection status."""
+    warning = _client.standby_warning
+    launcher_line = ""
+    if _LAUNCHER_SEAT is not None:
+        launcher_line = (
+            "  seat fixed by a launcher "
+            f"(session key: {_LAUNCHER_SEAT.session_key!r}, "
+            f"assigned name: {_LAUNCHER_SEAT.assigned_name or 'none'})"
+        )
     try:
         result = await _client.health()
+        if standby_line(result):
+            identity = identity_error = None
+            primary_answered = False
+            if settings.memory_api_token:
+                try:
+                    identity = await _client.whoami()
+                except httpx.HTTPStatusError:
+                    # A primary refusal still proves the primary answered.
+                    primary_answered = True
+                except (StandbyReadError, httpx.HTTPError) as exc:
+                    identity_error = exc
+                else:
+                    primary_answered = not standby_line(identity)
+            if primary_answered:
+                result = await _client.health(allow_standby=False)
+                identity = None
+            if standby_line(result):
+                output = _standby_status(result, identity, identity_error)
+                return f"{output}\n{warning}" if warning else output
         checks = result.get("checks", {})
         status = result.get("status", "unknown")
         # VER-1: two honest lines. The SERVER's version comes from /health on
@@ -1961,6 +2245,8 @@ async def memory_status() -> str:
             )
         else:
             lines.append("  seat claim: not yet attempted")
+        if launcher_line:
+            lines.append(launcher_line)
         # watch-claim v2: the wake stream's attach point. The one act left to
         # the agent (where a Monitor tool exists) is running this command; a
         # session that never attaches stays honestly UNHELD in the register.
@@ -2001,9 +2287,21 @@ async def memory_status() -> str:
         rename_line = await _project_rename_line(os.getcwd())
         if rename_line:
             lines.append(rename_line)
+        if warning:
+            lines.append(warning)
         return "\n".join(lines)
+    except StandbyReadError as e:
+        if warning:
+            raise StandbyReadError(f"{e}\n{warning}") from None
+        raise
     except Exception as e:
-        return f"Memory service unreachable: {e}\nBridge build: {VERSION} (this process)"
+        message = (
+            f"Memory service unreachable: {_server_guidance(str(e))}\n"
+            f"Bridge build: {VERSION} (this process)"
+        )
+        if warning:
+            message += f"\n{warning}"
+        return f"{message}\n{launcher_line}" if launcher_line else message
 
 
 @mcp.tool()
@@ -2031,8 +2329,20 @@ async def memory_whoami(project_dir: str = "") -> str:
         )
     try:
         who = await _client.whoami()
+    except StandbyReadError:
+        raise
     except Exception as e:
         return f"Could not resolve identity (is the token valid / server reachable?): {e}"
+    standby = standby_line(who)
+    if standby:
+        read = ", ".join(who.get("read_namespaces", [])) or "(none)"
+        write = ", ".join(who.get("write_namespaces", [])) or "(none)"
+        return (
+            standby
+            + f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})\n"
+            + f"Snapshot read grants: {read}\n"
+            + f"Snapshot write grants on primary: {write}"
+        )
     lines = [
         f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})",
         f"Server: {settings.memory_api_url}",
@@ -2078,13 +2388,6 @@ async def memory_whoami(project_dir: str = "") -> str:
     return "\n".join(lines)
 
 
-# Untrusted-content defense (prompt-injection / badge forgery). A message body
-# and subject are chosen by the SENDER; without this, a body containing
-# "✓ VERIFIED OWNER" or a fake "**inbox/…**\nFrom: …" block renders
-# indistinguishably from engram's own server-stamped framing, letting a hostile
-# peer counterfeit an owner directive into a reading agent's context. The real
-# badge is emitted by THIS function from the server-verified `authority` field;
-# these helpers make sure sender-supplied text can't reproduce it.
 # How many lines of a memory a SEARCH hit returns before the server truncates
 # it (with an explicit marker + the memory_get call for the rest). Generous by
 # design: most memories fit under it and are unaffected; only the large ones —
@@ -2093,52 +2396,39 @@ SEARCH_SNIPPET_LINES = 60
 
 # Fence helpers live in fence.py (shared with the watcher, WAKE-BODY-1).
 from engram_mcp.fence import (  # noqa: E402
-    _HEADER_LINE_RE, _ZWSP, _defang, _fence_body, _neutralize_framing,
+    _defang, _fence_body, _owner_badge,
 )
 
 
 def _format_inbox_message(m: dict) -> str:
+    owner_message = m.get("owner_message") is True
     sender = _defang(m.get("from_") or "unknown")
     subject = _defang(m.get("subject") or "(no subject)")
-    thread = f" [thread: {m['thread_id']}]" if m.get("thread_id") else ""
-    # MSG-1 sender verification, visible in this render surface: authority +
-    # from_principal are SERVER-stamped from the sender's token — the `From:`
-    # label is self-asserted and may be freely chosen by peers. The badge is
-    # emitted HERE from the verified field; sender text is defanged so it can't
-    # counterfeit this line.
+    thread = f" [thread: {_defang(m['thread_id'])}]" if m.get("thread_id") else ""
     relayed_from = (m.get("relayed_from") or "").strip()
     if relayed_from:
-        # RELAY-1: an envelope field the server honors only from an
-        # admin-token sender (the huddle relay). Lead the From line with
-        # the AUTHOR and name the transport; the server has already refused
-        # `authority` for relayed words, so no owner badge can appear here
-        # even though the owner's token carried the message. The
-        # self-asserted label is shown only when it disagrees with the
-        # author, so a body line "[huddle relay · from X]" has nothing to
-        # add and nothing to counterfeit.
         sender = _defang(relayed_from)
         label = (m.get("from_") or "").strip()
         via = _defang(m.get("from_principal") or "relay")
-        if m.get("authority"):
-            # The relay carried the OWNER's own words (author == sending
-            # principal): the server kept authority, and so does the render.
-            badge = f" ✓ VERIFIED OWNER ({via}) [via relay]"
+        if owner_message:
+            badge = f" {_owner_badge(m)}"
         else:
             badge = f" [via relay · sent by {via}; authority: none]"
         if label and label.lower() != relayed_from.lower():
             badge += f" (label: {_defang(label)})"
-    elif m.get("authority"):
-        badge = f" ✓ VERIFIED OWNER ({_defang(m.get('from_principal') or '')})"
+    elif owner_message:
+        badge = f" {_owner_badge(m)}"
     elif m.get("from_principal"):
         badge = f" [peer: {_defang(m.get('from_principal') or '')}]"
     else:
         badge = " [unverified]"
     intent = f"\nIntent: {m['intent']}" if m.get("intent") else ""
     header = (
-        f"**{m['id']}**{thread}\nFrom: {sender}{badge}{_origin(m)}  →  {m['to']}"
+        f"**{_defang(m['id'])}**{thread}\nFrom: {sender}{badge}{_origin(m)}  →  {_defang(m['to'])}"
         f"\nSubject: {subject}{intent}{_age_line(m)}"
     )
-    return f"{header}\n\n{_fence_body(m.get('body', ''))}"
+    body = _fence_body(m.get('body', ''), owner_message=owner_message)
+    return f"{header}\n\n{body}"
 
 
 #: Model sources that are read from a harness's own record. Anything else is
@@ -2600,6 +2890,13 @@ async def memory_ack(
                 project_dir=project_dir or None,
             )
             acked.append(result.get("id") or mid)
+        except PrimaryUnreachable as exc:
+            if not acked:
+                raise
+            head = f"Acked {', '.join(acked)} as {reader_identity}"
+            return _append_guidance(f"{head}\nStopped at {mid}: {exc}", result)
+        except StandbyReadError:
+            raise
         except Exception as e:
             failed.append(f"{mid}: {e}")
     if not acked:
@@ -2817,6 +3114,8 @@ async def memory_inbox_archive(
             reader_identity=reader_identity,
             project_dir=project_dir or None,
         )
+    except (PrimaryUnreachable, StandbyReadError):
+        raise
     except Exception as e:
         return f"Archive failed: {e}"
     head = f"Archived {result['id']}"
@@ -2866,6 +3165,13 @@ async def memory_resolve(
                 reader_identity=reader_identity,
                 project_dir=project_dir or None,
             )
+        except PrimaryUnreachable as exc:
+            if not resolved:
+                raise
+            lines.append(f"- Remaining messages: {exc}")
+            break
+        except StandbyReadError:
+            raise
         except Exception as exc:
             if len(ids) == 1:
                 return f"Resolve failed: {exc}"
@@ -2929,6 +3235,8 @@ async def memory_resolve_thread(
             reader_identity=reader_identity,
             project_dir=project_dir or None,
         )
+    except (PrimaryUnreachable, StandbyReadError):
+        raise
     except Exception as e:
         return f"Resolve-thread failed: {e}"
     n = result.get("resolved", 0)

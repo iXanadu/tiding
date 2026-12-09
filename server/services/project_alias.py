@@ -69,7 +69,10 @@ def validate_project_name(name: str) -> str:
 async def refresh(force: bool = False) -> None:
     """Reload the alias map when stale (or always, with ``force``)."""
     global _aliases, _loaded_at
-    if not force and _loaded_at and time.monotonic() - _loaded_at < CACHE_TTL_SECONDS:
+    # Standby refreshes once per validated dump, before it accepts requests.
+    if not force and (settings.standby_mode or (
+        _loaded_at and time.monotonic() - _loaded_at < CACHE_TTL_SECONDS
+    )):
         return
     pool = await get_pool()
     async with pool.acquire() as conn:

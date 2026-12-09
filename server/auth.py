@@ -91,6 +91,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         principal = await get_principal_by_token(token)
         if principal:
             request.state.principal = principal
+            request.state.principal_key = principal["key_name"]
             request.state.auth_source = "principal"
             refused = (self._refuse_admin_on_public(request, principal)
                        or self._fence_owner_relay(request, principal))
@@ -121,6 +122,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         principal = await get_principal_by_token(token)
         if principal:
             request.state.principal = principal
+            request.state.principal_key = principal["key_name"]
             request.state.auth_source = "principal"
             refused = (self._refuse_admin_on_public(request, principal)
                        or self._fence_owner_relay(request, principal))

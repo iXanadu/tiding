@@ -6,9 +6,12 @@ import secrets
 import time
 from uuid import UUID
 
+import asyncpg
 import bcrypt
 
+from server.config import settings
 from server.db import get_pool
+from server.services.audit_service import write_audit
 
 
 # --- Hashing helpers ---
@@ -58,6 +61,23 @@ async def generate_token() -> tuple[str, str]:
     return raw, await _hash_token(raw)
 
 
+_HAS_TOKEN = """EXISTS (
+    SELECT 1 FROM principal_keys k WHERE k.principal_id = p.id AND k.active
+) AS has_token"""
+
+
+class KeyConflictError(Exception):
+    pass
+
+
+class TokenConflictError(Exception):
+    pass
+
+
+class KeyNotFoundError(Exception):
+    pass
+
+
 # --- Row → dict helper ---
 
 def _principal_dict(row) -> dict:
@@ -66,7 +86,7 @@ def _principal_dict(row) -> dict:
         "name": row["name"],
         "type": row["type"],
         "is_admin": row["is_admin"],
-        "has_token": row["token_hash"] is not None,
+        "has_token": row["has_token"],
         "has_password": row["password_hash"] is not None,
         "read_namespaces": list(row["read_namespaces"]),
         "write_namespaces": list(row["write_namespaces"]),
@@ -110,43 +130,41 @@ async def create_principal(
     rns = read_namespaces or []
     wns = write_namespaces or []
 
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO principals (name, type, is_admin, token_hash, token_lookup,
-                                    password_hash, read_namespaces, write_namespaces)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING *
-            """,
-            name, type, is_admin, token_hash, token_lookup, password_hash, rns, wns,
-        )
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                INSERT INTO principals (name, type, is_admin, password_hash,
+                                        read_namespaces, write_namespaces)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                RETURNING *, $7::boolean AS has_token
+                """,
+                name, type, is_admin, password_hash, rns, wns, raw_token is not None,
+            )
+            if raw_token is not None:
+                await _insert_key(conn, row["id"], "default", token_hash, token_lookup)
+    except asyncpg.UniqueViolationError as exc:
+        if exc.constraint_name == "idx_principal_keys_lookup":
+            raise TokenConflictError("Token already assigned to a key.") from None
+        raise
     return _principal_dict(row), raw_token
 
 
 async def get_principal(name: str) -> dict | None:
     pool = await get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM principals WHERE name = $1", name)
+        row = await conn.fetchrow(f"SELECT p.*, {_HAS_TOKEN} FROM principals p WHERE p.name = $1", name)
     return _principal_dict(row) if row else None
 
 
 async def get_principal_by_id(principal_id: UUID) -> dict | None:
     pool = await get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM principals WHERE id = $1", principal_id)
+        row = await conn.fetchrow(f"SELECT p.*, {_HAS_TOKEN} FROM principals p WHERE p.id = $1", principal_id)
     return _principal_dict(row) if row else None
 
 
-# AUTH-BCRYPT-1 (2026-09-23). Every authenticated request paid a full bcrypt
-# check (cost 12): ~200 ms idle, ~420 ms on a loaded host, at ~2.6 req/s —
-# about half a core spent re-proving tokens the server had proved seconds
-# earlier, and the floor under every response time.
-#
-# What is cached is only the bcrypt VERDICT: "this token matched this exact
-# stored hash". The principal row is still read on every request, so
-# deactivation (row no longer found), rotation (token_hash changes) and
-# permission edits all take effect on the next call with no invalidation
-# plumbing. Keyed by the SHA-256 lookup, never the raw token.
+# Cache bcrypt verification against a stored hash; read key and principal state on every request.
 _VERIFIED_TTL_SECONDS = 300.0
 _VERIFIED_MAX = 1024
 _verified: dict[str, tuple[str, float]] = {}
@@ -168,54 +186,86 @@ def reset_verified_cache() -> None:
 
 
 async def get_principal_by_token(raw_token: str) -> dict | None:
-    """Resolve a token to its principal.
-
-    Fast path: indexed token_lookup (SHA-256 of the raw token) narrows to one
-    row, then bcrypt verifies. An unknown token costs one indexed miss instead
-    of a bcrypt scan across every principal (auth-spray DoS from the
-    2026-07-21 audit).
-
-    Legacy path: rows created before token_lookup existed are scanned with
-    bcrypt and backfilled on first successful match.
-    """
     pool = await get_pool()
     lookup = _token_lookup(raw_token)
-
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT * FROM principals WHERE active = TRUE AND token_lookup = $1",
-            lookup,
-        )
-    if row:
-        if _verified_recently(lookup, row["token_hash"]):
-            return _principal_dict(row)
-        match = await asyncio.to_thread(
-            bcrypt.checkpw, _bcrypt_input(raw_token), row["token_hash"].encode()
-        )
-        if match:
-            _remember_verified(lookup, row["token_hash"])
-        return _principal_dict(row) if match else None
-
-    # Legacy rows (no lookup key yet): bcrypt-scan, backfill on match.
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT * FROM principals
-            WHERE active = TRUE AND token_hash IS NOT NULL AND token_lookup IS NULL
-            """
-        )
-    for row in rows:
-        match = await asyncio.to_thread(
-            bcrypt.checkpw, _bcrypt_input(raw_token), row["token_hash"].encode()
-        )
-        if match:
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE principals SET token_lookup = $1 WHERE id = $2",
-                    lookup, row["id"],
+            SELECT p.*, k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
+                   k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token
+            FROM (
+                WITH indexed AS (
+                    SELECT id, principal_id, name, token_hash, token_lookup, active
+                    FROM principal_keys WHERE token_lookup = $1
                 )
-            return _principal_dict(row)
-    return None
+                SELECT * FROM indexed
+                UNION ALL
+                SELECT k.id, k.principal_id, k.name, k.token_hash, k.token_lookup, k.active
+                FROM principal_keys k JOIN principals legacy ON legacy.id = k.principal_id
+                WHERE NOT EXISTS (SELECT 1 FROM indexed)
+                  AND k.token_lookup IS NULL AND k.active AND k.name = 'default'
+                  AND legacy.token_lookup IS NULL AND legacy.token_hash = k.token_hash
+            ) k JOIN principals p ON p.id = k.principal_id
+            """,
+            lookup,
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        if row["key_lookup"] is None:
+            row = await _verify_legacy_key(rows, raw_token)
+        elif row["active"] and row["key_active"]:
+            stored_hash = row["key_hash"]
+            if not _verified_recently(lookup, stored_hash):
+                if not await _check_password(raw_token, stored_hash):
+                    return None
+                _remember_verified(lookup, stored_hash)
+
+        if row is None or not row["active"] or not row["key_active"]:
+            return None
+        if not settings.standby_mode:
+            try:
+                if row["key_lookup"] is None:
+                    used = await conn.execute(
+                        """
+                        UPDATE principal_keys k
+                        SET token_lookup = $3,
+                            last_used_at = GREATEST(k.last_used_at, statement_timestamp())
+                        FROM principals p
+                        WHERE k.id = $1 AND k.token_hash = $2 AND k.active
+                          AND (k.token_lookup IS NULL OR k.token_lookup = $3)
+                          AND p.id = k.principal_id AND p.active
+                        """,
+                        row["key_id"], row["key_hash"], lookup,
+                    )
+                else:
+                    used = await conn.execute(
+                        """
+                        UPDATE principal_keys k
+                        SET last_used_at = GREATEST(k.last_used_at, statement_timestamp())
+                        FROM principals p
+                        WHERE k.id = $1 AND k.token_hash = $2 AND k.token_lookup = $3
+                          AND k.active AND p.id = k.principal_id AND p.active
+                        """,
+                        row["key_id"], row["key_hash"], lookup,
+                    )
+            except asyncpg.UniqueViolationError:
+                return None
+            if used != "UPDATE 1":
+                return None
+            if row["key_lookup"] is None:
+                _remember_verified(lookup, row["key_hash"])
+    return {**_principal_dict(row), "key_name": row["key_name"]}
+
+
+async def _verify_legacy_key(rows, raw_token: str):
+    match = None
+    for row in rows:
+        if await _check_password(raw_token, row["key_hash"]):
+            if match is not None:
+                return None
+            match = row
+    return match
 
 
 async def list_principals(
@@ -239,7 +289,7 @@ async def list_principals(
 
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     async with pool.acquire() as conn:
-        rows = await conn.fetch(f"SELECT * FROM principals{where} ORDER BY name", *params)
+        rows = await conn.fetch(f"SELECT p.*, {_HAS_TOKEN} FROM principals p{where} ORDER BY name", *params)
     return [_principal_dict(r) for r in rows]
 
 
@@ -247,17 +297,14 @@ async def update_principal(
     name: str,
     is_admin: bool | None = None,
     password: str | None = None,
-    token: str | None = None,
     read_namespaces: list[str] | None = None,
     write_namespaces: list[str] | None = None,
     active: bool | None = None,
-) -> tuple[dict | None, str | None]:
-    """Update non-None fields. Returns (updated_dict, raw_token_or_None)."""
+) -> dict | None:
     pool = await get_pool()
     sets: list[str] = []
     params: list = []
     idx = 1
-    raw_token = None
 
     if is_admin is not None:
         sets.append(f"is_admin = ${idx}")
@@ -266,14 +313,6 @@ async def update_principal(
     if password is not None:
         sets.append(f"password_hash = ${idx}")
         params.append(await _hash_password(password))
-        idx += 1
-    if token is not None:
-        raw_token = token
-        sets.append(f"token_hash = ${idx}")
-        params.append(await _hash_token(token))
-        idx += 1
-        sets.append(f"token_lookup = ${idx}")
-        params.append(_token_lookup(token))
         idx += 1
     if read_namespaces is not None:
         sets.append(f"read_namespaces = ${idx}")
@@ -289,18 +328,19 @@ async def update_principal(
         idx += 1
 
     if not sets:
-        return await get_principal(name), None
+        return await get_principal(name)
 
     # AUDIT-2: stamped here, not at the call sites, so no future mutation can
     # forget it. "When did this token die" must be answerable from the store.
     sets.append("updated_at = NOW()")
     params.append(name)
-    sql = f"UPDATE principals SET {', '.join(sets)} WHERE name = ${idx} RETURNING *"
+    sql = (
+        f"UPDATE principals p SET {', '.join(sets)} WHERE name = ${idx} "
+        f"RETURNING p.*, {_HAS_TOKEN}"
+    )
     async with pool.acquire() as conn:
         row = await conn.fetchrow(sql, *params)
-    if not row:
-        return None, None
-    return _principal_dict(row), raw_token
+    return _principal_dict(row) if row else None
 
 
 async def deactivate_principal(name: str) -> bool:
@@ -311,6 +351,121 @@ async def deactivate_principal(name: str) -> bool:
             "WHERE name = $1 AND active = TRUE", name
         )
     return result == "UPDATE 1"
+
+
+_KEY_METADATA = "name, created_at, last_used_at, active"
+
+
+async def _insert_key(conn, principal_id, name, token_hash, token_lookup):
+    return await conn.fetchrow(
+        f"""
+        INSERT INTO principal_keys (principal_id, name, token_hash, token_lookup)
+        VALUES ($1, $2, $3, $4) RETURNING {_KEY_METADATA}
+        """,
+        principal_id, name, token_hash, token_lookup,
+    )
+
+
+async def _audit_key(conn, action, principal, key_name, actor):
+    await write_audit(
+        conn, action, actor,
+        {"target": principal["name"], "key_name": key_name,
+         "actor_key": (actor or {}).get("key_name"), "by": "operator"},
+        principal["id"],
+    )
+
+
+async def list_keys(principal, actor) -> list[dict]:
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        rows = await conn.fetch(
+            f"""
+            SELECT {_KEY_METADATA} FROM principal_keys WHERE principal_id = $1
+            ORDER BY name, created_at, id
+            """,
+            principal["id"],
+        )
+        for name in sorted({row["name"] for row in rows}) or [None]:
+            await _audit_key(conn, "principal.key_list", principal, name, actor)
+    return [dict(row) for row in rows]
+
+
+async def _lock_key(conn, principal_id, name):
+    # A row lock cannot serialize issue of a name that does not exist yet.
+    locked = await conn.fetchval(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+        f"{principal_id}/{name}",
+    )
+    if not locked:
+        raise KeyConflictError("Another operation is changing this key.")
+
+
+async def issue_key(principal, name, actor) -> tuple[dict, str]:
+    pool = await get_pool()
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            await _lock_key(conn, principal["id"], name)
+            raw, hashed = await generate_token()
+            row = await _insert_key(conn, principal["id"], name, hashed, _token_lookup(raw))
+            await _audit_key(conn, "principal.key_issue", principal, name, actor)
+    except asyncpg.UniqueViolationError as exc:
+        if exc.constraint_name == "idx_principal_keys_active_name":
+            raise KeyConflictError("An active key already uses this name.") from None
+        raise KeyConflictError("Could not allocate a unique token. Retry the request.") from None
+    return dict(row), raw
+
+
+async def rotate_key(principal, name, actor) -> tuple[dict, str]:
+    principal_id = principal["id"]
+    pool = await get_pool()
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            await _lock_key(conn, principal_id, name)
+            key = await conn.fetchrow(
+                """
+                SELECT id, active FROM principal_keys WHERE principal_id = $1 AND name = $2
+                ORDER BY active DESC LIMIT 1
+                """,
+                principal_id, name,
+            )
+            if (key is None and name != "default") or (key is not None and not key["active"]):
+                raise KeyNotFoundError("Active key not found.")
+            raw, hashed = await generate_token()
+            if key is None:
+                row = await _insert_key(conn, principal_id, name, hashed, _token_lookup(raw))
+            else:
+                row = await conn.fetchrow(
+                    f"""
+                    UPDATE principal_keys
+                    SET token_hash = $2, token_lookup = $3, last_used_at = NULL
+                    WHERE id = $1 RETURNING {_KEY_METADATA}
+                    """,
+                    key["id"], hashed, _token_lookup(raw),
+                )
+            if name == "default":
+                await conn.execute("UPDATE principals SET updated_at = NOW() WHERE id = $1", principal_id)
+            action = "principal.token_regenerate" if name == "default" else "principal.key_rotate"
+            await _audit_key(conn, action, principal, name, actor)
+    except asyncpg.UniqueViolationError:
+        raise KeyConflictError("Could not allocate a unique token. Retry the request.") from None
+    return dict(row), raw
+
+
+async def revoke_key(principal, name, actor) -> dict:
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        await _lock_key(conn, principal["id"], name)
+        row = await conn.fetchrow(
+            f"""
+            UPDATE principal_keys SET active = FALSE
+            WHERE principal_id = $1 AND name = $2 AND active RETURNING {_KEY_METADATA}
+            """,
+            principal["id"], name,
+        )
+        if row is None:
+            raise KeyNotFoundError("Active key not found.")
+        await _audit_key(conn, "principal.key_revoke", principal, name, actor)
+    return dict(row)
 
 
 # --- Alias operations ---
@@ -377,8 +532,8 @@ async def resolve_alias(alias: str, source: str | None = None) -> dict | None:
     async with pool.acquire() as conn:
         if source:
             row = await conn.fetchrow(
-                """
-                SELECT p.* FROM principals p
+                f"""
+                SELECT p.*, {_HAS_TOKEN} FROM principals p
                 JOIN principal_aliases a ON a.principal_id = p.id
                 WHERE a.alias = $1 AND a.source = $2 AND p.active = TRUE
                 """,
@@ -386,8 +541,8 @@ async def resolve_alias(alias: str, source: str | None = None) -> dict | None:
             )
         else:
             row = await conn.fetchrow(
-                """
-                SELECT p.* FROM principals p
+                f"""
+                SELECT p.*, {_HAS_TOKEN} FROM principals p
                 JOIN principal_aliases a ON a.principal_id = p.id
                 WHERE a.alias = $1 AND p.active = TRUE
                 """,
@@ -426,7 +581,7 @@ async def verify_password(name: str, password: str) -> dict | None:
     pool = await get_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT * FROM principals WHERE name = $1 AND active = TRUE",
+            f"SELECT p.*, {_HAS_TOKEN} FROM principals p WHERE p.name = $1 AND p.active",
             name,
         )
     if not row or not row["password_hash"]:

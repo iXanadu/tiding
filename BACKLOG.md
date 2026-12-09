@@ -22,6 +22,9 @@
 > ago").** The 2026-08-23 messaging freeze is over; the agents' record
 > showed it in force with four partial lifts, and the owner corrected that.
 > Frozen items are ordinary open work again, prioritized like any other.
+> Items below still carry inline "FROZEN" wording written before the lift
+> (about fifteen places, mostly in the Set-aside section). That wording is
+> history, not status: none of those items is frozen.
 > The no-scab rule above still decides WHEN they start: the owner names them.
 
 ## Immortal addresses — engram half SHIPPED (2026-08-15, production-proven)
@@ -395,7 +398,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   that joins death certificates to grants by seat can then let the stale row
   hide the live occupant. Re-grant must retire or release the prior binding,
   with an explicit compatibility decision for grant-history readers.
-  · Status: OPEN (frozen) · Root: session registry re-grant lifecycle
+  · Status: OPEN · Root: session registry re-grant lifecycle
   · Found: live `/session/seats` duplicate binding
 
 - **WATCH-GRANT-CONSISTENCY-1** *(reported 2026-09-15; launcher retry storm
@@ -411,7 +414,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   refused to start 117 times over almost nine hours. The wake FIFO
   was never created, so the documented attach step cannot cover it. Mail
   queued; no wake fired.
-  · Status: OPEN (frozen) · Root: allocator/watch identity contract
+  · Status: OPEN, owner-named 2026-11-23 (second in the queue, after
+  INBOX-LIFECYCLE-AUTHZ-1; not started) · Root: allocator/watch identity
+  contract
   · Found: live granted-seat watcher refusal
 
 - **HUDDLE-ATTACH-1** *(reported 2026-08-28 by a peer seat on another project;
@@ -633,6 +638,52 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **OWNER-PRINCIPAL-DELETE-1** *(DEGRADING, KEY-MULTI-1 security review r2,
+  N3)* A non-owner admin can DELETE the configured owner principal. KEY-MULTI-1
+  guards creation and reactivation of owner principals only. Detail:
+  `security/key-multi-1-r2` in project memory.
+
+- **PROTECTED-PRINCIPAL-CRUD-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N1)*
+  Extend the owner-principal guard to every principal mutation (update,
+  key changes), not just create and reactivate. Related: a disabled owner
+  cannot reactivate itself through the admin API because its own key no
+  longer authenticates; the recovery path is a replacement under a new name.
+  Detail: `report/key-multi-1-build`.
+
+- **BOOTSTRAP-COLLISION-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N2)* No
+  recovery path when the bootstrap admin collides with an existing principal
+  name. Detail: `report/key-multi-1-build`.
+
+- **BRIDGE-TEST-HANDSEAT-1** *(DEGRADING, found 2026-12-09 on bcf108a and
+  later)* `test_hand_started_runtime_seat_still_stages_before_claim` fails
+  in both parametrizations: `memory_take_seat` reports registration PENDING
+  ("no session key or server unreachable") although the test patches
+  `derive_session_key`. The bridge suite is 631/633 on main; the shipped
+  bridge is unchanged by KEY-MULTI-1.
+
+- **WAKE-NOTE-DEFANG-1** *(DEGRADING, security review 2026-12-09)* The
+  free-text `note` field on wake lines is not passed through the fence's
+  defang step. Wakes carry no owner verdict, so it cannot grant owner
+  framing, but it is sender-influenced text in a reader's context.
+
+- **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
+  2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
+  and the authenticated principal is shared by every holder of a project
+  token, so a launcher cannot tell a worker "this brief is from your
+  manager". Wanted: a per-session sender that HTTP cannot override, on wake
+  lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
+
+- **WATCH-RECLAIM-1** *(DEGRADING, reported by the box admin 2026-12-01,
+  not yet measured here)* `class:absence-vs-failure` After a watcher logs
+  "DISPLACED — another watcher holds this seat", the bridge respawns it
+  about every 6 minutes. Each respawn attaches its consumer but never
+  claims, so the seat reads `NOT COVERED (state=unheld)` for hours while a
+  reader is attached, and every respawn re-sends the estate-survey. The
+  reporting bridge predated the current server build (possible version
+  skew). Mail still queues; only the wake is lost. Also asked: send the
+  estate-survey once per seat per day, not once per attach.
+  · Status: OPEN · Root: bridge watcher supervisor / claim path · Found: admin seat
+
 - **IDLE-CPU-1** *(DEGRADING, residual; main fix shipped 2026-11-11)* The
   long-poll's full-inbox rescan is fixed (`since` pushed into SQL + composite
   index): rows read dropped 69-94% and idle CPU fell from pinned to mostly
@@ -643,6 +694,96 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (~73k rows/scan). FIX (engram): rewrite `inbox_list` as a per-address
   LATERAL (index range + LIMIT per user_id, merged) so every listing uses
   the composite index. Client side: move that poll onto PERF-POLL-1.
+
+- **BACKUP-MANIFEST-1** *(DEGRADING, reported by the box admin with
+  measurements 2026-11-24)* `class:two-validations-disagree` The backup
+  script writes its manifest counts with separate queries after the dump
+  has finished, outside the dump's snapshot, so on a live database the
+  counts run ahead of what the dump holds (measured: 7 and 3 rows of
+  about 176 thousand). The script's header says a restore that does not
+  match the manifest is incomplete, which is false for such a dump. FIX,
+  one of: take the counts before the dump inside one exported snapshot
+  and dump from that snapshot; or document the counts as "at or after"
+  and state a tolerance for restorers.
+  · Status: OPEN · Root: scripts/backup-db.sh · Found: restore rehearsal
+
+- **SEND-ADVISORY-STALE-1** *(DEGRADING, reported by a peer PM 2026-11-24,
+  cause not yet measured here)* `class:absence-vs-failure` **A send to a
+  seat whose number was reissued seconds earlier describes the previous
+  holder.** The send result said the session's exit had been observed
+  and no reply should be expected, and reported no wake, while a new
+  session already held the seat; the mail reached it 28 seconds later.
+  Likely the exit evidence of the earlier occupant is still on the
+  name's presence record until the new holder's first heartbeat; to be
+  confirmed. Not caused by COLLISION-REISSUE-1 (that fix does not touch
+  the send advisory). Related: the new holder was also handed the
+  earlier holder's unread mail, which is SEAT-EXHAUST-2's subject; the
+  reporter asks for a send bound to one session.
+  · Status: OPEN · Root: send-time advisory / presence record · Found:
+  peer report
+
+- **VER-ARCHIVE-1** *(DEGRADING, found 2026-12-01 at the first standby
+  install)* `class:absence-vs-failure` /health reads its commit with
+  `git rev-parse`, so an install from a source archive reports sha
+  "unknown". The standby rule "same commit as the primary" then cannot be
+  checked from /health; today the install directory name is the only
+  record. Fix: an optional build-stamp file or setting that /health reports
+  when git is absent, and the standby refuses to start without one.
+  · Status: OPEN · Root: server/routers/health.py:16 · Found: standby install
+
+- **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
+  the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
+  rule and the standby read fallback, the fallback it most needs. When it
+  is online: pull and reinstall the bridge there, add the standby address
+  to its identity files, and check that it can reach the standby.
+  · Status: OPEN · Root: rollout · Found: sweep
+
+- **TEST-STANDBY-SKIP-1** *(DEGRADING, found 2026-11-30)*
+  `class:absence-vs-failure` The standby tests skip unless the test
+  database settings are passed in the environment; the dev `.env` does
+  not count. A plain `pytest tests/` on a dev checkout reports 27 skips
+  and exit 0, so a broken standby mode can pass a careless run. Fix:
+  read the same settings conftest uses, or fail instead of skipping
+  when they are missing.
+  · Status: OPEN · Root: tests/test_standby.py · Found: PM suite run
+
+- **TEST-STANDBY-ISOLATION-1** *(DEGRADING, found 2026-12-02)*
+  `class:two-validations-disagree` The bridge suite reads the machine's
+  real identity file. On a box whose identity configures a standby URL,
+  two variants of `test_hand_started_runtime_seat_still_stages_before_claim`
+  fail, and they pass with `ENGRAM_STANDBY_API_URL=` set. The result
+  depends on the box, not the code. Fix: the bridge conftest clears the
+  standby setting (or points the identity file at a fixture).
+  · Status: OPEN · Root: integrations/claude-code/tests (conftest) · Found: builder suite run
+
+- **TAKE-SEAT-NORM-1** *(DEGRADING, review note 2026-11-30)* The launched
+  Codex repair compares the requested name and the provider value without
+  normalising case or whitespace, so "Codex" or a mixed-case repair name is
+  refused. It fails closed and no launcher sends such values today. Fix:
+  normalise both the way seats are normalised; keep the wait for the first
+  grant.
+  · Status: OPEN · Root: bridge launched-seat policy · Found: source review
+
+- **SEAT-ASSIGN-2** *(DEGRADING, measured 2026-11-23; finishes the owner
+  ruling of 2026-09-22, "seats are assigned, not claimed")*
+  `class:two-validations-disagree` **A seat a launcher assigns is not
+  binding here.** The launcher's marker for an assignment is read
+  nowhere; the assigned name is treated as an ordinary preference. If a
+  live session holds it, the newcomer is given a number with a notice (a
+  rename, where the ruling asks for a loud refusal). And a seat file kept
+  from an earlier session under the same reused session key outranks the
+  assignment with no report: two manager seats were assigned one number
+  and ran under another. Two allocators are therefore live. ORDER OF
+  WORK, each step safe alone: (1) the launcher's assignment for a
+  restarted seat equals the seat it reads back from the store; (2) here,
+  an assignment outranks a leftover seat file and a held name is refused
+  loudly, never renumbered; (3) assignment for the remaining harnesses.
+  Absorbs IDENT-DIVERGE-1 (the silent disagreement at start). Same
+  family as WATCH-GRANT-CONSISTENCY-1.
+  · Status: OPEN, draft order rev 0 sent to the launcher owner for
+  comment 2026-12-01 (`draft/SEAT-ASSIGN-2` in project memory); release
+  waits on the launcher's step 1 · Root: bridge identity resolution and
+  claim path · Found: peer report and this session's own start
 
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
@@ -662,6 +803,22 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   its sender-resolved or aged briefs drain, or a certified-dead seat's
   mail moves to the lane on release; (c) the roster/register reports
   ordinals remaining per provider so a manager sees it coming.
+  · Status: order drafted 2026-11-23 (`order/SEAT-EXHAUST-1` in project
+  memory), not released: it builds on the INBOX-LIFECYCLE-AUTHZ-1 branch
+  and waits on the launcher owner's comments on the close operation.
+  Scope: exhaustion counts and a truthful refusal, a sender's listing of
+  its own open mail, numbers remaining in the roster, and one authorised
+  close call for an ended occupancy with a receipt.
+
+- **SEAT-EXHAUST-2** *(DEGRADING, design direction accepted 2026-11-23,
+  not ordered)* `class:two-validations-disagree` The mail guard protects a
+  new holder from an earlier holder's mail by withholding the seat name,
+  so privacy is paid for with availability, and anyone who may send mail
+  can hold seat numbers. Direction: bind each message to a server-issued
+  occupancy of the recipient seat and filter a seat's inbox by it, then
+  retire the guard. Depends on TOKEN-BIND-1 (a holder must be able to
+  prove its occupancy) and on launcher changes outside this repo. Design
+  note in project memory (`design/SEAT-EXHAUST-1`).
 
 - **LOG-ROTATE-1** *(DEGRADING, measured 2026-11-16)* After the log
   rotation of 2026-11-11 the server's stdout (the access log) kept writing
@@ -681,6 +838,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the rename rule removed in the same step. Per-caller load is still
   answerable from `request_log`.
 
+- **TEST-PG-2** *(DEGRADING, measured 2026-11-23)* `class:unsafe-default`
+  In a checkout with no local env file (a fresh clone, a new worktree) the
+  server test suite does not know the test instance's port, falls back to
+  the configured database port, and tries to create its test database
+  there. Where that port is the production instance, the only thing that
+  stops it is the service role lacking the right to create databases
+  (that is what happened: every test errored at setup, nothing was
+  created). Fix shape: the suite refuses to start unless the test port is
+  set explicitly, and never issues a create-database on the configured
+  production port.
+
 - **VER-BOOT-1** *(DEGRADING, measured 2026-11-23)*
   `class:absence-vs-failure` After a cold boot of the host, `/health`
   serves `"sha": "unknown"` for the whole life of the process. The hash is
@@ -693,6 +861,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   for. Fix shape: log the failure with its reason; retry lazily on a later
   `/health` call while the value is `unknown`, or read the hash from a
   file the deploy step writes.
+
+- **RESOLVE-BATCH-2** *(DEGRADING, two notes from the review of the batch
+  resolve tool, 2026-11-20, pinned 2026-11-23)* (a) When a single message
+  id is resolved through the bridge and the server refuses, the server's
+  error text is passed to the caller unprocessed. (b) The tool caps
+  neither the length of one id nor the number of ids in a list. Both are
+  as the reviewer reported them; not re-measured since.
 
 - **NAIVE-CURSOR-1** *(DEGRADING, found in IDLE-CPU-1 review)* The inbox
   wait request accepts a `since` without a UTC offset. The SQL side reads
@@ -738,7 +913,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - **SEAT-DEAD-HOLDER-2** *(the rest of a 2026-10-06 incident report; part 1
   shipped 2026-10-07)* (b) A send to a seat whose holder is certified dead
   succeeds silently. Return a recipient warning that names the project lane
-  as the live alternative. (c) A seat rename at launch is announced once.
+  as the live alternative. (Re-reported 2026-11-28 by a non-PM agent that mailed a
+  dead numbered seat: the open mail then parked the number. Also: the
+  cold-start orientation card never says "mail a project by its project
+  name", and the 2026-08 decision reads as a huddle rule.) (c) A seat rename at launch is announced once.
   Keep it in every status/inbox banner until resolved, and show the
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
@@ -842,18 +1020,70 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - **INBOX-READ-SCOPE-1** *(DEGRADING, security, found 2026-10-14)* An
   access-scoping gap in the inbox read path. Detail in project memory
   (`vuln/INBOX-READ-SCOPE-1`) until it ships.
+  · Status: IN-PROGRESS since 2026-11-23, built under the
+  INBOX-LIFECYCLE-AUTHZ-1 order.
 
 - **INBOX-LIFECYCLE-AUTHZ-1** *(DEGRADING, security, found 2026-11-20;
   reported by a peer, confirmed by reading the code)* An access-scoping gap
   in the inbox lifecycle path; the documented rule and the enforced rule
   differ. Detail in project memory (`vuln/INBOX-LIFECYCLE-AUTHZ-1`) until
   it ships. Design it together with SEAT-EXHAUST-1.
+  · Status: IN-PROGRESS since 2026-11-23, NOT SHIPPED. A review of the
+  whole lifecycle and seat-authority path ran before any build and widened
+  the scope: the same root (the server believes identity fields the caller
+  supplies) reaches the seat register as well as mail. One order covers
+  this item and INBOX-READ-SCOPE-1 (`order/INBOX-LIFECYCLE-AUTHZ-1` in
+  project memory). Built through four review rounds on a local branch that
+  is deliberately not pushed until it ships. The one rule without safe
+  wording (who holds a seat name that has records under two projects)
+  now has one: it held on paper on 2026-12-01 after five more rounds, and
+  it is in the order (rev 9). Next: a fresh build that first takes in
+  everything main gained since the branch, then review and an
+  independent attack pass. Enforce also waits on the launcher naming
+  seats by project rather than by folder. Ships behind a three-mode switch (off, report,
+  enforce), report first. Next steps are in project memory
+  (`startup/next`).
+
+- **TOKEN-BIND-1** *(DEGRADING, security, found 2026-11-23 by the same
+  review)* `class:two-validations-disagree` A token identifies a principal
+  and its namespace grants, nothing narrower: not a project, not a seat,
+  not a session. Every check that should be per project or per seat is
+  therefore per provider at best. The order above closes what principal
+  level proof can close; what remains needs a credential bound to a
+  project or a session. Needs a design pass and an owner decision on how
+  launchers obtain such credentials. Detail in project memory
+  (`threat/inbox-lifecycle-2026-11-23`, section 3).
 
 - **WAKE-RECEIPT-ADMIN-1** *(DEGRADING, measured 2026-10-14)* A send to
   `admin@<host>` returns the receipt "Woke 1 agent: admin", which names the
   role and not the box. Since WATCH-ADMIN-SEAT-1 each box holds its own claim,
   so the receipt can name the box; until it does, the sender cannot tell which
   admin woke. `class:absence-vs-failure`
+  **Worse than the name (peer report 2026-11-25, not yet measured here):**
+  the receipt said "Woke 1 agent: admin" twice when, per the reporter, no
+  admin session existed on that box. Ask: say "woke" only when a reader is
+  attached to that seat's stream now; otherwise "queued, no reader
+  attached". Measure first: on 2026-11-30 a process search missed a live
+  admin session, so "no session" needs the store's own record.
+
+- **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25)*
+  `class:absence-vs-failure` A wake line carries id, sender, subject,
+  thread, time, intent and body, but not the address the mail was stored
+  under. A launcher therefore tells a seat "new mail for your seat" when
+  the mail may be a lane or group delivery, and a builder obeyed an owner
+  DM addressed to its manager. In the same report the DM reached a seat
+  launched 37 minutes after it was sent, on a reused session key and seat
+  number (see SEND-ADVISORY-STALE-1, SEAT-EXHAUST-2). Fix: add `to` to the
+  wake line; then establish why that watcher emitted the earlier mail.
+  · Status: OPEN · Root: watcher wake line · Found: peer report
+
+- **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
+  Cursor session has no engram tools and no wake stream: no FIFO exists for
+  its session key, the watch reads unheld, and no launcher reader is
+  configured. Mail is readable over REST but never wakes it. Decide whether
+  the launcher hosts the watcher for Cursor or Cursor seats are documented
+  as poll-only.
+  · Status: OPEN · Root: launcher/bridge boundary · Found: peer report
 
 - **WAKE-STATUS-1 severity raised again** *(2026-08-29: mechanism now measured,
   not merely observed. FROZEN.)* `class:absence-vs-failure`
@@ -1220,19 +1450,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
-- **STANDBY-1** *(owner direction 2026-11-23; order drafted, not released:
-  waits on the owner approving the shape and on a threat model)* A second,
-  read-only instance that answers reads for agent knowledge when the
-  primary or its network is down. It carries an allow-listed subset only
-  (one namespace, the three knowledge scopes): no private namespaces, no
-  mail, no registry rows, no request log, no primary tokens, and it is
-  never promoted. Needs: a server standby mode that performs no writes at
-  all (reads set a last-used timestamp today), a stable refusal for every
-  write and mail endpoint, its own principals, a filtered-replication
-  recipe proven without full-row replica identity, schema-change ordering,
-  and an optional second address in the bridge for reads only. Order in
-  project memory (`order/STANDBY-1`).
-
 - **GROUP-WAKE-1** *(measured 2026-09-25; owner chose **A** on 2026-10-07:
   "likely important once everything else is stable" — build after the
   launch stabilises, not before)* GROUP-FYI-1 only defaults an OMITTED intent,
@@ -1576,7 +1793,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Owner's drivable menu — store & ops (start when the owner names one)
 
-- **PERF-POLL-1** ★ *(owner: medium-high priority, 2026-10-29; measured,
+- **RESEARCH-PEER-MEMORY-1** *(request 2026-11-28, via a peer agent)*
+  Evaluate a published single-agent memory design against this one.
+  Candidates it raised, ranked: automatic end-of-session extraction into
+  typed notes; a small always-loaded "in force" card for cold start; an
+  exact keyword path beside semantic search (only if exact lookups miss);
+  failure-scoped fix lookup in the agent tool. Probably skip: injecting
+  memory into every prompt. Detail: the request mail in project memory.
+  · Status: OPEN, research only · Root: — · Found: peer request
+
+- **PERF-POLL-1** ★ *(owner: medium-high priority, 2026-10-29; owner-named
+  2026-11-23 for the service half, third in the queue, not started; measured,
   detail in project memory `backlog/PERF-POLL-1`)* Waking is pull-only and
   mostly answers "nothing new". In one measured day, 787 messages cost
   162,265 API requests (about 200 per message), and each held
@@ -1884,7 +2111,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (`frontdoor/`). DEPLOYED and independently reviewed (cross-model PASS at
   461e77e). First client connected 2026-10-29. Remaining: audit refresh and the
   library revocation endpoint; consider a per-URI callback allow-list and a
-  global (not per-IP) passphrase limit. CIMD is still untested. Runbook and
+  global (not per-IP) passphrase limit. CIMD is still untested. Apply
+  owner-message framing to the remote inbox tool. Runbook and
   the KV-consistency limits are in `frontdoor/README.md`.
 
 - **ASSIST-1** *(owner GO 2026-11-15; repo half shipped, relay proven in

@@ -38,6 +38,7 @@ async def record_request(
     path: str,
     status: int,
     duration_ms: int,
+    principal_key: str | None = None,
     via_public: bool = False,
     machine: str | None = None,
     project: str | None = None,
@@ -51,11 +52,11 @@ async def record_request(
                 """
                 INSERT INTO request_log
                     (principal, auth_source, method, path, status, duration_ms,
-                     via_public, machine, project)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     via_public, machine, project, principal_key)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 """,
                 principal, auth_source, method, path, status, duration_ms,
-                via_public, machine, project,
+                via_public, machine, project, principal_key,
             )
     except Exception:
         # Deliberately swallowed and logged, not re-raised. A failure to

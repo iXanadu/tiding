@@ -87,6 +87,10 @@ def _isolate_settings(monkeypatch):
         "ENGRAM_PROVIDER",
     ):
         monkeypatch.delenv(_var, raising=False)
+    # The bridge captures launcher policy at import, before fixtures can scrub
+    # the environment. Existing tests model a hand-started bridge by default.
+    import engram_mcp.server as server_mod
+    monkeypatch.setattr(server_mod, "_LAUNCHER_SEAT", None)
 
 
 @pytest.fixture(autouse=True)

@@ -7,7 +7,9 @@ from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
 
+from server.config import settings
 from server.shutdown import shutting_down
+from server.standby import reject_scope
 from server.dependencies import (
     check_namespace_access,
     check_namespaces_access,
@@ -363,6 +365,7 @@ async def set_memory(req: MemorySetRequest, request: Request):
 
 @router.post("/get", response_model=MemoryGetResponse)
 async def get_memory(req: MemoryGetRequest, request: Request):
+    reject_scope(req.scope)
     _reject_wake_read(req.scope)
     logger.debug(f"GET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
     principal = get_current_principal(request)
@@ -399,6 +402,8 @@ async def get_memory(req: MemoryGetRequest, request: Request):
     except HTTPException:
         raise
     except Exception:
+        if settings.standby_mode:
+            raise
         logger.exception("memory_get failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
@@ -443,6 +448,7 @@ def _snippet(item, max_lines: int):
 
 @router.post("/search", response_model=MemorySearchResponse)
 async def search_memory(req: MemorySearchRequest, request: Request):
+    reject_scope(req.scope)
     _reject_wake_read(req.scope)
     principal = get_current_principal(request)
     explicit = req.explicit_namespaces()
@@ -471,7 +477,7 @@ async def search_memory(req: MemorySearchRequest, request: Request):
         if req.snippet_lines:
             results = [_snippet(r, req.snippet_lines) for r in results]
         banner = None
-        if req.listen_set:
+        if req.listen_set and not settings.standby_mode:
             try:
                 listen_set = validate_listen_set(req.listen_set)
             except ValueError:
@@ -518,12 +524,15 @@ async def search_memory(req: MemorySearchRequest, request: Request):
             partition_warnings=partition_warnings,
         )
     except Exception as e:
+        if settings.standby_mode:
+            raise
         logger.exception("memory_search failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
 
 @router.post("/keys", response_model=MemoryKeysResponse)
 async def list_keys(req: MemoryKeysRequest, request: Request):
+    reject_scope(req.scope)
     _reject_wake_read(req.scope)
     """Deterministic key enumeration under a prefix (MEM-2).
 
@@ -560,6 +569,8 @@ async def list_keys(req: MemoryKeysRequest, request: Request):
             total=total,
         )
     except Exception:
+        if settings.standby_mode:
+            raise
         logger.exception("memory_keys failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 

@@ -48,7 +48,8 @@ async def health():
             await conn.fetchval("SELECT 1")
         checks["postgres"] = True
     except Exception:
-        pass
+        if settings.standby_mode:
+            raise
 
     checks["embeddings"] = await check_embeddings()
 
