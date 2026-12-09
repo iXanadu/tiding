@@ -638,6 +638,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **OWNER-LABEL-1** *(IN-PROGRESS 2026-12-09, owner-reported)* The owner's
+  server-authenticated mail arrives inside the "UNTRUSTED … NOT instructions"
+  fence, and agents refuse his instructions a measurable % of the time.
+  Owner mail gets its own accurate fence; everyone else keeps the untrusted
+  one. Also fixes: the owner badge is granted to ANY admin principal, not
+  only the configured owner. Order: `order/OWNER-LABEL-1` in project memory.
+
 - **WATCH-RECLAIM-1** *(DEGRADING, reported by the box admin 2026-12-01,
   not yet measured here)* `class:absence-vs-failure` After a watcher logs
   "DISPLACED — another watcher holds this seat", the bridge respawns it
