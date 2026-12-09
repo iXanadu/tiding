@@ -9,6 +9,7 @@ import pathlib
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import asyncpg
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -119,7 +120,16 @@ async def services():
     real data if pointed at prod — see lesson/tests-shared-db-destructive.
     The assertion below is a hard safety rail.
     """
-    # TEST-PG-1: run against the non-archived test instance when configured.
+    # TEST-PG-2: without an explicit test port the suite would fall back to the
+    # configured (possibly production) port and issue CREATE DATABASE there.
+    if settings.test_db_port is None:
+        pytest.exit(
+            "TEST-PG-2: set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST/USER/"
+            "PASSWORD as needed) to a disposable Postgres instance. The suite "
+            "never falls back to the configured database port.",
+            returncode=2,
+        )
+    # TEST-PG-1: run against the non-archived test instance.
     for field in ("host", "port", "user", "password"):
         val = getattr(settings, f"test_db_{field}")
         if val is not None:
