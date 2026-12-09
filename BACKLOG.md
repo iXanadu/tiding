@@ -638,11 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **KEY-LEGACY-COLUMNS-1** *(DEGRADING, outside counsel 2026-12-09)* The
-  legacy token columns on principals are never cleared after the named-key
-  migration, so a code-only rollback revives a revoked or rotated default
-  key. Clear them, or document that rollback must restore the database too.
-
 - **KEY-NAME-NORMALIZE-1** *(DEGRADING, outside counsel 2026-12-09)* Alias
   and name checks use strip and lower only. Unicode folding remains open.
 

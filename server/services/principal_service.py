@@ -213,7 +213,9 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT p.*, k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
+            SELECT p.id, p.name, p.type, p.is_admin, p.password_hash, p.read_namespaces,
+                   p.write_namespaces, p.active, p.created_at, p.updated_at,
+                   k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
                    k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token
             FROM (
                 WITH indexed AS (
@@ -223,12 +225,11 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
                 SELECT * FROM indexed
                 UNION ALL
                 SELECT k.id, k.principal_id, k.name, k.token_hash, k.token_lookup, k.active
-                FROM principal_keys k JOIN principals legacy ON legacy.id = k.principal_id
+                FROM principal_keys k
                 WHERE NOT EXISTS (SELECT 1 FROM indexed)
                   AND k.token_lookup IS NULL AND k.active AND k.name = 'default'
-                  AND legacy.active AND legacy.token_lookup IS NULL
-                  AND legacy.token_hash = k.token_hash
             ) k JOIN principals p ON p.id = k.principal_id
+            WHERE k.token_lookup IS NOT NULL OR p.active
             """,
             lookup,
         )

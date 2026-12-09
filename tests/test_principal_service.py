@@ -399,6 +399,11 @@ async def test_legacy_row_without_lookup_still_auths_and_backfills(db_pool):
                 hashed,
             )
             await conn.execute(_render_migrate_sql())
+            legacy = await conn.fetchrow(
+                "SELECT token_hash, token_lookup FROM principals WHERE name = 'tl-legacy'",
+            )
+        assert tuple(legacy) == (None, None)
+        assert await ps.get_principal_by_token("legacy-fixture-unrecognized") is None
         found = await ps.get_principal_by_token(raw_token)
         assert found and found["name"] == "tl-legacy"
         async with pool.acquire() as conn:
@@ -417,7 +422,8 @@ async def test_legacy_row_without_lookup_still_auths_and_backfills(db_pool):
 
 
 @pytest.mark.asyncio
-async def test_inactive_legacy_principal_skips_bcrypt(db_pool, monkeypatch):
+@pytest.mark.parametrize("inactive", ["principal", "key"])
+async def test_inactive_legacy_credential_skips_bcrypt(db_pool, monkeypatch, inactive):
     from server.db import _render_migrate_sql
 
     name = "tl-legacy-inactive"
@@ -426,19 +432,25 @@ async def test_inactive_legacy_principal_skips_bcrypt(db_pool, monkeypatch):
         async with db_pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO principals (name, type, token_hash, active)"
-                " VALUES ($1, 'agent', $2, FALSE)",
-                name, hashed,
+                " VALUES ($1, 'agent', $2, $3)",
+                name, hashed, inactive == "key",
             )
             await conn.execute(_render_migrate_sql())
-            assert await conn.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
-                    WHERE p.name = $1 AND k.active AND k.token_lookup IS NULL
+            if inactive == "key":
+                await conn.execute(
+                    "UPDATE principal_keys SET active = FALSE "
+                    "WHERE principal_id = (SELECT id FROM principals WHERE name = $1)",
+                    name,
                 )
+            key = await conn.fetchrow(
+                """
+                SELECT p.active AS principal_active, k.active AS key_active, k.token_lookup
+                FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+                WHERE p.name = $1 AND k.name = 'default'
                 """,
                 name,
             )
+            assert tuple(key) == (inactive == "key", inactive == "principal", None)
         check_password = AsyncMock(wraps=ps._check_password)
         monkeypatch.setattr(ps, "_check_password", check_password)
         assert await ps.get_principal_by_token(raw_token) is None
