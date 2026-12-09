@@ -14,10 +14,17 @@ import logging
 import time
 
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 
 from server.config import settings
 from server.services.request_log import record_request, should_log
 from server.services.mail_signal import redact_path
+from server.token_format import contains_raw_token
+from server.write_validation import (
+    RAW_TOKEN_REFUSAL,
+    has_raw_token_query_or_provenance,
+    is_write_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +42,17 @@ def _clip(value):
 
 class RequestLogMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
+        path = request.scope["path"]
+        log_path = redact_path(path)
+        if (not settings.standby_mode and is_write_request(request.method, path)
+                and (contains_raw_token(log_path) or has_raw_token_query_or_provenance(request))):
+            return JSONResponse({"detail": RAW_TOKEN_REFUSAL}, status_code=422)
+
+        machine = request.headers.get("x-engram-machine")
+        project = request.headers.get("x-engram-project")
         if (settings.standby_mode or not settings.request_log_enabled
-                or not should_log(request.url.path)):
+                or not should_log(path)
+                or any(contains_raw_token(value) for value in (log_path, machine, project) if value)):
             return await call_next(request)
 
         started = time.perf_counter()
@@ -61,7 +77,7 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
                 # recorded here. Do not switch this to str(request.url).
                 # WEBPUSH-1: a signal key lives in the path, so it is masked
                 # before it can land in the table.
-                path=redact_path(request.url.path),
+                path=log_path,
                 status=status,
                 duration_ms=duration_ms,
                 # Same header PUBLIC-SURFACE-2 keys on. Set by the edge only,
@@ -76,6 +92,6 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
                 # they answer "which box says it called" and are not evidence
                 # against a caller that lies. That is enough for the question
                 # they exist for: separating our own fleet's traffic by origin.
-                machine=_clip(request.headers.get("x-engram-machine")),
-                project=_clip(request.headers.get("x-engram-project")),
+                machine=_clip(machine),
+                project=_clip(project),
             )

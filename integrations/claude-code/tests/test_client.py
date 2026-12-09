@@ -1,4 +1,5 @@
 import httpx
+import pytest
 
 
 async def test_store(mock_api, client):
@@ -13,6 +14,21 @@ async def test_store(mock_api, client):
         user_id="testhost",
     )
     assert result == {"status": "ok", "key": "test-key"}
+
+
+async def test_store_surfaces_raw_token_refusal(mock_api, client):
+    guidance = "Store a reference to where the token lives instead of the raw token."
+    mock_api.post("/memory/set").mock(
+        return_value=httpx.Response(
+            422, json={"detail": {"code": "raw_token_refused", "message": guidance}},
+        ),
+    )
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        await client.store(
+            key="example", value="example text", namespace="claude-code",
+            scope="machine", user_id="testhost",
+        )
+    assert str(error.value) == f"422: raw_token_refused: {guidance}"
 
 
 async def test_get_found(mock_api, client):

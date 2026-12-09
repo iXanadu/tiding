@@ -117,6 +117,7 @@ from server.services.memory_service import (
 from server.services.inbox_authz import Decision, decision, inbox_read_scope
 from server.auth import invalid_token_detail, is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
+from server.write_validation import TokenCheckedRoute, reject_raw_token
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,7 @@ def _check_protocol_write(scope: str, key: str, policy: Decision) -> None:
     ):
         policy.refuse("protocol_scope_requires_endpoint", key)
 
-router = APIRouter(prefix="/memory", tags=["memory"])
+router = APIRouter(prefix="/memory", tags=["memory"], route_class=TokenCheckedRoute)
 
 
 async def _probe_namespaces(principal, fallback_ns: str) -> list[str]:
@@ -1317,6 +1318,8 @@ def _inbox_refusal_fields(refused: list[str]) -> dict:
 @router.post("/inbox", response_model=InboxListResponse)
 async def list_inbox(req: InboxListRequest, request: Request):
     """List inbox messages for the given listen_set."""
+    if req.mark_delivered:
+        reject_raw_token(req.reader_identity)
     _principal = get_current_principal(request)
     check_namespace_access(_principal, INBOX_NAMESPACE, "read")
     try:

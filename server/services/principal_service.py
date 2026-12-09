@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import secrets
 import time
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -14,6 +13,7 @@ import bcrypt
 from server.config import settings
 from server.db import get_pool
 from server.services.audit_service import write_audit
+from server.token_format import PRINCIPAL_TOKEN_PREFIX, generate_raw_token
 
 
 # --- Hashing helpers ---
@@ -59,7 +59,7 @@ async def _hash_token(raw_token: str) -> str:
 
 async def generate_token() -> tuple[str, str]:
     """Return (raw_token, bcrypt_hash). The raw token is shown once at creation."""
-    raw = "engram_" + secrets.token_urlsafe(32)
+    raw = generate_raw_token(PRINCIPAL_TOKEN_PREFIX)
     return raw, await _hash_token(raw)
 
 

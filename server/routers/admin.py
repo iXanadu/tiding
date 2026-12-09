@@ -51,10 +51,11 @@ from server.services.admin_service import (
     list_memories,
     update_memory,
 )
+from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+router = APIRouter(prefix="/admin", tags=["admin"], route_class=TokenCheckedRoute)
 
 
 @router.get("/inbox-authz/report")
