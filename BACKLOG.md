@@ -661,6 +661,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the owner's memories through the admin API. Same owner-only rule as
   KEY-PROTECT-1, other routes.
 
+- **AUTHZ-ROLE-HOLD-1** *(DEFECT, IN-PROGRESS 2026-12-09; harmless in report
+  mode)* held_addresses ignores address_roles, so enforce would refuse a role's
+  assigned holder on its own role address. Order: order/authz-role-hold-1.
+
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace
@@ -670,6 +674,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   own machine address without a seat claim. Each needs a held address (an
   alias, or a rule for role and machine addresses) before enforce. Measured
   counts are in project memory (report/authz-1-report-mode-first-90min).
+  Design proposal: proposal/authz-enforce-ready-1; ruling:
+  decision/authz-enforce-ready-1-ruling-2026-12-09 (role defect building as
+  AUTHZ-ROLE-HOLD-1; the rest waits for enforce prep, no client changes).
 
 - **ADMIN-SCOPE-1** *(DEGRADING, found 2026-12-09)* Admin is all or
   nothing. A service that only needs to manage keys (the companion app's
