@@ -51,6 +51,7 @@ from server.db import get_pool
 from server.services.memory_service import (
     INBOX_NAMESPACE,
     SEAT_EXEMPT_IDENTITIES,
+    SEAT_SCOPE,
     watch_host_of as _host_of,
     WATCH_EXPIRY_SECONDS as _WATCH_EXPIRY_SECONDS,
     WATCH_SCOPE as _WATCH_SCOPE,
@@ -455,9 +456,30 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
         "listen_set": md.get("listen_set"),
         "project_dir": md.get("project_dir"),
         "last_beat": md.get("last_beat"),
+        "session_key": await _holder_session_key(seat, md.get("seat_nonce")),
     }
     if seat in SEAT_EXEMPT_IDENTITIES:
         out["host"] = row_host
     if elsewhere:
         out["held_elsewhere"] = elsewhere
     return out
+
+
+async def _holder_session_key(seat: str, seat_nonce: str | None) -> str | None:
+    """WORKER-MAIL-CLAIM-KEY-1: the session_key of the seat-register row this
+    claim was armed for, matched on the claim's seat_nonce. None when the
+    claim carries no seat_nonce or the register has moved to another process,
+    so a caller binding on it reads "unverified", never a stale occupant."""
+    if not seat_nonce:
+        return None
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            """
+            SELECT metadata->>'session_key' FROM memories
+            WHERE namespace = $1 AND scope = $2 AND key = $3
+              AND metadata->>'session_nonce' = $4
+            ORDER BY last_used_at DESC LIMIT 1
+            """,
+            WATCH_NAMESPACE, SEAT_SCOPE, "seat/" + seat, seat_nonce,
+        )

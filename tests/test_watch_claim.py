@@ -373,3 +373,31 @@ async def test_claim_follows_the_seat_occupants_watcher_displaces_a_corpse_at_on
                 "DELETE FROM memories WHERE (scope IN ('seat','presence','death','watch','lane-cursor') "
                 "AND (project = $1 OR key = $2 OR user_id = $1))",
                 proj, f"watch/{seat}")
+
+
+@pytest.mark.asyncio
+async def test_status_names_the_holding_sessions_key(db_pool):
+    """WORKER-MAIL-CLAIM-KEY-1: status carries the session_key of the register
+    row the claim was armed for; a claim without that row's nonce gives None,
+    never another occupant's key."""
+    from server.services.session_registry import seat_claim
+    proj = f"wcsk{uuid.uuid4().hex[:8]}"
+    key = f"wcsk-key-{uuid.uuid4().hex[:8]}"
+    seat = (await seat_claim(session_key=key, project=proj, provider="codex",
+                             session_nonce="sk-" + uuid.uuid4().hex[:6], host="h"))["seat"]
+    async with db_pool.acquire() as conn:
+        nonce = await conn.fetchval(
+            "SELECT metadata->>'session_nonce' FROM memories WHERE scope='seat' AND key=$1",
+            f"seat/{seat}")
+    w = mint_nonce()
+    try:
+        await watch_claim(seat, w, "bridge", "/tmp/p", _ls(seat), seat_nonce=nonce)
+        assert (await watch_status(seat))["session_key"] == key
+
+        await watch_release(seat, w)
+        w = mint_nonce()
+        await watch_claim(seat, w, "bridge", "/tmp/p", _ls(seat), seat_nonce="another-process")
+        st = await watch_status(seat)
+        assert st["state"] == "covered" and st["session_key"] is None
+    finally:
+        await watch_release(seat, w)
