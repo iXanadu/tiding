@@ -40,13 +40,15 @@ class _Args:
 
 
 def test_emit_is_one_json_line(capsys):
-    _emit(_msg(1, **{"from": "projalpha"}))
+    _emit(_msg(1, **{"from": "projalpha", "to": "engram-claude-2"}))
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 1
     obj = json.loads(lines[0])
     assert obj == {
         "id": "inbox/1",
         "from": "projalpha",
+        # OWNER-DM-WAKES-BUILDER-SEAT-1: the address as sent.
+        "to": "engram-claude-2",
         "subject": "s1",
         "thread_id": None,
         "created_at": "2026-06-14T00:00:00Z",

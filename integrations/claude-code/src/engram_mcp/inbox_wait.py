@@ -387,6 +387,9 @@ def _mail_wake_header(msg: dict) -> dict:
     header = {
         "id": _defang(msg.get("id")),
         "from": _defang(msg.get("from") or msg.get("from_")),
+        # OWNER-DM-WAKES-BUILDER-SEAT-1: the address the mail was sent to, so
+        # a seat can tell its own mail from a group's or a predecessor's.
+        "to": _defang(msg.get("to")),
         "subject": _defang(msg.get("subject", "")),
     }
     if msg.get("owner_message") is True:
