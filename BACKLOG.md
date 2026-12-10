@@ -735,14 +735,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   to its identity files, and check that it can reach the standby.
   · Status: OPEN · Root: rollout · Found: sweep
 
-- **TAKE-SEAT-NORM-1** *(DEGRADING, review note 2026-11-30)* The launched
-  Codex repair compares the requested name and the provider value without
-  normalising case or whitespace, so "Codex" or a mixed-case repair name is
-  refused. It fails closed and no launcher sends such values today. Fix:
-  normalise both the way seats are normalised; keep the wait for the first
-  grant.
-  · Status: OPEN · Root: bridge launched-seat policy · Found: source review
-
 - **SEAT-ASSIGN-2** *(DEGRADING, measured 2026-11-23; finishes the owner
   ruling of 2026-09-22, "seats are assigned, not claimed")*
   `class:two-validations-disagree` **A seat a launcher assigns is not

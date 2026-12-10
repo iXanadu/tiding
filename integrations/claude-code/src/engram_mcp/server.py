@@ -132,7 +132,7 @@ def _read_launcher_seat() -> _LauncherSeat | None:
     return _LauncherSeat(
         session_key=key,
         assigned_name=(os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower() or None,
-        provider=os.environ.get("ENGRAM_PROVIDER"),
+        provider=(os.environ.get("ENGRAM_PROVIDER") or "").strip().lower() or None,
         project=_own_project(),
     )
 
@@ -1942,7 +1942,7 @@ async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: s
         registered = _EXIT_NOTICE.get("seat")
         seat = (name or "").strip().lower()
         assigned = seat == launcher.assigned_name
-        if not assigned and not launcher.allows_codex_repair(name, registered):
+        if not assigned and not launcher.allows_codex_repair(seat, registered):
             return (
                 "⛔ SEAT NOT TAKEN (seat_fixed_by_launcher) — A launcher fixed this seat. "
                 f"{_keep_launched_seat()} Tell your manager."

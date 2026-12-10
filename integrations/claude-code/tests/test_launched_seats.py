@@ -296,7 +296,7 @@ async def test_codex_repair_requires_injected_codex_provider(launch, registry, p
 
 @pytest.mark.parametrize("name", [
     "other-codex-2", "proj-codex-0", "proj-codex-1", "proj-codex-02", "proj-codex",
-    "proj-codex-2.0", "proj-codex-2e1", "proj-codex-2x", "proj-codex-٢", "proj-codex-2 ",
+    "proj-codex-2.0", "proj-codex-2e1", "proj-codex-2x", "proj-codex-٢",
 ])
 async def test_codex_repair_rejects_names_outside_literal_format(launch, registry, name):
     launch(provider="codex", registered="proj-codex")
@@ -304,6 +304,16 @@ async def test_codex_repair_rejects_names_outside_literal_format(launch, registr
     assert "seat_fixed_by_launcher" in await srv.memory_take_seat(name)
     registry.assert_not_awaited()
     assert_seat("proj-codex")
+
+
+async def test_codex_repair_normalises_name_and_provider(launch, registry):
+    """TAKE-SEAT-NORM-1: case and padding do not change the seat or provider."""
+    launch(provider=" Codex ", registered="proj-codex")
+    registry.return_value = {"seat": "proj-codex-2"}
+
+    assert "Registered server-side" in await srv.memory_take_seat(" Proj-Codex-2 ")
+    assert registry.await_args.kwargs["preferred_seat"] == "proj-codex-2"
+    assert_seat("proj-codex-2")
 
 
 async def test_codex_repair_uses_startup_anchor_despite_cross_project_call(launch, registry):
