@@ -108,3 +108,47 @@ async def test_bootstrap_skips_when_no_api_token(db_pool):
 
         principal = await ps.get_principal("_bootstrap")
         assert principal is None
+
+
+@pytest.mark.asyncio
+async def test_retired_bootstrap_name_logs_recovery(db_pool, caplog):
+    """BOOTSTRAP-COLLISION-1: a retired '_bootstrap' is not 'already there'."""
+    try:
+        await ps.create_principal(name="_bootstrap", type="agent", is_admin=False)
+        with patch("server.main.settings") as mock_settings, \
+                patch("server.services.principal_service.list_principals",
+                      AsyncMock(return_value=[])):
+            mock_settings.require_auth = True
+            mock_settings.api_token = "collision-test-token"
+
+            from server.main import _bootstrap_admin
+            await _bootstrap_admin()
+
+        assert (await ps.get_principal("_bootstrap"))["is_admin"] is False
+        assert await ps.get_principal_by_token("collision-test-token") is None
+        assert "UPDATE principals SET name = '_bootstrap-retired'" in caplog.text
+    finally:
+        await _cleanup_principal("_bootstrap")
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_token_held_by_another_principal_logs_recovery(db_pool, caplog):
+    """BOOTSTRAP-COLLISION-1: a clashing token fails closed without crashing startup."""
+    try:
+        await ps.create_principal(name="token-holder", type="agent", token="shared-test-token")
+        with patch("server.main.settings") as mock_settings, \
+                patch("server.services.principal_service.list_principals",
+                      AsyncMock(return_value=[])):
+            mock_settings.require_auth = True
+            mock_settings.api_token = "shared-test-token"
+
+            from server.main import _bootstrap_admin
+            await _bootstrap_admin()
+
+        assert await ps.get_principal("_bootstrap") is None
+        assert (await ps.get_principal_by_token("shared-test-token"))["name"] == "token-holder"
+        assert "set a new ENGRAM_API_TOKEN" in caplog.text
+        assert "shared-test-token" not in caplog.text
+    finally:
+        await _cleanup_principal("_bootstrap")
+        await _cleanup_principal("token-holder")

@@ -68,6 +68,10 @@ Rules of thumb:
   (bootstraps an admin), then mint per-agent principal tokens
   (`POST /admin/principals`) and retire the bootstrap. Tokens are shown once
   and stored hashed.
+  If every admin is later retired, the next start tries to create
+  `_bootstrap` again; when the name or the token is already taken it creates
+  nothing and logs the recovery (rename the old row and/or set a new
+  `ENGRAM_API_TOKEN`, then restart).
 - Tokens live in config outside the repo (`~/.config/…`, env). **Never
   commit a token.**
 

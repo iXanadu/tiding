@@ -104,13 +104,17 @@ def redact_signal_keys_in_access_log() -> None:
 async def _bootstrap_admin():
     """Auto-create _bootstrap admin principal when require_auth=true and no admins exist.
 
-    Uses ENGRAM_API_TOKEN as the raw token. Idempotent — catches UniqueViolation
-    if _bootstrap already exists.
+    Uses ENGRAM_API_TOKEN as the raw token. A collision creates nothing and
+    logs the recovery; startup goes on, since existing principals still work.
     """
     if not settings.require_auth or not settings.api_token:
         return
 
-    from server.services.principal_service import create_principal, list_principals
+    from server.services.principal_service import (
+        TokenConflictError,
+        create_principal,
+        list_principals,
+    )
 
     admins = await list_principals(type=None, active_only=True)
     if any(p["is_admin"] for p in admins):
@@ -120,8 +124,8 @@ async def _bootstrap_admin():
         "require_auth=true but no admin principals exist. "
         "Auto-creating '_bootstrap' admin from ENGRAM_API_TOKEN."
     )
+    import asyncpg
     try:
-        import asyncpg
         await create_principal(
             name="_bootstrap",
             type="agent",
@@ -130,12 +134,27 @@ async def _bootstrap_admin():
             read_namespaces=["*"],
             write_namespaces=["*"],
         )
-        logger.warning(
-            "_bootstrap admin created. Use its token (ENGRAM_API_TOKEN) to create "
-            "real principals, then deactivate _bootstrap."
-        )
     except asyncpg.UniqueViolationError:
-        logger.info("_bootstrap admin already exists (idempotent).")
+        # BOOTSTRAP-COLLISION-1: reaching here means no active admin exists,
+        # so the existing '_bootstrap' is retired or not an admin.
+        logger.error(
+            "No active admin, and a principal named '_bootstrap' already exists "
+            "(retired or not an admin), so no admin was created. To recover: "
+            "rename that row (UPDATE principals SET name = '_bootstrap-retired' "
+            "WHERE name = '_bootstrap'), set a new ENGRAM_API_TOKEN, and restart."
+        )
+        return
+    except TokenConflictError:
+        logger.error(
+            "No active admin, and ENGRAM_API_TOKEN is already a key of an existing "
+            "principal, so no admin was created. To recover: set a new "
+            "ENGRAM_API_TOKEN and restart."
+        )
+        return
+    logger.warning(
+        "_bootstrap admin created. Use its token (ENGRAM_API_TOKEN) to create "
+        "real principals, then deactivate _bootstrap."
+    )
 
 
 def check_bind_security(host: str, require_auth: bool, api_token: str,

@@ -657,10 +657,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   e.g. key management for unprotected principals only, then move that
   service's key to it.
 
-- **BOOTSTRAP-COLLISION-1** *(DEGRADING, KEY-MULTI-1 fix round 1, N2)* No
-  recovery path when the bootstrap admin collides with an existing principal
-  name. Detail: `report/key-multi-1-build`.
-
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project
