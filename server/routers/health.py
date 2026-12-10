@@ -48,6 +48,14 @@ def _server_sha() -> str:
     landed when it had.) Never recomputed later: a pulled but not restarted
     tree must not report code the process is not running."""
     root = Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists():
+        # VER-ARCHIVE-1: an install from a source archive has no git. Whoever
+        # builds the archive writes its commit to BUILD_SHA at the root.
+        stamp = root / "BUILD_SHA"
+        if stamp.is_file() and (value := stamp.read_text().strip()):
+            return f"{value[:7]}-archive"
+        logger.warning("VER-ARCHIVE-1: %s has no .git and no BUILD_SHA file", root)
+        return "unknown"
     try:
         sha = _head_commit(root)[:7]
     except Exception as exc:

@@ -13,3 +13,6 @@ build/
 
 # Local hygiene denylist for repo-hygiene-check.sh — box-specific, never tracked.
 .hygiene-denylist
+
+# VER-ARCHIVE-1: commit stamp written into source-archive installs
+/BUILD_SHA

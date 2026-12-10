@@ -54,3 +54,15 @@ def test_unreadable_head_is_logged(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=health.__name__):
         assert health._server_sha() == "unknown"
     assert "VER-BOOT-1" in caplog.text and "boot" in caplog.text
+
+
+def test_archive_install_reports_its_build_stamp(tmp_path, monkeypatch):
+    """VER-ARCHIVE-1: no .git, so the BUILD_SHA stamp is the answer."""
+    root = tmp_path / "srv"
+    (root / "server" / "routers").mkdir(parents=True)
+    fake = root / "server" / "routers" / "health.py"
+    fake.write_text("")
+    monkeypatch.setattr(health, "__file__", str(fake))
+    assert health._server_sha() == "unknown"
+    (root / "BUILD_SHA").write_text("1f7fa4f0123456789\n")
+    assert health._server_sha() == "1f7fa4f-archive"

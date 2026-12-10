@@ -721,13 +721,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   peer report
 
 - **VER-ARCHIVE-1** *(DEGRADING, found 2026-12-01 at the first standby
-  install)* `class:absence-vs-failure` /health reads its commit with
-  `git rev-parse`, so an install from a source archive reports sha
-  "unknown". The standby rule "same commit as the primary" then cannot be
-  checked from /health; today the install directory name is the only
-  record. Fix: an optional build-stamp file or setting that /health reports
-  when git is absent, and the standby refuses to start without one.
-  · Status: OPEN · Root: server/routers/health.py:16 · Found: standby install
+  install; stamp half shipped 2026-12-09)* `class:absence-vs-failure`
+  /health now reports a `BUILD_SHA` file as `<sha>-archive` when the tree
+  has no git. Left: the standby still starts without a stamp, and the
+  existing standby has none. Write the stamp there, then make the standby
+  refuse to start without one.
+  · Status: OPEN · Root: server/standby.py · Found: standby install
 
 - **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
   the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
