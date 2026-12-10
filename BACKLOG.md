@@ -638,9 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **KEY-NAME-NORMALIZE-1** *(DEGRADING, outside counsel 2026-12-09)* Alias
-  and name checks use strip and lower only. Unicode folding remains open.
-
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace

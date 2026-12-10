@@ -1,9 +1,16 @@
+import re
 from datetime import datetime, timezone
 from typing import Annotated
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from server.config import settings
+
+# KEY-NAME-NORMALIZE-1: names and aliases are compared after strip and lower
+# only, so they are limited to ASCII; a Unicode lookalike of a protected
+# name would otherwise pass that comparison.
+_PRINCIPAL_NAME_RE = re.compile(r"[a-z0-9._-]+")
+_ALIAS_RE = re.compile(r"[a-z0-9._@+:-]+")
 
 # Input-size caps (anti-DoS: an oversized value forces a costly embedding on
 # every write; unbounded limits force full scans). Generous for real use.
@@ -581,7 +588,10 @@ class PrincipalCreate(BaseModel):
     def normalize_name(cls, v):
         if not isinstance(v, str) or not v.strip():
             raise ValueError("name must not be empty")
-        return v.strip().lower()
+        name = v.strip().lower()
+        if not _PRINCIPAL_NAME_RE.fullmatch(name):
+            raise ValueError("name must use only a-z, 0-9, dot, underscore or hyphen")
+        return name
 
     @field_validator("type", mode="before")
     @classmethod
@@ -654,6 +664,8 @@ class AliasCreate(BaseModel):
     def alias_not_empty(cls, v):
         if not isinstance(v, str) or not v.strip():
             raise ValueError("alias must not be empty")
+        if not _ALIAS_RE.fullmatch(v.strip().lower()):
+            raise ValueError("alias must use only a-z, 0-9 and . _ @ + : -")
         return v.strip()
 
     @field_validator("source", mode="before")

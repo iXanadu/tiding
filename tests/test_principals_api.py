@@ -219,3 +219,22 @@ async def test_alias_nonexistent_principal_returns_404(client):
         "source": "ha",
     })
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, value", [
+    ("name", "ixanаdu"),        # Cyrillic a: a lookalike of a Latin name
+    ("name", "ｉxanadu"),        # fullwidth i
+    ("name", "two words"),
+    ("alias", "іxanadu"),       # Cyrillic i
+])
+async def test_non_ascii_names_and_aliases_are_refused(client, field, value):
+    """KEY-NAME-NORMALIZE-1: strip+lower cannot fold lookalikes, so refuse them."""
+    if field == "name":
+        resp = await client.post("/admin/principals", json={"name": value, "type": "agent"})
+    else:
+        resp = await client.post("/admin/principals/no-such-xyz/aliases", json={
+            "alias": value, "source": "ha",
+        })
+    assert resp.status_code == 422
+    assert field in resp.text
