@@ -6,7 +6,7 @@
 #     + brew login agent). The loser crash-looped every 10s for 45 days — while
 #     the service stayed up, so every health check stayed green. After a power
 #     cut the roles inverted and the box spent 21h with no store at all.
-#   · LOG-1: install.sh writes /etc/newsyslog.d/engram.conf, but a box whose
+#   · LOG-1: install.sh installed log rotation, but a box whose
 #     install predated that step had nothing — engram.log grew to 176MB.
 #     Config written as code is not config present on the host.
 #
@@ -32,6 +32,8 @@ PG_LOGS=("/opt/homebrew/var/log/postgresql@17.log" "/var/log/hosta/postgresql.er
 DUMP_DIR="${DUMP_DIR:-$HOME/.local/state/fleetbackup/dumps}"
 DUMP_MAX_AGE_MIN="${DUMP_MAX_AGE_MIN:-120}"   # cadence is 30 min; 2h = 4 missed runs
 DISK_MAX_PCT="${DISK_MAX_PCT:-90}"
+LOG_DIR="${LOG_DIR:-/opt/srv/engram/logs}"
+LOG_MAX_KB="${LOG_MAX_KB:-51200}"    # 5x the 10 MB rotation threshold
 CRASHLOOP_WINDOW_MIN="${CRASHLOOP_WINDOW_MIN:-10}"
 
 # Stable prod path for the manifest — the scheduler invokes THIS install.
@@ -143,16 +145,28 @@ check_backup_fresh() {
     fi
 }
 
-# Log-rotation drift (LOG-1): the conf install.sh intends must exist on THIS host.
+# Log-rotation drift (LOG-1). Since LOG-ROTATE-1 the mechanism is the
+# com.engram.log-rotate agent (copy-truncate, hourly at 10 MB), not newsyslog.
+# Check both that the agent is installed and the outcome it exists for: no
+# live log far past the rotation threshold.
 check_log_rotation() {
     if [ "$(uname)" != "Darwin" ]; then
         CH_STATUS=unknown; CH_DETAIL="macOS-only check"
         return
     fi
-    if [ -f /etc/newsyslog.d/engram.conf ]; then
-        CH_STATUS=ok; CH_DETAIL="/etc/newsyslog.d/engram.conf present"
+    local plist="$HOME/Library/LaunchAgents/com.engram.log-rotate.plist"
+    local f kb big=""
+    for f in "$LOG_DIR/engram.log" "$LOG_DIR/engram.err"; do
+        [ -f "$f" ] || continue
+        kb=$(( $(stat -f%z "$f") / 1024 ))
+        [ "$kb" -gt "$LOG_MAX_KB" ] && big="$big $(basename "$f")=${kb}KB"
+    done
+    if [ ! -f "$plist" ]; then
+        CH_STATUS=crit; CH_DETAIL="$plist MISSING; logs grow without bound (LOG-1 class)"
+    elif [ -n "$big" ]; then
+        CH_STATUS=crit; CH_DETAIL="rotation agent installed but logs past ${LOG_MAX_KB}KB:$big"
     else
-        CH_STATUS=crit; CH_DETAIL="/etc/newsyslog.d/engram.conf MISSING — logs grow without bound (LOG-1 class)"
+        CH_STATUS=ok; CH_DETAIL="rotation agent installed; live logs under ${LOG_MAX_KB}KB"
     fi
 }
 
@@ -274,7 +288,7 @@ emit_manifest() {
     },
     {
       "name": "log_rotation",
-      "summary": "newsyslog rotation conf present for engram logs (LOG-1 drift class)",
+      "summary": "log-rotate agent installed and live engram logs under the ceiling (LOG-1 drift class)",
       "invoke": {"binary": "$SELF", "args": ["check", "log_rotation"], "timeout_s": 20, "requires_root": false},
       "interval_s": 3600,
       "severity": "warning",
