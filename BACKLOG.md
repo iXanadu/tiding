@@ -685,6 +685,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (~73k rows/scan). FIX (engram): rewrite `inbox_list` as a per-address
   LATERAL (index range + LIMIT per user_id, merged) so every listing uses
   the composite index. Client side: move that poll onto PERF-POLL-1.
+  Re-measured 2026-12-11: that client's listing is ~320 ms p50; about two
+  thirds was the handled-verdict reply lookups scanning the whole table
+  (indexed 2026-12-11). The listing scan itself is 50-80 ms of the rest.
 
 - **BACKUP-MANIFEST-1** *(DEGRADING, reported by the box admin with
   measurements 2026-11-24)* `class:two-validations-disagree` The backup

@@ -138,6 +138,14 @@ CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, sco
 -- predicate walk the index instead of sorting the reader's whole inbox.
 CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_created
     ON memories (namespace, scope, user_id, created_at DESC);
+-- INBOX-HANDLED-SCAN-1: the handled verdict on every inbox listing looks up
+-- replies by in_reply_to and, for legacy asks, by thread_id. Without these
+-- each lookup scanned the whole table (measured 2026-12-11: 55-90 ms apiece,
+-- about two thirds of the owner's 320 ms listing).
+CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_in_reply_to
+    ON memories (namespace, scope, (metadata->>'in_reply_to'));
+CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_thread
+    ON memories (namespace, scope, (metadata->>'thread_id'));
 CREATE INDEX IF NOT EXISTS idx_memories_search_text_trgm ON memories
     USING gin (search_text gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories (expires_at)
