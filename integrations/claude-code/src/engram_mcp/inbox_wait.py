@@ -26,6 +26,7 @@ act on it.)
 import argparse
 import asyncio
 import datetime as _dt
+import ipaddress
 import os
 import json
 import shlex
@@ -122,12 +123,23 @@ def _auth_error_code(e: Exception) -> int | None:
     return None
 
 
+# Tailscale's CGNAT range: the private overlay the warning itself recommends.
+_OVERLAY_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _on_overlay(host: str | None) -> bool:
+    try:
+        return ipaddress.ip_address(host or "") in _OVERLAY_NET
+    except ValueError:
+        return False
+
+
 def _warn_plaintext_url(url: str) -> None:
     """Warn when the token would travel plaintext beyond this box."""
     parsed = urlparse(url)
     if parsed.scheme == "http" and parsed.hostname not in (
         "localhost", "127.0.0.1", "::1",
-    ):
+    ) and not _on_overlay(parsed.hostname):
         print(
             f"inbox-wait: WARNING — {url} is plain http to a non-local host; "
             "the auth token travels unencrypted. Prefer https or a private "
@@ -950,6 +962,19 @@ def _orphaned() -> bool:
     return _fifo_mode() and os.getppid() == 1
 
 
+async def _sleep_unless_orphaned(seconds: float) -> None:
+    """SEAT-KILL-ORPHAN-WATCHER-1: sleep between polls in one-second slices
+    and stop early once the bridge is gone, so the orphan path runs within a
+    second instead of up to a whole poll interval (45 s) later. A launcher
+    that kills a session and checks for leftovers seconds later otherwise
+    finds this watcher still holding the seat's claim."""
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        if _orphaned():
+            return
+        await asyncio.sleep(min(1.0, left))
+
+
 def _open_fifo_for_write(path: str):
     """Open the wake FIFO, waiting until a reader attaches.
 
@@ -1240,7 +1265,7 @@ async def _run(args) -> int:
                 if wv == "displaced":
                     return EXIT_DISPLACED
                 if wv == "unknown":
-                    await asyncio.sleep(args.poll_interval)
+                    await _sleep_unless_orphaned(args.poll_interval)
                     continue
             await _beat(client, reader_identity, args.project_dir or None)
             try:
@@ -1330,7 +1355,7 @@ async def _run(args) -> int:
                     return 0
             else:
                 gone_seen = 0
-            await asyncio.sleep(args.poll_interval)
+            await _sleep_unless_orphaned(args.poll_interval)
     except (KeyboardInterrupt, SystemExit):
         raise  # signal paths gasp in main(), where the reason is known
     except Exception as e:

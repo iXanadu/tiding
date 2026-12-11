@@ -444,7 +444,25 @@ def test_no_plaintext_warning_for_localhost_or_https(capsys):
     _warn_plaintext_url("http://localhost:8920")
     _warn_plaintext_url("http://127.0.0.1:8920")
     _warn_plaintext_url("https://engram.example.com")
+    _warn_plaintext_url("http://100.83.93.66:8920")  # Tailscale overlay
     assert capsys.readouterr().err == ""
+    _warn_plaintext_url("http://100.128.0.1:8920")  # just outside 100.64/10
+    _warn_plaintext_url("http://192.168.1.5:8920")
+    assert capsys.readouterr().err.count("unencrypted") == 2
+
+
+async def test_sleep_between_polls_ends_when_the_bridge_is_gone(monkeypatch):
+    """SEAT-KILL-ORPHAN-WATCHER-1: an orphan reaches its exit path within a
+    second, not after the rest of a 45 s poll interval."""
+    import time as _time
+
+    from engram_mcp import inbox_wait as iw
+
+    checks = iter([False, False, True])
+    monkeypatch.setattr(iw, "_orphaned", lambda: next(checks))
+    started = _time.monotonic()
+    await iw._sleep_unless_orphaned(45.0)
+    assert _time.monotonic() - started < 5
 
 
 # --- MSG-5: the watcher reports that an EAR is alive -----------------------

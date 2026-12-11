@@ -638,16 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **SEAT-KILL-ORPHAN-WATCHER-1** *(DEGRADING, reported by a peer PM
-  2026-12-11)* `class:absence-vs-failure` After a launcher killed a Claude
-  session (tmux kill-session), its bridge-spawned watcher was left under
-  pid 1 and kept holding the seat's watch claim until it was killed by hand;
-  two earlier kills that day did not leave one. The orphan check (ppid 1,
-  each poll) should have made it exit; why it did not is not yet measured
-  (waiting on the watcher's log). Mail still queues; the seat reads covered
-  by a corpse until the claim is released or expires.
-  · Status: OPEN · Root: bridge watcher orphan path · Found: peer report
-
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace
