@@ -444,10 +444,10 @@ def test_no_plaintext_warning_for_localhost_or_https(capsys):
     _warn_plaintext_url("http://localhost:8920")
     _warn_plaintext_url("http://127.0.0.1:8920")
     _warn_plaintext_url("https://engram.example.com")
-    _warn_plaintext_url("http://100.83.93.66:8920")  # Tailscale overlay
+    _warn_plaintext_url("http://100.100.100.100:8920")  # Tailscale overlay
     assert capsys.readouterr().err == ""
     _warn_plaintext_url("http://100.128.0.1:8920")  # just outside 100.64/10
-    _warn_plaintext_url("http://192.168.1.5:8920")
+    _warn_plaintext_url("http://198.51.100.7:8920")
     assert capsys.readouterr().err.count("unencrypted") == 2
 
 

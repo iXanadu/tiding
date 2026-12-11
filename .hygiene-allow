@@ -14,3 +14,5 @@ README.md:[Hh]omedog\.com               # same notice, restated in the licence h
 docs/standby.md:100\.64\.0\.0/10         # public RFC 6598 allocation used as a URL policy
 integrations/claude-code/src/engram_mcp/client.py:100\.64\.0\.0/10  # public RFC 6598 allocation
 integrations/claude-code/tests/test_standby.py:100\.64\.0\.0:8920  # first address in the public RFC 6598 allocation
+integrations/claude-code/src/engram_mcp/inbox_wait.py:ip_network\("100\.64\.0\.0/10"\)   # RFC 6598 range, the overlay the plain-http warning exempts
+integrations/claude-code/tests/test_inbox_wait.py:100\.100\.100\.100   # Tailscale's documented service address, a generic overlay example
