@@ -638,16 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **SEAT-DRIFT-AFTER-FAREWELL-1** *(DEGRADING, peer report 2026-12-11,
-  cause not yet measured)* `class:absence-vs-failure` A launched session
-  that asked for its assigned seat number was given a new, higher number,
-  although the seat's register row belonged to a session whose farewell had
-  been recorded days earlier and whose presence was stale. The watch claim
-  is ruled out (released at the previous holder's exit). Reproduce on the
-  test DB against the allocation ladder; detail in project memory
-  `backlog/SEAT-DRIFT-AFTER-FAREWELL-1`.
-  · Status: OPEN · Root: seat allocation ladder · Found: peer report
-
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace
@@ -971,15 +961,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   attached". Measure first: on 2026-11-30 a process search missed a live
   admin session, so "no session" needs the store's own record.
 
-- **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25)*
-  `class:absence-vs-failure` A wake line carries id, sender, subject,
-  thread, time, intent and body, but not the address the mail was stored
-  under. A launcher therefore tells a seat "new mail for your seat" when
-  the mail may be a lane or group delivery, and a builder obeyed an owner
-  DM addressed to its manager. In the same report the DM reached a seat
-  launched 37 minutes after it was sent, on a reused session key and seat
-  number (see SEND-ADVISORY-STALE-1, SEAT-EXHAUST-2). Fix: add `to` to the
-  wake line; then establish why that watcher emitted the earlier mail.
+- **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25; `to`
+  half shipped 2026-12-10)* `class:absence-vs-failure` Mail wake lines now
+  carry `to`. Left: establish why that watcher emitted mail sent 37 minutes
+  before its seat was launched, on a reused session key and seat number
+  (see SEND-ADVISORY-STALE-1, SEAT-EXHAUST-2).
   · Status: OPEN · Root: watcher wake line · Found: peer report
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
@@ -1146,6 +1132,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   deadlock (mail parks name; name waits for a holder the park refuses;
   mail never drains). Grant-with-mail-inheritance vs name-squat risk —
   ties to LANE-4 succession semantics; do not decide unilaterally.
+  Bit again 2026-12-10: a launched seat drifted to ordinal 11 because two
+  open messages to its assigned name were 3 days old.
   Immediate unblock when it bites, no code: the current ordinal occupant
   (rightful reader) resolves the open rows on the parked address; the next
   claim then gets the name granted.
