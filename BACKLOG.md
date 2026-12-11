@@ -638,6 +638,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **SEAT-DRIFT-AFTER-FAREWELL-1** *(DEGRADING, peer report 2026-12-11,
+  cause not yet measured)* `class:absence-vs-failure` A launched session
+  that asked for its assigned seat number was given a new, higher number,
+  although the seat's register row belonged to a session whose farewell had
+  been recorded days earlier and whose presence was stale. The watch claim
+  is ruled out (released at the previous holder's exit). Reproduce on the
+  test DB against the allocation ladder; detail in project memory
+  `backlog/SEAT-DRIFT-AFTER-FAREWELL-1`.
+  · Status: OPEN · Root: seat allocation ladder · Found: peer report
+
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace
