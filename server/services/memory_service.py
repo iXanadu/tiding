@@ -3539,6 +3539,39 @@ async def wake_send(
     return ids
 
 
+# REMOTE-AGENT-1(i): how long an open transaction may hold back the long-poll.
+# Longer than any real send; an idle-in-transaction session must not stall
+# every wake on the server.
+COMMIT_WATERMARK_MAX_HOLD_SECONDS = 30
+
+
+async def commit_watermark(connection=None) -> datetime:
+    """The newest instant a `since` cursor may safely advance to.
+
+    created_at defaults to now(), the TRANSACTION START, but a row becomes
+    visible only at commit. A reader that advanced its cursor to the newest
+    created_at it had seen could pass a row whose transaction started earlier
+    and committed later, and never see it (reproduced 2026-12-11,
+    tests/test_wait_commit_order.py). Rows stamped at or after the start of
+    the oldest transaction still open could be overtaken that way, so the
+    long-poll holds them back until that transaction ends. Transactions open
+    longer than COMMIT_WATERMARK_MAX_HOLD_SECONDS are ignored.
+    """
+    pool = await get_pool()
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
+        return await conn.fetchval(
+            """
+            SELECT LEAST(now(), COALESCE(min(xact_start), now()))
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+              AND xact_start IS NOT NULL
+              AND xact_start > now() - make_interval(secs => $1)
+            """,
+            COMMIT_WATERMARK_MAX_HOLD_SECONDS,
+        )
+
+
 async def wake_list_fresh(
     listen_set: list[str],
     since: "datetime | None" = None,

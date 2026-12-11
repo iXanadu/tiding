@@ -1720,9 +1720,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   ACCEPT: the same day-shape traffic drops ≥80% in requests and in database
   queries (measured from `request_log` and `pg_stat_statements` before and
   after); wake latency unchanged or better (send → wake p95 ≤ 2 s); no
-  missed-mail regressions (the REMOTE-AGENT-1(i) replay check passes).
+  missed-mail regressions (tests/test_wait_commit_order.py stays green).
   Cross-project: (c) needs the integration owner's half. ORDER:
-  REMOTE-AGENT-1(i) first, then (a)+(b), then (c).
+  (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
+  2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
@@ -1989,12 +1990,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   `GET /memory/role/<name>` answers that; the roster, `/whoami` and the
   bridge never mention roles. Fix: list roles and holders in the roster and
   the holder's `/whoami`;
-  (i) ★ *[HIGH, owner 2026-10-29: gates PERF-POLL-1]* the long poll on
-  `/memory/inbox/wait` was *reported* (2026-10-28, by a
-  remote agent running its own watcher) to skip mail now and then, so it
-  added a fallback that lists the inbox every 20 s against a set of message
-  ids it has already seen. Not reproduced yet. Next: get the skipped ids from
-  the agent and replay `since` against them;
   (j) *[medium]* a non-admin remote agent whose sends carry `X-Engram-Project: admin`
   *(measured 2026-10-28)* cannot be replied to: the bridge sends a
   cross-project reply to `from_project`, which here is the bare `admin`

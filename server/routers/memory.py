@@ -76,6 +76,7 @@ from server.services.inbox_guidance import (
 )
 from server.services import project_alias
 from server.services.memory_service import (
+    commit_watermark,
     compute_version,
     WAKE_SCOPE,
     wake_list_fresh,
@@ -1657,6 +1658,9 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                     async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
                         allowed, refused, _ = scope
             msgs = []
+            # Read the watermark BEFORE the listing: a row committed between
+            # the two reads is then either held back or safely below it.
+            watermark = await commit_watermark()
             if monotonic() < refresh_at:
                 msgs = await inbox_list(
                     listen_set=allowed,
@@ -1671,7 +1675,7 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                 )
             fresh = [
                 m for m in msgs
-                if m.created_at and m.created_at > since
+                if m.created_at and since < m.created_at < watermark
                 and (m.from_ or "").strip().lower() not in own
                 and (req.include_fyi or (m.intent or "") != "fyi")
             ]
@@ -1683,6 +1687,8 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
                 wakes = await wake_list_fresh(
                     listen_set=allowed, since=since,
                     reader_identity=req.reader_identity, expand_addresses=not enforced)
+                wakes = [w for w in wakes
+                         if not w["at"] or datetime.fromisoformat(w["at"]) < watermark]
             now = monotonic()
             waited = now - started
             # A database read can straddle expiry. Recheck before returning its results.
