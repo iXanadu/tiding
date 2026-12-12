@@ -129,14 +129,19 @@ async def test_forget_miss_points_at_supersede(client, db_pool):
 
 
 @pytest.mark.asyncio
-async def test_store_warns_when_forking_anothers_key(client, db_pool):
-    """'Stored' with no signal was how 7 keys got silently duplicated."""
+async def test_store_reports_superseding_another_writers_row(client, db_pool):
     try:
         await _seed(client, "decision/lane", "grok owns CRM", "grok")
         body = await _seed(client, "decision/lane", "claude owns CRM now",
                            "claude-code")
-        assert any("grok" in w and "supersede" in w
-                   for w in body["partition_warnings"])
+        assert body["partition_warnings"] == [
+            "'decision/lane' was also held in this project by writer 'grok'. "
+            "This write superseded that row (MEM-6): it no longer ranks in "
+            "search and is kept as history (include_superseded to read it)."
+        ]
+        history = await _search(client, "grok owns CRM", include_superseded=True)
+        assert any(row["key"] == "decision/lane" and row["user_id"] == "grok"
+                   and row["status"] == "superseded" for row in history)
         # A plain single-writer write stays quiet.
         body = await _seed(client, "decision/only-mine", "v", "claude-code")
         assert body["partition_warnings"] == []

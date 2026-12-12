@@ -236,11 +236,6 @@ async def set_memory(req: MemorySetRequest, request: Request):
     owner = principal["name"] if principal else None
     try:
         # MEM-6 auto-supersedes live twins during the write, so probe first.
-        # MEM-3 honesty: writing to a key another writer also holds in this
-        # project says "Stored" and silently forks a duplicate. The write is
-        # legitimate (partitions exist on purpose) — the SILENCE was not:
-        # measured 2026-08-10, an agent overrode 7 stale keys believing it had
-        # replaced them, and both rows then competed in search unmarked.
         fork_warnings: list[str] = []
         if req.scope == "project":
             readable = await _probe_namespaces(principal, req.namespace)
@@ -248,10 +243,9 @@ async def set_memory(req: MemorySetRequest, request: Request):
                 readable, req.key, req.project, exclude_user_id=req.user_id
             )
             fork_warnings = [
-                f"'{req.key}' ALSO exists in this project under writer '{w}'. "
-                f"Your write updated only YOUR row — both now rank in search. "
-                f"If theirs is stale, retire it: memory/supersede with "
-                f"target_user_id='{w}'."
+                f"'{req.key}' was also held in this project by writer '{w}'. "
+                "This write superseded that row (MEM-6): it no longer ranks in "
+                "search and is kept as history (include_superseded to read it)."
                 for w, status in others if status not in HIDDEN_STATUSES
             ]
         key, created, version = await memory_set(
