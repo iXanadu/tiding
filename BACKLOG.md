@@ -716,15 +716,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
-- **STANDBY-DOWN-1** *(DEGRADING, found 2026-12-12)* `class:absence-vs-failure`
-  The standby crash-looped about two days, and nothing alerted: its
-  exact-column check refused a column prod added on 2026-12-09. The check
-  now accepts added columns; redeployed at the fix 2026-12-12 and a read
-  verified. Left: admin confirms the next timed restore keeps the new
-  function-grant revoke. Alerting on crash-looping units is pinned on
-  admin's side.
-  · Status: IN-PROGRESS · Root: server/standby.py + rollout · Found: VER-ARCHIVE-1 check
-
 - **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
   the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
   rule and the standby read fallback, the fallback it most needs. When it
