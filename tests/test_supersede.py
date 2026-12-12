@@ -150,6 +150,37 @@ async def test_store_reports_superseding_another_writers_row(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_store_ignores_live_sibling_in_another_readable_namespace(client, db_pool):
+    key = "decision/separate"
+    target = "supersede-target"
+    name = "supersede-multi-namespace"
+    try:
+        await _seed(client, key, "original decision", "grok")
+        created = await client.post("/admin/principals", json={
+            "name": name, "type": "agent",
+            "read_namespaces": [NS, target], "write_namespaces": [target],
+        })
+        headers = {"Authorization": f"Bearer {created.json()['raw_token']}"}
+        resp = await client.post("/memory/set", headers=headers, json={
+            "namespace": target, "key": key, "scope": "project",
+            "user_id": "claude-code", "project": PROJECT, "value": "new decision",
+        })
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["partition_warnings"] == []
+
+        live = await _search(client, "original decision")
+        assert any(row["key"] == key and row["user_id"] == "grok" for row in live)
+    finally:
+        await _cleanup(client, db_pool)
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM memories WHERE namespace = $1 AND project = $2",
+                target, PROJECT,
+            )
+            await conn.execute("DELETE FROM principals WHERE name = $1", name)
+
+
+@pytest.mark.asyncio
 async def test_superseded_writer_still_warns_on_get_miss_but_not_store(client, db_pool):
     key = "decision/retired"
     try:
