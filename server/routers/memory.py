@@ -237,7 +237,9 @@ async def set_memory(req: MemorySetRequest, request: Request):
     try:
         # MEM-6 auto-supersedes live twins during the write, so probe first.
         fork_warnings: list[str] = []
-        if req.scope == "project":
+        if req.scope == "project" and req.namespace.lower() in {
+            n.lower() for n in await _probe_namespaces(principal, req.namespace)
+        }:
             others = await partition_siblings(
                 [req.namespace], req.key, req.project, exclude_user_id=req.user_id
             )
