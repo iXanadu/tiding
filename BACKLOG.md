@@ -704,6 +704,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
+- **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12)* `class:credential-lifecycle`
+  The 2026-12-09 per-box key rollout added named keys but never retired
+  the shared `default` key of the four agent principals. All four are
+  still active and were used today, so some clients still run on the
+  shared token. Find which clients use each default key, give each a
+  named key, then revoke the defaults. Detail: project memory
+  `backlog/KEY-DEFAULT-RETIRE-1`.
+  · Status: OPEN · Root: key rollout · Found: inbox drain
+
 - **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
   the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
   rule and the standby read fallback, the fallback it most needs. When it
