@@ -719,19 +719,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - **STANDBY-DOWN-1** *(DEGRADING, found 2026-12-12)* `class:absence-vs-failure`
   The standby crash-looped about two days, and nothing alerted: its
   exact-column check refused a column prod added on 2026-12-09. The check
-  now accepts added columns. Left: redeploy the standby at the fixed
-  commit (staged by admin; needs the owner's root on the standby box),
-  then verify a read through it. Alerting on crash-looping units is
-  pinned on admin's side.
+  now accepts added columns; redeployed at the fix 2026-12-12 and a read
+  verified. Left: admin confirms the next timed restore keeps the new
+  function-grant revoke. Alerting on crash-looping units is pinned on
+  admin's side.
   · Status: IN-PROGRESS · Root: server/standby.py + rollout · Found: VER-ARCHIVE-1 check
-
-- **VER-ARCHIVE-1** *(DEGRADING, found 2026-12-01 at the first standby
-  install; stamp half shipped 2026-12-09)* `class:absence-vs-failure`
-  /health now reports a `BUILD_SHA` file as `<sha>-archive` when the tree
-  has no git. Left: the standby still starts without a stamp, and the
-  existing standby has none. Write the stamp there, then make the standby
-  refuse to start without one.
-  · Status: OPEN · Root: server/standby.py · Found: standby install
 
 - **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
   the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
