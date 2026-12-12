@@ -704,13 +704,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
-- **TEST-TERMINATE-FLAKE-1** *(DEGRADING, 2026-12-12)* `class:shared-resource`
-  test_standby_refuses_in_flight_read_and_recovers_after_database_rename
-  failed once in a full run with "permission denied to terminate process":
-  it terminates backends on the shared test instance and met one owned by
-  another role. Passes alone. Scope the terminate to its own role's pids.
-  · Status: OPEN · Root: tests/test_standby.py · Found: full suite
-
 - **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
   the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
   rule and the standby read fallback, the fallback it most needs. When it
