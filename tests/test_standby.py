@@ -119,9 +119,17 @@ class DisposableDatabases:
         await self.admin.execute(f'ALTER DATABASE "{old}" RENAME TO "{new}"')
 
     async def terminate(self, name):
-        await self.admin.fetch(
-            "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = $1", name,
-        )
+        results = await self.admin.fetch("""
+            SELECT pid, pg_terminate_backend(pid, 2000) AS terminated
+            FROM pg_stat_activity
+            WHERE datname = $1
+              AND usename = CURRENT_USER
+              AND backend_type = 'client backend'
+              AND pid <> pg_backend_pid()
+        """, name)
+        assert results, f"No pooled connections found for {name}"
+        for row in results:
+            assert row["terminated"], f"Failed to terminate backend {row['pid']}"
 
 
 @pytest_asyncio.fixture
