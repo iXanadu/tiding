@@ -716,6 +716,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
+- **STANDBY-DOWN-1** *(DEGRADING, found 2026-12-12)* `class:absence-vs-failure`
+  The standby crash-looped about two days, and nothing alerted: its
+  exact-column check refused a column prod added on 2026-12-09. The check
+  now accepts added columns. Left: redeploy the standby at the fixed
+  commit (staged by admin; needs the owner's root on the standby box),
+  then verify a read through it. Alerting on crash-looping units is
+  pinned on admin's side.
+  · Status: IN-PROGRESS · Root: server/standby.py + rollout · Found: VER-ARCHIVE-1 check
+
 - **VER-ARCHIVE-1** *(DEGRADING, found 2026-12-01 at the first standby
   install; stamp half shipped 2026-12-09)* `class:absence-vs-failure`
   /health now reports a `BUILD_SHA` file as `<sha>-archive` when the tree

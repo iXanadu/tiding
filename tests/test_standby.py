@@ -479,6 +479,27 @@ async def test_standby_refuses_unsafe_startup(
             pytest.fail("unsafe standby accepted requests")
 
 
+async def test_standby_starts_when_prod_has_added_a_column(
+    databases, configure_standby,
+):
+    # Prod gains columns before the standby's code is re-rolled; the restored
+    # copy then has them. Reads name their columns, so an extra one is harmless.
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    conn = await databases.connect(name, control=True)
+    try:
+        await conn.execute("ALTER TABLE request_log ADD COLUMN later_column text")
+        await conn.execute("ALTER TABLE memories ADD COLUMN later_column text")
+    finally:
+        await conn.close()
+    await databases.make_read_only(name)
+    configure(databases, name)
+    stamp()
+    async with running_app() as client:
+        response = await client.get("/whoami", headers=READER)
+        assert response.status_code == 200
+
+
 async def test_standby_rejects_a_future_stamp_after_start(
     databases, configure_standby,
 ):

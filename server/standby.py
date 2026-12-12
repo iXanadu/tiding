@@ -178,7 +178,11 @@ async def _inspect_database(conn: asyncpg.Connection) -> dict[str, str]:
         for column in columns.split():
             name, _, data_type = column.partition(":")
             expected[name] = data_type or "text"
-        if actual.get(table) != expected:
+        # Every expected column must be there with its type; a column prod
+        # added later is fine. An exact match took the standby down for two
+        # days when prod's request_log gained principal_key (2026-12-09).
+        present = actual.get(table, {})
+        if any(present.get(name) != data_type for name, data_type in expected.items()):
             raise StandbyConfigurationError(f"Standby schema mismatch in public.{table}")
 
     indexes = {row["relname"] for row in await conn.fetch("""
