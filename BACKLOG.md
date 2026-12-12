@@ -704,17 +704,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
-- **SIGNAL-HOST-ADDR-1** *(DEGRADING, 2026-12-12)* `class:address-forms-disagree`
-  The mail signal counts only mail whose recipient matches the signal's
-  address (or a role it holds) exactly. Mail sent to the host-qualified
-  form `<name>@<host>` never moves the cursor, so a call-only assistant
-  is not woken for it. Measured over 7 days: about a quarter of one
-  assistant's waking mail went to that form and woke nothing; one urgent
-  message waited about 6 minutes for a manual nudge. Fix shape: match the
-  recipient's base name (before `@`) against the signal's mailboxes.
-  Root: `server/services/mail_signal.py` signal_state. Detail: project
-  memory `backlog/SIGNAL-HOST-ADDR-1`.
-  · Status: OPEN · Root: mail signal · Found: assistant wake delay
+- **SIGNAL-QUERY-INDEX-1** *(DEGRADING, 2026-12-12)* `class:perf`
+  The mail signal now matches recipients by base name (the part before
+  `@`), which the user_id index cannot serve: one signal poll went from
+  about 5 ms (index scan) to about 47 ms (parallel full scan of the inbox)
+  on the production-sized table, and grows with the inbox. Fine at today's
+  poll rate. Fix shape: an expression index on the base name, rolled with
+  the standby schema check in lockstep. A collation-dependent range
+  predicate was measured and rejected (sort order of `@` differs by
+  platform). · Status: OPEN · Root: `server/services/mail_signal.py`
+  · Found: SIGNAL-HOST-ADDR-1 review
 
 - **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12)* `class:credential-lifecycle`
   The 2026-12-09 per-box key rollout added named keys but never retired
