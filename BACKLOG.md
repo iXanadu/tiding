@@ -1698,6 +1698,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   memory into every prompt. Detail: the request mail in project memory.
   · Status: OPEN, research only · Root: — · Found: peer request
 
+- **LESSON-TREE-1** *(owner GO 2026-12-11)* `class:absence-vs-failure`
+  Agents write lessons but rarely look them up. Shipped: a 44-line shared
+  lesson index read once at startup, and engram's own notes file trimmed.
+  Left: the startup step rolled to every provider (admin's), trims of the
+  global startup files (proposed to admin), and a re-measure one week after
+  the roll; if agents still miss covered lessons, reinforce (for example a
+  lookup on errors). Detail in project memory `backlog/LESSON-TREE-1`.
+  · Status: IN-PROGRESS · Root: retrieval is pull-only · Found: owner question
+
 - **PERF-POLL-1** ★ *(owner: medium-high priority, 2026-10-29; owner-named
   2026-11-23 for the service half, third in the queue, not started; measured,
   detail in project memory `backlog/PERF-POLL-1`)* Waking is pull-only and
