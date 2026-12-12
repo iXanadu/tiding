@@ -704,6 +704,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
+- **SIGNAL-HOST-ADDR-1** *(DEGRADING, 2026-12-12)* `class:address-forms-disagree`
+  The mail signal counts only mail whose recipient matches the signal's
+  address (or a role it holds) exactly. Mail sent to the host-qualified
+  form `<name>@<host>` never moves the cursor, so a call-only assistant
+  is not woken for it. Measured over 7 days: about a quarter of one
+  assistant's waking mail went to that form and woke nothing; one urgent
+  message waited about 6 minutes for a manual nudge. Fix shape: match the
+  recipient's base name (before `@`) against the signal's mailboxes.
+  Root: `server/services/mail_signal.py` signal_state. Detail: project
+  memory `backlog/SIGNAL-HOST-ADDR-1`.
+  · Status: OPEN · Root: mail signal · Found: assistant wake delay
+
 - **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12)* `class:credential-lifecycle`
   The 2026-12-09 per-box key rollout added named keys but never retired
   the shared `default` key of the four agent principals. All four are
