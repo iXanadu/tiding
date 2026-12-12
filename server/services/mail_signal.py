@@ -18,10 +18,9 @@ Two semantics worth knowing before changing anything here:
   has since been read or resolved. If it moved on ack, the agent acking its
   mail would itself trip the hook and buy a pointless run — a paid turn per
   ack, on a receiver that pays per turn.
-* "waking" means what it means for the long-poll (``/memory/inbox/wait``):
-  not ``fyi``, not archived, and not sent by the address itself. ``pending``
-  additionally requires open + not yet acked by the address, mirroring
-  ``inbox_unread_count`` so the number agrees with what the agent will see.
+* Waking mail excludes FYIs, archived messages and mail sent by the
+  address or its held roles. Host suffixes do not distinguish mailboxes
+  or readers here. Only open mail unacked by the address is pending.
 """
 import hashlib
 import time
@@ -216,7 +215,8 @@ async def signal_state(address: str) -> dict:
     # too — the next chief of staff may well be one.
     from server.services import address_roles
     await address_roles.refresh()
-    mailboxes = [address] + address_roles.roles_held_by(address)
+    base = address.partition("@")[0]
+    mailboxes = [base] + address_roles.roles_held_by(address)
     pool = await get_pool()
     async with pool.acquire() as conn:
         r = await conn.fetchrow(
@@ -226,10 +226,11 @@ async def signal_state(address: str) -> dict:
                 FROM memories
                 WHERE namespace = $1
                   AND scope = $2
-                  AND user_id = ANY($5::text[])
+                  AND lower(split_part(user_id, '@', 1)) = ANY($5::text[])
                   AND COALESCE((metadata->>'archived')::bool, false) = false
                   AND COALESCE(metadata->>'intent', '') <> 'fyi'
-                  AND lower(COALESCE(metadata->>'from', '')) <> $3
+                  AND lower(split_part(COALESCE(metadata->>'from', ''), '@', 1))
+                      <> ALL($5::text[])
             )
             SELECT
                 (SELECT key FROM waking
@@ -237,10 +238,14 @@ async def signal_state(address: str) -> dict:
                 (SELECT max(created_at) FROM waking) AS latest_at,
                 (SELECT count(*) FROM waking
                  WHERE COALESCE(metadata->>'status', $4) = $4
-                   AND NOT COALESCE(metadata->'read_by', '[]'::jsonb) ? $3
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM jsonb_array_elements_text(metadata->'read_by') AS readers(reader)
+                       WHERE lower(split_part(reader, '@', 1)) = $3
+                   )
                 ) AS pending
             """,
-            INBOX_NAMESPACE, INBOX_SCOPE, address, INBOX_OPEN, mailboxes,
+            INBOX_NAMESPACE, INBOX_SCOPE, base, INBOX_OPEN, mailboxes,
         )
     latest_key = r["latest_key"]
     # Opaque on purpose: the agent only compares it for equality, and a raw

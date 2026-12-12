@@ -4,6 +4,7 @@ The route is the first unauthenticated one under /memory/, so most of this
 file is about what must NOT open up: neighbouring paths, other methods, keys
 in logs, and any hint distinguishing a revoked key from a missing route.
 """
+import hashlib
 import logging
 from unittest.mock import patch
 
@@ -17,12 +18,14 @@ from server.services import mail_signal
 from server.services.memory_service import (
     INBOX_SCOPE,
     inbox_ack,
+    inbox_archive,
     inbox_resolve,
     inbox_send,
 )
 
 AGENT = "sigtest-agent"
 ADMIN = "sigtest-admin"
+ROLE = "sigtest-role"
 
 
 async def _cleanup():
@@ -32,8 +35,8 @@ async def _cleanup():
                            [AGENT, ADMIN])
         await conn.execute("DELETE FROM mail_signal WHERE address = $1", AGENT)
         await conn.execute(
-            "DELETE FROM memories WHERE scope = $1 AND user_id = $2",
-            INBOX_SCOPE, AGENT)
+            "DELETE FROM memories WHERE scope = $1 AND user_id LIKE $2",
+            INBOX_SCOPE, "sigtest-%")
         await conn.execute(
             "DELETE FROM request_log WHERE path LIKE '/memory/signal%'")
 
@@ -226,11 +229,45 @@ class TestSignalRoute:
 
 @pytest.mark.asyncio
 class TestCursorSemantics:
+    @pytest.mark.parametrize("recipient", [AGENT + "@one", ROLE + "@two"])
+    async def test_qualified_mailbox_wakes(self, env, recipient):
+        with patch("server.services.address_roles.roles_held_by", return_value=[ROLE]):
+            await inbox_send(to=recipient, body="x", from_=AGENT + "-peer@one")
+            state = await mail_signal.signal_state(AGENT)
+        assert state["cursor"] != "0"
+        assert state["pending"] == 1
+
+    async def test_other_base_names_do_not_wake(self, env):
+        for recipient in (AGENT + "-suffix@one", AGENT + "extra@two", "sigtest-other@one"):
+            await inbox_send(to=recipient, body="x", from_="peer")
+        state = await mail_signal.signal_state(AGENT)
+        assert state["cursor"] == "0" and state["pending"] == 0
+
+    @pytest.mark.parametrize("sender", [AGENT.upper() + "@one", ROLE, ROLE + "@two"])
+    async def test_self_mail_from_address_or_role(self, env, sender):
+        with patch("server.services.address_roles.roles_held_by", return_value=[ROLE]):
+            await inbox_send(to=AGENT, body="x", from_=sender)
+            state = await mail_signal.signal_state(AGENT)
+        assert state["cursor"] == "0" and state["pending"] == 0
+
+    async def test_qualified_ack_only_counts_for_signal_address(self, env):
+        key = await inbox_send(to=AGENT, body="x", from_="peer")
+        await inbox_ack(key, AGENT + "-peer@one")
+        before = await mail_signal.signal_state(AGENT)
+        assert before["pending"] == 1
+        await inbox_ack(key, AGENT.upper() + "@two")
+        after = await mail_signal.signal_state(AGENT)
+        assert after["pending"] == 0
+        assert after["cursor"] == before["cursor"]
+
     async def test_fyi_and_self_mail_do_not_move_it(self, env, no_rate_limit):
         client, admin_h = env
         path = await _issue(client, admin_h)
         before = (await client.get(path)).json()
-        await inbox_send(to=AGENT, body="x", from_="someone", intent="fyi")
+        for recipient in (AGENT, AGENT + "@one"):
+            await inbox_send(to=recipient, body="x", from_="someone", intent="fyi")
+            key = await inbox_send(to=recipient, body="x", from_="peer")
+            await inbox_archive(key)
         await inbox_send(to=AGENT, body="x", from_=AGENT, intent="action")
         after = (await client.get(path)).json()
         assert after == before
@@ -244,6 +281,7 @@ class TestCursorSemantics:
         s1 = (await client.get(path)).json()
         m2 = await inbox_send(to=AGENT, body="b", from_="peer")  # no intent wakes
         s2 = (await client.get(path)).json()
+        assert s1["cursor"] == hashlib.sha256(f"{AGENT}|{m1}".encode()).hexdigest()[:16]
         assert s2["cursor"] != s1["cursor"]
         assert (s1["pending"], s2["pending"]) == (1, 2)
 
