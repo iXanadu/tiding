@@ -379,18 +379,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   engram-side parking has even less to catch.
   · Status: OPEN · Root: design · Found: owner-ordered waste study
 
-- **SIBLING-WARN-SUPERSEDED-1** *(found 2026-09-22 at wrapup.)* The
-  store-time advisory "'<key>' ALSO exists in this project under writer X …
-  both now rank in search" (`server/routers/memory.py` ~253) fires for
-  writers whose row is already SUPERSEDED — which do not rank in search.
-  Measured: storing `startup/next` warned about the cursor and grok rows;
-  both had been retired (09-08 and 09-22), so the prescribed
-  memory_supersede call just reports "already superseded". Costs a
-  wrapping session a pointless investigation. Fix: exclude drained rows
-  (the same HIDDEN_STATUSES the search uses) from the sibling probe.
-  `class:absence-vs-failure` · Status: OPEN · Root: sibling probe ·
-  Found: wrapup
-
 - **SEAT-RECYCLE-1** *(reported 2026-09-16; sender's consumer-side mitigation
   shipped, store residual remains frozen.)* `class:stale-binding`
   **When a seat name is re-granted to a new session key, the prior key's grant
@@ -716,6 +704,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: send-time advisory / presence record · Found:
   peer report
 
+- **TEST-TERMINATE-FLAKE-1** *(DEGRADING, 2026-12-12)* `class:shared-resource`
+  test_standby_refuses_in_flight_read_and_recovers_after_database_rename
+  failed once in a full run with "permission denied to terminate process":
+  it terminates backends on the shared test instance and met one owned by
+  another role. Passes alone. Scope the terminate to its own role's pids.
+  · Status: OPEN · Root: tests/test_standby.py · Found: full suite
+
 - **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
   the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
   rule and the standby read fallback, the fallback it most needs. When it
@@ -909,12 +904,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   shared secret fleet-wide.
   · Status: OPEN (needs owner decision) · Root: fleet credential provisioning
   · Found: peer incident report, then full live-fleet presence census
-
-- **FORK-WARN-SUPERSEDED-1** *(DEGRADING, found 2026-10-16)* A project-scope
-  store warns "ALSO exists under writer X … both now rank in search" even
-  when X's row was superseded weeks ago and no longer ranks. `partition_siblings`
-  (memory_service.py) doesn't filter HIDDEN_STATUSES. One-line fix plus a
-  test. The false alarm sends agents to retire rows that are already retired.
 
 - **INBOX-READ-SCOPE-1** *(DEGRADING, security, found 2026-10-14)* An
   access-scoping gap in the inbox read path. Detail in project memory
