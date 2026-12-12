@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 _MAX_PROVENANCE = 64
 
 
+def provenance_project(request):
+    """The caller's X-Engram-Project, clipped; None if it carries a raw token."""
+    project = _clip(request.headers.get("x-engram-project"))
+    return None if project and contains_raw_token(project) else project
+
+
 def _clip(value):
     """Trim a provenance header to something safe to store; None stays None."""
     if not value:

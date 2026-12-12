@@ -262,6 +262,20 @@ CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_principal ON request_log (principal, created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at);
 
+-- LESSON-TREE-1: who read which shared lesson, and how. `memories.last_used_at`
+-- keeps only the latest touch, so one bulk crawl (2026-11-28: 2,376 gets in
+-- five minutes) erased every earlier read and made "do agents use lessons?"
+-- unanswerable. Pruned with request_log (same retention).
+CREATE TABLE IF NOT EXISTS lesson_reads (
+    id          BIGSERIAL PRIMARY KEY,
+    principal   TEXT,
+    project     TEXT,
+    key         TEXT NOT NULL,
+    how         TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_lesson_reads_key ON lesson_reads (key, created_at);
+
 -- WEBPUSH-1: the mail signal. One row per issued capability URL. Only the
 -- SHA-256 of the key is stored — the raw key is shown once at issue and never
 -- again, so a DB dump cannot be turned into working signal URLs. A row is

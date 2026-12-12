@@ -64,6 +64,32 @@ async def record_request(
         logger.exception("request_log write failed")
 
 
+LESSON_TREE_KEY = "reference/lesson-tree"
+
+
+def is_lesson_key(key: str) -> bool:
+    return key.startswith("lesson/") or key == LESSON_TREE_KEY
+
+
+async def record_lesson_reads(principal: str | None, project: str | None,
+                              keys: list[str], how: str) -> None:
+    """LESSON-TREE-1: log reads of shared lessons. Never raises. `project` is
+    the caller's provenance header: recorded, not trusted, like request_log's."""
+    keys = [k for k in keys if is_lesson_key(k)]
+    if not keys:
+        return
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            await conn.executemany(
+                "INSERT INTO lesson_reads (principal, project, key, how)"
+                " VALUES ($1, $2, $3, $4)",
+                [(principal, project, k, how) for k in keys],
+            )
+    except Exception:
+        logger.exception("lesson_reads write failed")
+
+
 async def prune_request_log(retention_days: int, batch_size: int = 20000) -> int:
     """Delete rows older than the retention window. Returns rows removed.
 
@@ -90,5 +116,11 @@ async def prune_request_log(retention_days: int, batch_size: int = 20000) -> int
             n = 0
         total += n
         if n < batch_size:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM lesson_reads"
+                    " WHERE created_at < NOW() - ($1 || ' days')::INTERVAL",
+                    str(retention_days),
+                )
             return total
         await asyncio.sleep(0.05)  # let request writes interleave

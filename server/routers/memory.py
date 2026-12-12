@@ -75,6 +75,8 @@ from server.services.inbox_guidance import (
     send_guidance,
 )
 from server.services import project_alias
+from server.request_logging import provenance_project
+from server.services.request_log import record_lesson_reads
 from server.services.memory_service import (
     commit_watermark,
     compute_version,
@@ -366,6 +368,10 @@ async def set_memory(req: MemorySetRequest, request: Request):
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
 
+def _principal_name(principal: dict | None) -> str | None:
+    return principal.get("name") if principal else None
+
+
 @router.post("/get", response_model=MemoryGetResponse)
 async def get_memory(req: MemoryGetRequest, request: Request):
     reject_scope(req.scope)
@@ -383,6 +389,9 @@ async def get_memory(req: MemoryGetRequest, request: Request):
             authz=decision("/memory/get", principal),
         )
         if item:
+            if req.scope == "shared" and not settings.standby_mode:
+                await record_lesson_reads(_principal_name(principal), provenance_project(request),
+                                          [req.key], "get")
             return MemoryGetResponse(status="ok", memory=item)
         # MEM-3 honesty: a partition miss must not read as the key not
         # existing. Same key under another writer in this project → say so,
@@ -477,6 +486,10 @@ async def search_memory(req: MemorySearchRequest, request: Request):
         for r in results:
             if r.version is None:
                 r.version = compute_version(r.value)
+        if req.scope == "shared" and not settings.standby_mode:
+            await record_lesson_reads(
+                _principal_name(principal), provenance_project(request),
+                [r.key for r in results], "search")
         if req.snippet_lines:
             results = [_snippet(r, req.snippet_lines) for r in results]
         banner = None

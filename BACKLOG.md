@@ -1700,7 +1700,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 - **LESSON-TREE-1** *(owner GO 2026-12-11)* `class:absence-vs-failure`
   Agents write lessons but rarely look them up. Shipped: a 44-line shared
-  lesson index read once at startup, and engram's own notes file trimmed.
+  lesson index read once at startup, engram's own notes file trimmed, and
+  a per-key lesson read log (`lesson_reads`) that a bulk crawl cannot reset.
   Left: the startup step rolled to every provider (admin's), trims of the
   global startup files (proposed to admin), and a re-measure one week after
   the roll; if agents still miss covered lessons, reinforce (for example a
