@@ -85,6 +85,7 @@ from server.services.memory_service import (
     wake_send,
     INBOX_NAMESPACE,
     INBOX_SCOPE,
+    HIDDEN_STATUSES,
     PRESENCE_SCOPE,
     ForgetDenied,
     OwnershipConflict,
@@ -234,6 +235,25 @@ async def set_memory(req: MemorySetRequest, request: Request):
         metadata["model"] = model
     owner = principal["name"] if principal else None
     try:
+        # MEM-6 auto-supersedes live twins during the write, so probe first.
+        # MEM-3 honesty: writing to a key another writer also holds in this
+        # project says "Stored" and silently forks a duplicate. The write is
+        # legitimate (partitions exist on purpose) — the SILENCE was not:
+        # measured 2026-08-10, an agent overrode 7 stale keys believing it had
+        # replaced them, and both rows then competed in search unmarked.
+        fork_warnings: list[str] = []
+        if req.scope == "project":
+            readable = await _probe_namespaces(principal, req.namespace)
+            others = await partition_siblings(
+                readable, req.key, req.project, exclude_user_id=req.user_id
+            )
+            fork_warnings = [
+                f"'{req.key}' ALSO exists in this project under writer '{w}'. "
+                f"Your write updated only YOUR row — both now rank in search. "
+                f"If theirs is stale, retire it: memory/supersede with "
+                f"target_user_id='{w}'."
+                for w, status in others if status not in HIDDEN_STATUSES
+            ]
         key, created, version = await memory_set(
             namespace=req.namespace,
             key=req.key,
@@ -284,24 +304,6 @@ async def set_memory(req: MemorySetRequest, request: Request):
             f"unknown fields ignored: {', '.join(extras)} — check spelling "
             f"(e.g. the concurrency guard is 'if_match')"
         ) if extras else None
-        # MEM-3 honesty: writing to a key another writer also holds in this
-        # project says "Stored" and silently forks a duplicate. The write is
-        # legitimate (partitions exist on purpose) — the SILENCE was not:
-        # measured 2026-08-10, an agent overrode 7 stale keys believing it had
-        # replaced them, and both rows then competed in search unmarked.
-        fork_warnings: list[str] = []
-        if req.scope == "project":
-            readable = await _probe_namespaces(principal, req.namespace)
-            others = await partition_siblings(
-                readable, req.key, req.project, exclude_user_id=req.user_id
-            )
-            fork_warnings = [
-                f"'{req.key}' ALSO exists in this project under writer '{w}'. "
-                f"Your write updated only YOUR row — both now rank in search. "
-                f"If theirs is stale, retire it: memory/supersede with "
-                f"target_user_id='{w}'."
-                for w in others
-            ]
         return MemorySetResponse(
             status="ok",
             key=key,
@@ -408,7 +410,7 @@ async def get_memory(req: MemoryGetRequest, request: Request):
                 f"'{req.key}' exists in this project under writer '{w}' — "
                 f"your get resolved to partition '{req.user_id}'. Read theirs "
                 f"with user_id='{w}'."
-                for w in others
+                for w, _ in others
             ]
         return MemoryGetResponse(status="not_found", partition_warnings=warnings)
     except HTTPException:
@@ -645,7 +647,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
                     f"exists in this project under writer '{w}'. If you meant "
                     f"to retire theirs, that is memory/supersede, and your "
                     f"deleted row may have been a correction worth restoring."
-                    for w in others
+                    for w, _ in others
                 ]
             else:
                 forget_warnings = [
@@ -653,7 +655,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
                     f"which this principal cannot delete. To retire a stale "
                     f"row you do not own, use memory/supersede (keeps it as "
                     f"history, hides it from default search)."
-                    for w in others
+                    for w, _ in others
                 ]
         # AUDIT-1: deletes are the rows the trail exists for — this exact
         # call was provable but undatable during the 2026-07-25 incident.

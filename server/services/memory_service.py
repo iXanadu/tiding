@@ -1096,8 +1096,8 @@ async def partition_siblings(
     key: str,
     project: str | None,
     exclude_user_id: str | None = None,
-) -> list[str]:
-    """Writers OTHER than the caller holding this same key in one project.
+) -> list[tuple[str, str | None]]:
+    """Other writers holding this project key and the lifecycle status of each row.
 
     Project memory is partitioned per writer, so the same key can exist once
     per principal — and every verb that resolves by key sees only one
@@ -1114,7 +1114,7 @@ async def partition_siblings(
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT user_id FROM memories
+            SELECT user_id, metadata->>'status' AS lifecycle_status FROM memories
             WHERE namespace = ANY($1::text[]) AND key = $2 AND scope = 'project'
               AND project IS NOT DISTINCT FROM $3
               AND user_id IS DISTINCT FROM $4
@@ -1126,7 +1126,7 @@ async def partition_siblings(
             project,
             exclude or None,
         )
-    return [r["user_id"] for r in rows]
+    return [(r["user_id"], r["lifecycle_status"]) for r in rows]
 
 
 async def memory_supersede(

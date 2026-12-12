@@ -144,6 +144,31 @@ async def test_store_warns_when_forking_anothers_key(client, db_pool):
         await _cleanup(client, db_pool)
 
 
+@pytest.mark.asyncio
+async def test_superseded_writer_still_warns_on_get_miss_but_not_store(client, db_pool):
+    key = "decision/retired"
+    try:
+        await _seed(client, key, "old", "grok")
+        resp = await client.post("/memory/supersede", json={
+            "namespace": NS, "key": key, "project": PROJECT,
+            "target_user_id": "grok", "reason": "outdated",
+        })
+        assert resp.status_code == 200, resp.text
+
+        resp = await client.post("/memory/get", json={
+            "namespace": NS, "key": key, "scope": "project",
+            "user_id": "claude-code", "project": PROJECT,
+        })
+        body = resp.json()
+        assert body["status"] == "not_found"
+        assert any("grok" in w for w in body["partition_warnings"])
+
+        body = await _seed(client, key, "new", "claude-code")
+        assert body["partition_warnings"] == []
+    finally:
+        await _cleanup(client, db_pool)
+
+
 # --- MEM-7: shared-scope retirement (the lesson corpus) ---------------------
 # The measured gap (2026-08-15): 882 shared lessons, 0 ever superseded —
 # because the verb was fixed to scope='project' and could not reach them.
