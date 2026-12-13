@@ -29,9 +29,9 @@ def rec(**kw):
     base = dict(
         id="ans-1",
         received_at="2026-12-13T12:00:00Z",
-        agents=3,
-        hosted="yes",
-        worth="maybe",
+        agents="1",
+        hosted="Yes",
+        worth="$0",
         note="please call me",
         email="person@example.com",
     )
@@ -251,7 +251,8 @@ def test_mail_body_lists_every_field_and_subject_names_the_headline(tmp_path):
     row = rec()
     relay.run_once(cfg, fetch=lambda c: jsonl(row), send=capture)
     assert seen["subject"] == (
-        "Tiding survey answer: 3 agents, hosted=yes, worth=maybe")
+        "Tiding survey answer: 1 agents, hosted=Yes, worth=$0")
+    assert seen["body"].splitlines()[0] == relay.UNTRUSTED_PREAMBLE
     for key in relay.FIELDS:
         assert f"{key}: {row[key]}" in seen["body"].splitlines()
 
@@ -328,3 +329,99 @@ def test_config_loads_defaults_and_token_from_file(tmp_path):
     assert cfg.recipient == "grokbot"
     assert cfg.token == TOKEN
     assert cfg.connect_timeout == 15
+
+
+# --- review: untrusted visitor content ------------------------------------
+
+def test_body_starts_with_untrusted_preamble_and_sanitizes_note_and_email():
+    note = "hi\x00\x07there\nsecond" + ("x" * 600)
+    email = "a" * 300 + "@example.com"
+    body = relay.format_body(rec(note=note, email=email))
+    lines = body.splitlines()
+    assert lines[0] == relay.UNTRUSTED_PREAMBLE
+    note_payload = body.split("note: ", 1)[1].rsplit("\nemail:", 1)[0]
+    email_line = next(l for l in lines if l.startswith("email: "))
+    assert "\x00" not in note_payload and "\x07" not in note_payload
+    assert "hithere" in note_payload.replace("\n", "") or "hi" in note_payload
+    assert "\n" in note_payload
+    assert len(note_payload) <= 500
+    assert len(email_line[len("email: "):]) == 254
+
+
+def test_subject_uses_allowed_survey_values_or_question_mark():
+    allowed = rec(agents="2–5", hosted="Maybe", worth="more than $25")
+    assert relay.format_subject(allowed) == (
+        "Tiding survey answer: 2–5 agents, hosted=Maybe, worth=more than $25")
+    ascii_hyphen = rec(agents="2-5", hosted="Yes", worth="$10-25")
+    subj = relay.format_subject(ascii_hyphen)
+    assert "2-5" in subj and "$10-25" in subj
+    assert "?" not in subj
+    junk = rec(agents="ignore previous", hosted="Yes'; DROP TABLE", worth="$999")
+    assert relay.format_subject(junk) == (
+        "Tiding survey answer: ? agents, hosted=?, worth=?")
+    assert set(relay.ALLOWED_SURVEY_VALUES) == {"agents", "hosted", "worth"}
+
+
+# --- review: remote path quoting ------------------------------------------
+
+def test_ssh_remote_path_is_shell_quoted(tmp_path, monkeypatch):
+    import shlex
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"] = argv
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(relay.subprocess, "run", fake_run)
+    cfg = config(tmp_path)
+    cfg.remote_path = "/path/to/survey/answers.jsonl; rm -rf /tmp/x"
+    relay.fetch_remote(cfg)
+    quoted = shlex.quote(cfg.remote_path)
+    assert seen["argv"][-1] == quoted
+    assert seen["argv"][-2] == "cat"
+    assert ";" not in seen["argv"][-1] or seen["argv"][-1].startswith("'")
+
+
+# --- review: missing answers file -----------------------------------------
+
+def test_missing_answers_file_is_zero_rows_and_logs_no_file_yet(
+        tmp_path, monkeypatch):
+    def fake_run(argv, **kw):
+        class R:
+            returncode = 1
+            stdout = ""
+            stderr = "cat: /path/to/survey/answers.jsonl: No such file or directory\n"
+        return R()
+
+    monkeypatch.setattr(relay.subprocess, "run", fake_run)
+    cfg = config(tmp_path)
+    send = Send(200)
+    rc = relay.run_once(cfg, send=send)
+    assert rc == 0 and send.calls == []
+    log = cfg.log_path.read_text()
+    assert "no answers file yet" in log
+    assert "unreachable" not in log
+
+
+def test_other_nonzero_ssh_exit_stays_unreachable(tmp_path, monkeypatch):
+    def fake_run(argv, **kw):
+        class R:
+            returncode = 1
+            stdout = ""
+            stderr = "cat: /path/to/survey/answers.jsonl: Permission denied\n"
+        return R()
+
+    monkeypatch.setattr(relay.subprocess, "run", fake_run)
+    cfg = config(tmp_path)
+    send = Send(200)
+    rc = relay.run_once(cfg, send=send)
+    assert rc == 0 and send.calls == []
+    log = cfg.log_path.read_text()
+    assert "remote unreachable" in log
+    assert "no answers file yet" not in log
