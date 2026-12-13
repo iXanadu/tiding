@@ -1,0 +1,20 @@
+# Replace __USER__ (the owner of the config and token file), __HOME__ (that
+# user's home directory), __PYTHON__ (a python3 path) and __REPO__ (this
+# repository's path). Pair with tiding-survey-relay.timer.template.
+# Create the state directory before the first start:
+#   mkdir -p __HOME__/.local/state/tiding
+[Unit]
+Description=Tiding survey relay (pull public-site answers and mail new ones)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__USER__
+ExecStart=__PYTHON__ __REPO__/integrations/survey-relay/relay.py --config __HOME__/.config/tiding/survey-relay.json
+# exit 2 = bad config; the timer still fires, the log repeats the error
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__HOME__/.local/state/tiding
+PrivateTmp=yes

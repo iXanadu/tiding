@@ -8,6 +8,7 @@ Engram is a standalone HTTP API. Any system that can make HTTP POST requests can
 - **[Claude Code](claude-code/)** — MCP server (engram-mcp) for Claude Code persistent memory
 - **[Home Assistant](homeassistant/)** — Pyscript client + Blueprint for HA voice assistants
 - **[Signal relay](signal-relay/)** — Sidecar that calls a hosted assistant's webhook when its mail arrives, for assistants that cannot poll (standard library only)
+- **[Survey relay](survey-relay/)** — Sidecar that pulls survey answers from a public JSONL file over ssh and mails new ones to Hand (standard library only; the public host holds no key)
 
 ## Building a Custom Integration
 

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Replace __PYTHON__ (a python3 path), __REPO__ (this repository's path)
+     and __HOME__ (the home of the user who owns the config and token file).
+     Install as a LaunchAgent for that user. StartInterval is 300 s; each
+     run cats the remote file and exits. A bad config (exit 2) is retried
+     on the next interval and logs the same error until the file is fixed. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>sh.tiding.survey-relay</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__REPO__/integrations/survey-relay/relay.py</string>
+        <string>--config</string>
+        <string>__HOME__/.config/tiding/survey-relay.json</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>300</integer>
+    <key>StandardOutPath</key><string>__HOME__/Library/Logs/tiding-survey-relay.log</string>
+    <key>StandardErrorPath</key><string>__HOME__/Library/Logs/tiding-survey-relay.err</string>
+</dict>
+</plist>

@@ -1,0 +1,11 @@
+{
+  "ssh_target": "deploy@host.example.com",
+  "remote_path": "/path/to/survey/answers.jsonl",
+  "connect_timeout": 15,
+  "token_file": "/path/to/survey-relay.token",
+  "base_url": "https://memory.example.com",
+  "namespace": "example",
+  "recipient": "grokbot",
+  "ledger": "~/.local/state/tiding/survey-relay.json",
+  "log": "~/.local/state/tiding/survey-relay.log"
+}
