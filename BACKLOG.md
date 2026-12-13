@@ -1970,6 +1970,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
 
+- **SURVEY-RELAY-1** *(owner-named 2026-12-13, IN-PROGRESS)* A demand test
+  for a hosted Tiding, using no third-party services. The public site stores
+  answers locally and holds no key. A pull-only sidecar delivers each new
+  answer as mail to the owner's assistant. Engram half:
+  `integrations/survey-relay/`; the site half is tracked in the site's own
+  ledger. Order and trust model are in project memory
+  (`order/SURVEY-RELAY-1`).
+
 - **BRIDGE-NS-1** *(found 2026-11-02, an off-fleet agent's first writes)*
   `class:wrong-default` DEGRADING. The bridge writes to a hardcoded default
   namespace whatever the token can write, so any principal without write on
