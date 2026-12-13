@@ -1,0 +1,14 @@
+# Replace nothing unless you want a different interval. Enable:
+#   systemctl enable --now tiding-survey-relay.timer
+[Unit]
+Description=Run the Tiding survey relay every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=300
+AccuracySec=30s
+Persistent=true
+Unit=tiding-survey-relay.service
+
+[Install]
+WantedBy=timers.target
