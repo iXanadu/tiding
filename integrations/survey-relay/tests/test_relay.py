@@ -354,7 +354,7 @@ def test_subject_uses_allowed_survey_values_or_question_mark():
         "Tiding survey answer: 2–5 agents, hosted=Maybe, worth=more than $25")
     codes = rec(agents="6+", hosted="no", worth="10-25")
     assert relay.format_subject(codes) == (
-        "Tiding survey answer: 6 or more agents, hosted=No, would self-host, "
+        "Tiding survey answer: 6 or more agents, hosted=No, I'd run my own, "
         "worth=$10–25")
     worth_lt10 = rec(agents="1", hosted="yes", worth="lt10")
     assert relay.format_subject(worth_lt10) == (

@@ -61,7 +61,7 @@ SURVEY_SUBJECT_LABELS = {
     "hosted": {
         "yes": "Yes",
         "maybe": "Maybe",
-        "no": "No, would self-host",
+        "no": "No, I'd run my own",
     },
     "worth": {
         "0": "$0",
