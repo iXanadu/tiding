@@ -30,8 +30,8 @@ def rec(**kw):
         id="ans-1",
         received_at="2026-12-13T12:00:00Z",
         agents="1",
-        hosted="Yes",
-        worth="$0",
+        hosted="yes",
+        worth="0",
         note="please call me",
         email="person@example.com",
     )
@@ -349,17 +349,37 @@ def test_body_starts_with_untrusted_preamble_and_sanitizes_note_and_email():
 
 
 def test_subject_uses_allowed_survey_values_or_question_mark():
-    allowed = rec(agents="2–5", hosted="Maybe", worth="more than $25")
+    allowed = rec(agents="2-5", hosted="maybe", worth="gt25")
     assert relay.format_subject(allowed) == (
         "Tiding survey answer: 2–5 agents, hosted=Maybe, worth=more than $25")
-    ascii_hyphen = rec(agents="2-5", hosted="Yes", worth="$10-25")
-    subj = relay.format_subject(ascii_hyphen)
-    assert "2-5" in subj and "$10-25" in subj
-    assert "?" not in subj
+    codes = rec(agents="6+", hosted="no", worth="10-25")
+    assert relay.format_subject(codes) == (
+        "Tiding survey answer: 6 or more agents, hosted=No, I'd run my own, "
+        "worth=$10–25")
+    worth_lt10 = rec(agents="1", hosted="yes", worth="lt10")
+    assert relay.format_subject(worth_lt10) == (
+        "Tiding survey answer: 1 agents, hosted=Yes, worth=under $10")
     junk = rec(agents="ignore previous", hosted="Yes'; DROP TABLE", worth="$999")
     assert relay.format_subject(junk) == (
         "Tiding survey answer: ? agents, hosted=?, worth=?")
+    labels = rec(agents="2–5", hosted="Yes", worth="$0")
+    assert relay.format_subject(labels) == (
+        "Tiding survey answer: ? agents, hosted=?, worth=?")
     assert set(relay.ALLOWED_SURVEY_VALUES) == {"agents", "hosted", "worth"}
+    assert relay.ALLOWED_SURVEY_VALUES["agents"] == frozenset({"1", "2-5", "6+"})
+    assert relay.ALLOWED_SURVEY_VALUES["hosted"] == frozenset({"yes", "maybe", "no"})
+    assert relay.ALLOWED_SURVEY_VALUES["worth"] == frozenset(
+        {"0", "lt10", "10-25", "gt25"})
+
+
+def test_null_note_and_email_render_as_empty_not_none():
+    body = relay.format_body(rec(note=None, email=None))
+    lines = body.splitlines()
+    assert "note: " in lines
+    assert "email: " in lines
+    assert "note: None" not in lines
+    assert "email: None" not in lines
+    assert "None" not in body
 
 
 # --- review: remote path quoting ------------------------------------------
