@@ -1725,6 +1725,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   queries (measured from `request_log` and `pg_stat_statements` before and
   after); wake latency unchanged or better (send → wake p95 ≤ 2 s); no
   missed-mail regressions (tests/test_wait_commit_order.py stays green).
+  SLICE 1 SHIPPED 2026-12-13 (63197f3): held waits sleep on a coarse
+  NOTIFY (live send→wake p50 69 ms). New baseline (24 h, 175,556 requests)
+  shows held waits are only ~9k of them: the request target is now (c).
   Cross-project: (c) needs the integration owner's half. ORDER:
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
