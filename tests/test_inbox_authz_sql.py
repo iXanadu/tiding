@@ -206,6 +206,8 @@ async def test_long_poll_authorizes_addresses_once_across_database_rounds(
         assert response.json()["status"] == "timeout"
         assert sum("FROM seat_claimants h" in sql for sql in statements) == 1
         assert sum("FROM principal_aliases a" in sql for sql in statements) == 1
-        assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) >= 3
+        # Two listing passes: t=0 and the timeout edge. A connected waiter
+        # no longer re-queries every 2 s (PERF-POLL-1).
+        assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) == 2
     finally:
         await db_pool.execute("DELETE FROM principals WHERE name = $1", principal)

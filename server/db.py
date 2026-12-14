@@ -114,6 +114,27 @@ FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
 EXECUTE FUNCTION remember_seat_claimant();
 REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM PUBLIC;
 
+-- PERF-POLL-1: one coarse channel, no payload. Address matching stays in
+-- the listing SQL (role/project/@host expansion). NOTIFY is in this
+-- trigger so it commits with the write on every path (send, ack, resolve,
+-- wake, raw SQL) rather than each service function having to remember.
+CREATE OR REPLACE FUNCTION notify_inbox_changed() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('engram_inbox_changed', '');
+    RETURN COALESCE(NEW, OLD);
+END;
+$$;
+CREATE OR REPLACE TRIGGER notify_inbox_changed_ins_upd
+AFTER INSERT OR UPDATE OF metadata ON memories
+FOR EACH ROW WHEN (NEW.scope IN ('inbox', 'wake'))
+EXECUTE FUNCTION notify_inbox_changed();
+CREATE OR REPLACE TRIGGER notify_inbox_changed_del
+AFTER DELETE ON memories
+FOR EACH ROW WHEN (OLD.scope IN ('inbox', 'wake'))
+EXECUTE FUNCTION notify_inbox_changed();
+REVOKE EXECUTE ON FUNCTION notify_inbox_changed() FROM PUBLIC;
+
 CREATE TABLE IF NOT EXISTS seat_homes (
     namespace TEXT NOT NULL,
     seat TEXT NOT NULL,
@@ -544,6 +565,12 @@ async def init_pool() -> asyncpg.Pool:
         await primary_pool.close()
         raise
     pool = primary_pool
+    try:
+        from server.services.inbox_notify import start_listener
+        await start_listener()
+    except Exception:
+        logger.exception(
+            "inbox notify listener failed to start; waiters use 2s fallback")
     return pool
 
 
@@ -588,6 +615,8 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 async def close_pool() -> None:
     global pool
+    from server.services.inbox_notify import stop_listener
+    await stop_listener(reconnect=False)
     if pool:
         await pool.close()
         pool = None
