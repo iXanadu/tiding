@@ -395,6 +395,7 @@ async def test_if_match_allows_the_write_when_unchanged(client):
         "/memory/set", json={**base, "value": "## a\nv2", "if_match": v}
     )
     assert ok.status_code == 200
+    assert ok.json()["created"] is False
     assert ok.json()["version"] != v, "version must move when the value changes"
     await client.post("/memory/forget", json=base)
 
