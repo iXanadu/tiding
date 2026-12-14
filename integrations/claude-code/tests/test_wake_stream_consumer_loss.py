@@ -180,12 +180,25 @@ def test_covered_banner_after_two_zero_checks(covered_banner):
     assert srv._wake_stream_banner() == ""
 
 
+def test_covered_banner_survives_unknown_count_until_reader_returns(covered_banner):
+    srv, clock, count = covered_banner
+    count.side_effect = [0, 0, None, 1]
+    assert srv._wake_stream_banner() == ""
+    clock.return_value = 60
+    assert "WAKE STREAM NOT COVERED" in srv._wake_stream_banner()
+    clock.return_value = 120
+    assert "WAKE STREAM NOT COVERED" in srv._wake_stream_banner()
+    assert srv._WATCH_STATE["zero_checks"] == 2
+    clock.return_value = 180
+    assert srv._wake_stream_banner() == ""
+
+
 def test_covered_banner_unknown_does_not_advance_and_reader_resets(covered_banner):
     srv, clock, count = covered_banner
-    count.side_effect = [0, 1, 0, None]
-    for clock.return_value in (0, 60, 120, 180):
+    count.side_effect = [None, 0, 1, 0, None]
+    for clock.return_value in (0, 60, 120, 180, 240):
         assert srv._wake_stream_banner() == ""
-    assert count.call_count == 4
+    assert count.call_count == 5
 
 
 @pytest.mark.parametrize("provider,launcher", [("codex", "0"), ("claude", "1")])

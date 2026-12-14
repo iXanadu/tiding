@@ -1318,8 +1318,8 @@ def _wake_readers_missing() -> bool:
             _WATCH_STATE["zero_checks"] = (
                 _WATCH_STATE.get("zero_checks", 0) + 1 if readers == 0 else 0
             )
-        _WATCH_STATE["missing_readers"] = readers == 0 and _WATCH_STATE["zero_checks"] >= 2
-    return _WATCH_STATE["missing_readers"]
+            _WATCH_STATE["missing_readers"] = _WATCH_STATE["zero_checks"] >= 2
+    return _WATCH_STATE.get("missing_readers", False)
 
 
 def _wake_stream_banner() -> str:
