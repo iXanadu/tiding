@@ -2017,6 +2017,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   owner-message framing to the remote inbox tool. Runbook and
   the KV-consistency limits are in `frontdoor/README.md`.
 
+- **FRONTDOOR-OWNED-1** *(found 2026-12-14, owner correction)*
+  `class:wrong-dependency` NEEDS-DECISION. The owner rules out third-party
+  edge compute in front of our services (decision
+  `owner-cloudflare-dns-only-2026-12-14`). FRONTDOOR-1 runs on exactly that.
+  Replace it with a door on our own host: a DNS record, TLS, and a bearer
+  token or our own OAuth. Move the existing hosted client onto it with no
+  gap, then retire the Worker. Do NOTHING until the owner says go: the
+  current hosted client depends on the Worker. From now on, every design
+  names each third-party dependency on its own line.
+
 - **ASSIST-1** *(owner GO 2026-11-15; repo half shipped, relay proven in
   production the same day)* Hosted personal assistants as first-class
   members. The product site's assistants page and `/llms.txt` are live.
