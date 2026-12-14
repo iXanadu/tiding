@@ -924,6 +924,21 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   attached". Measure first: on 2026-11-30 a process search missed a live
   admin session, so "no session" needs the store's own record.
 
+  **Measured 2026-12-14 (evidence/wake-receipt-admin-1-measure):** the
+  receipt never reads watch claims or readers. It strips `@<host>` from the
+  recipient and matches the one fleet-wide `presence/admin` row, which any
+  live admin on any box keeps fresh. So a send to `admin@<hostB>` says
+  "Woke 1 agent: admin" while only `<hostA>` has an admin. Building now.
+
+- **STATUS-READER-LABEL-1** *(DEGRADING, measured 2026-12-14)*
+  `class:absence-vs-failure` `memory_status` prints "COVERED (... reader
+  attached ...)" whenever the store says the claim is covered, even when it
+  counts zero readers on this box's wake FIFO: "reader attached" is fixed
+  text, and the reader count only changes the line when it is above 1. A
+  session told it is covered stops checking. Zero readers should not read
+  as covered.
+  · Status: OPEN · Root: bridge memory_status wake line · Found: WAKE-RECEIPT-ADMIN-1 measurement
+
 - **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25; `to`
   half shipped 2026-12-10)* `class:absence-vs-failure` Mail wake lines now
   carry `to`. Left: establish why that watcher emitted mail sent 37 minutes
@@ -1014,13 +1029,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   Then propagate to the template repos that copied this script.
   · Status: OPEN · Root: the checker's scope was never stated in its own output
   · Found: tiding-website launch
-
-- **CREATED-FLAG-TEST-1** *(DEGRADING, review finding 2026-12-14)* No test
-  asserts that a store with a matching version over a LIVE row returns
-  `created=False`, so a fix that always answered `created=True` on that path
-  would stay green. Add the one assertion beside the existing matching-version
-  test.
-  · Status: OPEN · Root: tests for the store created flag · Found: RECLAIM-CREATED-FLAG-1 review
 
 - **PYVER-1** Fleet Python patch drift, measured 2026-08-18: within every
   box the server venv and bridge venv MATCH (the owner's feared skew does
