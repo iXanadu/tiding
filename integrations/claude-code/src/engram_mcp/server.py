@@ -699,7 +699,8 @@ _client = MemoryClient(
 # server's roster answers "who is live on X" from these beats; a session that
 # stops calling tools goes stale after PRESENCE_STALE_AFTER_SECONDS (server).
 # Fire-and-forget: a failed beat must never break the tool call that drove it.
-_HEARTBEAT_EVERY_SECONDS = 120.0
+# PRESENCE_STALE_AFTER_SECONDS = 600 on the server. 200 s is exactly 3× slack.
+_HEARTBEAT_EVERY_SECONDS = 200.0
 _last_heartbeat = 0.0
 _last_activity_beat = 0.0  # AGENT-ACTIVE-1: last beat that rode a real tool call
 
@@ -1083,6 +1084,10 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
             while proc.poll() is None:
                 _t.sleep(2.0)
             rc = proc.returncode
+            # Child gone: stop treating local coverage as a substitute for
+            # GET /session/watch/status (PERF-POLL-1 slice 2).
+            _WATCH_STATE["state"] = "expired"
+            _WATCH_STATE["checked"] = 0.0
         except Exception as e:  # spawn itself failed — log and back off
             rc = None
             try:
@@ -1197,10 +1202,15 @@ _atexit.register(_exit_notice)
 # banner: sense on the heartbeat, interrogate on every tool result until
 # healed, and hand over the ONE act that heals it.
 _WATCH_STATE: dict = {"state": None, "checked": 0.0, "seat": None}
-_WATCH_CHECK_COVERED_EVERY = 120.0   # covered: ride the heartbeat cadence
+_WATCH_CHECK_COVERED_EVERY = 200.0   # covered: ride the heartbeat cadence
 _WATCH_CHECK_UNCOVERED_EVERY = 10.0  # uncovered: re-check briskly so a fresh
 #                                      attach clears the banner within a call
 #                                      or two, not two minutes later
+
+
+def _watcher_child_alive() -> bool:
+    proc = _WATCHER_SUP.get("proc")
+    return proc is not None and proc.poll() is None
 
 
 async def _refresh_watch_state(project_dir: str | None) -> None:
@@ -1209,6 +1219,11 @@ async def _refresh_watch_state(project_dir: str | None) -> None:
     if not _WATCHER_SUP.get("started") or not _WATCHER_SUP.get("fifo"):
         return
     now = time.monotonic()
+    # The supervisor already knows whether its child lives. Re-GET
+    # /session/watch/status every heartbeat while covered was a duplicate of
+    # that local fact (PERF-POLL-1 slice 2).
+    if (_WATCH_STATE["state"] == "covered" and _watcher_child_alive()):
+        return
     every = (_WATCH_CHECK_COVERED_EVERY if _WATCH_STATE["state"] == "covered"
              else _WATCH_CHECK_UNCOVERED_EVERY)
     if now - _WATCH_STATE["checked"] < every:

@@ -251,19 +251,21 @@ class MemoryClient:
             headers["X-Engram-Model"] = model
         return headers
 
-    async def _request(self, method: str, path: str, *, allow_standby: bool = False, **kwargs) -> dict:
+    async def _request(self, method: str, path: str, *, allow_standby: bool = False,
+                       retry_read: bool = True, **kwargs) -> dict:
         """Retry the primary once, with optional fallback after connection failures."""
         read_timed_out = False
-        for attempt in range(2):
+        attempts = 2 if retry_read else 1
+        for attempt in range(attempts):
             try:
                 resp = await self._client.request(method, path, **kwargs)
                 break
             except httpx.ReadTimeout:
                 read_timed_out = True
-                if attempt:
+                if attempt + 1 >= attempts:
                     raise
             except _CONNECT_FAILURES:
-                if attempt:
+                if attempt + 1 >= attempts:
                     if self._standby is None or read_timed_out:
                         raise
                     if not allow_standby:
@@ -442,6 +444,36 @@ class MemoryClient:
         expanded server-side to concrete namespaces. Requires a valid token.
         Shape: ``{"status": "ok", "read": [...], "write": [...]}``."""
         return await self._request("GET", "/namespaces")
+
+    async def inbox_wait(
+        self,
+        listen_set: list[str],
+        reader_identity: str | None = None,
+        since: str | None = None,
+        timeout_seconds: float = 300.0,
+    ) -> dict:
+        """Held POST /memory/inbox/wait — mail AND wakes, until timeout.
+
+        Client timeout is the hold plus a small cushion so a server-side
+        300 s cap returns as ``status=timeout`` rather than a transport
+        abort. A transport timeout is the caller's cue to fall back.
+        """
+        payload: dict = {
+            "listen_set": listen_set,
+            "timeout_seconds": timeout_seconds,
+        }
+        if reader_identity:
+            payload["reader_identity"] = reader_identity
+        if since:
+            payload["since"] = since
+        http_timeout = httpx.Timeout(timeout_seconds + 30.0, connect=10.0)
+        return await self._request(
+            "POST",
+            "/memory/inbox/wait",
+            json=payload,
+            timeout=http_timeout,
+            retry_read=False,
+        )
 
     async def wake_poll(
         self,
