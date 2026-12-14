@@ -652,17 +652,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **WATCH-RECLAIM-1** *(DEGRADING, reported by the box admin 2026-12-01,
-  not yet measured here)* `class:absence-vs-failure` After a watcher logs
-  "DISPLACED — another watcher holds this seat", the bridge respawns it
-  about every 6 minutes. Each respawn attaches its consumer but never
-  claims, so the seat reads `NOT COVERED (state=unheld)` for hours while a
-  reader is attached, and every respawn re-sends the estate-survey. The
-  reporting bridge predated the current server build (possible version
-  skew). Mail still queues; only the wake is lost. Also asked: send the
-  estate-survey once per seat per day, not once per attach.
-  · Status: OPEN · Root: bridge watcher supervisor / claim path · Found: admin seat
-
 - **IDLE-CPU-1** *(DEGRADING, residual; main fix shipped 2026-11-11)* The
   long-poll's full-inbox rescan is fixed (`since` pushed into SQL + composite
   index): rows read dropped 69-94% and idle CPU fell from pinned to mostly

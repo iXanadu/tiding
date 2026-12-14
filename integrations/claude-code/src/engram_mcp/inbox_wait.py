@@ -1033,6 +1033,48 @@ def _emit_estate_survey(entries: list, project: str) -> int:
     return len(nodes)
 
 
+def _estate_survey_marker_path(fifo_path: str) -> str:
+    """WATCH-RECLAIM-1: daily marker lives next to the FIFO state file."""
+    return f"{fifo_path}.estate-survey-day"
+
+
+def _utc_day_key(now: _dt.datetime | None = None) -> str:
+    n = now or _dt.datetime.now(_dt.timezone.utc)
+    if n.tzinfo is None:
+        n = n.replace(tzinfo=_dt.timezone.utc)
+    return n.astimezone(_dt.timezone.utc).date().isoformat()
+
+
+def emit_estate_survey_if_due(entries: list, project: str,
+                              fifo_path: str | None = None,
+                              now: _dt.datetime | None = None) -> int:
+    """Emit the estate-survey at most once per seat per UTC day.
+
+    Marker is ``{fifo}.estate-survey-day``. No FIFO (hand-armed watcher) →
+    emit this process once, same as before. Empty surveys do not consume
+    the day's slot, so a later attach that actually has estate can still
+    report it.
+    """
+    day = _utc_day_key(now)
+    marker = _estate_survey_marker_path(fifo_path) if fifo_path else None
+    if marker:
+        try:
+            with open(marker, encoding="utf-8") as f:
+                if f.read().strip() == day:
+                    return 0
+        except OSError:
+            pass
+    n = _emit_estate_survey(entries, project)
+    if n and marker:
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(day + "\n")
+        except OSError as e:
+            print(f"inbox-wait: estate survey marker not saved ({e})",
+                  file=sys.stderr, flush=True)
+    return n
+
+
 def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
     """LANE-3: ONE digest line for pre-arm backlog on immortal addresses,
     plus at most ONE individual wake for an unread authority-directive.
@@ -1358,46 +1400,51 @@ class _WatchClaimState:
             return False
 
     async def acquire(self, client, project_dir: str, listen_set: list[str]) -> int | None:
-        """Claim, retrying on `held`. Returns an EXIT_ code only for the one
-        unretryable outcome (partial); None once we hold OR run unheld."""
-        import asyncio as _a
-        while True:
-            try:
-                r = await client.watch_claim(
-                    seat=self.seat, nonce=self.nonce, armed_by="bridge",
-                    project_dir=project_dir or "", listen_set=listen_set,
-                    seat_nonce=self.seat_nonce,
-                )
-            except Exception as e:
-                self.unheld_mode = True
-                print(
-                    "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
-                    f"({e.__class__.__name__}); running WITHOUT a claim. Mail "
-                    "still wakes this session, but the register will not show "
-                    "the seat as covered.", file=sys.stderr, flush=True)
-                return None
-            v = r.get("verdict")
-            if v == "granted":
-                self.held = True
-                global _ACTIVE_CLAIM
-                _ACTIVE_CLAIM = self
-                if r.get("stolen"):
-                    print(f"inbox-wait: watch claim GRANTED by displacing the "
-                          f"incumbent ({r.get('displaced_reason') or 'stale'})",
-                          file=sys.stderr, flush=True)
-                # P4: a STOLEN grant carries the corpse's delivery watermark.
-                # Mail after it may never have been emitted by anyone — the
-                # successor's first poll must EMIT that gap, not seed it.
-                self.catch_up_after = r.get("catch_up_after")
-                return None
-            if v == "partial-refused":
-                print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
+        """Claim once. Returns an EXIT_ code for partial (unretryable as-is)
+        and for a live holder (EXIT_DISPLACED — the supervisor retries with
+        backoff; in-process sleep-and-retry attached a FIFO writer while the
+        register stayed unheld, WATCH-RECLAIM-1). None once we hold OR run
+        unheld."""
+        try:
+            r = await client.watch_claim(
+                seat=self.seat, nonce=self.nonce, armed_by="bridge",
+                project_dir=project_dir or "", listen_set=listen_set,
+                seat_nonce=self.seat_nonce,
+            )
+        except Exception as e:
+            self.unheld_mode = True
+            print(
+                "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
+                f"({e.__class__.__name__}); running WITHOUT a claim. Mail "
+                "still wakes this session, but the register will not show "
+                "the seat as covered.", file=sys.stderr, flush=True)
+            return None
+        v = r.get("verdict")
+        if v == "granted":
+            self.held = True
+            global _ACTIVE_CLAIM
+            _ACTIVE_CLAIM = self
+            if r.get("stolen"):
+                print(f"inbox-wait: watch claim GRANTED by displacing the "
+                      f"incumbent ({r.get('displaced_reason') or 'stale'})",
                       file=sys.stderr, flush=True)
-                return EXIT_PARTIAL_CLAIM
-            retry = float(r.get("retry_after_seconds") or 150)
-            print(f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
-                  f"re-claiming in {retry:.0f}s", file=sys.stderr, flush=True)
-            await _a.sleep(retry)
+            # P4: a STOLEN grant carries the corpse's delivery watermark.
+            # Mail after it may never have been emitted by anyone — the
+            # successor's first poll must EMIT that gap, not seed it.
+            self.catch_up_after = r.get("catch_up_after")
+            return None
+        if v == "partial-refused":
+            print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
+                  file=sys.stderr, flush=True)
+            return EXIT_PARTIAL_CLAIM
+        # Live holder: stand down quietly. The noisy DISPLACED banner is
+        # for losing a claim we already held (beat path); repeating it on
+        # every supervisor respawn is the 6-minute churn in the report.
+        print(
+            f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
+            "standing down (live holder; supervisor will retry)",
+            file=sys.stderr, flush=True)
+        return EXIT_DISPLACED
 
     async def beat(self, client) -> str:
         """One watch beat: 'holder' | 'displaced' | 'unknown'.
@@ -1660,8 +1707,9 @@ async def _run(args) -> int:
                 try:
                     reg = await client.session_addresses(
                         project=anchor_project)
-                    _emit_estate_survey(
-                        reg.get("entries") or [], anchor_project)
+                    emit_estate_survey_if_due(
+                        reg.get("entries") or [], anchor_project,
+                        fifo_path=getattr(args, "fifo", "") or None)
                 except Exception as se:
                     print(f"inbox-wait: estate survey skipped ({se})",
                           file=sys.stderr, flush=True)

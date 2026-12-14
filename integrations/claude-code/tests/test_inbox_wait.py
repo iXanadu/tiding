@@ -702,6 +702,33 @@ def test_estate_survey_empty_emits_nothing(capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_estate_survey_once_per_seat_per_utc_day(tmp_path, capsys):
+    """WATCH-RECLAIM-1: a respawn must not re-send the estate-survey; at most
+    once per seat per UTC day, with the marker next to the FIFO."""
+    from datetime import datetime, timezone, timedelta
+    from engram_mcp.inbox_wait import emit_estate_survey_if_due
+
+    fifo = str(tmp_path / "seat.fifo")
+    entries = [
+        {"address": "proj-claude-2", "entry_type": "seat",
+         "undrained_mail_count": 2,
+         "allocation": {"reason": "live-holder"}},
+    ]
+    day = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    n1 = emit_estate_survey_if_due(entries, "proj", fifo_path=fifo, now=day)
+    n2 = emit_estate_survey_if_due(entries, "proj", fifo_path=fifo, now=day)
+    later_same = day + timedelta(hours=11)
+    n3 = emit_estate_survey_if_due(entries, "proj", fifo_path=fifo, now=later_same)
+    next_day = datetime(2026, 12, 15, 0, 1, tzinfo=timezone.utc)
+    n4 = emit_estate_survey_if_due(entries, "proj", fifo_path=fifo, now=next_day)
+    assert n1 == 1 and n2 == 0 and n3 == 0 and n4 == 1
+    out = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert len(out) == 2
+    assert all(json.loads(ln)["event"] == "estate-survey" for ln in out)
+    marker = tmp_path / "seat.fifo.estate-survey-day"
+    assert marker.is_file() and marker.read_text().strip() == "2026-12-15"
+
+
 def test_estate_survey_live_holder_beats_stale_death_cert(capsys):
     """REG-DEATH-1's client-side guard: a cert keyed on a reused slot key
     attaches to the current holder — present life outranks it."""
