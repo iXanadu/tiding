@@ -979,7 +979,8 @@ def _seat_claim_health_banner() -> str:
 # attaches, and the claim follows the attach — so a wake stream nobody
 # consumes never claims coverage, and the agent's ONE remaining act (where a
 # Monitor tool exists) is attaching a streaming reader to the FIFO (see
-# _watcher_attach_command for WHY it is a cat-loop and not tail). Supervision is
+# _watcher_attach_command for WHY it is a builtin read loop and not cat or
+# tail). Supervision is
 # process-level: restarts cost zero model turns, and the child dies with the
 # bridge, which dies with the session — the SEAT-13 zombie class ends by
 # process lineage, not by protocol.
@@ -1005,19 +1006,31 @@ def _watcher_attach_command() -> str | None:
     """The exact Monitor command for this session's wake stream, or None
     while no supervised watcher exists.
 
-    A cat-loop, NOT `tail -F`. Measured 2026-08-21 on macOS (and GNU tail
-    behaves the same on a pipe): tail on a FIFO reads to EOF before it prints
-    anything, and EOF never comes while the watcher holds the write end —
-    so every wake sat in tail's buffer, the store read the seat as `covered`
-    (the claim follows the attach, and tail HAD attached), and the session was
-    deaf. The owner found it by DMing and getting silence. `cat` streams each
-    line as it lands; the `while` loop is what `-F` was for — it survives the
-    watcher restarting (cat sees EOF, exits, reopens and blocks until the
+    A shell-builtin read loop, NOT `cat` and NOT `tail -F`. Measured
+    2026-08-21 on macOS (and GNU tail behaves the same on a pipe): tail on a
+    FIFO reads to EOF before it prints anything, and EOF never comes while
+    the watcher holds the write end — so every wake sat in tail's buffer, the
+    store read the seat as `covered` (the claim follows the attach, and tail
+    HAD attached), and the session was deaf. `cat` streams each line as it
+    lands, but a harness SIGKILL of the loop shell leaves that `cat` child
+    reparented to pid 1, still holding the FIFO (WAKE-ORPHAN-1, 2026-12-14).
+    Builtin `read` keeps the fd on the loop shell so it dies with it. The
+    outer `while` is what `-F` was for — it survives the watcher restarting
+    (`read` sees EOF, the inner loop ends, reopen and block until the
     respawned writer attaches). The sleep keeps a missing FIFO from spinning."""
     fifo = _WATCHER_SUP.get("fifo")
     if not fifo:
         return None
-    return f"while true; do cat {fifo} 2>/dev/null; sleep 1; done"
+    from engram_mcp.inbox_wait import wake_consumer_command
+    return wake_consumer_command(fifo)
+
+
+def _wake_coverage_label(n_readers: int | None) -> str:
+    """memory_status's COVERED word. More than one live reader on this
+    seat's FIFO usually means a stale holder is splitting wakes."""
+    if n_readers is not None and n_readers > 1:
+        return f"COVERED ({n_readers} readers — one may be stale)"
+    return "COVERED"
 
 
 def _watcher_supervisor_thread(project_dir: str | None) -> None:
@@ -2273,8 +2286,11 @@ async def memory_status() -> str:
             await _refresh_watch_state(None)
             st = _WATCH_STATE.get("state") or "unknown"
             if st == "covered":
+                from engram_mcp.inbox_wait import count_fifo_readers
+                n_readers = count_fifo_readers(_WATCHER_SUP.get("fifo"))
+                covered = _wake_coverage_label(n_readers)
                 lines.append(
-                    f"  wake stream: COVERED (seat {_WATCH_STATE.get('seat')}, "
+                    f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
                     f"reader attached, last beat {_WATCH_STATE.get('last_beat')}) "
                     f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
                 )

@@ -496,7 +496,7 @@ export ENGRAM_INBOX_IDENTITY=projbeta-server
 ```bash
 # memory_status prints the exact command for this session; run it under a
 # background stream tool (Claude Code: Monitor, persistent) — never foreground
-while true; do cat ~/.local/state/engram/wake/<session>.fifo 2>/dev/null; sleep 1; done
+while true; do while IFS= read -r l; do printf '%s\n' "$l"; done < ~/.local/state/engram/wake/<session>.fifo 2>/dev/null; sleep 1; done
 ```
 
 `memory_status` reports the stream as `COVERED` once a reader is attached, and every tool result carries a `⛔ WAKE STREAM NOT COVERED` banner until then (and again if the reader dies — the watcher survives a detached reader and re-sends the wake it lost). Agents never launch `engram-inbox-wait` themselves: that was the old model, and two watchers on one seat is exactly the failure the bridge-owned design ended. Harnesses without a background stream tool (Grok, Cursor, Codex) have their launcher attach the reader. The watcher seeds on the existing backlog so it only wakes on mail arriving *after* attach (plus one digest of what queued while nobody listened), and it drops your own outbound (`from == self`) so you never wake on your own sends. Design: [docs/design/watch-claim.md](docs/design/watch-claim.md).

@@ -21,7 +21,7 @@ def test_wake_banner_full_once_then_short_then_full_again_after_recovery(monkeyp
     assert "Never launch engram-inbox-wait" in first          # full form
     second = srv._wake_stream_banner()
     assert second.startswith("⛔ WAKE STREAM NOT COVERED")
-    assert "while true; do cat /tmp/x.fifo" in second        # the command is a FACT — always kept
+    assert "while IFS= read -r l;" in second and "/tmp/x.fifo" in second  # command is a FACT
     assert "Never launch engram-inbox-wait" not in second     # the essay is not
     assert len(second) < len(first) / 2
     # coverage returns, then is lost again → a NEW episode is full again

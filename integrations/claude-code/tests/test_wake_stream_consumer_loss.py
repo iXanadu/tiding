@@ -107,7 +107,7 @@ def test_dying_gasp_in_fifo_mode_says_attach_never_arm(fifo, capsys):
     iw._dying_gasp("test")
     obj = json.loads(_read_line(r))
     assert obj["event"] == "watcher-dying"
-    assert obj["command"].startswith("while true; do cat "), obj
+    assert "while IFS= read -r l;" in obj["command"] and "cat " not in obj["command"], obj
     assert "engram-inbox-wait" not in obj["command"]
     assert "do NOT launch engram-inbox-wait" in obj["action"]
     assert "dying — test" in capsys.readouterr().err
@@ -137,7 +137,7 @@ def test_bridge_banner_only_when_uncovered_and_only_for_claude(monkeypatch):
     monkeypatch.setitem(srv._WATCH_STATE, "seat", "proj-claude-2")
     b = srv._wake_stream_banner()
     assert b.startswith("⛔ WAKE STREAM NOT COVERED")
-    assert "while true; do cat /tmp/x.fifo" in b
+    assert "while IFS= read -r l;" in b and "/tmp/x.fifo" in b
     assert "Never launch engram-inbox-wait" in b
     # a harness without a background stream tool is never handed a command
     # that does not return

@@ -254,8 +254,10 @@ async def _held_wait_interruptible(
             if _orphaned():
                 wait_task.cancel()
                 break
-            if _fifo_mode() and not _fifo_has_reader(_FIFO_PATH):
-                _reattach_fifo(reason="no reader on the FIFO (probe)")
+            if _fifo_mode():
+                _maybe_sweep_fifo_orphans(_FIFO_PATH)
+                if not _fifo_has_reader(_FIFO_PATH):
+                    _reattach_fifo(reason="no reader on the FIFO (probe)")
             slice_s = 1.0
             if poll_interval:
                 slice_s = min(slice_s, max(0.0, next_beat - time.monotonic()))
@@ -371,6 +373,308 @@ _FIFO_FILE = None  # keeps the write end referenced for the process lifetime
 _FIFO_FD: int | None = None  # the write end _out targets (tests point it at a pipe)
 _MIRROR_TO_STDOUT = True  # dup2 the FIFO onto fd 1 so stray prints ride it too
 
+# WAKE-ORPHAN-1: a Monitor SIGKILL of the consumer shell (exit 144) used to
+# leave `cat` reparented to pid 1, still holding this seat's FIFO. Sweep
+# those at attach and every few minutes — not on every poll.
+_ORPHAN_SWEEP_EVERY = 180.0
+_LAST_ORPHAN_SWEEP = 0.0
+
+
+class FifoHolder:
+    """One process with this seat's FIFO open. Built from lsof or /proc, or
+    injected by tests as a fake process table."""
+
+    __slots__ = ("pid", "ppid", "uid", "command", "path", "access")
+
+    def __init__(self, pid: int, ppid: int, uid: int, command: str,
+                 path: str, access: str):
+        self.pid = pid
+        self.ppid = ppid
+        self.uid = uid
+        self.command = command
+        self.path = path
+        self.access = access
+
+
+class SweepResult:
+    __slots__ = ("killed_pids", "reader_count", "duplicate_warning",
+                 "listing_unavailable")
+
+    def __init__(self, killed_pids=None, reader_count=0,
+                 duplicate_warning=False, listing_unavailable=False):
+        self.killed_pids = list(killed_pids or [])
+        self.reader_count = reader_count
+        self.duplicate_warning = duplicate_warning
+        self.listing_unavailable = listing_unavailable
+
+
+def wake_consumer_command(fifo: str) -> str:
+    """The ONE Monitor command for a seat's wake FIFO.
+
+    Builtin `read`, never `cat`: the FIFO fd belongs to the loop's own shell
+    and dies with it. A `cat` child survives SIGKILL of the shell, is
+    reparented to pid 1, and keeps COVERED true while feeding no one
+    (WAKE-ORPHAN-1, 2026-12-14). Must be valid in both bash and zsh.
+    """
+    return (
+        f"while true; do while IFS= read -r l; do printf '%s\\n' \"$l\"; "
+        f"done < {fifo} 2>/dev/null; sleep 1; done"
+    )
+
+
+def _holder_is_reader_of(h: FifoHolder, path: str) -> bool:
+    if h.path != path and not _same_fifo_path(h.path, path):
+        return False
+    acc = (h.access or "").lower()
+    return acc in ("r", "u")
+
+
+def _is_cat_command(command: str) -> bool:
+    return os.path.basename((command or "").strip()) == "cat"
+
+
+def _same_fifo_path(listed: str, want: str) -> bool:
+    """macOS lsof prints /private/tmp/... for a /tmp/... FIFO."""
+    if listed == want:
+        return True
+    if not listed or not want:
+        return False
+    try:
+        return os.path.realpath(listed) == os.path.realpath(want)
+    except OSError:
+        return False
+
+
+def _parse_lsof_F(blob: str, path: str) -> list[FifoHolder]:
+    """Parse `lsof -F pcufanR` output into holders of `path`.
+
+    NAME is matched with realpath: `lsof <fifo>` is empty for a FIFO on
+    macOS, so we list this uid's open files and filter here.
+    """
+    holders: list[FifoHolder] = []
+    pid = ppid = uid = 0
+    command = fd = access = name = ""
+    def _flush():
+        nonlocal fd, access, name
+        if pid and name and _same_fifo_path(name, path):
+            acc = (access or "").lower()
+            if not acc and fd:
+                tail = fd[-1].lower() if fd[-1:].isalpha() else ""
+                acc = tail
+            holders.append(FifoHolder(
+                pid=pid, ppid=ppid, uid=uid, command=command,
+                path=path, access=acc,
+            ))
+        fd = access = name = ""
+    for raw in blob.splitlines():
+        if not raw:
+            continue
+        tag, val = raw[0], raw[1:]
+        if tag == "p":
+            _flush()
+            pid = int(val) if val.isdigit() else 0
+            ppid = uid = 0
+            command = fd = access = name = ""
+        elif tag == "c":
+            command = val
+        elif tag == "u":
+            uid = int(val) if val.isdigit() else -1
+        elif tag == "R":
+            ppid = int(val) if val.isdigit() else 0
+        elif tag == "f":
+            if name:
+                _flush()
+            fd = val
+            access = ""
+        elif tag == "a":
+            access = val
+        elif tag == "n":
+            name = val
+    _flush()
+    return holders
+
+
+def _list_fifo_holders_lsof(path: str) -> list[FifoHolder] | None:
+    """WAKE-ORPHAN-1 F1: on macOS, `lsof -- <fifo>` returns nothing even
+    while a cat is reading it. Listing this uid's open files and matching
+    NAME (realpath) does see the FIFO (`lsof -p <cat>` shows `3r FIFO`)."""
+    import shutil
+    import subprocess
+    lsof = shutil.which("lsof")
+    if not lsof:
+        return None
+    try:
+        # Do not pass the FIFO path: macOS lsof-by-path is empty for FIFOs
+        # (F1). Do not dump every file this uid has open (seconds, and it
+        # blocked attach). Restrict to commands that actually hold a wake
+        # FIFO: cat (the orphan), the builtin-read shells, and Python
+        # (this watcher / tests). Multiple -c are OR; -a ANDs that set
+        # with -u.
+        cmd = [lsof, "-nP", "-a", "-u", str(os.getuid())]
+        for name in ("cat", "bash", "zsh", "sh", "python", "python3", "Python"):
+            cmd.extend(["-c", name])
+        cmd.extend(["-F", "pcufanR"])
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # lsof exits 1 when nobody matches — empty table, not unavailable.
+    if proc.returncode not in (0, 1):
+        return None
+    return _parse_lsof_F(proc.stdout or "", path)
+
+
+def _list_fifo_holders_proc(path: str) -> list[FifoHolder] | None:
+    proc_root = "/proc"
+    if not os.path.isdir(proc_root):
+        return None
+    try:
+        want = os.stat(path)
+    except OSError:
+        return []
+    holders: list[FifoHolder] = []
+    try:
+        pids = os.listdir(proc_root)
+    except OSError:
+        return None
+    for ent in pids:
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        fd_dir = f"{proc_root}/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        matched_access = None
+        for fd in fds:
+            fd_path = f"{fd_dir}/{fd}"
+            try:
+                st = os.stat(fd_path)
+            except OSError:
+                continue
+            if st.st_ino != want.st_ino or st.st_dev != want.st_dev:
+                continue
+            flags = 0
+            try:
+                with open(f"{proc_root}/{pid}/fdinfo/{fd}") as inf:
+                    for line in inf:
+                        if line.startswith("flags:"):
+                            flags = int(line.split()[1], 8)
+                            break
+            except (OSError, ValueError):
+                flags = 0
+            mode = flags & 3  # O_RDONLY=0 O_WRONLY=1 O_RDWR=2
+            matched_access = {0: "r", 1: "w", 2: "u"}.get(mode, "r")
+            break
+        if matched_access is None:
+            continue
+        ppid = uid = 0
+        command = ""
+        try:
+            with open(f"{proc_root}/{pid}/status") as stf:
+                for line in stf:
+                    if line.startswith("Name:"):
+                        command = line.split(":", 1)[1].strip()
+                    elif line.startswith("PPid:"):
+                        ppid = int(line.split(":", 1)[1].strip())
+                    elif line.startswith("Uid:"):
+                        uid = int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        holders.append(FifoHolder(
+            pid=pid, ppid=ppid, uid=uid, command=command,
+            path=path, access=matched_access,
+        ))
+    return holders
+
+
+def _list_fifo_holders(path: str) -> list[FifoHolder] | None:
+    """Processes holding `path` open. None if neither lsof nor /proc works.
+
+    Linux prefers /proc (cheap, exact inode). macOS has no /proc; lsof by
+    uid then NAME/realpath, because lsof-by-path misses FIFOs (F1).
+    """
+    listed = _list_fifo_holders_proc(path)
+    if listed is not None:
+        return listed
+    return _list_fifo_holders_lsof(path)
+
+
+def count_fifo_readers(path: str | None, holders: list[FifoHolder] | None = None) -> int | None:
+    if not path:
+        return None
+    if holders is None:
+        holders = _list_fifo_holders(path)
+    if holders is None:
+        return None
+    return sum(1 for h in holders if _holder_is_reader_of(h, path))
+
+
+def sweep_fifo_orphan_readers(
+    path: str,
+    holders: list[FifoHolder] | None = None,
+    *,
+    uid: int | None = None,
+    kill=None,
+    log=None,
+    list_holders=None,
+) -> SweepResult:
+    """Kill reparented `cat` readers of THIS FIFO, same uid, ppid 1.
+
+    Never touches other FIFOs, other uids, non-cat commands, or writers.
+    If listing is unavailable, skip quietly.
+    """
+    if kill is None:
+        kill = os.kill
+    if log is None:
+        def log(msg: str) -> None:
+            print(msg, file=sys.stderr, flush=True)
+    if uid is None:
+        uid = os.getuid()
+    if holders is None:
+        lister = list_holders or _list_fifo_holders
+        holders = lister(path)
+    if holders is None:
+        return SweepResult(listing_unavailable=True)
+
+    killed: list[int] = []
+    live_readers: list[FifoHolder] = []
+    for h in holders:
+        if not _holder_is_reader_of(h, path):
+            continue
+        if h.ppid == 1 and _is_cat_command(h.command) and h.uid == uid:
+            try:
+                kill(h.pid, signal.SIGTERM)
+            except OSError:
+                continue
+            log(f"inbox-wait: killed orphan cat pid={h.pid} holding {path}")
+            killed.append(h.pid)
+            continue
+        live_readers.append(h)
+
+    warning = len(live_readers) > 1
+    if warning:
+        log(f"inbox-wait: {len(live_readers)} readers on {path} — one may be stale")
+    return SweepResult(
+        killed_pids=killed,
+        reader_count=len(live_readers),
+        duplicate_warning=warning,
+    )
+
+
+def _maybe_sweep_fifo_orphans(path: str | None, *, force: bool = False) -> SweepResult | None:
+    """Rate-limited sweep. `force` is watcher start / attach."""
+    global _LAST_ORPHAN_SWEEP
+    if not path:
+        return None
+    now = time.monotonic()
+    if not force and (now - _LAST_ORPHAN_SWEEP) < _ORPHAN_SWEEP_EVERY:
+        return None
+    _LAST_ORPHAN_SWEEP = now
+    return sweep_fifo_orphan_readers(path)
+
 
 class _StampedStderr:
     """LOG-NO-CLOCK-1: put a UTC clock on every log line.
@@ -418,10 +722,12 @@ def _fifo_mode() -> bool:
 
 def _attach_command() -> str:
     """The ONE act an agent may take about its wake stream: attach a
-    streaming reader. A cat-loop, never `tail -F` (tail buffers a FIFO until
-    writer-EOF — measured deaf 2026-08-21), never a foreground shell (it does
-    not return — run it under a background stream tool such as Monitor)."""
-    return f"while true; do cat {_FIFO_PATH} 2>/dev/null; sleep 1; done"
+    streaming reader. A shell-builtin read loop, never `cat` (WAKE-ORPHAN-1:
+    SIGKILL of the loop shell left cat reparented to pid 1), never `tail -F`
+    (tail buffers a FIFO until writer-EOF — measured deaf 2026-08-21), never
+    a foreground shell (it does not return — run it under a background
+    stream tool such as Monitor)."""
+    return wake_consumer_command(_FIFO_PATH or "")
 
 
 def _reattach_fifo(reason: str = "EPIPE on emit") -> None:
@@ -1196,6 +1502,9 @@ def _open_fifo_for_write(path: str):
     import fcntl as _fcntl
     if not os.path.exists(path):
         os.mkfifo(path, 0o600)
+    # WAKE-ORPHAN-1: drop reparented `cat` before we treat an existing
+    # reader as a live consumer (open-for-write would succeed on the orphan).
+    _maybe_sweep_fifo_orphans(path, force=True)
     print(f"inbox-wait: waiting for a wake consumer on {path} "
           "(claim follows attach)", file=sys.stderr, flush=True)
     while True:
@@ -1215,6 +1524,7 @@ def _open_fifo_for_write(path: str):
     _fcntl.fcntl(fd, _fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
     f = os.fdopen(fd, "w", buffering=1)
     print("inbox-wait: consumer attached", file=sys.stderr, flush=True)
+    _maybe_sweep_fifo_orphans(path, force=True)
     return f
 
 
@@ -1257,6 +1567,7 @@ async def _run(args) -> int:
     if getattr(args, "fifo", ""):
         global _FIFO_PATH, _FIFO_FILE, _FIFO_FD
         _FIFO_PATH = args.fifo
+        _maybe_sweep_fifo_orphans(_FIFO_PATH, force=True)
         fifo_f = _open_fifo_for_write(args.fifo)
         if _MIRROR_TO_STDOUT:
             os.dup2(fifo_f.fileno(), 1)  # stray prints ride the FIFO too;
@@ -1458,8 +1769,10 @@ async def _run(args) -> int:
             # is gone, not at the next emit. Same path as EPIPE: block until
             # a consumer re-attaches; the claim expires meanwhile, so status
             # and the bridge banner tell the session to re-attach.
-            if _fifo_mode() and not _fifo_has_reader(_FIFO_PATH):
-                _reattach_fifo(reason="no reader on the FIFO (probe)")
+            if _fifo_mode():
+                _maybe_sweep_fifo_orphans(_FIFO_PATH)
+                if not _fifo_has_reader(_FIFO_PATH):
+                    _reattach_fifo(reason="no reader on the FIFO (probe)")
             if claim_state is not None:
                 wv = await claim_state.beat(client)
                 if wv == "displaced":

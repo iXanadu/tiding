@@ -259,7 +259,7 @@ agent attaches the stream `memory_status` names and leaves it running:
 
 ```bash
 # printed by memory_status — run under a background stream tool, never foreground
-while true; do cat ~/.local/state/engram/wake/<session>.fifo 2>/dev/null; sleep 1; done
+while true; do while IFS= read -r l; do printf '%s\n' "$l"; done < ~/.local/state/engram/wake/<session>.fifo 2>/dev/null; sleep 1; done
 ```
 
 Agents do not launch `engram-inbox-wait` themselves (owner order 2026-08-21):
@@ -384,8 +384,8 @@ call. Self-echo and `fyi` are excluded from wakes by default (set
 Grok/Codex/custom harnesses: loop on it, act on what it returns.
 
 **Claude Code — the reference consumer:** the bridge-spawned watcher emits
-one JSON line per new message into the session's wake FIFO; a cat-loop over
-that FIFO run under the Monitor tool turns each line into a **wake**, and the
+one JSON line per new message into the session's wake FIFO; a builtin read
+loop over that FIFO run under the Monitor tool turns each line into a **wake**, and the
 session reads the inbox and acts — no human relay. This is measured, not aspirational: a launcher-spawned
 worker, idle at a task boundary, woke and executed an instruction from an
 independent sender in ~26s (poll-interval bound, tunable).
