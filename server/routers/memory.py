@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from server.config import settings
 from server.shutdown import shutting_down
+from server.services import inbox_notify
 from server.standby import reject_scope
 from server.dependencies import (
     check_namespace_access,
@@ -35,6 +36,7 @@ from server.models import (
     InboxSendResponse,
     InboxWaitRequest,
     InboxWaitResponse,
+    WakePollRequest,
     WakeEvent,
     WakeRequest,
     WakeResponse,
@@ -1601,10 +1603,11 @@ async def send_wake(req: WakeRequest, request: Request):
 
 
 @router.post("/wake/poll", response_model=InboxWaitResponse)
-async def poll_wakes(req: InboxWaitRequest, request: Request):
-    """One non-blocking wake fetch for polling watchers (the reference
-    watcher polls on its own timer rather than long-polling). Returns only
-    wakes; messages stays empty — mail keeps its existing poll path."""
+async def poll_wakes(req: WakePollRequest, request: Request):
+    """Wake fetch for polling watchers. ``timeout_seconds=0`` (the default)
+    is one non-blocking pass — the reference watcher still polls on its
+    own timer. A positive timeout holds until a wake, matching inbox/wait.
+    Returns only wakes; messages stays empty."""
     principal = get_current_principal(request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
@@ -1613,6 +1616,9 @@ async def poll_wakes(req: InboxWaitRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(e))
     try:
         policy = decision("/memory/wake/poll", principal)
+        if req.timeout_seconds > 0:
+            return await _held_wait(
+                req, request, policy, listen_set, include_messages=False)
         async with inbox_read_scope(policy, listen_set) as (allowed, refused, conn):
             wakes = await wake_list_fresh(
                 listen_set=allowed, since=req.since, connection=conn,
@@ -1646,110 +1652,127 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     policy = decision("/memory/inbox/wait", principal)
+    try:
+        return await _held_wait(
+            req, request, policy, listen_set, include_messages=True)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("inbox_wait failed")
+        raise HTTPException(status_code=500, detail="internal error — see server logs")
+
+
+async def _held_wait(req, request, policy, listen_set, *, include_messages: bool):
+    """Sleep on the coarse inbox-change signal instead of a 2 s query loop.
+
+    Safety re-check every 30 s while the LISTEN connection is up; fall back
+    to the old 2 s cadence if it is not. A generation counter (not
+    Event.clear) keeps a signal that arrives mid-query.
+    """
     enforced = policy.mode == "enforce"
     started = monotonic()
     since = req.since or datetime.now(timezone.utc)
     own = {a.lower() for a in listen_set}
     if req.reader_identity:
         own.add(req.reader_identity.strip().lower())
-    poll_every = 2.0
     credential = getattr(request.state, "principal_credential", None)
     refresh_at = started if policy.checking or credential is not None else float("inf")
     allowed, refused = listen_set, []
-    try:
-        while True:
+    while True:
+        now = monotonic()
+        if now >= refresh_at:
+            # Age starts before the lookup. Never keep a connection across a sleep.
+            refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
+            if credential is not None and not await is_principal_credential_active(credential):
+                raise HTTPException(status_code=401, detail=invalid_token_detail())
+            if policy.checking:
+                async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
+                    allowed, refused, _ = scope
+        msgs = []
+        # Snapshot BEFORE the listing so a NOTIFY during the query is not lost.
+        gen = inbox_notify.generation()
+        # Read the watermark BEFORE the listing: a row committed between
+        # the two reads is then either held back or safely below it.
+        watermark = await commit_watermark()
+        if include_messages and monotonic() < refresh_at:
+            msgs = await inbox_list(
+                listen_set=allowed,
+                reader_identity=req.reader_identity,
+                unread_only=True,
+                limit=50,
+                newest_first=True,
+                # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
+                created_after=since,
+                expand_addresses=not enforced,
+                scoped_reader=policy.name if enforced else None,
+            )
+        fresh = [
+            m for m in msgs
+            if m.created_at and since < m.created_at < watermark
+            and (m.from_ or "").strip().lower() not in own
+            and (req.include_fyi or (m.intent or "") != "fyi")
+        ]
+        # Band D 10a: ephemeral wakes ride the same long-poll — a wake
+        # is a wake for the HTTP-loop harnesses too. Additive field;
+        # pre-10a clients never look at it.
+        wakes = []
+        if monotonic() < refresh_at:
+            wakes = await wake_list_fresh(
+                listen_set=allowed, since=since,
+                reader_identity=req.reader_identity, expand_addresses=not enforced)
+            wakes = [w for w in wakes
+                     if not w["at"] or datetime.fromisoformat(w["at"]) < watermark]
+        now = monotonic()
+        waited = now - started
+        # A database read can straddle expiry. Recheck before returning its results.
+        if now < refresh_at and (fresh or wakes):
+            fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
+            return InboxWaitResponse(
+                **_inbox_refusal_fields(refused),
+                status="ok", messages=fresh, waited_seconds=round(waited, 1),
+                wakes=[WakeEvent(**w) for w in wakes],
+                guidance=(
+                    "New mail. Ack/reply/resolve what you handle, then wait "
+                    "again passing since=<newest created_at you received> as "
+                    "your cursor."
+                    if fresh else
+                    "Wake (not a letter): read what `ref` points at — the "
+                    "record lives there, nothing landed in your inbox."
+                ),
+            )
+        if waited >= req.timeout_seconds:
+            return InboxWaitResponse(
+                **_inbox_refusal_fields(refused if now < refresh_at else []),
+                status="timeout", messages=[], waited_seconds=round(waited, 1),
+                guidance="No new mail. Re-issue the wait to keep listening.",
+            )
+        # DEPLOY-3: a held long-poll is an in-flight request, and uvicorn
+        # drains those before it exits — so this loop, not the deploy
+        # script's patience, decides how long a bounce takes. Measured
+        # 2026-08-26: one 120s wait held SIGTERM for 116s, and callers may
+        # ask for up to 300. Return the moment we are asked to stop; the
+        # client re-issues, which is what it already does on a timeout.
+        if now >= refresh_at and not shutting_down.is_set():
+            continue
+        # Committed-but-below-watermark, or a signal during the query:
+        # generation moved with an empty pass → re-check now, not in 30 s.
+        if inbox_notify.generation() != gen:
+            continue
+        interval = (
+            inbox_notify.SAFETY_INTERVAL_S if inbox_notify.is_connected()
+            else inbox_notify.FALLBACK_INTERVAL_S
+        )
+        sleep_for = min(interval, max(0, refresh_at - now),
+                        max(0.05, req.timeout_seconds - waited))
+        await inbox_notify.wait_for_change(gen, sleep_for)
+        if shutting_down.is_set():
             now = monotonic()
-            if now >= refresh_at:
-                # Age starts before the lookup. Never keep a connection across a sleep.
-                refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
-                if credential is not None and not await is_principal_credential_active(credential):
-                    raise HTTPException(status_code=401, detail=invalid_token_detail())
-                if policy.checking:
-                    async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
-                        allowed, refused, _ = scope
-            msgs = []
-            # Read the watermark BEFORE the listing: a row committed between
-            # the two reads is then either held back or safely below it.
-            watermark = await commit_watermark()
-            if monotonic() < refresh_at:
-                msgs = await inbox_list(
-                    listen_set=allowed,
-                    reader_identity=req.reader_identity,
-                    unread_only=True,
-                    limit=50,
-                    newest_first=True,
-                    # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
-                    created_after=since,
-                    expand_addresses=not enforced,
-                    scoped_reader=policy.name if enforced else None,
-                )
-            fresh = [
-                m for m in msgs
-                if m.created_at and since < m.created_at < watermark
-                and (m.from_ or "").strip().lower() not in own
-                and (req.include_fyi or (m.intent or "") != "fyi")
-            ]
-            # Band D 10a: ephemeral wakes ride the same long-poll — a wake
-            # is a wake for the HTTP-loop harnesses too. Additive field;
-            # pre-10a clients never look at it.
-            wakes = []
-            if monotonic() < refresh_at:
-                wakes = await wake_list_fresh(
-                    listen_set=allowed, since=since,
-                    reader_identity=req.reader_identity, expand_addresses=not enforced)
-                wakes = [w for w in wakes
-                         if not w["at"] or datetime.fromisoformat(w["at"]) < watermark]
-            now = monotonic()
-            waited = now - started
-            # A database read can straddle expiry. Recheck before returning its results.
-            if now < refresh_at and (fresh or wakes):
-                fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
-                return InboxWaitResponse(
-                    **_inbox_refusal_fields(refused),
-                    status="ok", messages=fresh, waited_seconds=round(waited, 1),
-                    wakes=[WakeEvent(**w) for w in wakes],
-                    guidance=(
-                        "New mail. Ack/reply/resolve what you handle, then wait "
-                        "again passing since=<newest created_at you received> as "
-                        "your cursor."
-                        if fresh else
-                        "Wake (not a letter): read what `ref` points at — the "
-                        "record lives there, nothing landed in your inbox."
-                    ),
-                )
-            if waited >= req.timeout_seconds:
-                return InboxWaitResponse(
-                    **_inbox_refusal_fields(refused if now < refresh_at else []),
-                    status="timeout", messages=[], waited_seconds=round(waited, 1),
-                    guidance="No new mail. Re-issue the wait to keep listening.",
-                )
-            # DEPLOY-3: a held long-poll is an in-flight request, and uvicorn
-            # drains those before it exits — so this loop, not the deploy
-            # script's patience, decides how long a bounce takes. Measured
-            # 2026-08-26: one 120s wait held SIGTERM for 116s, and callers may
-            # ask for up to 300. Return the moment we are asked to stop; the
-            # client re-issues, which is what it already does on a timeout.
-            if now >= refresh_at and not shutting_down.is_set():
-                continue
-            sleep_for = min(poll_every, max(0, refresh_at - now),
-                            max(0.05, req.timeout_seconds - waited))
-            try:
-                await asyncio.wait_for(shutting_down.wait(), timeout=sleep_for)
-            except asyncio.TimeoutError:
-                pass
-            if shutting_down.is_set():
-                now = monotonic()
-                return InboxWaitResponse(
-                    **_inbox_refusal_fields(refused if now < refresh_at else []),
-                    status="timeout", messages=[],
-                    waited_seconds=round(now - started, 1),
-                    guidance="Server is restarting — re-issue the wait to keep listening.",
-                )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("inbox_wait failed")
-        raise HTTPException(status_code=500, detail="internal error — see server logs")
+            return InboxWaitResponse(
+                **_inbox_refusal_fields(refused if now < refresh_at else []),
+                status="timeout", messages=[],
+                waited_seconds=round(now - started, 1),
+                guidance="Server is restarting — re-issue the wait to keep listening.",
+            )
 
 
 # --- Presence / liveness roster (MSG-4) ----------------------------------

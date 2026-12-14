@@ -998,6 +998,16 @@ class InboxWaitRequest(BaseModel):
         return v
 
 
+class WakePollRequest(InboxWaitRequest):
+    """Historic ``/memory/wake/poll`` is one non-blocking fetch.
+
+    ``timeout_seconds`` defaulted to 30 on the shared wait model, but the
+    handler ignored it. Keep the one-shot default (0); a positive timeout
+    now holds until a wake, matching ``/memory/inbox/wait``.
+    """
+    timeout_seconds: float = 0.0
+
+
 class InboxWaitResponse(BaseModel):
     status: str                 # "ok" (messages) | "timeout" (none arrived)
     messages: list["InboxMessage"]
