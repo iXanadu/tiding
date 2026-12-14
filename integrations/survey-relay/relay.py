@@ -57,7 +57,12 @@ ALLOWED_SURVEY_VALUES = {
     "worth": frozenset({"0", "lt10", "10-25", "gt25"}),
 }
 SURVEY_SUBJECT_LABELS = {
-    "agents": {"1": "1", "2-5": "2–5", "6+": "6 or more"},
+    "agents": {
+        "1": "1 agent",
+        "2-5": "2–5 agents",
+        "6+": "6 or more agents",
+        "?": "? agents",
+    },
     "hosted": {
         "yes": "Yes",
         "maybe": "Maybe",
@@ -262,8 +267,6 @@ def allowed_survey_value(field: str, raw) -> str:
 
 def survey_subject_label(field: str, raw) -> str:
     code = allowed_survey_value(field, raw)
-    if code == "?":
-        return "?"
     return SURVEY_SUBJECT_LABELS[field].get(code, "?")
 
 
@@ -286,7 +289,7 @@ def format_subject(row: dict) -> str:
     hosted = survey_subject_label("hosted", row.get("hosted"))
     worth = survey_subject_label("worth", row.get("worth"))
     return (
-        f"Tiding survey answer: {agents} agents, "
+        f"Tiding survey answer: {agents}, "
         f"hosted={hosted}, worth={worth}"
     )
 

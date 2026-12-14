@@ -251,7 +251,7 @@ def test_mail_body_lists_every_field_and_subject_names_the_headline(tmp_path):
     row = rec()
     relay.run_once(cfg, fetch=lambda c: jsonl(row), send=capture)
     assert seen["subject"] == (
-        "Tiding survey answer: 1 agents, hosted=Yes, worth=$0")
+        "Tiding survey answer: 1 agent, hosted=Yes, worth=$0")
     assert seen["body"].splitlines()[0] == relay.UNTRUSTED_PREAMBLE
     for key in relay.FIELDS:
         assert f"{key}: {row[key]}" in seen["body"].splitlines()
@@ -348,6 +348,20 @@ def test_body_starts_with_untrusted_preamble_and_sanitizes_note_and_email():
     assert len(email_line[len("email: "):]) == 254
 
 
+@pytest.mark.parametrize(
+    "agents,phrase",
+    [
+        ("1", "1 agent"),
+        ("2-5", "2–5 agents"),
+        ("6+", "6 or more agents"),
+        ("not-a-code", "? agents"),
+    ],
+)
+def test_subject_agents_phrase_includes_noun(agents, phrase):
+    subject = relay.format_subject(rec(agents=agents, hosted="yes", worth="0"))
+    assert subject == f"Tiding survey answer: {phrase}, hosted=Yes, worth=$0"
+
+
 def test_subject_uses_allowed_survey_values_or_question_mark():
     allowed = rec(agents="2-5", hosted="maybe", worth="gt25")
     assert relay.format_subject(allowed) == (
@@ -358,7 +372,7 @@ def test_subject_uses_allowed_survey_values_or_question_mark():
         "worth=$10–25")
     worth_lt10 = rec(agents="1", hosted="yes", worth="lt10")
     assert relay.format_subject(worth_lt10) == (
-        "Tiding survey answer: 1 agents, hosted=Yes, worth=under $10")
+        "Tiding survey answer: 1 agent, hosted=Yes, worth=under $10")
     junk = rec(agents="ignore previous", hosted="Yes'; DROP TABLE", worth="$999")
     assert relay.format_subject(junk) == (
         "Tiding survey answer: ? agents, hosted=?, worth=?")
