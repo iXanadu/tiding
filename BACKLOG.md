@@ -912,24 +912,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   launchers obtain such credentials. Detail in project memory
   (`threat/inbox-lifecycle-2026-11-23`, section 3).
 
-- **WAKE-RECEIPT-ADMIN-1** *(DEGRADING, measured 2026-10-14)* A send to
-  `admin@<host>` returns the receipt "Woke 1 agent: admin", which names the
-  role and not the box. Since WATCH-ADMIN-SEAT-1 each box holds its own claim,
-  so the receipt can name the box; until it does, the sender cannot tell which
-  admin woke. `class:absence-vs-failure`
-  **Worse than the name (peer report 2026-11-25, not yet measured here):**
-  the receipt said "Woke 1 agent: admin" twice when, per the reporter, no
-  admin session existed on that box. Ask: say "woke" only when a reader is
-  attached to that seat's stream now; otherwise "queued, no reader
-  attached". Measure first: on 2026-11-30 a process search missed a live
-  admin session, so "no session" needs the store's own record.
-
-  **Measured 2026-12-14 (evidence/wake-receipt-admin-1-measure):** the
-  receipt never reads watch claims or readers. It strips `@<host>` from the
-  recipient and matches the one fleet-wide `presence/admin` row, which any
-  live admin on any box keeps fresh. So a send to `admin@<hostB>` says
-  "Woke 1 agent: admin" while only `<hostA>` has an admin. Building now.
-
 - **STATUS-READER-LABEL-1** *(DEGRADING, measured 2026-12-14)*
   `class:absence-vs-failure` `memory_status` prints "COVERED (... reader
   attached ...)" whenever the store says the claim is covered, even when it
@@ -1943,6 +1925,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   is already `fleet`); DB/venv names may keep old names indefinitely.
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
+
+- **DEPS-UPPER-1** *(DEGRADING, builder reports 2026-12-14, seen twice)*
+  `pyproject.toml` gives only lower bounds (`fastapi>=0.115.0`, ...), so a
+  fresh install today resolves to releases the server does not run on:
+  FastAPI 0.166 breaks a standby route check, and Transformers 5.27 breaks
+  the embedding model (a missing attention-mask method). Production and dev
+  venvs work only because they were installed earlier. A stranger's first
+  install fails. Fix: pin or cap the known-good versions and prove a clean
+  venv install passes the suite.
+  · Status: OPEN · Root: pyproject.toml dependency bounds · Found: macwork clean-clone builders
 
 - **BRIDGE-NS-1** *(found 2026-11-02, an off-fleet agent's first writes)*
   `class:wrong-default` DEGRADING. The bridge writes to a hardcoded default

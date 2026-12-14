@@ -2964,14 +2964,25 @@ async def send_cost_facts(
     is honest only on AGENT-ACTIVE-1 bridges; an old bridge's timer still
     over-reports, which errs toward NOT flagging — the safe direction.
     """
-    recips = [r.strip().lower().split("@", 1)[0] for r in recipients if r]
-    if not recips:
+    recips: list[str] = []
+    shared: dict[str, str] = {}
+    for recipient in recipients:
+        if not recipient:
+            continue
+        address = recipient.strip().lower()
+        seat, _, host = address.partition("@")
+        if seat in SEAT_EXEMPT_IDENTITIES and host and host != "fleet":
+            shared[address] = f"watch/{seat}@{short_watch_host(host)}"
+        else:
+            recips.append(seat)
+    if not recips and not shared:
         return []
     # A ROOM post is addressed to the owner; the room's relay then wakes its
     # members by @-name, which the store never sees. Counting here would say
     # "Woke 0" about a post that may wake the whole room — say who decides.
     owner = (settings.owner_principal_name or "").strip().lower()
-    if (thread_id or "").startswith("huddle/") and owner and recips == [owner]:
+    if (not shared and owner and recips == [owner]
+            and (thread_id or "").startswith("huddle/")):
         return ["Room post — the room relay wakes whoever it @-names; "
                 "engram cannot count that."]
     me = (sender or "").strip().lower().split("@", 1)[0]
@@ -3018,11 +3029,27 @@ async def send_cost_facts(
         if (intent or "").lower() == "fyi":
             out.append("Woke 0 agents (fyi) — delivered for their next turn.")
         else:
+            if shared:
+                claims = await conn.fetch(
+                    """
+                    SELECT split_part(key, '.', 1) AS claim FROM memories
+                    WHERE namespace=$1 AND scope=$2 AND user_id=$3
+                      AND split_part(key, '.', 1) = ANY($4::text[])
+                      AND (metadata->>'last_beat')::timestamptz
+                          >= NOW() - make_interval(secs => $5)
+                    """,
+                    PRESENCE_NAMESPACE, WATCH_SCOPE, WATCH_USER_ID,
+                    list(shared.values()), WATCH_EXPIRY_SECONDS,
+                )
+                fresh = {row["claim"] for row in claims}
+                woken.update(addr for addr, key in shared.items() if key in fresh)
             out.append(
                 f"Woke {len(woken)} agent{'s' if len(woken) != 1 else ''}"
                 + (f": {', '.join(sorted(woken))}." if 0 < len(woken) <= 8
                    else ".")
             )
+            for addr in sorted(shared.keys() - woken):
+                out.append(f"{addr} queued — no live watcher.")
         if not me:
             return out
         for addr in recips:
