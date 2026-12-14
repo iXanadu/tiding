@@ -912,14 +912,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   launchers obtain such credentials. Detail in project memory
   (`threat/inbox-lifecycle-2026-11-23`, section 3).
 
-- **STATUS-READER-LABEL-1** *(DEGRADING, measured 2026-12-14)*
-  `class:absence-vs-failure` `memory_status` prints "COVERED (... reader
-  attached ...)" whenever the store says the claim is covered, even when it
-  counts zero readers on this box's wake FIFO: "reader attached" is fixed
-  text, and the reader count only changes the line when it is above 1. A
-  session told it is covered stops checking. Zero readers should not read
-  as covered.
-  · Status: OPEN · Root: bridge memory_status wake line · Found: WAKE-RECEIPT-ADMIN-1 measurement
+- **STATUS-BANNER-READERS-1** *(DEGRADING, found in review 2026-12-14)*
+  `class:absence-vs-failure` The wake-stream warning banner on tool results
+  fires only when the store says the claim is expired or unheld. When the
+  store says covered but `memory_status` counts zero readers on this box's
+  wake FIFO, the status line now says NOT COVERED while the banner stays
+  silent, so a session that never calls `memory_status` is not told.
+  · Status: OPEN · Root: bridge banner logic · Found: STATUS-READER-LABEL-1 review
 
 - **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25; `to`
   half shipped 2026-12-10)* `class:absence-vs-failure` Mail wake lines now

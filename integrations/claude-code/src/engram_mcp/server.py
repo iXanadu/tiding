@@ -1050,12 +1050,34 @@ def _watcher_attach_command() -> str | None:
     return wake_consumer_command(fifo)
 
 
-def _wake_coverage_label(n_readers: int | None) -> str:
-    """memory_status's COVERED word. More than one live reader on this
-    seat's FIFO usually means a stale holder is splitting wakes."""
+def _wake_uncovered_line(reason: str, attach: str) -> str:
+    return (
+        f"  wake stream: NOT COVERED ({reason}) — attach with "
+        f"Monitor (persistent) -> {attach}  (log: {_WATCHER_SUP.get('log')})"
+    )
+
+
+async def _wake_covered_line(attach: str) -> str:
+    from engram_mcp.inbox_wait import count_fifo_readers
+
+    fifo = _WATCHER_SUP.get("fifo")
+    n_readers = count_fifo_readers(fifo)
+    if n_readers == 0:
+        # The consumer sleeps one second between FIFO opens.
+        await asyncio.sleep(1.1)
+        n_readers = count_fifo_readers(fifo)
+        if n_readers == 0:
+            return _wake_uncovered_line("store says covered, 0 readers on this box's FIFO", attach)
+
+    covered = "COVERED"
     if n_readers is not None and n_readers > 1:
-        return f"COVERED ({n_readers} readers — one may be stale)"
-    return "COVERED"
+        covered += f" ({n_readers} readers — one may be stale)"
+    reader = "reader count unavailable" if n_readers is None else "reader attached"
+    return (
+        f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
+        f"{reader}, last beat {_WATCH_STATE.get('last_beat')}) "
+        f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
+    )
 
 
 def _watcher_supervisor_thread(project_dir: str | None) -> None:
@@ -2309,14 +2331,7 @@ async def memory_status() -> str:
             await _refresh_watch_state(None)
             st = _WATCH_STATE.get("state") or "unknown"
             if st == "covered":
-                from engram_mcp.inbox_wait import count_fifo_readers
-                n_readers = count_fifo_readers(_WATCHER_SUP.get("fifo"))
-                covered = _wake_coverage_label(n_readers)
-                lines.append(
-                    f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
-                    f"reader attached, last beat {_WATCH_STATE.get('last_beat')}) "
-                    f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
-                )
+                lines.append(await _wake_covered_line(attach))
             elif _wake_by_launcher():
                 # CODEX-WAKE-NOISE-1 (2026-10-07): a launcher that delivers
                 # wakes itself (AB's Codex manager) never attaches this FIFO,
@@ -2330,11 +2345,7 @@ async def memory_status() -> str:
                     f"nothing to attach, nothing to report)"
                 )
             else:
-                lines.append(
-                    f"  wake stream: NOT COVERED (state={st}) — attach with "
-                    f"Monitor (persistent) -> {attach}  "
-                    f"(log: {_WATCHER_SUP.get('log')})"
-                )
+                lines.append(_wake_uncovered_line(f"state={st}", attach))
         else:
             lines.append("  wake stream: bridge watcher not started "
                          "(ENGRAM_BRIDGE_WATCHER=off, or no tool call yet)")
