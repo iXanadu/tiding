@@ -423,7 +423,7 @@ def wake_consumer_command(fifo: str) -> str:
 
 
 def _holder_is_reader_of(h: FifoHolder, path: str) -> bool:
-    if h.path != path:
+    if h.path != path and not _same_fifo_path(h.path, path):
         return False
     acc = (h.access or "").lower()
     return acc in ("r", "u")
@@ -433,21 +433,37 @@ def _is_cat_command(command: str) -> bool:
     return os.path.basename((command or "").strip()) == "cat"
 
 
+def _same_fifo_path(listed: str, want: str) -> bool:
+    """macOS lsof prints /private/tmp/... for a /tmp/... FIFO."""
+    if listed == want:
+        return True
+    if not listed or not want:
+        return False
+    try:
+        return os.path.realpath(listed) == os.path.realpath(want)
+    except OSError:
+        return False
+
+
 def _parse_lsof_F(blob: str, path: str) -> list[FifoHolder]:
-    """Parse `lsof -F pcufanR` output into holders of `path`."""
+    """Parse `lsof -F pcufanR` output into holders of `path`.
+
+    NAME is matched with realpath: `lsof <fifo>` is empty for a FIFO on
+    macOS, so we list this uid's open files and filter here.
+    """
     holders: list[FifoHolder] = []
     pid = ppid = uid = 0
     command = fd = access = name = ""
     def _flush():
         nonlocal fd, access, name
-        if pid and name == path:
+        if pid and name and _same_fifo_path(name, path):
             acc = (access or "").lower()
             if not acc and fd:
                 tail = fd[-1].lower() if fd[-1:].isalpha() else ""
                 acc = tail
             holders.append(FifoHolder(
                 pid=pid, ppid=ppid, uid=uid, command=command,
-                path=name, access=acc,
+                path=path, access=acc,
             ))
         fd = access = name = ""
     for raw in blob.splitlines():
@@ -479,20 +495,31 @@ def _parse_lsof_F(blob: str, path: str) -> list[FifoHolder]:
 
 
 def _list_fifo_holders_lsof(path: str) -> list[FifoHolder] | None:
+    """WAKE-ORPHAN-1 F1: on macOS, `lsof -- <fifo>` returns nothing even
+    while a cat is reading it. Listing this uid's open files and matching
+    NAME (realpath) does see the FIFO (`lsof -p <cat>` shows `3r FIFO`)."""
     import shutil
     import subprocess
     lsof = shutil.which("lsof")
     if not lsof:
         return None
     try:
+        # Do not pass the FIFO path: macOS lsof-by-path is empty for FIFOs
+        # (F1). Do not dump every file this uid has open (seconds, and it
+        # blocked attach). Restrict to commands that actually hold a wake
+        # FIFO: cat (the orphan), the builtin-read shells, and Python
+        # (this watcher / tests). Multiple -c are OR; -a ANDs that set
+        # with -u.
+        cmd = [lsof, "-nP", "-a", "-u", str(os.getuid())]
+        for name in ("cat", "bash", "zsh", "sh", "python", "python3", "Python"):
+            cmd.extend(["-c", name])
+        cmd.extend(["-F", "pcufanR"])
         proc = subprocess.run(
-            [lsof, "-nP", "-F", "pcufanR", "--", path],
-            capture_output=True, text=True, timeout=5,
+            cmd, capture_output=True, text=True, timeout=8,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    # lsof exits 1 when nobody holds the file — that is an empty table, not
-    # "listing unavailable".
+    # lsof exits 1 when nobody matches — empty table, not unavailable.
     if proc.returncode not in (0, 1):
         return None
     return _parse_lsof_F(proc.stdout or "", path)
@@ -564,11 +591,15 @@ def _list_fifo_holders_proc(path: str) -> list[FifoHolder] | None:
 
 
 def _list_fifo_holders(path: str) -> list[FifoHolder] | None:
-    """Processes holding `path` open. None if neither lsof nor /proc works."""
-    listed = _list_fifo_holders_lsof(path)
+    """Processes holding `path` open. None if neither lsof nor /proc works.
+
+    Linux prefers /proc (cheap, exact inode). macOS has no /proc; lsof by
+    uid then NAME/realpath, because lsof-by-path misses FIFOs (F1).
+    """
+    listed = _list_fifo_holders_proc(path)
     if listed is not None:
         return listed
-    return _list_fifo_holders_proc(path)
+    return _list_fifo_holders_lsof(path)
 
 
 def count_fifo_readers(path: str | None, holders: list[FifoHolder] | None = None) -> int | None:

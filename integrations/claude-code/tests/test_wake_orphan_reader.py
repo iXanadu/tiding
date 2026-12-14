@@ -96,6 +96,61 @@ def test_duplicate_reader_status_label():
     assert srv._wake_coverage_label(6) == "COVERED (6 readers — one may be stale)"
 
 
+def test_list_fifo_holders_sees_live_cat(tmp_path):
+    """F1: lsof-by-path is empty for a FIFO on macOS; listing must still
+    report the live cat. No mocks — a real cat, a real writer, the real OS."""
+    cat_bin = shutil.which("cat")
+    if not cat_bin:
+        pytest.skip("cat not on PATH")
+    if not shutil.which("lsof") and not os.path.isdir("/proc"):
+        pytest.skip("neither lsof nor /proc")
+    fifo = str(tmp_path / "wake.fifo")
+    os.mkfifo(fifo, 0o600)
+    cat = subprocess.Popen(
+        [cat_bin, fifo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    w = None
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError:
+                time.sleep(0.05)
+        assert w is not None, "writer never attached; cat did not open the FIFO"
+        holders = None
+        for _ in range(20):
+            holders = iw._list_fifo_holders(fifo)
+            if holders and any(h.pid == cat.pid for h in holders):
+                break
+            time.sleep(0.1)
+        assert holders is not None, "listing unavailable (lsof/proc failed)"
+        cats = [h for h in holders if h.pid == cat.pid]
+        assert cats, (
+            f"cat pid {cat.pid} missing from holders "
+            f"{[(h.pid, h.command, h.access, h.path) for h in holders]}"
+        )
+        assert cats[0].access in ("r", "u"), cats[0].access
+        assert _is_cat_cmd(cats[0].command)
+    finally:
+        cat.kill()
+        try:
+            cat.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cat.send_signal(signal.SIGKILL)
+            cat.wait(timeout=5)
+        if w is not None:
+            try:
+                os.close(w)
+            except OSError:
+                pass
+
+
+def _is_cat_cmd(command: str) -> bool:
+    return os.path.basename((command or "").strip()) == "cat"
+
+
 def test_orphan_sweep_unavailable_listing_is_quiet():
     logs = []
     killed = []
