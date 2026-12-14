@@ -1381,7 +1381,10 @@ async def test_inbox_wait_cursor_equals_watermark(client, db_pool, monkeypatch):
     from server.routers import memory as mem
 
     await _cleanup_inbox(db_pool)
-    fixed = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+    # Relative to now so a message created during the test is always below
+    # the watermark. A pinned 2026-12-14T12:00Z made the second wait time out
+    # once wall-clock passed that instant (SEND-ADVISORY-STALE-1 F2).
+    fixed = datetime.now(timezone.utc) + timedelta(minutes=5)
 
     async def _wm(connection=None):
         return fixed
