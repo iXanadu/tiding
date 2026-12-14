@@ -138,16 +138,45 @@ def _wait_fallback_error(e: Exception) -> bool:
     return False
 
 
-def _iso_now() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def _parse_ts(value: str | None) -> _dt.datetime | None:
+    if not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt
 
 
-def _bump_since(since: str, *stamps: str | None) -> str:
-    cur = since
-    for ts in stamps:
-        if ts and ts > cur:
-            cur = ts
-    return cur
+def _wait_cursor(result: dict | None) -> str | None:
+    """Next `since`: server cursor, else max created_at of returned items.
+
+    Never a client clock. Missing cursor (pre-slice-2 server) falls back to
+    the newest item stamp; a timeout with no items leaves since unset.
+    """
+    if not result:
+        return None
+    raw = result.get("cursor")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    best_dt = None
+    best = None
+    for m in result.get("messages") or []:
+        ts = m.get("created_at")
+        dt = _parse_ts(ts) if isinstance(ts, str) else None
+        if dt is not None and (best_dt is None or dt > best_dt):
+            best_dt, best = dt, ts
+    for w in result.get("wakes") or []:
+        ts = w.get("at") or w.get("created_at")
+        dt = _parse_ts(ts) if isinstance(ts, str) else None
+        if dt is not None and (best_dt is None or dt > best_dt):
+            best_dt, best = dt, ts
+    return best
 
 
 async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set) -> list:
@@ -283,13 +312,13 @@ async def _fetch_cycle(
             fresh = await _poll(client, listen_set, reader_identity, seen)
             wakes = await _wake_poll_cycle(
                 client, listen_set, reader_identity, seen)
-            return fresh, wakes, since, True
+            return fresh, wakes, None, True
         fresh, wakes = _ingest_wait_payload(result or {}, seen, reader_identity)
-        return fresh, wakes, since, False
+        return fresh, wakes, result, False
 
     fresh = await _poll(client, listen_set, reader_identity, seen)
     wakes = await _wake_poll_cycle(client, listen_set, reader_identity, seen)
-    return fresh, wakes, since, False
+    return fresh, wakes, None, False
 
 
 # Tailscale's CGNAT range: the private overlay the warning itself recommends.
@@ -1339,7 +1368,7 @@ async def _run(args) -> int:
                 print(f"inbox-wait: seed poll failed ({e})", file=sys.stderr, flush=True)
 
         deadline = (time.monotonic() + args.timeout) if args.timeout else None
-        since = _iso_now()
+        since = None  # first wait: server defaults to its own now (not our clock)
         last_watcher_presence = 0.0
         while True:
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
@@ -1443,7 +1472,7 @@ async def _run(args) -> int:
                 await _beat(client, reader_identity, args.project_dir or None)
                 last_watcher_presence = now_m
             try:
-                fresh, wakes, since, used_fallback = await _fetch_cycle(
+                fresh, wakes, wait_result, used_fallback = await _fetch_cycle(
                     client, listen_set, reader_identity, seen, since,
                     follow=bool(args.follow), deadline=deadline,
                     poll_interval=args.poll_interval,
@@ -1470,17 +1499,23 @@ async def _run(args) -> int:
                 # transient server blip (e.g. hosta restart) must not kill a
                 # long-lived --follow watcher; log and keep polling.
                 print(f"inbox-wait: poll error ({e}); retrying", file=sys.stderr, flush=True)
-                fresh, wakes, used_fallback = [], [], False
+                fresh, wakes, wait_result, used_fallback = [], [], None, False
 
+            nxt = _wait_cursor(wait_result)
+            if nxt:
+                since = nxt
             for m in fresh:
                 _emit(m)
                 if claim_state is not None and m.get("created_at"):
                     ft = claim_state.fetched_through
                     if ft is None or m["created_at"] > ft:
                         claim_state.fetched_through = m["created_at"]
-                since = _bump_since(since, m.get("created_at"))
-            for w in wakes:
-                since = _bump_since(since, w.get("at") or w.get("created_at"))
+            if (args.follow and not used_fallback
+                    and (wait_result or {}).get("status") == "ok"
+                    and not fresh and not wakes):
+                # F2: an ok wait that was all seen/echo/fyi would otherwise
+                # re-issue immediately with the same since forever.
+                await _sleep_unless_orphaned(1.0)
             if (fresh or wakes) and not args.follow:
                 return 0  # one-shot: exit on first new mail OR wake
             if deadline is not None and time.monotonic() >= deadline:

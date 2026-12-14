@@ -1625,6 +1625,7 @@ async def poll_wakes(req: WakePollRequest, request: Request):
                 reader_identity=req.reader_identity, expand_addresses=policy.mode != "enforce")
         return InboxWaitResponse(status="ok", messages=[], waited_seconds=0.0,
                                  wakes=[WakeEvent(**w) for w in wakes],
+                                 cursor=req.since,
                                  **_inbox_refusal_fields(refused))
     except HTTPException:
         raise
@@ -1731,9 +1732,10 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                 **_inbox_refusal_fields(refused),
                 status="ok", messages=fresh, waited_seconds=round(waited, 1),
                 wakes=[WakeEvent(**w) for w in wakes],
+                cursor=watermark,
                 guidance=(
                     "New mail. Ack/reply/resolve what you handle, then wait "
-                    "again passing since=<newest created_at you received> as "
+                    "again passing since=<cursor from this response> as "
                     "your cursor."
                     if fresh else
                     "Wake (not a letter): read what `ref` points at — the "
@@ -1744,6 +1746,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             return InboxWaitResponse(
                 **_inbox_refusal_fields(refused if now < refresh_at else []),
                 status="timeout", messages=[], waited_seconds=round(waited, 1),
+                cursor=watermark,
                 guidance="No new mail. Re-issue the wait to keep listening.",
             )
         # DEPLOY-3: a held long-poll is an in-flight request, and uvicorn
@@ -1771,6 +1774,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                 **_inbox_refusal_fields(refused if now < refresh_at else []),
                 status="timeout", messages=[],
                 waited_seconds=round(now - started, 1),
+                cursor=watermark,
                 guidance="Server is restarting — re-issue the wait to keep listening.",
             )
 

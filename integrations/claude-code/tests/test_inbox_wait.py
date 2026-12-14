@@ -739,7 +739,7 @@ async def test_follow_issues_one_held_wait_not_list_plus_wake(respx_mock, capsys
     assert wait.call_count >= 1
     body = json.loads(wait.calls[0].request.content)
     assert 0 < body["timeout_seconds"] <= 300.0
-    assert "since" in body
+    assert "since" not in body, "first wait must not send a client-clock since"
     out = capsys.readouterr().out
     assert "inbox/1" in out
 
@@ -784,22 +784,23 @@ async def test_follow_wait_401_dies_loudly(respx_mock, capsys):
 
 @respx.mock(base_url="http://localhost:8920")
 async def test_follow_wait_preserves_cursor_and_dedupe(respx_mock, capsys):
-    """`since` advances; a wait that repeats an id does not emit it twice."""
+    """`since` is the previous response cursor; a repeated id does not re-emit."""
     calls = {"n": 0}
 
     def _responder(request):
         calls["n"] += 1
         body = json.loads(request.content)
-        assert body.get("since")
         if calls["n"] == 1:
+            assert "since" not in body
             return httpx.Response(200, json={
                 "status": "ok",
                 "messages": [_msg(1, created_at="2026-12-14T00:00:01Z")],
                 "wakes": [],
+                "cursor": "2026-12-14T00:00:05Z",
                 "waited_seconds": 0.01,
             })
         if calls["n"] == 2:
-            # same id again plus a new one — only the new id may emit
+            assert body["since"] == "2026-12-14T00:00:05Z"
             return httpx.Response(200, json={
                 "status": "ok",
                 "messages": [
@@ -807,10 +808,12 @@ async def test_follow_wait_preserves_cursor_and_dedupe(respx_mock, capsys):
                     _msg(2, created_at="2026-12-14T00:00:02Z"),
                 ],
                 "wakes": [],
+                "cursor": "2026-12-14T00:00:06Z",
                 "waited_seconds": 0.01,
             })
         return httpx.Response(200, json={
-            "status": "timeout", "messages": [], "wakes": [], "waited_seconds": 0.01,
+            "status": "timeout", "messages": [], "wakes": [],
+            "cursor": "2026-12-14T00:00:07Z", "waited_seconds": 0.01,
         })
 
     respx_mock.post("/memory/presence").mock(
@@ -828,7 +831,7 @@ async def test_follow_wait_preserves_cursor_and_dedupe(respx_mock, capsys):
     assert ids.count("inbox/1") == 1
     assert ids.count("inbox/2") == 1
     bodies = [json.loads(c.request.content) for c in wait_route.calls]
-    assert bodies[1]["since"] >= "2026-12-14T00:00:01"
+    assert bodies[1]["since"] == "2026-12-14T00:00:05Z"
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -840,3 +843,105 @@ async def test_oneshot_still_lists_and_does_not_hold_wait(respx_mock, capsys):
     assert rc == 0
     assert inbox.called
     assert json.loads(capsys.readouterr().out.strip())["id"] == "inbox/3"
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_wait_client_clock_ahead_still_gets_mail(respx_mock, capsys, monkeypatch):
+    """F1: a client clock ahead of the server must not stamp `since`."""
+    import datetime as dt
+
+    class _Ahead(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime(2099, 1, 1, tzinfo=tz or dt.timezone.utc)
+
+    monkeypatch.setattr("engram_mcp.inbox_wait._dt.datetime", _Ahead)
+    respx_mock.post("/memory/presence").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    wait = respx_mock.post("/memory/inbox/wait").mock(
+        return_value=httpx.Response(200, json={
+            "status": "ok",
+            "messages": [_msg(4, created_at="2026-12-14T00:00:00Z")],
+            "wakes": [],
+            "cursor": "2026-12-14T00:00:01Z",
+            "waited_seconds": 0.01,
+        })
+    )
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.2,
+                          poll_interval=0.0))
+    assert rc == 0
+    body = json.loads(wait.calls[0].request.content)
+    assert "since" not in body
+    assert "inbox/4" in capsys.readouterr().out
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_wait_deduped_ok_does_not_hot_loop(respx_mock, capsys):
+    """F2: an ok wait whose items are already seen must not re-issue immediately."""
+    respx_mock.post("/memory/presence").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    wait = respx_mock.post("/memory/inbox/wait").mock(
+        return_value=httpx.Response(200, json={
+            "status": "ok",
+            "messages": [_msg(1, created_at="2026-12-14T00:00:01Z")],
+            "wakes": [],
+            "cursor": "2026-12-14T00:00:05Z",
+            "waited_seconds": 0.01,
+        })
+    )
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=2.2,
+                          poll_interval=0.0))
+    assert rc == 0
+    # first emit, then 1s sleeps between identical ok waits; ~2–3 calls in 2.2s
+    assert 2 <= wait.call_count <= 4, wait.call_count
+    ids = [json.loads(l)["id"] for l in capsys.readouterr().out.splitlines()
+           if '"id"' in l and json.loads(l).get("id")]
+    assert ids.count("inbox/1") == 1
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_wait_carries_cursor_across_timeout(respx_mock, capsys):
+    """F1: a timeout's cursor is the next since — not a client clock."""
+    calls = {"n": 0}
+
+    def _responder(request):
+        calls["n"] += 1
+        body = json.loads(request.content)
+        if calls["n"] == 1:
+            assert "since" not in body
+            return httpx.Response(200, json={
+                "status": "timeout", "messages": [], "wakes": [],
+                "cursor": "2026-12-14T00:00:10Z", "waited_seconds": 0.01,
+            })
+        assert body["since"] == "2026-12-14T00:00:10Z"
+        return httpx.Response(200, json={
+            "status": "ok",
+            "messages": [_msg(8, created_at="2026-12-14T00:00:11Z")],
+            "wakes": [],
+            "cursor": "2026-12-14T00:00:12Z",
+            "waited_seconds": 0.01,
+        })
+
+    respx_mock.post("/memory/presence").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.3,
+                          poll_interval=0.0))
+    assert rc == 0
+    assert "inbox/8" in capsys.readouterr().out
+
+
+def test_wait_cursor_fallback_parses_mixed_iso_offsets():
+    """F3: string compare of +00:00 vs .5Z is wrong; parse datetimes."""
+    from engram_mcp.inbox_wait import _wait_cursor
+    result = {
+        "messages": [
+            {"created_at": "2026-12-14T00:00:00+00:00"},
+            {"created_at": "2026-12-14T00:00:00.5Z"},
+        ],
+        "wakes": [],
+    }
+    assert _wait_cursor(result) == "2026-12-14T00:00:00.5Z"

@@ -1018,6 +1018,9 @@ class InboxWaitResponse(BaseModel):
     # Band D 10a: ephemeral wakes for the listen_set — an utterance's ping,
     # never a letter (O6). Additive; pre-10a clients ignore it.
     wakes: list["WakeEvent"] = []
+    # PERF-POLL-1: the commit watermark this pass used (server clock).
+    # Clients re-issue with since=cursor and never send a client-clock since.
+    cursor: datetime | None = None
 
 
 class WakeEvent(BaseModel):
