@@ -10,6 +10,7 @@ create-only. Hard-delete ownership stays strict.
 """
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
@@ -17,11 +18,13 @@ from httpx import ASGITransport, AsyncClient
 from unittest.mock import patch
 
 from server.services import principal_service as ps
+from server.services.memory_service import compute_version
 
 
 PROJ = "bricks-key-proj"
 NS = "test"
 KEY = "startup/next"
+STALE_VALUE = "stale handoff from a departed identity"
 
 
 async def _cleanup_principal(name: str):
@@ -65,31 +68,26 @@ def _row(value, user_id="claude-code", **kw):
     return body
 
 
-async def _seed_foreign_superseded(conn, owner="ixanadu", user_id="claude-code"):
-    """The measured brick: same partition as the successor, foreign owner, drained."""
+async def _seed_foreign_drained(conn, status="superseded", scope="project"):
     await conn.execute(
         """
-        INSERT INTO memories (namespace, key, value, scope, user_id, project, owner, metadata)
-        VALUES ($1, $2, $3, 'project', $4, $5, $6, $7::jsonb)
+        INSERT INTO memories (namespace, key, value, scope, user_id, project, owner, metadata, created_at)
+        VALUES ($1, $2, $3, $4, 'claude-code', $5, 'ixanadu', $6::jsonb, NOW() - INTERVAL '90 days')
         """,
         NS,
         KEY,
-        "stale handoff from a departed identity",
-        user_id,
+        STALE_VALUE,
+        scope,
         PROJ,
-        owner,
-        json.dumps({
-            "status": "superseded",
-            "superseded_at": "2026-04-11T00:00:00+00:00",
-            "superseded_by_principal": "claude-code",
-            "superseded_reason": "fixture: retired foreign-owned handoff",
-        }),
+        json.dumps({"status": status}),
     )
 
 
 @pytest.mark.asyncio
-async def test_store_reclaims_superseded_foreign_owned_slot(enforced_client):
-    """mediaStudio shape: claude-code cannot write startup/next until reclaim."""
+@pytest.mark.parametrize("status", ["superseded", "deletion_requested"])
+@pytest.mark.parametrize("scope", ["project", "shared"])
+@pytest.mark.parametrize("if_match", [None, compute_version(STALE_VALUE)], ids=["plain", "matching-version"])
+async def test_store_reclaims_foreign_owned_slot(enforced_client, status, scope, if_match):
     try:
         _, tok = await ps.create_principal(
             name="bricks-claude", type="agent",
@@ -97,23 +95,25 @@ async def test_store_reclaims_superseded_foreign_owned_slot(enforced_client):
         )
         pool = await ps.get_pool()
         async with pool.acquire() as conn:
-            await _seed_foreign_superseded(conn)
+            await _seed_foreign_drained(conn, status=status, scope=scope)
 
+        started_at = datetime.now(timezone.utc)
         resp = await enforced_client.post(
             "/memory/set",
-            json=_row("fresh handoff", user_id="claude-code"),
+            json=_row("fresh handoff", scope=scope, if_match=if_match),
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert resp.status_code == 200, resp.text
 
         got = await enforced_client.post(
             "/memory/get",
-            json=_row("", user_id="claude-code"),
+            json=_row("", scope=scope),
             headers={"Authorization": f"Bearer {tok}"},
         )
         body = got.json()
         assert body["status"] == "ok"
         assert body["memory"]["value"] == "fresh handoff"
+        assert datetime.fromisoformat(body["memory"]["created_at"]) >= started_at
 
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -179,7 +179,7 @@ async def test_forget_still_refuses_foreign_superseded(enforced_client):
         )
         pool = await ps.get_pool()
         async with pool.acquire() as conn:
-            await _seed_foreign_superseded(conn)
+            await _seed_foreign_drained(conn)
 
         resp = await enforced_client.post(
             "/memory/forget",
@@ -205,8 +205,9 @@ async def test_forget_still_refuses_foreign_superseded(enforced_client):
 
 
 @pytest.mark.asyncio
-async def test_create_only_reclaims_drained_slot(enforced_client):
-    """if_match='' must treat a superseded occupant as absent."""
+@pytest.mark.parametrize("status", ["superseded", "deletion_requested"])
+@pytest.mark.parametrize("scope", ["project", "shared"])
+async def test_create_only_reclaims_drained_slot(enforced_client, status, scope):
     try:
         _, tok = await ps.create_principal(
             name="bricks-create", type="agent",
@@ -214,15 +215,23 @@ async def test_create_only_reclaims_drained_slot(enforced_client):
         )
         pool = await ps.get_pool()
         async with pool.acquire() as conn:
-            await _seed_foreign_superseded(conn)
+            await _seed_foreign_drained(conn, status=status, scope=scope)
 
+        started_at = datetime.now(timezone.utc)
         resp = await enforced_client.post(
             "/memory/set",
-            json=_row("create-only reclaim", user_id="claude-code", if_match=""),
+            json=_row("create-only reclaim", scope=scope, if_match=""),
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert resp.status_code == 200, resp.text
         assert resp.json()["created"] is True
+
+        got = await enforced_client.post(
+            "/memory/get",
+            json=_row("", scope=scope),
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert datetime.fromisoformat(got.json()["memory"]["created_at"]) >= started_at
     finally:
         await _cleanup_rows()
         await _cleanup_principal("bricks-create")

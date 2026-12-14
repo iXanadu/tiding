@@ -347,6 +347,8 @@ async def test_set_reports_created_vs_overwritten(client):
     first = await client.post("/memory/set", json=payload)
     assert first.status_code == 200
     assert first.json()["created"] is True
+    original = await client.post("/memory/get", json=payload)
+    created_at = original.json()["memory"]["created_at"]
 
     second = await client.post(
         "/memory/set", json={**payload, "value": "second writer"}
@@ -360,6 +362,7 @@ async def test_set_reports_created_vs_overwritten(client):
         "scope": "machine", "user_id": "probe",
     })
     assert got.json()["memory"]["value"] == "second writer"
+    assert got.json()["memory"]["created_at"] == created_at
 
     await client.post("/memory/forget", json={
         "namespace": "test", "key": "mem1/clobber",
