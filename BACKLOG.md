@@ -912,6 +912,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   launchers obtain such credentials. Detail in project memory
   (`threat/inbox-lifecycle-2026-11-23`, section 3).
 
+- **SEAT-CLAIM-PUBLIC-1** *(DEGRADING, measured 2026-12-14)*
+  `class:absence-vs-failure` A bridge reaching the server through the public
+  front end retries `/session/claim` forever and shows "SEAT CLAIM FAILING"
+  plus a seat-collision warning. The front end refuses all `/session/*`
+  paths by design, so the claim can never succeed there; the request log
+  holds zero session calls from that client since logging began. A hosted
+  assistant's address is its principal and needs no seat. The bridge
+  should recognise "seats not offered here" (a 404 that never came from the
+  engram server) and stop retrying and warning, saying so once in
+  `memory_status`.
+  · Status: OPEN · Root: bridge seat-claim path · Found: hosted-assistant report
+
 - **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25; `to`
   half shipped 2026-12-10)* `class:absence-vs-failure` Mail wake lines now
   carry `to`. Left: establish why that watcher emitted mail sent 37 minutes
