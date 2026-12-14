@@ -1399,52 +1399,61 @@ class _WatchClaimState:
         except Exception:
             return False
 
+    def drop_hold(self) -> None:
+        """Stop believing we hold, without POSTing release (we were displaced)."""
+        global _ACTIVE_CLAIM
+        self.held = False
+        if _ACTIVE_CLAIM is self:
+            _ACTIVE_CLAIM = None
+
     async def acquire(self, client, project_dir: str, listen_set: list[str]) -> int | None:
-        """Claim once. Returns an EXIT_ code for partial (unretryable as-is)
-        and for a live holder (EXIT_DISPLACED — the supervisor retries with
-        backoff; in-process sleep-and-retry attached a FIFO writer while the
-        register stayed unheld, WATCH-RECLAIM-1). None once we hold OR run
-        unheld."""
-        try:
-            r = await client.watch_claim(
-                seat=self.seat, nonce=self.nonce, armed_by="bridge",
-                project_dir=project_dir or "", listen_set=listen_set,
-                seat_nonce=self.seat_nonce,
-            )
-        except Exception as e:
-            self.unheld_mode = True
-            print(
-                "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
-                f"({e.__class__.__name__}); running WITHOUT a claim. Mail "
-                "still wakes this session, but the register will not show "
-                "the seat as covered.", file=sys.stderr, flush=True)
-            return None
-        v = r.get("verdict")
-        if v == "granted":
-            self.held = True
-            global _ACTIVE_CLAIM
-            _ACTIVE_CLAIM = self
-            if r.get("stolen"):
-                print(f"inbox-wait: watch claim GRANTED by displacing the "
-                      f"incumbent ({r.get('displaced_reason') or 'stale'})",
+        """Claim, retrying on `held` in-process (K1 / WATCH-RECLAIM-1 F2).
+
+        Retry wait is the store's ``retry_after_seconds`` (capped at expiry,
+        ~150s) so a dead holder is taken over inside one expiry, without
+        dropping the FIFO or re-sending the estate-survey. Returns an EXIT_
+        code only for partial; None once we hold OR run unheld.
+        """
+        import asyncio as _a
+        while True:
+            try:
+                r = await client.watch_claim(
+                    seat=self.seat, nonce=self.nonce, armed_by="bridge",
+                    project_dir=project_dir or "", listen_set=listen_set,
+                    seat_nonce=self.seat_nonce,
+                )
+            except Exception as e:
+                self.unheld_mode = True
+                print(
+                    "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
+                    f"({e.__class__.__name__}); running WITHOUT a claim. Mail "
+                    "still wakes this session, but the register will not show "
+                    "the seat as covered.", file=sys.stderr, flush=True)
+                return None
+            v = r.get("verdict")
+            if v == "granted":
+                self.held = True
+                global _ACTIVE_CLAIM
+                _ACTIVE_CLAIM = self
+                if r.get("stolen"):
+                    print(f"inbox-wait: watch claim GRANTED by displacing the "
+                          f"incumbent ({r.get('displaced_reason') or 'stale'})",
+                          file=sys.stderr, flush=True)
+                # P4: a STOLEN grant carries the corpse's delivery watermark.
+                # Mail after it may never have been emitted by anyone — the
+                # successor's first poll must EMIT that gap, not seed it.
+                self.catch_up_after = r.get("catch_up_after")
+                return None
+            if v == "partial-refused":
+                print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
                       file=sys.stderr, flush=True)
-            # P4: a STOLEN grant carries the corpse's delivery watermark.
-            # Mail after it may never have been emitted by anyone — the
-            # successor's first poll must EMIT that gap, not seed it.
-            self.catch_up_after = r.get("catch_up_after")
-            return None
-        if v == "partial-refused":
-            print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
+                return EXIT_PARTIAL_CLAIM
+            retry = float(r.get("retry_after_seconds") or 150)
+            retry = max(1.0, min(150.0, retry))
+            print(f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
+                  f"re-claiming in {retry:.0f}s (FIFO stays attached)",
                   file=sys.stderr, flush=True)
-            return EXIT_PARTIAL_CLAIM
-        # Live holder: stand down quietly. The noisy DISPLACED banner is
-        # for losing a claim we already held (beat path); repeating it on
-        # every supervisor respawn is the 6-minute churn in the report.
-        print(
-            f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
-            "standing down (live holder; supervisor will retry)",
-            file=sys.stderr, flush=True)
-        return EXIT_DISPLACED
+            await _a.sleep(retry)
 
     async def beat(self, client) -> str:
         """One watch beat: 'holder' | 'displaced' | 'unknown'.
@@ -1824,7 +1833,17 @@ async def _run(args) -> int:
             if claim_state is not None:
                 wv = await claim_state.beat(client)
                 if wv == "displaced":
-                    return EXIT_DISPLACED
+                    if _orphaned():
+                        return EXIT_DISPLACED
+                    # Keep the FIFO writer. Re-claim in this process within
+                    # expiry (~150s); exiting made the supervisor re-attach
+                    # and re-survey (WATCH-RECLAIM-1 F2).
+                    claim_state.drop_hold()
+                    code = await claim_state.acquire(
+                        client, args.project_dir or "", listen_set)
+                    if code is not None:
+                        return code
+                    continue
                 if wv == "unknown":
                     await _sleep_unless_orphaned(args.poll_interval)
                     continue
@@ -1842,6 +1861,15 @@ async def _run(args) -> int:
                     watched=watched,
                 )
             except WatchDisplaced:
+                if _orphaned():
+                    return EXIT_DISPLACED
+                if claim_state is not None:
+                    claim_state.drop_hold()
+                    code = await claim_state.acquire(
+                        client, args.project_dir or "", listen_set)
+                    if code is not None:
+                        return code
+                    continue
                 return EXIT_DISPLACED
             except Exception as e:
                 # AUTH rejection is not transient: retry-forever here means the

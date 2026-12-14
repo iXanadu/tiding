@@ -987,29 +987,22 @@ def _seat_claim_health_banner() -> str:
 
 _WATCHER_SUP: dict = {"started": False, "proc": None, "fifo": None, "log": None}
 
-# WATCH-RECLAIM-1: DISPLACED used to retry at claim cadence (~150s, observed
-# as ~6 min with attach+survey). A live peer does not become stealable on
-# that timer — only expiry does — so the respawn attached a FIFO writer,
-# never held, and re-sent the estate-survey. Back off 6 → 12 → 30 min
-# (capped); a child that actually held the watch resets the streak.
-_DISPLACED_BACKOFF_SECONDS = (6 * 60, 12 * 60, 30 * 60)
+# WATCH-RECLAIM-1 F2: reclaim stays at or under claim expiry (~150s).
+# The watcher re-claims in-process without dropping the FIFO; this delay
+# is only if the child still exits DISPLACED (orphan / partial paths).
 _CLAIM_SUCCESS_LIVED_SECONDS = 120.0
+_DISPLACED_RETRY_SECONDS = 150.0
 
 
 def next_watcher_respawn(rc, lived, *, displaced_failures=0, crash_backoff=5.0):
     """Return (delay_seconds, displaced_failures, crash_backoff) for one death.
 
-    rc 4 = DISPLACED. A short-lived displaced child escalates the 6/12/30
-    ladder. A child that lived past _CLAIM_SUCCESS_LIVED_SECONDS held the
-    claim (successful claim) — reset to the first rung. Other exits keep
-    the crash backoff (and clear the displaced streak).
+    rc 4 = DISPLACED: wait one expiry (150s), not a multi-minute ladder —
+    coverage gaps are the failure. rc 5 = PARTIAL: crawl. Other exits keep
+    the crash backoff.
     """
     if rc == 4:
-        if lived > _CLAIM_SUCCESS_LIVED_SECONDS:
-            return _DISPLACED_BACKOFF_SECONDS[0], 0, 5.0
-        idx = min(displaced_failures, len(_DISPLACED_BACKOFF_SECONDS) - 1)
-        delay = _DISPLACED_BACKOFF_SECONDS[idx]
-        return delay, displaced_failures + 1, crash_backoff
+        return _DISPLACED_RETRY_SECONDS, 0, crash_backoff
     if lived > _CLAIM_SUCCESS_LIVED_SECONDS:
         crash_backoff = 5.0
     if rc == 5:

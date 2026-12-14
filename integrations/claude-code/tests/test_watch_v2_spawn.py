@@ -56,9 +56,8 @@ def test_fifo_open_blocks_until_reader_attaches(tmp_path):
 
 @pytest.mark.asyncio
 async def test_claim_state_retries_on_held_and_stops_on_partial():
-    """WATCH-RECLAIM-1 / K1: held → EXIT_DISPLACED so the supervisor retries
-    with backoff (in-process retry attached a writer and never re-claimed).
-    F10: partial → unretryable exit code."""
+    """K1 / WATCH-RECLAIM-1 F2: held → retry in-process within expiry (never
+    exit-and-respawn). F10: partial → unretryable exit code."""
     calls = []
 
     class FakeClient:
@@ -75,15 +74,13 @@ async def test_claim_state_retries_on_held_and_stops_on_partial():
                 return {"verdict": "partial-refused", "reason": "no seat in set"}
             return {"verdict": "granted"}
 
-    from engram_mcp.inbox_wait import EXIT_DISPLACED, EXIT_PARTIAL_CLAIM
     st = _WatchClaimState("proj-claude-2")
-    rc = await st.acquire(FakeClient(["held", "granted"]), "/tmp", ["proj-claude-2"])
-    assert rc == EXIT_DISPLACED and not st.held and len(calls) == 1, (
-        "held must exit DISPLACED once so the supervisor, not acquire(), retries"
-    )
+    rc = await st.acquire(FakeClient(["held", "held", "granted"]), "/tmp", ["proj-claude-2"])
+    assert rc is None and st.held and len(calls) == 3, "held did not retry to grant"
 
     st2 = _WatchClaimState("proj-claude-2")
     rc2 = await st2.acquire(FakeClient(["partial"]), "/tmp", ["proj"])
+    from engram_mcp.inbox_wait import EXIT_PARTIAL_CLAIM
     assert rc2 == EXIT_PARTIAL_CLAIM and not st2.held
 
 
@@ -367,14 +364,9 @@ def test_wake_by_launcher_flag_reads_env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_displaced_spawn_exits_without_churn_then_claims_when_free(capsys):
-    """WATCH-RECLAIM-1: A holds; B starts on the same seat and is DISPLACED.
-    B must not sit in an in-process retry (that attaches a FIFO writer while
-    the register stays unheld/held-by-A, and respawns churn the estate-survey).
-    After A dies (claim free), B's next spawn CLAIMS and is COVERED. A spawn
-    that still sees a LIVE holder stays displaced, quietly, one claim attempt."""
-    from engram_mcp.inbox_wait import EXIT_DISPLACED
-
+async def test_held_retries_in_process_then_claims_when_free(capsys):
+    """WATCH-RECLAIM-1 F2: A holds; B retries in this process (FIFO stays).
+    When A expires, the next attempt is GRANTED — within expiry, not 6–30 min."""
     calls = []
 
     class FakeClient:
@@ -392,45 +384,23 @@ async def test_displaced_spawn_exits_without_churn_then_claims_when_free(capsys)
         async def watch_beat(self, *a, **kw):
             return {"verdict": "holder"}
 
-    # Spawn 1: A is live → B stands down after ONE claim, does not retry.
-    b1 = _WatchClaimState("proj-claude-2")
-    rc1 = await b1.acquire(FakeClient(["held", "granted"]), "/tmp", ["proj-claude-2"])
-    assert rc1 == EXIT_DISPLACED and not b1.held
-    assert len(calls) == 1, "a live incumbent must not be hammered in-process"
+    b = _WatchClaimState("proj-claude-2")
+    rc = await b.acquire(FakeClient(["held", "granted"]), "/tmp", ["proj-claude-2"])
+    assert rc is None and b.held and len(calls) == 2
     err = capsys.readouterr().err
-    assert "DISPLACED" not in err or "quietly" in err.lower() or "standing down" in err
-    assert "re-claiming in" not in err
-
-    # Spawn 2: A expired / released → B claims and would report COVERED.
-    calls.clear()
-    b2 = _WatchClaimState("proj-claude-2")
-    rc2 = await b2.acquire(FakeClient(["granted"]), "/tmp", ["proj-claude-2"])
-    assert rc2 is None and b2.held and len(calls) == 1
-    assert await b2.beat(FakeClient([])) == "holder"
-
-    # Spawn 3: still a live other watcher → displaced again, still no churn.
-    calls.clear()
-    b3 = _WatchClaimState("proj-claude-2")
-    rc3 = await b3.acquire(FakeClient(["held", "held", "granted"]), "/tmp",
-                           ["proj-claude-2"])
-    assert rc3 == EXIT_DISPLACED and not b3.held and len(calls) == 1
+    assert "re-claiming in" in err and "FIFO stays attached" in err
+    assert await b.beat(FakeClient([])) == "holder"
 
 
-def test_displaced_respawn_backoff_escalates_and_resets_on_claim():
-    """WATCH-RECLAIM-1: after DISPLACED, wait 6 → 12 → 30 minutes (capped);
-    a child that actually held the claim resets the streak."""
+def test_displaced_supervisor_delay_is_one_expiry_not_minutes():
+    """WATCH-RECLAIM-1 F2: if the child still exits DISPLACED, wait 150s
+    (claim expiry), never a 6/12/30 minute ladder."""
     from engram_mcp.server import next_watcher_respawn
 
-    d1, s1, b1 = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=0, crash_backoff=5.0)
-    d2, s2, b2 = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=s1, crash_backoff=b1)
-    d3, s3, b3 = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=s2, crash_backoff=b2)
-    d4, s4, _ = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=s3, crash_backoff=b3)
-    assert (d1, d2, d3) == (6 * 60, 12 * 60, 30 * 60)
-    assert d4 == 30 * 60, "backoff is capped, not unbounded"
-    # Held the watch for a while, then displaced → reset to the first rung.
-    d_ok, s_ok, _ = next_watcher_respawn(
-        rc=4, lived=180.0, displaced_failures=s4, crash_backoff=5.0)
-    assert d_ok == 6 * 60 and s_ok == 0
+    d1, _, _ = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=0, crash_backoff=5.0)
+    d2, _, _ = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=4, crash_backoff=5.0)
+    d3, _, _ = next_watcher_respawn(rc=4, lived=180.0, displaced_failures=4, crash_backoff=5.0)
+    assert d1 == d2 == d3 == 150.0
 
 
 def test_fifo_reader_probe_sees_absence_and_presence(tmp_path):

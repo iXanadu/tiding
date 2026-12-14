@@ -52,6 +52,7 @@ from server.services.memory_service import (
     INBOX_NAMESPACE,
     SEAT_EXEMPT_IDENTITIES,
     SEAT_SCOPE,
+    short_watch_host as _short_host,
     watch_host_of as _host_of,
     WATCH_EXPIRY_SECONDS as _WATCH_EXPIRY_SECONDS,
     WATCH_SCOPE as _WATCH_SCOPE,
@@ -78,6 +79,29 @@ MUTE_GRACE_SECONDS = 600
 # never-fetched mail (predecessor estates) from making every holder
 # permanently displaceable on day one.
 MUTE_LOOKBACK_SECONDS = 6 * 3600
+
+
+async def _coalesce_shared_claim_key(conn, seat: str, key: str) -> str:
+    """Reuse a pre-normalization FQDN-suffixed watch key so a short-host
+    claim does not INSERT a second row for the same box."""
+    if seat not in SEAT_EXEMPT_IDENTITIES or "@" not in key:
+        return key
+    short = _short_host(key.split("@", 1)[1])
+    if not short:
+        return key
+    rows = await conn.fetch(
+        "SELECT key FROM memories WHERE namespace=$1 AND scope=$2 AND user_id=$3 "
+        "AND (key=$4 OR key LIKE $5)",
+        WATCH_NAMESPACE, WATCH_SCOPE, WATCH_USER_ID,
+        f"watch/{seat}@{short}",
+        f"watch/{seat}@{short}.%",
+    )
+    if not rows:
+        return key
+    keys = [r["key"] for r in rows]
+    if key in keys:
+        return key
+    return keys[0]
 
 
 def _claim_key(seat: str, listen_set: list[str] | None,
@@ -187,6 +211,7 @@ async def watch_claim(
     key = _claim_key(seat, normalized, host)
     pool = await get_pool()
     async with pool.acquire() as conn:
+        key = await _coalesce_shared_claim_key(conn, seat, key)
         # Try the free-slot insert first; the 5-tuple unique key settles
         # same-instant races (one INSERT wins, the loser falls through).
         inserted = await conn.fetchval(
@@ -433,7 +458,7 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
         k = r["key"]
         row_host = (k.split("@", 1)[1] if "@" in k
                     else _host_of(seat, md.get("listen_set"), md.get("host")))
-        parsed.append((row_host, bool(r["fresh"]), md))
+        parsed.append((_short_host(row_host), bool(r["fresh"]), md))
     if seat in SEAT_EXEMPT_IDENTITIES and h:
         mine = [p for p in parsed if p[0] == h]
         elsewhere = sorted({p[0] or "unknown" for p in parsed
