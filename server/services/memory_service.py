@@ -2455,20 +2455,35 @@ async def presence_farewell(identity: str, project: str,
         seat_nonce = ((smd or {}).get("session_nonce") or "").strip() or None
         if seat_nonce and reported and seat_nonce != reported:
             return False
-        pmd["farewell_at"] = now.isoformat()
+        # Merge only the farewell keys. Never write back the blob we read —
+        # a heartbeat can update `sessions`/`last_seen` between the occupant
+        # check and this UPDATE (SEND-ADVISORY-STALE-1 F1).
         if reported:
-            pmd["farewell_nonce"] = reported
+            updated = await conn.execute(
+                """
+                UPDATE memories
+                SET metadata = COALESCE(metadata, '{}'::jsonb)
+                    || jsonb_build_object(
+                           'farewell_at', $1::text,
+                           'farewell_nonce', $2::text)
+                WHERE namespace = $3 AND scope = $4 AND user_id = $5 AND key = $6
+                """,
+                now.isoformat(), reported,
+                PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
+                f"presence/{identity}",
+            )
         else:
-            pmd.pop("farewell_nonce", None)
-        updated = await conn.execute(
-            """
-            UPDATE memories
-            SET metadata = $1::jsonb
-            WHERE namespace = $2 AND scope = $3 AND user_id = $4 AND key = $5
-            """,
-            json.dumps(pmd),
-            PRESENCE_NAMESPACE, PRESENCE_SCOPE, project, f"presence/{identity}",
-        )
+            updated = await conn.execute(
+                """
+                UPDATE memories
+                SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'farewell_nonce')
+                    || jsonb_build_object('farewell_at', $1::text)
+                WHERE namespace = $2 AND scope = $3 AND user_id = $4 AND key = $5
+                """,
+                now.isoformat(),
+                PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
+                f"presence/{identity}",
+            )
     return updated != "UPDATE 0"
 
 

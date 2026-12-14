@@ -7,6 +7,9 @@ evidence lived on the presence row keyed by NAME until the successor's
 first heartbeat; a claim is the moment the name changes hands.
 """
 
+import json
+
+import asyncpg
 import pytest
 
 
@@ -170,3 +173,51 @@ async def test_predecessor_farewell_after_reissue_does_not_libel_successor(
 
     payload = await _send_action(client, seat)
     assert not _exit_warning(payload), payload
+
+
+@pytest.mark.asyncio
+async def test_farewell_merge_keeps_a_concurrent_sessions_write(
+        client, db_pool, monkeypatch):
+    """F1: farewell must not clobber a heartbeat that lands mid-write.
+
+    presence_farewell still reads metadata to decide the occupant, then
+    merges farewell keys in one UPDATE. A sessions change between that
+    read and that write has to survive.
+    """
+    seat = await _claim(client, S1_KEY, S1_NONCE)
+    await _beat(client, seat, S1_NONCE)
+    key = f"presence/{seat}"
+    original = asyncpg.Connection.fetchrow
+
+    async def fetchrow(self, query, *args, **kwargs):
+        row = await original(self, query, *args, **kwargs)
+        sql = query if isinstance(query, str) else ""
+        if (args and str(args[-1]) == key
+                and "SELECT" in sql.upper() and "metadata" in sql):
+            async with db_pool.acquire() as other:
+                await other.execute(
+                    """
+                    UPDATE memories
+                    SET metadata = jsonb_set(
+                            COALESCE(metadata, '{}'::jsonb),
+                            '{sessions}', $1::jsonb, true)
+                    WHERE scope = 'presence' AND user_id = $2 AND key = $3
+                    """,
+                    json.dumps({"concurrent": {"last_seen": "now"}}),
+                    PROJECT, key,
+                )
+        return row
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", fetchrow)
+    await _farewell(client, seat, S1_NONCE)
+
+    async with db_pool.acquire() as conn:
+        md = await conn.fetchval(
+            "SELECT metadata FROM memories WHERE scope = 'presence' AND key = $1",
+            key,
+        )
+    if isinstance(md, str):
+        md = json.loads(md)
+    assert md.get("farewell_at"), md
+    assert md.get("farewell_nonce") == S1_NONCE, md
+    assert "concurrent" in (md.get("sessions") or {}), md
