@@ -481,6 +481,10 @@ async def _upsert_memory(
                 expires_at = EXCLUDED.expires_at,
                 metadata = EXCLUDED.metadata,
                 owner = EXCLUDED.owner,
+                created_at = CASE
+                    WHEN memories.metadata->>'status' = ANY($14::text[]) THEN NOW()
+                    ELSE memories.created_at
+                END,
                 last_used_at = NOW()
             RETURNING (xmax = 0) AS created
             """,
@@ -497,6 +501,7 @@ async def _upsert_memory(
             expires_at,
             metadata_json,
             owner,
+            HIDDEN_STATUSES,
         )
 
 
@@ -531,8 +536,8 @@ async def memory_get(
     exists per logical key going forward — the tiebreak only ever decides
     among LEGACY twins, and that ambiguity retires organically as keys are
     rewritten. (``created_at``/``last_used_at`` deliberately do NOT rank
-    authority in general: the upsert updates value in place without touching
-    ``created_at``, and reads bump ``last_used_at``. See
+    authority in general: overwriting a live row preserves ``created_at``,
+    and reads bump ``last_used_at``. See
     decision/mem-6-design-write-supersedes-read-collapses.)
     """
     namespace, key, scope, user_id, project = _normalize_key_fields(
