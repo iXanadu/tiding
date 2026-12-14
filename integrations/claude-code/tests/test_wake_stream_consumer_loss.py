@@ -143,3 +143,69 @@ def test_bridge_banner_only_when_uncovered_and_only_for_claude(monkeypatch):
     # that does not return
     monkeypatch.setattr(srv, "resolve_provider", lambda: "grok")
     assert srv._wake_stream_banner() == ""
+
+
+@pytest.fixture
+def covered_banner(monkeypatch):
+    from unittest.mock import Mock
+    from engram_mcp import server as srv
+
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"state": "covered", "seat": "test"})
+    monkeypatch.setattr(srv, "_SHOWN_ONCE", set())
+    monkeypatch.setitem(srv._WATCHER_SUP, "fifo", "/tmp/test.fifo")
+    monkeypatch.setattr(srv, "resolve_provider", lambda: "claude")
+    monkeypatch.delenv("ENGRAM_WAKE_BY_LAUNCHER", raising=False)
+    clock = Mock(return_value=0)
+    count = Mock(return_value=0)
+    monkeypatch.setattr(srv.time, "monotonic", clock)
+    monkeypatch.setattr(iw, "count_fifo_readers", count)
+    return srv, clock, count
+
+
+def test_covered_banner_after_two_zero_checks(covered_banner):
+    srv, clock, count = covered_banner
+    assert srv._wake_stream_banner() == ""
+    clock.return_value = 59
+    assert srv._wake_stream_banner() == ""
+    clock.return_value = 60
+    full = srv._wake_stream_banner()
+    assert "store says covered, 0 readers on this box's FIFO" in full
+    assert "Never launch engram-inbox-wait" in full
+    short = srv._wake_stream_banner()
+    assert "Never launch engram-inbox-wait" not in short
+    assert srv._watcher_attach_command() in full and srv._watcher_attach_command() in short
+    assert count.call_count == 2
+    clock.return_value = 120
+    count.return_value = 1
+    assert srv._wake_stream_banner() == ""
+
+
+def test_covered_banner_survives_unknown_count_until_reader_returns(covered_banner):
+    srv, clock, count = covered_banner
+    count.side_effect = [0, 0, None, 1]
+    assert srv._wake_stream_banner() == ""
+    clock.return_value = 60
+    assert "WAKE STREAM NOT COVERED" in srv._wake_stream_banner()
+    clock.return_value = 120
+    assert "WAKE STREAM NOT COVERED" in srv._wake_stream_banner()
+    assert srv._WATCH_STATE["zero_checks"] == 2
+    clock.return_value = 180
+    assert srv._wake_stream_banner() == ""
+
+
+def test_covered_banner_unknown_does_not_advance_and_reader_resets(covered_banner):
+    srv, clock, count = covered_banner
+    count.side_effect = [None, 0, 1, 0, None]
+    for clock.return_value in (0, 60, 120, 180, 240):
+        assert srv._wake_stream_banner() == ""
+    assert count.call_count == 5
+
+
+@pytest.mark.parametrize("provider,launcher", [("codex", "0"), ("claude", "1")])
+def test_covered_banner_skips_external_readers(covered_banner, monkeypatch, provider, launcher):
+    srv, clock, count = covered_banner
+    monkeypatch.setattr(srv, "resolve_provider", lambda: provider)
+    monkeypatch.setenv("ENGRAM_WAKE_BY_LAUNCHER", launcher)
+    for clock.return_value in (0, 60):
+        assert srv._wake_stream_banner() == ""
+    count.assert_not_called()
