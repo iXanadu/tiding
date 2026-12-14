@@ -1015,13 +1015,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: the checker's scope was never stated in its own output
   · Found: tiding-website launch
 
-- **RECLAIM-CREATED-FLAG-1** *(DEGRADING, builder report 2026-12-14)*
-  `class:absence-vs-failure` Reclaiming a superseded or deletion-requested
-  slot answers `created` two ways: a plain store and a store with a matching
-  version return `created=False`, while a create-only store (`if_match=""`)
-  returns `created=True`. Readers already treated the slot as empty, so all
-  three should say the same. Pick one answer and test all three paths.
-  · Status: OPEN · Root: memory_service store paths · Found: RECLAIM-CREATED-AT-1 build
+- **CREATED-FLAG-TEST-1** *(DEGRADING, review finding 2026-12-14)* No test
+  asserts that a store with a matching version over a LIVE row returns
+  `created=False`, so a fix that always answered `created=True` on that path
+  would stay green. Add the one assertion beside the existing matching-version
+  test.
+  · Status: OPEN · Root: tests for the store created flag · Found: RECLAIM-CREATED-FLAG-1 review
 
 - **PYVER-1** Fleet Python patch drift, measured 2026-08-18: within every
   box the server venv and bridge venv MATCH (the owner's feared skew does

@@ -89,7 +89,7 @@ async def _seed_foreign_drained(conn, status="superseded", scope="project"):
 @pytest.mark.parametrize("if_match", [None, compute_version(STALE_VALUE)], ids=["plain", "matching-version"])
 async def test_store_reclaims_foreign_owned_slot(enforced_client, status, scope, if_match):
     try:
-        _, tok = await ps.create_principal(
+        principal, tok = await ps.create_principal(
             name="bricks-claude", type="agent",
             write_namespaces=[NS], read_namespaces=[NS],
         )
@@ -104,6 +104,7 @@ async def test_store_reclaims_foreign_owned_slot(enforced_client, status, scope,
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert resp.status_code == 200, resp.text
+        assert resp.json()["created"] is True
 
         got = await enforced_client.post(
             "/memory/get",
@@ -116,6 +117,14 @@ async def test_store_reclaims_foreign_owned_slot(enforced_client, status, scope,
         assert datetime.fromisoformat(body["memory"]["created_at"]) >= started_at
 
         async with pool.acquire() as conn:
+            audited_created = await conn.fetchval(
+                """
+                SELECT (detail::jsonb->>'created')::boolean FROM audit_log
+                WHERE action = 'memory.set' AND principal_id = $1
+                """,
+                principal["id"],
+            )
+            assert audited_created is resp.json()["created"]
             row = await conn.fetchrow(
                 """
                 SELECT owner, value, metadata->>'status' AS status

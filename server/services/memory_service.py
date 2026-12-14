@@ -214,7 +214,7 @@ async def memory_set(
     """Store or update a memory with its embedding.
 
     Returns ``(key, created, version)`` — ``created=False`` means this write
-    OVERWROTE an existing value; ``version`` is the content hash of what is
+    overwrote a live value; ``version`` is the content hash of what is
     now stored, for a caller that intends to read-modify-write it later.
 
     ``if_match`` (MEM-4) makes the write conditional: it proceeds only if the
@@ -263,31 +263,27 @@ async def memory_set(
         # is lost). SELECT ... FOR UPDATE serialises concurrent conditional
         # writers on the same key; the row is held only for this statement
         # pair, never across a client's think-time.
-        async with (
-            conn.transaction()
-            if (if_match is not None or enforce_owner)
-            else _null_ctx()
-        ):
-            # SUPERSEDE-BRICKS-KEY-1: a drained (superseded / deletion_requested)
-            # row must not reserve its unique slot. Ownership and create-only
-            # both consult this once under FOR UPDATE so the check and the
-            # write stay one transaction.
-            existing = None
-            if enforce_owner or if_match == "":
-                existing = await conn.fetchrow(
-                    """
-                    SELECT owner, metadata->>'status' AS lifecycle_status
-                    FROM memories
-                    WHERE namespace = $1 AND key = $2 AND scope = $3
-                      AND user_id IS NOT DISTINCT FROM $4
-                      AND project IS NOT DISTINCT FROM $5
-                    FOR UPDATE
-                    """,
-                    namespace, key, scope, user_id, project,
-                )
+        async with conn.transaction():
+            # A hidden row counts as an empty slot. Lock its prior status
+            # because the upsert replaces metadata even on a reclaim.
+            existing = await conn.fetchrow(
+                """
+                SELECT owner, metadata->>'status' AS lifecycle_status,
+                       CASE WHEN $6::boolean THEN value END AS value
+                FROM memories
+                WHERE namespace = $1 AND key = $2 AND scope = $3
+                  AND user_id IS NOT DISTINCT FROM $4
+                  AND project IS NOT DISTINCT FROM $5
+                FOR UPDATE
+                """,
+                namespace, key, scope, user_id, project, bool(if_match),
+            )
+            drained = (
+                existing is not None
+                and existing["lifecycle_status"] in HIDDEN_STATUSES
+            )
             if enforce_owner and existing is not None:
                 existing_owner = existing["owner"]
-                drained = existing["lifecycle_status"] in HIDDEN_STATUSES
                 # A NULL owner is a row that predates the column (12,525 of
                 # them at the time of writing). It is allowed through rather
                 # than locked away: refusing would make the legacy corpus
@@ -310,7 +306,7 @@ async def memory_set(
                     raise OwnershipConflict(existing_owner, owner)
             if if_match == "":
                 # MUST-NOT-EXIST is a different problem from must-match, and
-                # the row lock below cannot solve it: SELECT ... FOR UPDATE has
+                # the row lock above cannot solve it: SELECT ... FOR UPDATE has
                 # nothing to lock when the row does not exist yet. Two writers
                 # racing on a fresh key both read "absent", both pass, and the
                 # second one's upsert takes the DO UPDATE branch straight over
@@ -330,10 +326,7 @@ async def memory_set(
                 # Reclaim it via upsert and report created=True — the caller
                 # asked for a fresh key, and default reads already treated the
                 # slot as empty.
-                if (
-                    existing is not None
-                    and existing["lifecycle_status"] in HIDDEN_STATUSES
-                ):
+                if drained:
                     await _upsert_memory(
                         conn, namespace, key, value, scope, user_id, project,
                         tags, tags_search, embedding, search_text, expires_at,
@@ -358,16 +351,7 @@ async def memory_set(
                     raise VersionConflict(current, compute_version(current))
                 return key, True, compute_version(value)
             if if_match is not None:
-                current = await conn.fetchval(
-                    """
-                    SELECT value FROM memories
-                    WHERE namespace = $1 AND key = $2 AND scope = $3
-                      AND user_id IS NOT DISTINCT FROM $4
-                      AND project IS NOT DISTINCT FROM $5
-                    FOR UPDATE
-                    """,
-                    namespace, key, scope, user_id, project,
-                )
+                current = existing["value"] if existing is not None else None
                 if compute_version(current) != if_match:
                     raise VersionConflict(current, compute_version(current))
             row = await _upsert_memory(
@@ -421,7 +405,7 @@ async def memory_set(
                 """,
                 namespace, key, scope, project, user_id, json.dumps(stamp),
             )
-    return key, bool(row["created"]), compute_version(value)
+    return key, drained or bool(row["created"]), compute_version(value)
 
 
 async def _insert_if_absent(
@@ -449,12 +433,6 @@ async def _insert_if_absent(
         namespace, key, value, scope, user_id, project, tags, tags_search,
         embedding, search_text, expires_at, metadata_json, owner,
     )
-
-
-@contextlib.asynccontextmanager
-async def _null_ctx():
-    """No-op async context — keeps the unconditional path transaction-free."""
-    yield
 
 
 async def _upsert_memory(
