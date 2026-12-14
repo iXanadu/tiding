@@ -12,9 +12,12 @@ from server.services import address_roles, project_alias
 
 # Counts include asyncpg transaction and pool-reset statements.
 # Release and get use the presence and owner-label behavior from 80baaca.
-BASELINE_SHA = "2edc396"
+# SEND-ADVISORY-STALE-1: claim/renew void predecessor farewell on presence
+# (+1 UPDATE); send consults the seat claim row when composing the advisory
+# (+1 SELECT).
+BASELINE_SHA = "staleadv"
 BASELINE_COUNTS = {
-    "claim": 10, "renew": 6, "send": 15, "list": 7,
+    "claim": 11, "renew": 7, "send": 16, "list": 7,
     "ack": 4, "resolve": 4, "archive": 7, "release": 8,
 }
 # SHA-256 of the exact off-mode SQL strings, including whitespace.

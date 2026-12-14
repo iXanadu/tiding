@@ -719,6 +719,34 @@ async def _try_takeover(conn, seat: str, project: str, meta: dict,
     return row is not None
 
 
+async def _supersede_presence_exit(
+    conn, seat: str, project: str, session_nonce: str | None,
+) -> None:
+    """Void predecessor exit evidence on this name (SEND-ADVISORY-STALE-1).
+
+    ``farewell_at`` is stamped on ``presence/<seat>``, keyed by NAME. A new
+    claim is the occupant change; waiting for the successor's first heartbeat
+    left a send-time advisory describing the previous holder. Drop the stamp
+    unless it already names THIS incarnation (same-nonce refresh after its
+    own goodbye keeps the fact).
+    """
+    nonce = (session_nonce or "").strip() or None
+    await conn.execute(
+        """
+        UPDATE memories
+        SET metadata = COALESCE(metadata, '{}'::jsonb)
+                       - 'farewell_at' - 'farewell_nonce'
+        WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND key = $4
+          AND (
+                $5::text IS NULL
+                OR COALESCE(metadata->>'farewell_nonce', '') = ''
+                OR metadata->>'farewell_nonce' IS DISTINCT FROM $5
+              )
+        """,
+        SEAT_NAMESPACE, PRESENCE_SCOPE, project, f"presence/{seat}", nonce,
+    )
+
+
 def _meta(session_key: str, session_nonce: str | None, provider: str,
           host: str | None, superseded: list[str] | None = None,
           runtime: bool = False, preferred: str | None = None,
@@ -1129,6 +1157,8 @@ async def seat_claim(
                                 if moved:
                                     if checking:
                                         await seat_homes.record_grant(conn, preferred, project)
+                                    await _supersede_presence_exit(
+                                        conn, preferred, project, session_nonce)
                                     if report_mail_block:
                                         authz.record_seat_mail_block(preferred)
                                     # Free the old name — unless it still holds
@@ -1192,6 +1222,8 @@ async def seat_claim(
                             )
                             if report_mail_block:
                                 authz.record_seat_mail_block(seat)
+                            await _supersede_presence_exit(
+                                conn, seat, project, session_nonce)
                             # Collapse the duplicates this session accumulated while the
                             # lookup was non-deterministic. One session holds ONE seat per
                             # project — the invariant the UNIQUE index never expressed,
@@ -1412,6 +1444,8 @@ async def seat_claim(
                     if await _try_insert(conn, seat, project, meta, checking=checking):
                         if checking:
                             await seat_homes.record_grant(conn, seat, project)
+                        await _supersede_presence_exit(
+                            conn, seat, project, session_nonce)
                         # LANE-4: a newly allocated occupant may inherit the
                         # lane's read-cursor (succession) — see
                         # _apply_lane_inheritance for the conditions.
@@ -1449,6 +1483,8 @@ async def seat_claim(
                                        older_than=takeover_cutoff):
                     if checking:
                         await seat_homes.record_grant(conn, seat, project)
+                    await _supersede_presence_exit(
+                        conn, seat, project, session_nonce)
                     await _apply_lane_inheritance(conn, seat, project, provider,
                                                   host, session_key)
                     if report_mail_block:

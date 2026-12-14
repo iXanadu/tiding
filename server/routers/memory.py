@@ -1297,6 +1297,13 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                         "expect a reply. Check memory_roster before dividing "
                         "work or handing off."
                     )
+                elif info.get("holder_changed"):
+                    # SEND-ADVISORY-STALE-1: a successor claimed this name
+                    # and has not heartbeated yet. Mail is queued for them;
+                    # do not describe the predecessor's exit as theirs.
+                    warnings.append(
+                        f"{addr}: holder just changed; delivery pending"
+                    )
         # Step 8 typo detection (ADDR-2 doctrine: warn, never reject) —
         # fires regardless of intent: a typo'd fyi is just as lost. A known
         # root, a person, an exempt role, or any address a session has ever
@@ -1819,6 +1826,7 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
             await presence_farewell(
                 identity=req.identity, project=req.project,
                 authz=decision("/memory/presence/farewell", principal),
+                session_nonce=req.session_nonce,
             )
             return PresenceUpdateResponse(
                 status="ok", identity=req.identity, state=req.state, collision=None

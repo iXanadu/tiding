@@ -2377,7 +2377,8 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
 
 
 async def presence_farewell(identity: str, project: str,
-                            authz: Decision | None = None) -> bool:
+                            authz: Decision | None = None,
+                            session_nonce: str | None = None) -> bool:
     """Record that a watcher OBSERVED this session's process exit.
 
     Narrow, like presence_watcher_beat, and for the same reasons: merges with
@@ -2390,6 +2391,11 @@ async def presence_farewell(identity: str, project: str,
     session, not evidence that anything is alive at this address; refreshing
     the clock would extend the very lease the farewell exists to shorten.
 
+    Keyed by SESSION, not only by name (SEND-ADVISORY-STALE-1): the stamp
+    records which incarnation died. If the seat already names a different
+    occupant, this goodbye is about a predecessor and must not libel the
+    successor.
+
     ⚠️ The asymmetry is the whole design. A farewell RECEIVED is evidence of
     death. A farewell NOT received is evidence of NOTHING — a watcher that was
     killed itself sends nothing, and so does a machine that lost power. Any
@@ -2398,32 +2404,69 @@ async def presence_farewell(identity: str, project: str,
     """
     identity = identity.lower()
     project = project.lower()
+    reported = (session_nonce or "").strip() or None
     now = datetime.now(timezone.utc)
     pool = await get_pool()
     checking = bool(authz and authz.checking)
     async with pool.acquire() as conn, (conn.transaction() if checking else contextlib.nullcontext()):
         if checking:
             await lock_names(conn, "seat", [identity])
-        if authz and authz.checking and not authz.admin:
-            owner = await conn.fetchval(
+        seat_row = await conn.fetchrow(
+            """
+            SELECT metadata FROM memories
+            WHERE namespace = $1 AND scope = $2 AND project = $3 AND key = $4
+            """,
+            INBOX_NAMESPACE, SEAT_SCOPE, canonical_project(project), f"seat/{identity}",
+        )
+        if seat_row is None:
+            seat_row = await conn.fetchrow(
                 """
-                SELECT metadata->>'claimant_principal' FROM memories
+                SELECT metadata FROM memories
                 WHERE namespace = $1 AND scope = $2 AND project = $3 AND key = $4
                 """,
-                INBOX_NAMESPACE, SEAT_SCOPE, canonical_project(project), f"seat/{identity}",
+                INBOX_NAMESPACE, SEAT_SCOPE, project, f"seat/{identity}",
             )
+        if authz and authz.checking and not authz.admin:
+            smd = seat_row["metadata"] if seat_row else None
+            if isinstance(smd, str):
+                smd = json.loads(smd)
+            owner = (smd or {}).get("claimant_principal")
             if not authz.name or owner != authz.name:
                 authz.refuse("seat_claimant_required", identity)
+        presence = await conn.fetchrow(
+            """
+            SELECT metadata FROM memories
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND key = $4
+            """,
+            PRESENCE_NAMESPACE, PRESENCE_SCOPE, project, f"presence/{identity}",
+        )
+        if presence is None:
+            return False
+        pmd = presence["metadata"] or {}
+        if isinstance(pmd, str):
+            pmd = json.loads(pmd)
+        if not reported:
+            sessions = pmd.get("sessions") or {}
+            if isinstance(sessions, dict) and len(sessions) == 1:
+                reported = next(iter(sessions))
+        smd = seat_row["metadata"] if seat_row else None
+        if isinstance(smd, str):
+            smd = json.loads(smd)
+        seat_nonce = ((smd or {}).get("session_nonce") or "").strip() or None
+        if seat_nonce and reported and seat_nonce != reported:
+            return False
+        pmd["farewell_at"] = now.isoformat()
+        if reported:
+            pmd["farewell_nonce"] = reported
+        else:
+            pmd.pop("farewell_nonce", None)
         updated = await conn.execute(
             """
             UPDATE memories
-            SET metadata = jsonb_set(
-                    COALESCE(metadata, '{}'::jsonb),
-                    '{farewell_at}', to_jsonb($1::text), true
-                )
+            SET metadata = $1::jsonb
             WHERE namespace = $2 AND scope = $3 AND user_id = $4 AND key = $5
             """,
-            now.isoformat(),
+            json.dumps(pmd),
             PRESENCE_NAMESPACE, PRESENCE_SCOPE, project, f"presence/{identity}",
         )
     return updated != "UPDATE 0"
@@ -2486,8 +2529,25 @@ async def _death_by_seat(conn, project: str | None) -> dict[str, dict]:
                 "cause": md.get("cause"),
                 "graceful": md.get("graceful"),
                 "certified_by": md.get("certified_by"),
+                "session_nonce": md.get("session_nonce"),
             }
     return out
+
+
+def _as_aware(value) -> datetime | None:
+    """Parse a datetime or ISO string; None if missing or unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        t = value
+    else:
+        try:
+            t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t
 
 
 def _death_for(ident: str, death_by_seat: dict[str, dict],
@@ -2758,6 +2818,17 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
             """,
             PRESENCE_NAMESPACE, DEATH_SCOPE, SEAT_USER_ID, addresses,
         )
+        seat_names = {a for a in addresses}
+        seat_names.update(r["key"].removeprefix("presence/") for r in rows)
+        seat_rows = await conn.fetch(
+            """
+            SELECT key, metadata, last_used_at FROM memories
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3
+              AND key = ANY($4::text[])
+            """,
+            PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
+            [f"seat/{n}" for n in seat_names],
+        )
     death_by_seat: dict[str, dict] = {}
     for r in death_rows:
         dmd = r["metadata"] or {}
@@ -2770,7 +2841,18 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
                 "died_at": dmd.get("died_at"), "cause": dmd.get("cause"),
                 "graceful": dmd.get("graceful"),
                 "certified_by": dmd.get("certified_by"),
+                "session_nonce": dmd.get("session_nonce"),
             }
+    claim_by_seat: dict[str, dict] = {}
+    for r in seat_rows:
+        smd = r["metadata"] or {}
+        if isinstance(smd, str):
+            smd = json.loads(smd)
+        name = r["key"].removeprefix("seat/")
+        claim_by_seat[name] = {
+            "claimed_at": _as_aware(smd.get("claimed_at")) or r["last_used_at"],
+            "session_nonce": (smd.get("session_nonce") or "").strip() or None,
+        }
     now = datetime.now(timezone.utc)
     # Freshest listener per address wins. `state=done` rows are retired
     # sessions and never speak for a group address (a seat address is still
@@ -2796,6 +2878,35 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
     for addr, (last_seen, md, ident) in best.items():
         age = (now - last_seen).total_seconds()
         watcher_alive, watcher_seen = _watcher_state(md, now)
+        claim = claim_by_seat.get(ident) or claim_by_seat.get(addr)
+        claim_at = claim["claimed_at"] if claim else None
+        claim_nonce = claim["session_nonce"] if claim else None
+        farewell_at = md.get("farewell_at")
+        farewell_nonce = (md.get("farewell_nonce") or "").strip() or None
+        # SEND-ADVISORY-STALE-1: predecessor exit on the NAME is void once a
+        # newer occupant has claimed, even before that occupant's first beat.
+        if claim_at is not None:
+            fa = _as_aware(farewell_at)
+            if fa is not None and fa < claim_at:
+                farewell_at = None
+                farewell_nonce = None
+            if farewell_nonce and claim_nonce and farewell_nonce != claim_nonce:
+                farewell_at = None
+            if watcher_seen is not None and watcher_seen < claim_at:
+                watcher_alive, watcher_seen = None, None
+            if last_seen < claim_at:
+                last_seen = claim_at
+                age = (now - last_seen).total_seconds()
+        death = _death_for(
+            ident, death_by_seat, last_seen, watcher_seen, claim_at)
+        if (death and claim_nonce and death.get("session_nonce")
+                and death["session_nonce"] != claim_nonce):
+            death = None
+        sessions = md.get("sessions") or {}
+        holder_changed = bool(
+            claim_nonce
+            and (not isinstance(sessions, dict) or claim_nonce not in sessions)
+        )
         # Facts only, same discipline as the roster. The caller composing a
         # warning gets watcher_alive and age and decides what they mean — the
         # store attests, it does not judge. (`state` was dropped here too on
@@ -2812,9 +2923,10 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
             # minutes and a silent watcher 5, and a seat abandoned inside those
             # warns about nothing. A watcher that saw the process go reports it
             # on its next poll.
-            "farewell_at": md.get("farewell_at"),
+            "farewell_at": farewell_at,
             # Same certificate the roster serves, at the moment of the send.
-            "death": _death_for(ident, death_by_seat, last_seen, watcher_seen),
+            "death": death,
+            "holder_changed": holder_changed,
         }
     return out
 
