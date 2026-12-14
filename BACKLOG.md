@@ -1925,15 +1925,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
 
-- **DEPS-UPPER-1** *(DEGRADING, builder reports 2026-12-14, seen twice)*
-  `pyproject.toml` gives only lower bounds (`fastapi>=0.115.0`, ...), so a
-  fresh install today resolves to releases the server does not run on:
-  FastAPI 0.166 breaks a standby route check, and Transformers 5.27 breaks
-  the embedding model (a missing attention-mask method). Production and dev
-  venvs work only because they were installed earlier. A stranger's first
-  install fails. Fix: pin or cap the known-good versions and prove a clean
-  venv install passes the suite.
-  · Status: OPEN · Root: pyproject.toml dependency bounds · Found: macwork clean-clone builders
+- **DEPS-FLOAT-1** *(DEGRADING, found in review 2026-12-14)*
+  The server caps fastapi, starlette, transformers and sentence-transformers,
+  but torch, tokenizers and huggingface-hub still float. A fresh install
+  today resolves torch 2.15 (production runs 2.10); the suite passed on it,
+  but the next torch release can break a stranger's first install the way
+  Transformers 5.27 did. The bridge (`integrations/claude-code`) has lower
+  bounds only as well; no breakage measured there yet.
+  · Status: OPEN · Root: pyproject.toml transitive dependencies · Found: DEPS-UPPER-1 review
 
 - **BRIDGE-NS-1** *(found 2026-11-02, an off-fleet agent's first writes)*
   `class:wrong-default` DEGRADING. The bridge writes to a hardcoded default
