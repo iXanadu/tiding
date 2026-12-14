@@ -1375,6 +1375,44 @@ async def test_inbox_wait_returns_new_mail_and_filters(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_inbox_wait_cursor_equals_watermark(client, db_pool, monkeypatch):
+    """PERF-POLL-1: wait responses carry watermark − 1µs as `cursor`."""
+    from datetime import datetime, timedelta, timezone
+    from server.routers import memory as mem
+
+    await _cleanup_inbox(db_pool)
+    fixed = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+    async def _wm(connection=None):
+        return fixed
+
+    monkeypatch.setattr(mem, "commit_watermark", _wm)
+
+    r = await client.post("/memory/inbox/wait", json={
+        "listen_set": ["cursortest"], "timeout_seconds": 0,
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["status"] == "timeout"
+    got = datetime.fromisoformat(data["cursor"].replace("Z", "+00:00"))
+    assert got == fixed - timedelta(microseconds=1)
+
+    payload = {"to": "cursortest", "body": "wake", "from_": "peer@elsewhere",
+               "intent": "action"}
+    assert (await client.post("/memory/send", json=payload)).status_code == 200
+    r = await client.post("/memory/inbox/wait", json={
+        "listen_set": ["cursortest"], "reader_identity": "cursortest@m",
+        "timeout_seconds": 0,
+        "since": "2026-12-01T00:00:00Z",
+    })
+    data = r.json()
+    assert data["status"] == "ok"
+    got = datetime.fromisoformat(data["cursor"].replace("Z", "+00:00"))
+    assert got == fixed - timedelta(microseconds=1)
+    await _cleanup_inbox(db_pool)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("change", "authz_mode", "require_auth"),
     [("revoke", "off", False), ("deactivate", "enforce", True), ("rotate", "report", True)],

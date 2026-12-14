@@ -123,6 +123,204 @@ def _auth_error_code(e: Exception) -> int | None:
     return None
 
 
+# InboxWaitRequest.timeout_seconds is capped at 300 server-side.
+HELD_WAIT_TIMEOUT_SECONDS = 300.0
+# server WATCHER_STALE_AFTER_SECONDS = 300; keep ≥3× slack.
+WATCHER_PRESENCE_EVERY_SECONDS = 100.0
+
+
+def _wait_fallback_error(e: Exception) -> bool:
+    """Pre-slice-1 / standby / transport-timeout: use today's poll this cycle."""
+    if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 405):
+        return True
+    if isinstance(e, httpx.TimeoutException):
+        return True
+    return False
+
+
+def _parse_ts(value: str | None) -> _dt.datetime | None:
+    if not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt
+
+
+def _wait_cursor(result: dict | None) -> str | None:
+    """Next `since`: server cursor, else max created_at of returned items.
+
+    Never a client clock. Missing cursor (pre-slice-2 server) falls back to
+    the newest item stamp; a timeout with no items leaves since unset.
+    """
+    if not result:
+        return None
+    raw = result.get("cursor")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    best_dt = None
+    best = None
+    for m in result.get("messages") or []:
+        ts = m.get("created_at")
+        dt = _parse_ts(ts) if isinstance(ts, str) else None
+        if dt is not None and (best_dt is None or dt > best_dt):
+            best_dt, best = dt, ts
+    for w in result.get("wakes") or []:
+        ts = w.get("at") or w.get("created_at")
+        dt = _parse_ts(ts) if isinstance(ts, str) else None
+        if dt is not None and (best_dt is None or dt > best_dt):
+            best_dt, best = dt, ts
+    return best
+
+
+async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set) -> list:
+    """One-shot wake fetch (fallback / non-follow). Auth errors propagate."""
+    try:
+        wresp = await client.wake_poll(
+            listen_set=listen_set, reader_identity=reader_identity)
+    except Exception as we:
+        if _auth_error_code(we):
+            raise
+        return []
+    wakes = []
+    for w in (wresp.get("wakes") or []):
+        wid = w.get("id")
+        if not wid or wid in seen:
+            continue
+        seen.add(wid)
+        _emit_wake(w)
+        wakes.append(w)
+    return wakes
+
+
+def _ingest_wait_payload(result: dict, seen: set, reader_identity: str) -> tuple[list, list]:
+    """Apply seen/self-echo/fyi to a held-wait body. Returns (fresh, wakes)."""
+    own = _own_addresses(reader_identity)
+    fresh = []
+    for m in result.get("messages") or []:
+        mid = m.get("id")
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        sender = (m.get("from") or m.get("from_") or "").strip().lower()
+        if sender and sender in own:
+            print(f"inbox-wait: skip self-echo {mid} (from {sender!r})",
+                  file=sys.stderr, flush=True)
+            continue
+        if (m.get("intent") or "").strip().lower() == "fyi":
+            print(f"inbox-wait: skip fyi {mid} (no wake)", file=sys.stderr, flush=True)
+            continue
+        fresh.append(m)
+    wakes = []
+    for w in result.get("wakes") or []:
+        wid = w.get("id")
+        if not wid or wid in seen:
+            continue
+        seen.add(wid)
+        _emit_wake(w)
+        wakes.append(w)
+    return fresh, wakes
+
+
+class WatchDisplaced(Exception):
+    """Watch claim lost while a held wait was in flight."""
+
+
+async def _held_wait_interruptible(
+    client, listen_set, reader_identity, since, hold_s, *,
+    poll_interval, claim_state, project_dir, watched,
+):
+    """Hold /memory/inbox/wait, but keep beating coverage on poll_interval.
+
+    WATCH_EXPIRY_SECONDS is 150; a 300 s hold without beats would expire the
+    claim. Slice the wait so orphan / FIFO / claim-beat still run.
+    """
+    wait_task = asyncio.create_task(client.inbox_wait(
+        listen_set=listen_set,
+        reader_identity=reader_identity,
+        since=since,
+        timeout_seconds=hold_s,
+    ))
+    next_beat = time.monotonic() + (poll_interval if poll_interval else 1e9)
+    next_presence = time.monotonic() + WATCHER_PRESENCE_EVERY_SECONDS
+    try:
+        while True:
+            if _orphaned():
+                wait_task.cancel()
+                break
+            if _fifo_mode() and not _fifo_has_reader(_FIFO_PATH):
+                _reattach_fifo(reason="no reader on the FIFO (probe)")
+            slice_s = 1.0
+            if poll_interval:
+                slice_s = min(slice_s, max(0.0, next_beat - time.monotonic()))
+            slice_s = min(slice_s, max(0.0, next_presence - time.monotonic()))
+            done, _ = await asyncio.wait({wait_task}, timeout=slice_s or 0.05)
+            if wait_task in done:
+                return wait_task.result()
+            now = time.monotonic()
+            if poll_interval and now >= next_beat:
+                if claim_state is not None:
+                    wv = await claim_state.beat(client)
+                    if wv == "displaced":
+                        raise WatchDisplaced()
+                next_beat = now + poll_interval
+            if now >= next_presence:
+                await _beat(client, reader_identity, project_dir)
+                next_presence = now + WATCHER_PRESENCE_EVERY_SECONDS
+            if watched and process_is_gone(*watched):
+                # Let the outer loop count consecutive observations; just
+                # don't block the full hold when the session is already gone.
+                pass
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            try:
+                await wait_task
+            except (asyncio.CancelledError, Exception):
+                pass
+    return {"status": "timeout", "messages": [], "wakes": []}
+
+
+async def _fetch_cycle(
+    client, listen_set, reader_identity, seen, since, *,
+    follow, deadline, poll_interval, claim_state, project_dir, watched,
+):
+    """Follow: one held wait. Else (or on 404/405/timeout): list + wake_poll."""
+    if follow:
+        hold = HELD_WAIT_TIMEOUT_SECONDS
+        if deadline is not None:
+            hold = min(hold, max(0.05, deadline - time.monotonic()))
+        try:
+            result = await _held_wait_interruptible(
+                client, listen_set, reader_identity, since, hold,
+                poll_interval=poll_interval, claim_state=claim_state,
+                project_dir=project_dir, watched=watched,
+            )
+        except WatchDisplaced:
+            raise
+        except Exception as e:
+            if _auth_error_code(e) or not _wait_fallback_error(e):
+                raise
+            print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
+                  file=sys.stderr, flush=True)
+            fresh = await _poll(client, listen_set, reader_identity, seen)
+            wakes = await _wake_poll_cycle(
+                client, listen_set, reader_identity, seen)
+            return fresh, wakes, None, True
+        fresh, wakes = _ingest_wait_payload(result or {}, seen, reader_identity)
+        return fresh, wakes, result, False
+
+    fresh = await _poll(client, listen_set, reader_identity, seen)
+    wakes = await _wake_poll_cycle(client, listen_set, reader_identity, seen)
+    return fresh, wakes, None, False
+
+
 # Tailscale's CGNAT range: the private overlay the warning itself recommends.
 _OVERLAY_NET = ipaddress.ip_network("100.64.0.0/10")
 
@@ -1170,6 +1368,8 @@ async def _run(args) -> int:
                 print(f"inbox-wait: seed poll failed ({e})", file=sys.stderr, flush=True)
 
         deadline = (time.monotonic() + args.timeout) if args.timeout else None
+        since = None  # first wait: server defaults to its own now (not our clock)
+        last_watcher_presence = 0.0
         while True:
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
             # by our sibling bridge reaches us WITHOUT a restart.
@@ -1267,9 +1467,21 @@ async def _run(args) -> int:
                 if wv == "unknown":
                     await _sleep_unless_orphaned(args.poll_interval)
                     continue
-            await _beat(client, reader_identity, args.project_dir or None)
+            now_m = time.monotonic()
+            if now_m - last_watcher_presence >= WATCHER_PRESENCE_EVERY_SECONDS:
+                await _beat(client, reader_identity, args.project_dir or None)
+                last_watcher_presence = now_m
             try:
-                fresh = await _poll(client, listen_set, reader_identity, seen)
+                fresh, wakes, wait_result, used_fallback = await _fetch_cycle(
+                    client, listen_set, reader_identity, seen, since,
+                    follow=bool(args.follow), deadline=deadline,
+                    poll_interval=args.poll_interval,
+                    claim_state=claim_state,
+                    project_dir=args.project_dir or None,
+                    watched=watched,
+                )
+            except WatchDisplaced:
+                return EXIT_DISPLACED
             except Exception as e:
                 # AUTH rejection is not transient: retry-forever here means the
                 # server refuses this watcher on every poll while the session
@@ -1287,44 +1499,23 @@ async def _run(args) -> int:
                 # transient server blip (e.g. hosta restart) must not kill a
                 # long-lived --follow watcher; log and keep polling.
                 print(f"inbox-wait: poll error ({e}); retrying", file=sys.stderr, flush=True)
-                fresh = []
+                fresh, wakes, wait_result, used_fallback = [], [], None, False
 
+            nxt = _wait_cursor(wait_result)
+            if nxt:
+                since = nxt
             for m in fresh:
                 _emit(m)
                 if claim_state is not None and m.get("created_at"):
                     ft = claim_state.fetched_through
                     if ft is None or m["created_at"] > ft:
                         claim_state.fetched_through = m["created_at"]
-            # Band D 10a: ephemeral wakes ride the same poll timer. Own try —
-            # a pre-10a server has no endpoint (404) and that must cost this
-            # watcher nothing. The server never pops (shared listen_sets have
-            # several live waiters); `seen` dedupes by wake id like mail.
-            wakes = []
-            try:
-                wresp = await client.wake_poll(
-                    listen_set=listen_set, reader_identity=reader_identity)
-                for w in (wresp.get("wakes") or []):
-                    wid = w.get("id")
-                    if not wid or wid in seen:
-                        continue
-                    seen.add(wid)
-                    _emit_wake(w)
-                    wakes.append(w)
-            except Exception as we:
-                # An AUTH refusal is not additive-degradation: a watcher whose
-                # wake socket is refused on every poll silently misses every
-                # room ping while looking covered — the same fail-open the
-                # mail path already dies loudly on. Anything else (404 from a
-                # pre-10a server, a transient blip) costs nothing.
-                if _auth_error_code(we):
-                    print(_AUTH_FAIL_MSG.format(code=_auth_error_code(we)),
-                          file=sys.stderr, flush=True)
-                    _dying_gasp(
-                        f"server rejected credentials on the wake socket "
-                        f"({_auth_error_code(we)}) — fix the token in "
-                        f"~/.config/engram/identity, then re-arm"
-                    )
-                    return EXIT_AUTH_FAILED
+            if (args.follow and not used_fallback
+                    and (wait_result or {}).get("status") == "ok"
+                    and not fresh and not wakes):
+                # F2: an ok wait that was all seen/echo/fyi would otherwise
+                # re-issue immediately with the same since forever.
+                await _sleep_unless_orphaned(1.0)
             if (fresh or wakes) and not args.follow:
                 return 0  # one-shot: exit on first new mail OR wake
             if deadline is not None and time.monotonic() >= deadline:
@@ -1355,7 +1546,10 @@ async def _run(args) -> int:
                     return 0
             else:
                 gone_seen = 0
-            await _sleep_unless_orphaned(args.poll_interval)
+            # Held wait already slept. Fallback (instant list) still needs the
+            # poll interval so a pre-slice-1 server is not hammered.
+            if used_fallback or not args.follow:
+                await _sleep_unless_orphaned(args.poll_interval)
     except (KeyboardInterrupt, SystemExit):
         raise  # signal paths gasp in main(), where the reason is known
     except Exception as e:
