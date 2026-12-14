@@ -234,7 +234,7 @@ PER SEAT, only after that seat's row — including the seat-DM leg — is
 green. AB's D2 injection (huddle/chat turns) is delivery, not sensing,
 and is not part of any retirement.
 
-## Consumer: a cat-loop, never tail (measured 2026-08-21)
+## Consumer: a builtin read loop, never cat or tail (measured 2026-08-21; WAKE-ORPHAN-1 2026-12-14)
 
 The shipped hint said `tail -F <fifo>`. It is wrong on every platform we
 run. `tail` on a non-regular file reads to EOF before printing (it has to,
@@ -248,15 +248,18 @@ to agents — a two-clause claim with one clause measured, again.
 
 Measured on macOS (`tail -F`, `tail -f`, `tail -n +1 -f`: all silent until
 writer close; `cat`: live, but exits on writer close; `while true; do cat
-FIFO; done`: live AND survives the watcher restarting). The hint now emits:
+FIFO; done`: live AND survives the watcher restarting). A later measurement
+(WAKE-ORPHAN-1): SIGKILL of that loop's shell leaves the `cat` child
+reparented to pid 1, still holding the FIFO, so coverage looks true while
+the session is deaf and a re-arm splits wakes with the orphan. The hint
+now emits a shell-builtin `read` so the FIFO fd dies with the loop:
 
-    while true; do cat <fifo> 2>/dev/null; sleep 1; done
+    while true; do while IFS= read -r l; do printf '%s\n' "$l"; done < <fifo> 2>/dev/null; sleep 1; done
 
-The loop is what `-F` was for (reopen after the writer's end recreates);
+The outer loop is what `-F` was for (reopen after the writer's end recreates);
 the `sleep` keeps a missing FIFO from spinning. `memory_status` prints the
-exact command. Covered by `test_watcher_attach_command_streams_live` in the
-bridge suite, which runs the hinted command for real against a held-open
-writer — the test that would have gone red on `tail`.
+exact command. Covered by `test_watcher_attach_command_streams_live` and
+`test_wake_orphan_reader` in the bridge suite.
 
 ## Consumer loss is EPIPE, not a stall (measured 2026-08-21 11:53Z)
 

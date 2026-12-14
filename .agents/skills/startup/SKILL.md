@@ -101,7 +101,7 @@ Your ONE act is to attach a reader to the stream the bridge opened:
 
 1. Call `memory_status`. Read the `wake stream:` line.
 2. If it says `NOT COVERED … attach with Monitor (persistent) -> while true;
-   do cat <fifo> 2>/dev/null; sleep 1; done` — run **exactly that command**
+   do while IFS= read -r l; do printf '%s\n' "$l"; done < <fifo> 2>/dev/null; sleep 1; done` — run **exactly that command**
    under the **Monitor** tool with `persistent: true`. Then stop.
 3. If it says `COVERED (… reader attached …)` — a reader is already on the
    stream; do nothing.
@@ -116,7 +116,7 @@ Hard rules (each one was a real deaf session):
 - **Never launch `engram-inbox-wait`** (any flags, any path). It does not
   claim, the bridge's watcher stays unattached, the seat reads `unheld` —
   and two processes then race for one seat.
-- **Never run the cat-loop in a foreground Bash** — it does not return; it
+- **Never run the wake-consumer loop in a foreground Bash** — it does not return; it
   locks your turn until the tool times out.
 - **Never WAIT for coverage in a foreground Bash either** (no `sleep N`,
   no `for i in …; do sleep 10; done`, no `until … COVERED`). If
