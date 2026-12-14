@@ -43,7 +43,7 @@ from fastapi import HTTPException
 
 from server.db import get_pool
 from server.dependencies import check_namespace_access
-from server.services import project_alias, seat_homes
+from server.services import project_alias, seat_homes, watch_claim
 from server.services.inbox_authz import Decision, lock_names, principal_addresses, seat_attempt
 from server.services.memory_service import (
     ASK_INTENTS,
@@ -1988,7 +1988,7 @@ async def seat_release(session_key: str, project: str,
             guard = ""
             args = (SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, nonce)
             if sweep_id is not None:
-                guard = """
+                guard = f"""
                   AND s.id = $7 AND s.last_used_at < NOW() - $8::interval
                   AND NOT EXISTS (
                       SELECT 1 FROM memories p
@@ -2001,11 +2001,14 @@ async def seat_release(session_key: str, project: str,
                       SELECT 1 FROM memories w
                       WHERE w.namespace = s.namespace AND w.scope = $10
                         AND w.user_id = $11
-                        AND w.key = 'watch/' || substr(s.key, 6)
+                        AND {watch_claim.watch_key_clause("substr(s.key, 6)", 12)}
                         AND w.last_used_at >= NOW() - $8::interval
                   )
                 """
-                args += (sweep_id, SEAT_IDLE_LIMIT, PRESENCE_SCOPE, WATCH_SCOPE, WATCH_USER_ID)
+                args += (
+                    sweep_id, SEAT_IDLE_LIMIT, PRESENCE_SCOPE, WATCH_SCOPE, WATCH_USER_ID,
+                    sorted(SEAT_EXEMPT_IDENTITIES),
+                )
             row = await conn.fetchrow(
                 """
                 DELETE FROM memories s

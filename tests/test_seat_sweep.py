@@ -9,31 +9,40 @@ from server import main
 from server.services import cleanup_task, session_registry as registry
 
 
-@pytest.mark.parametrize("recent", [None, "seat", "presence", "watch"])
-async def test_seat_sweep(db_pool, monkeypatch, recent):
+@pytest.mark.parametrize("seat, watch, recent, released", [
+    ("sweep-test", "sweep-test", None, 1),
+    ("sweep-test", "sweep-test", "seat", 0),
+    ("sweep-test", "sweep-test", "presence", 0),
+    ("sweep-test", "sweep-test", "watch", 0),
+    ("admin", "admin", "watch", 0),
+    ("admin", "admin@host", "watch", 0),
+    ("sweep-test", "admin@host", "watch", 1),
+    ("sweep-test", "sweep-test@host", "watch", 1),
+])
+async def test_seat_sweep(db_pool, monkeypatch, seat, watch, recent, released):
     monkeypatch.setattr(registry, "SEAT_NAMESPACE", "sweep-test")
-    keys = ["seat/sweep-test", "presence/sweep-test", "watch/sweep-test"]
+    keys = [f"seat/{seat}", f"presence/{seat}", f"watch/{watch}"]
     try:
         await db_pool.execute(
             """
             INSERT INTO memories (namespace, key, value, scope, user_id, project,
                                   metadata, last_used_at)
-            SELECT $1, scope || '/sweep-test', '', scope, uid, project, md::jsonb,
+            SELECT $1, key, '', scope, uid, project, md::jsonb,
                    NOW() - CASE WHEN scope = $2 THEN interval '6 days'
                                 ELSE interval '8 days' END
             FROM (VALUES
-                ('seat', 'global', 'sweep', '{"session_key":"sweep-key","session_nonce":"one"}'),
-                ('presence', 'sweep', 'sweep', '{"session_nonce":"one"}'),
-                ('watch', 'global', '', '{}')
-            ) AS rows(scope, uid, project, md)
+                ($3, 'seat', 'global', 'sweep', '{"session_key":"sweep-key","session_nonce":"one"}'),
+                ($4, 'presence', 'sweep', 'sweep', '{"session_nonce":"one"}'),
+                ($5, 'watch', 'global', '', '{}')
+            ) AS rows(key, scope, uid, project, md)
             """,
-            registry.SEAT_NAMESPACE, recent,
+            registry.SEAT_NAMESPACE, recent, *keys,
         )
-        released = await registry.sweep_idle_seats()
-        assert released == (1 if recent is None else 0)
-        assert bool(await registry.seat_list(session_key="sweep-key")) == bool(recent)
+        assert await registry.sweep_idle_seats() == released
+        assert bool(await registry.seat_list(session_key="sweep-key")) == (released == 0)
         assert await db_pool.fetchval(
-            "SELECT NOT (metadata ? 'released_at') FROM memories WHERE key = $1", keys[1],
+            "SELECT NOT (metadata ? 'released_at') FROM memories WHERE namespace = $1 AND key = $2",
+            registry.SEAT_NAMESPACE, keys[1],
         )
     finally:
         await db_pool.execute(
