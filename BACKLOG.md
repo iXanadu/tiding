@@ -2018,8 +2018,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the KV-consistency limits are in `frontdoor/README.md`.
 
 - **FRONTDOOR-OWNED-1** *(found 2026-12-14, owner correction)*
-  `class:wrong-dependency` NEEDS-DECISION. The owner rules out third-party
-  edge compute in front of our services (decision
+  `class:wrong-dependency` NEEDS-DECISION. The owner prefers to avoid
+  third-party edge compute in front of our services; any use needs his
+  explicit approval as its own decision (decision
   `owner-cloudflare-dns-only-2026-12-14`). FRONTDOOR-1 runs on exactly that.
   Replace it with a door on our own host: a DNS record, TLS, and a bearer
   token or our own OAuth. Move the existing hosted client onto it with no
