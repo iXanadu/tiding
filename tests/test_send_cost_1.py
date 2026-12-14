@@ -57,7 +57,7 @@ async def test_fyi_wakes_nobody_and_says_so(client, db_pool):
     await _clean(db_pool)
     await _beat(client, f"{PFX}-codex-3")
     cost = await _send(client, f"{PFX}-codex-3", intent="fyi")
-    assert any(c.startswith("Woke 0 agents (fyi)") for c in cost), cost
+    assert cost == ["Woke 0 agents (fyi) — delivered for their next turn."]
     await _clean(db_pool)
 
 
@@ -100,3 +100,67 @@ async def test_a_room_post_does_not_claim_to_have_woken_nobody(client, db_pool, 
     assert cost and cost[0].startswith("Room post"), cost
     assert not any(c.startswith("Woke") for c in cost), cost
     await _clean(db_pool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("to", "expected"), [
+    (f"{LANE}-3", f"Woke 1 agent: {LANE}-3."),
+    (PFX, f"Woke 2 agents: {LANE}-3, {LANE}-4."),
+    ([f"{LANE}-4", f"{LANE}-3"], f"Woke 2 agents: {LANE}-3, {LANE}-4."),
+])
+async def test_ordinary_receipt(client, db_pool, to, expected):
+    await _clean(db_pool)
+    for n in (3, 4):
+        await _beat(client, f"{LANE}-{n}")
+    assert await _send(client, to) == [expected]
+    await _clean(db_pool)
+
+
+@pytest.mark.asyncio
+async def test_channel_receipt(db_pool):
+    from server.services.memory_service import send_cost_facts
+
+    # The router refuses retired channels before receipt generation.
+    assert await send_cost_facts([f"#{PFX}"], None, "action", []) == ["Woke 0 agents."]
+
+
+@pytest.fixture
+async def admin_watches(client, db_pool):
+    from server.services.watch_claim import WATCH_EXPIRY_SECONDS, mint_nonce, watch_claim
+
+    async def clean():
+        await _clean(db_pool)
+        await db_pool.execute(
+            "DELETE FROM memories WHERE (scope='watch' AND key LIKE 'watch/admin@sc1test%')"
+            " OR (scope='inbox' AND metadata->>'from'=$1)",
+            f"{LANE}-2@hosta",
+        )
+
+    await clean()
+    try:
+        await _beat(client, "admin", activity=False)
+        for host in ("sc1testa", "sc1testb"):
+            result = await watch_claim("admin", mint_nonce(), "bridge", "/m",
+                                       ["admin", f"admin@{host}"])
+            assert result["verdict"] == "granted"
+        await db_pool.execute(
+            """UPDATE memories SET metadata = jsonb_set(metadata, '{last_beat}',
+                   to_jsonb(now() - make_interval(secs => $1)))
+               WHERE scope='watch' AND key='watch/admin@sc1testb'""",
+            WATCH_EXPIRY_SECONDS + 1,
+        )
+        yield
+    finally:
+        await clean()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("to", "expected"), [
+    ("admin@sc1testa", ["Woke 1 agent: admin@sc1testa."]),
+    ("admin@sc1testc", ["Woke 0 agents.", "admin@sc1testc queued — no live watcher."]),
+    (["admin@sc1testb", "admin@sc1testa"], [
+        "Woke 1 agent: admin@sc1testa.", "admin@sc1testb queued — no live watcher.",
+    ]),
+])
+async def test_shared_role_receipt(client, admin_watches, to, expected):
+    assert await _send(client, to) == expected
