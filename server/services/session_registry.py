@@ -1855,10 +1855,36 @@ async def _apply_lane_inheritance(conn, seat: str, project: str,
 RELEASE_EVIDENCE = ("performed", "observed", "inferred")
 
 
+SEAT_IDLE_LIMIT = timedelta(days=7)
+
+
+async def sweep_idle_seats() -> int:
+    pool = await get_pool()
+    candidates = await pool.fetch(
+        """
+        SELECT id, project, metadata->>'session_key' AS session_key,
+               metadata->>'session_nonce' AS nonce
+        FROM memories
+        WHERE namespace = $1 AND scope = $2 AND user_id = $3
+          AND last_used_at < NOW() - $4::interval
+        """,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, SEAT_IDLE_LIMIT,
+    )
+    released = 0
+    for seat in candidates:
+        if await seat_release(
+            seat["session_key"], seat["project"], evidence="inferred",
+            session_nonce=seat["nonce"], sweep_id=seat["id"],
+        ):
+            released += 1
+    return released
+
+
 async def seat_release(session_key: str, project: str,
                        evidence: str | None = None,
                        session_nonce: str | None = None,
-                       authz: Decision | None = None) -> str | None:
+                       authz: Decision | None = None, *,
+                       sweep_id: int | None = None) -> str | None:
     """Release this session's seat. Returns the freed seat, or None.
 
     The clean path, always preferable to waiting out the grace period: an
@@ -1957,40 +1983,49 @@ async def seat_release(session_key: str, project: str,
                     for row in await conn.fetch(lookup, *args):
                         if not authz.name or _md(row).get("claimant_principal") != authz.name:
                             authz.refuse("seat_claimant_required", row["key"].removeprefix("seat/"))
-            if nonce is None:
-                row = await conn.fetchrow(
-                    """
-                    DELETE FROM memories
-                    WHERE namespace = $1 AND scope = $2 AND user_id = $3
-                      AND project = $4
-                      AND metadata->>'session_key' = $5
-                    RETURNING key, metadata->>'session_nonce' AS session_nonce
-                    """,
-                    SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project,
-                    session_key,
+            # A claim or heartbeat can land after the sweep lists candidates.
+            # Fence the original row and check all activity at deletion time.
+            guard = ""
+            args = (SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, nonce)
+            if sweep_id is not None:
+                guard = """
+                  AND s.id = $7 AND s.last_used_at < NOW() - $8::interval
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memories p
+                      WHERE p.namespace = s.namespace AND p.scope = $9
+                        AND p.user_id = s.project
+                        AND p.key = 'presence/' || substr(s.key, 6)
+                        AND p.last_used_at >= NOW() - $8::interval
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memories w
+                      WHERE w.namespace = s.namespace AND w.scope = $10
+                        AND w.user_id = $11
+                        AND w.key = 'watch/' || substr(s.key, 6)
+                        AND w.last_used_at >= NOW() - $8::interval
+                  )
+                """
+                args += (sweep_id, SEAT_IDLE_LIMIT, PRESENCE_SCOPE, WATCH_SCOPE, WATCH_USER_ID)
+            row = await conn.fetchrow(
+                """
+                DELETE FROM memories s
+                WHERE namespace = $1 AND scope = $2 AND user_id = $3
+                  AND project = $4 AND metadata->>'session_key' = $5
+                  AND ($6::text IS NULL OR metadata->>'session_nonce' = $6)
+                """ + guard + """
+                RETURNING key, metadata->>'session_nonce' AS session_nonce
+                """,
+                *args,
+            )
+            if row is None and nonce is not None and sweep_id is None:
+                # Loud enough to grep: a fenced no-op is the success path
+                # for a stale Stop, and silence here would look like
+                # "release never ran" when diagnosing a survivor.
+                logger.info(
+                    "seat_release_fenced: %s (project=%s, nonce=%s) — no "
+                    "row matched; successor claim left untouched",
+                    session_key, project, nonce,
                 )
-            else:
-                row = await conn.fetchrow(
-                    """
-                    DELETE FROM memories
-                    WHERE namespace = $1 AND scope = $2 AND user_id = $3
-                      AND project = $4
-                      AND metadata->>'session_key' = $5
-                      AND metadata->>'session_nonce' = $6
-                    RETURNING key, metadata->>'session_nonce' AS session_nonce
-                    """,
-                    SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project,
-                    session_key, nonce,
-                )
-                if row is None:
-                    # Loud enough to grep: a fenced no-op is the success path
-                    # for a stale Stop, and silence here would look like
-                    # "release never ran" when diagnosing a survivor.
-                    logger.info(
-                        "seat_release_fenced: %s (project=%s, nonce=%s) — no "
-                        "row matched; successor claim left untouched",
-                        session_key, project, nonce,
-                    )
             if row is not None and certain:
                 seat = row["key"].removeprefix("seat/")
                 # Stamp only if the address is still free AND (when fenced)

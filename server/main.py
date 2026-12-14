@@ -25,6 +25,7 @@ from server.services.cleanup_task import (
     expiration_cleanup_loop,
     inbox_autoresolve_loop,
     request_log_prune_loop,
+    seat_sweep_loop,
 )
 from server.standby import StandbyMiddleware, standby_lifespan
 from server.token_format import contains_raw_token
@@ -227,7 +228,7 @@ async def lifespan(app: FastAPI):
     # would fire after the long-polls it needs to release.
     install_signal_hook()
 
-    background_tasks = []
+    background_tasks = [asyncio.create_task(seat_sweep_loop())]
     if settings.cleanup_enabled:
         background_tasks.append(asyncio.create_task(expiration_cleanup_loop()))
     if settings.inbox_autoresolve_enabled:
