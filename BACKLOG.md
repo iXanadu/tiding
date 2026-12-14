@@ -1728,6 +1728,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   SLICE 1 SHIPPED 2026-12-13 (63197f3): held waits sleep on a coarse
   NOTIFY (live send→wake p50 69 ms). New baseline (24 h, 175,556 requests)
   shows held waits are only ~9k of them: the request target is now (c).
+  SLICE 2a SHIPPED 2026-12-14 (cd4fde6): the bridge watcher holds one
+  wait per cycle (server `cursor` = watermark − 1 µs) and slower beats;
+  bridges updated fleet-wide. Left: the heavy integration's half (its own
+  ledger), the 24 h after-measure.
   Cross-project: (c) needs the integration owner's half. ORDER:
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
