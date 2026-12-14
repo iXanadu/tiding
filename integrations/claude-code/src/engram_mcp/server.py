@@ -987,6 +987,31 @@ def _seat_claim_health_banner() -> str:
 
 _WATCHER_SUP: dict = {"started": False, "proc": None, "fifo": None, "log": None}
 
+# WATCH-RECLAIM-1 F2: reclaim stays at or under claim expiry (~150s).
+# The watcher re-claims in-process without dropping the FIFO; this delay
+# is only if the child still exits DISPLACED (orphan / partial paths).
+_CLAIM_SUCCESS_LIVED_SECONDS = 120.0
+_DISPLACED_RETRY_SECONDS = 150.0
+
+
+def next_watcher_respawn(rc, lived, *, displaced_failures=0, crash_backoff=5.0):
+    """Return (delay_seconds, displaced_failures, crash_backoff) for one death.
+
+    rc 4 = DISPLACED: wait one expiry (150s), not a multi-minute ladder —
+    coverage gaps are the failure. rc 5 = PARTIAL: crawl. Other exits keep
+    the crash backoff.
+    """
+    if rc == 4:
+        return _DISPLACED_RETRY_SECONDS, 0, crash_backoff
+    if lived > _CLAIM_SUCCESS_LIVED_SECONDS:
+        crash_backoff = 5.0
+    if rc == 5:
+        delay = 300.0
+    else:
+        delay = crash_backoff
+    crash_backoff = min(crash_backoff * 2, 300.0)
+    return delay, 0, crash_backoff
+
 
 def _wake_state_dir() -> str:
     d = os.path.join(os.path.expanduser("~"), ".local", "state", "engram", "wake")
@@ -1054,6 +1079,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
     _WATCHER_SUP["log"] = log_path
 
     backoff = 5.0
+    displaced_failures = 0
     while True:
         started = _t.monotonic()
         try:
@@ -1109,12 +1135,9 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
             except OSError:
                 pass
         lived = _t.monotonic() - started
-        if lived > 120:
-            backoff = 5.0            # a child that ran a while earns a fresh start
-        # DISPLACED (4): a peer holds the watch — retry at claim cadence.
-        # PARTIAL (5): config error; retrying as-is cannot succeed — crawl.
-        delay = 150.0 if rc == 4 else (300.0 if rc == 5 else backoff)
-        backoff = min(backoff * 2, 300.0)
+        delay, displaced_failures, backoff = next_watcher_respawn(
+            rc, lived, displaced_failures=displaced_failures,
+            crash_backoff=backoff)
         _t.sleep(delay)
 
 

@@ -1944,6 +1944,18 @@ SEAT_COLLISION_WINDOW_SECONDS = 300
 SEAT_EXEMPT_IDENTITIES = {"admin"}
 
 
+def short_watch_host(host: str | None) -> str | None:
+    """X-Engram-Machine is the first DNS label (client.py). Watch keys and
+    status must use the same form: a FQDN listen-set host and the short
+    header are one box. Without this, claim keyed the FQDN suffix while
+    status filtered on the short name, so the box read unheld while claim
+    said held (WATCH-RECLAIM-1)."""
+    h = (host or "").strip().lower()
+    if not h:
+        return None
+    return h.split(".", 1)[0] or None
+
+
 def watch_host_of(seat: str, listen_set: list[str] | None,
                   host: str | None = None) -> str | None:
     """The box a SHARED-role watcher serves, read from what it listens on.
@@ -1963,15 +1975,14 @@ def watch_host_of(seat: str, listen_set: list[str] | None,
     for a in listen_set or []:
         a = (a or "").strip().lower()
         if a.startswith("machine:") and a[8:]:
-            return a[8:]
+            return short_watch_host(a[8:])
     for a in listen_set or []:
         a = (a or "").strip().lower()
         if a.startswith(seat + "@"):
             h = a[len(seat) + 1:]
             if h and h != "fleet":
-                return h
-    h = (host or "").strip().lower().split(".", 1)[0]
-    return h or None
+                return short_watch_host(h)
+    return short_watch_host(host)
 
 
 def _beat_age(w: dict) -> float:

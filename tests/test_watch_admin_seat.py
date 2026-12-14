@@ -62,6 +62,9 @@ def test_host_derived_from_listen_set():
     # explicit host is only a fallback; the listen set decides
     assert watch_host_of("admin", ["admin"], "hosta.local") == "hosta"
     assert watch_host_of("admin", _admin_ls("hosta"), "other") == "hosta"
+    # WATCH-RECLAIM-1: FQDN in the listen set is the same box as the short header
+    assert watch_host_of("admin", _admin_ls("hosta.lan")) == "hosta"
+    assert _claim_key("admin", _admin_ls("hosta.lan")) == "watch/admin@hosta"
 
 
 def test_claim_key_is_per_host_only_for_shared_roles():
@@ -134,6 +137,77 @@ async def test_prefix_row_keeps_beating_after_deploy(clean_admin_watch):
     b = _host()
     assert (await watch_claim("admin", mint_nonce(), "bridge", "/m",
                               _admin_ls(b)))["verdict"] == "granted"
+
+
+@pytest.mark.asyncio
+async def test_fqdn_listen_set_status_and_claim_agree_on_short_host(clean_admin_watch):
+    """WATCH-RECLAIM-1: the bridge stamps X-Engram-Machine as the short
+    hostname (``socket.gethostname().split('.')[0]``), but a deployed listen
+    set often carries ``machine:<fqdn>``. Claim keyed the row on the FQDN
+    suffix while status filtered on the short hostname, so memory_status
+    read ``unheld`` with a reader attached and a live (or stealable) claim
+    sitting under the FQDN key — claim answered ``held``.
+    After expiry the successor must be GRANTED and status must read covered
+    for the short host."""
+    from server.services.watch_claim import WATCH_EXPIRY_SECONDS
+    fqdn, short = "hosta.lan", "hosta"
+    ls = ["admin", "admin@fleet", f"machine:{fqdn}", f"admin@{fqdn}"]
+    na, nb = mint_nonce(), mint_nonce()
+
+    ra = await watch_claim("admin", na, "bridge", "/m", ls)
+    assert ra["verdict"] == "granted"
+    st = await watch_status("admin", host=short)
+    assert st["state"] == "covered", (
+        f"status for short host {short!r} missed the FQDN-keyed claim "
+        f"(key={ra.get('key')}): {st}"
+    )
+
+    rb_live = await watch_claim("admin", nb, "bridge", "/m", ls)
+    assert rb_live["verdict"] == "held"
+    assert (await watch_status("admin", host=short))["state"] != "unheld", (
+        "claim said held (a row exists) but status said unheld — different keys"
+    )
+
+    async with (await get_pool()).acquire() as conn:
+        await conn.execute(
+            """UPDATE memories
+               SET metadata = jsonb_set(metadata, '{last_beat}',
+                   to_jsonb((NOW() - make_interval(secs => $1))::text), false)
+               WHERE key LIKE 'watch/admin%'""",
+            WATCH_EXPIRY_SECONDS + 30,
+        )
+    st_exp = await watch_status("admin", host=short)
+    rb = await watch_claim("admin", nb, "bridge", "/m", ls)
+    assert st_exp["state"] in ("expired", "unheld"), st_exp
+    assert rb["verdict"] == "granted", (
+        f"after expiry status={st_exp['state']} but claim={rb.get('verdict')} "
+        f"(must grant when nobody live holds this box)"
+    )
+    assert (await watch_status("admin", host=short))["state"] == "covered"
+
+
+@pytest.mark.asyncio
+async def test_legacy_fqdn_claim_row_is_same_box_not_a_second_holder(clean_admin_watch):
+    """A pre-fix row keyed with a FQDN suffix must be stolen/held by a
+    short-host claim, not left beside a second short-host row."""
+    from datetime import datetime, timezone
+    fqdn, short = "hosta.lan", "hosta"
+    ls = _admin_ls(fqdn)
+    n = mint_nonce()
+    now = datetime.now(timezone.utc).isoformat()
+    md = {"kind": "watch", "seat": "admin", "nonce": n, "armed_by": "bridge",
+          "listen_set": ls, "host": None, "claimed_at": now, "last_beat": now}
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO memories (namespace, key, value, scope, user_id, project,"
+            " tags, tags_search, metadata) VALUES ($1,$2,'watch',$3,$4,"
+            "'','','',$5::jsonb)",
+            WATCH_NAMESPACE, f"watch/admin@{fqdn}", WATCH_SCOPE, WATCH_USER_ID,
+            json.dumps(md))
+    r = await watch_claim("admin", mint_nonce(), "bridge", "/m", ls)
+    assert r["verdict"] == "held", r
+    assert (await watch_status("admin", host=short))["state"] == "covered"
 
 
 @pytest.mark.asyncio

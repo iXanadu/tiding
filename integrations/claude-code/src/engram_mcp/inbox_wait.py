@@ -1033,6 +1033,48 @@ def _emit_estate_survey(entries: list, project: str) -> int:
     return len(nodes)
 
 
+def _estate_survey_marker_path(fifo_path: str) -> str:
+    """WATCH-RECLAIM-1: daily marker lives next to the FIFO state file."""
+    return f"{fifo_path}.estate-survey-day"
+
+
+def _utc_day_key(now: _dt.datetime | None = None) -> str:
+    n = now or _dt.datetime.now(_dt.timezone.utc)
+    if n.tzinfo is None:
+        n = n.replace(tzinfo=_dt.timezone.utc)
+    return n.astimezone(_dt.timezone.utc).date().isoformat()
+
+
+def emit_estate_survey_if_due(entries: list, project: str,
+                              fifo_path: str | None = None,
+                              now: _dt.datetime | None = None) -> int:
+    """Emit the estate-survey at most once per seat per UTC day.
+
+    Marker is ``{fifo}.estate-survey-day``. No FIFO (hand-armed watcher) →
+    emit this process once, same as before. Empty surveys do not consume
+    the day's slot, so a later attach that actually has estate can still
+    report it.
+    """
+    day = _utc_day_key(now)
+    marker = _estate_survey_marker_path(fifo_path) if fifo_path else None
+    if marker:
+        try:
+            with open(marker, encoding="utf-8") as f:
+                if f.read().strip() == day:
+                    return 0
+        except OSError:
+            pass
+    n = _emit_estate_survey(entries, project)
+    if n and marker:
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(day + "\n")
+        except OSError as e:
+            print(f"inbox-wait: estate survey marker not saved ({e})",
+                  file=sys.stderr, flush=True)
+    return n
+
+
 def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
     """LANE-3: ONE digest line for pre-arm backlog on immortal addresses,
     plus at most ONE individual wake for an unread authority-directive.
@@ -1357,9 +1399,21 @@ class _WatchClaimState:
         except Exception:
             return False
 
+    def drop_hold(self) -> None:
+        """Stop believing we hold, without POSTing release (we were displaced)."""
+        global _ACTIVE_CLAIM
+        self.held = False
+        if _ACTIVE_CLAIM is self:
+            _ACTIVE_CLAIM = None
+
     async def acquire(self, client, project_dir: str, listen_set: list[str]) -> int | None:
-        """Claim, retrying on `held`. Returns an EXIT_ code only for the one
-        unretryable outcome (partial); None once we hold OR run unheld."""
+        """Claim, retrying on `held` in-process (K1 / WATCH-RECLAIM-1 F2).
+
+        Retry wait is the store's ``retry_after_seconds`` (capped at expiry,
+        ~150s) so a dead holder is taken over inside one expiry, without
+        dropping the FIFO or re-sending the estate-survey. Returns an EXIT_
+        code only for partial; None once we hold OR run unheld.
+        """
         import asyncio as _a
         while True:
             try:
@@ -1395,8 +1449,10 @@ class _WatchClaimState:
                       file=sys.stderr, flush=True)
                 return EXIT_PARTIAL_CLAIM
             retry = float(r.get("retry_after_seconds") or 150)
+            retry = max(1.0, min(150.0, retry))
             print(f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
-                  f"re-claiming in {retry:.0f}s", file=sys.stderr, flush=True)
+                  f"re-claiming in {retry:.0f}s (FIFO stays attached)",
+                  file=sys.stderr, flush=True)
             await _a.sleep(retry)
 
     async def beat(self, client) -> str:
@@ -1660,8 +1716,9 @@ async def _run(args) -> int:
                 try:
                     reg = await client.session_addresses(
                         project=anchor_project)
-                    _emit_estate_survey(
-                        reg.get("entries") or [], anchor_project)
+                    emit_estate_survey_if_due(
+                        reg.get("entries") or [], anchor_project,
+                        fifo_path=getattr(args, "fifo", "") or None)
                 except Exception as se:
                     print(f"inbox-wait: estate survey skipped ({se})",
                           file=sys.stderr, flush=True)
@@ -1776,7 +1833,17 @@ async def _run(args) -> int:
             if claim_state is not None:
                 wv = await claim_state.beat(client)
                 if wv == "displaced":
-                    return EXIT_DISPLACED
+                    if _orphaned():
+                        return EXIT_DISPLACED
+                    # Keep the FIFO writer. Re-claim in this process within
+                    # expiry (~150s); exiting made the supervisor re-attach
+                    # and re-survey (WATCH-RECLAIM-1 F2).
+                    claim_state.drop_hold()
+                    code = await claim_state.acquire(
+                        client, args.project_dir or "", listen_set)
+                    if code is not None:
+                        return code
+                    continue
                 if wv == "unknown":
                     await _sleep_unless_orphaned(args.poll_interval)
                     continue
@@ -1794,6 +1861,15 @@ async def _run(args) -> int:
                     watched=watched,
                 )
             except WatchDisplaced:
+                if _orphaned():
+                    return EXIT_DISPLACED
+                if claim_state is not None:
+                    claim_state.drop_hold()
+                    code = await claim_state.acquire(
+                        client, args.project_dir or "", listen_set)
+                    if code is not None:
+                        return code
+                    continue
                 return EXIT_DISPLACED
             except Exception as e:
                 # AUTH rejection is not transient: retry-forever here means the

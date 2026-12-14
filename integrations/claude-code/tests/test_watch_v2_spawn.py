@@ -56,8 +56,8 @@ def test_fifo_open_blocks_until_reader_attaches(tmp_path):
 
 @pytest.mark.asyncio
 async def test_claim_state_retries_on_held_and_stops_on_partial():
-    """K1: held → retry on a timer (never exit-forever). F10: partial →
-    unretryable exit code."""
+    """K1 / WATCH-RECLAIM-1 F2: held → retry in-process within expiry (never
+    exit-and-respawn). F10: partial → unretryable exit code."""
     calls = []
 
     class FakeClient:
@@ -361,6 +361,46 @@ def test_wake_by_launcher_flag_reads_env(monkeypatch):
     for v in ("", "0", "false", "off"):
         monkeypatch.setenv("ENGRAM_WAKE_BY_LAUNCHER", v)
         assert srv._wake_by_launcher() is False
+
+
+@pytest.mark.asyncio
+async def test_held_retries_in_process_then_claims_when_free(capsys):
+    """WATCH-RECLAIM-1 F2: A holds; B retries in this process (FIFO stays).
+    When A expires, the next attempt is GRANTED — within expiry, not 6–30 min."""
+    calls = []
+
+    class FakeClient:
+        def __init__(self, verdicts):
+            self.verdicts = list(verdicts)
+
+        async def watch_claim(self, **kw):
+            calls.append(kw)
+            v = self.verdicts.pop(0)
+            if v == "held":
+                return {"verdict": "held", "retry_after_seconds": 0.01,
+                        "holder_armed_by": "bridge"}
+            return {"verdict": "granted"}
+
+        async def watch_beat(self, *a, **kw):
+            return {"verdict": "holder"}
+
+    b = _WatchClaimState("proj-claude-2")
+    rc = await b.acquire(FakeClient(["held", "granted"]), "/tmp", ["proj-claude-2"])
+    assert rc is None and b.held and len(calls) == 2
+    err = capsys.readouterr().err
+    assert "re-claiming in" in err and "FIFO stays attached" in err
+    assert await b.beat(FakeClient([])) == "holder"
+
+
+def test_displaced_supervisor_delay_is_one_expiry_not_minutes():
+    """WATCH-RECLAIM-1 F2: if the child still exits DISPLACED, wait 150s
+    (claim expiry), never a 6/12/30 minute ladder."""
+    from engram_mcp.server import next_watcher_respawn
+
+    d1, _, _ = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=0, crash_backoff=5.0)
+    d2, _, _ = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=4, crash_backoff=5.0)
+    d3, _, _ = next_watcher_respawn(rc=4, lived=180.0, displaced_failures=4, crash_backoff=5.0)
+    assert d1 == d2 == d3 == 150.0
 
 
 def test_fifo_reader_probe_sees_absence_and_presence(tmp_path):
