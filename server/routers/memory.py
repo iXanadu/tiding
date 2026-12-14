@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
@@ -1635,6 +1635,23 @@ async def poll_wakes(req: WakePollRequest, request: Request):
 
 
 _INBOX_WAIT_AUTHZ_TTL = 30.0
+_WATERMARK_CURSOR_SLACK = timedelta(microseconds=1)
+
+
+def _wait_cursor(watermark: datetime) -> datetime:
+    """Client `since` that still sees a row stamped AT the watermark.
+
+    Pass N filters created_at < watermark, so a row inserted by the oldest
+    open transaction (created_at == xact_start == watermark) is held back —
+    correct. Returning cursor=watermark makes pass N+1's since < created_at
+    false (watermark < watermark) and the row is never returned. Postgres
+    timestamptz is microsecond resolution, so watermark − 1µs is exact:
+    rows strictly below the watermark were already eligible in pass N;
+    rows at or after it are > cursor. Do not widen the lower bound to
+    inclusive — old clients pass their newest returned created_at and
+    would be re-delivered.
+    """
+    return watermark - _WATERMARK_CURSOR_SLACK
 
 
 @router.post("/inbox/wait", response_model=InboxWaitResponse)
@@ -1732,7 +1749,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                 **_inbox_refusal_fields(refused),
                 status="ok", messages=fresh, waited_seconds=round(waited, 1),
                 wakes=[WakeEvent(**w) for w in wakes],
-                cursor=watermark,
+                cursor=_wait_cursor(watermark),
                 guidance=(
                     "New mail. Ack/reply/resolve what you handle, then wait "
                     "again passing since=<cursor from this response> as "
@@ -1746,7 +1763,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             return InboxWaitResponse(
                 **_inbox_refusal_fields(refused if now < refresh_at else []),
                 status="timeout", messages=[], waited_seconds=round(waited, 1),
-                cursor=watermark,
+                cursor=_wait_cursor(watermark),
                 guidance="No new mail. Re-issue the wait to keep listening.",
             )
         # DEPLOY-3: a held long-poll is an in-flight request, and uvicorn
@@ -1774,7 +1791,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                 **_inbox_refusal_fields(refused if now < refresh_at else []),
                 status="timeout", messages=[],
                 waited_seconds=round(now - started, 1),
-                cursor=watermark,
+                cursor=_wait_cursor(watermark),
                 guidance="Server is restarting — re-issue the wait to keep listening.",
             )
 

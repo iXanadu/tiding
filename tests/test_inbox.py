@@ -1376,8 +1376,8 @@ async def test_inbox_wait_returns_new_mail_and_filters(client, db_pool):
 
 @pytest.mark.asyncio
 async def test_inbox_wait_cursor_equals_watermark(client, db_pool, monkeypatch):
-    """PERF-POLL-1: wait responses carry the server watermark as `cursor`."""
-    from datetime import datetime, timezone
+    """PERF-POLL-1: wait responses carry watermark − 1µs as `cursor`."""
+    from datetime import datetime, timedelta, timezone
     from server.routers import memory as mem
 
     await _cleanup_inbox(db_pool)
@@ -1395,7 +1395,7 @@ async def test_inbox_wait_cursor_equals_watermark(client, db_pool, monkeypatch):
     data = r.json()
     assert data["status"] == "timeout"
     got = datetime.fromisoformat(data["cursor"].replace("Z", "+00:00"))
-    assert got == fixed
+    assert got == fixed - timedelta(microseconds=1)
 
     payload = {"to": "cursortest", "body": "wake", "from_": "peer@elsewhere",
                "intent": "action"}
@@ -1408,7 +1408,7 @@ async def test_inbox_wait_cursor_equals_watermark(client, db_pool, monkeypatch):
     data = r.json()
     assert data["status"] == "ok"
     got = datetime.fromisoformat(data["cursor"].replace("Z", "+00:00"))
-    assert got == fixed
+    assert got == fixed - timedelta(microseconds=1)
     await _cleanup_inbox(db_pool)
 
 
