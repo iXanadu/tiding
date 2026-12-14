@@ -1057,6 +1057,9 @@ def _wake_uncovered_line(reason: str, attach: str) -> str:
     )
 
 
+_NO_WAKE_READERS = "store says covered, 0 readers on this box's FIFO"
+
+
 async def _wake_covered_line(attach: str) -> str:
     from engram_mcp.inbox_wait import count_fifo_readers
 
@@ -1067,7 +1070,7 @@ async def _wake_covered_line(attach: str) -> str:
         await asyncio.sleep(1.1)
         n_readers = count_fifo_readers(fifo)
         if n_readers == 0:
-            return _wake_uncovered_line("store says covered, 0 readers on this box's FIFO", attach)
+            return _wake_uncovered_line(_NO_WAKE_READERS, attach)
 
     covered = "COVERED"
     if n_readers is not None and n_readers > 1:
@@ -1301,6 +1304,24 @@ async def _refresh_watch_state(project_dir: str | None) -> None:
         pass  # a sensing failure is not a coverage verdict; keep the last one
 
 
+_READER_CHECK_EVERY = 60.0
+
+
+def _wake_readers_missing() -> bool:
+    from engram_mcp.inbox_wait import count_fifo_readers
+
+    now = time.monotonic()
+    if now >= _WATCH_STATE.get("next_reader_check", 0):
+        _WATCH_STATE["next_reader_check"] = now + _READER_CHECK_EVERY
+        readers = count_fifo_readers(_WATCHER_SUP["fifo"])
+        if readers is not None:
+            _WATCH_STATE["zero_checks"] = (
+                _WATCH_STATE.get("zero_checks", 0) + 1 if readers == 0 else 0
+            )
+        _WATCH_STATE["missing_readers"] = readers == 0 and _WATCH_STATE["zero_checks"] >= 2
+    return _WATCH_STATE["missing_readers"]
+
+
 def _wake_stream_banner() -> str:
     """⛔ when this session's wake stream is NOT covered — it will not be
     woken by mail until a reader is attached. Claude-only: the attach command
@@ -1310,28 +1331,40 @@ def _wake_stream_banner() -> str:
     session key the launcher injected) — and would hang a foreground shell
     for ten minutes if it tried. memory_status shows the state to everyone."""
     st = _WATCH_STATE.get("state")
-    if st not in ("expired", "unheld"):   # only a measured NOT-covered fires
+    if st != "covered":
+        _WATCH_STATE["zero_checks"] = 0
+        _WATCH_STATE["missing_readers"] = False
+    if st not in ("covered", "expired", "unheld"):
         _SHOWN_ONCE.discard("banner:wake")   # next uncovered episode is full again
         return ""
-    if resolve_provider() != "claude":
+    if resolve_provider() != "claude" or (st == "covered" and _wake_by_launcher()):
         return ""
     attach = _watcher_attach_command()
     if not attach:
         return ""
+    reason = f"state={st}"
+    recovery = "within ~10s of attach"
+    if st == "covered":
+        if not _wake_readers_missing():
+            _SHOWN_ONCE.discard("banner:wake")
+            return ""
+        reason = _NO_WAKE_READERS
+        recovery = "on the next reader check after attach"
+    detail = f"({reason}, seat={_WATCH_STATE.get('seat')})"
     if not _first_time("banner:wake"):
         return (
-            f"\u26d4 WAKE STREAM NOT COVERED (state={st}, seat={_WATCH_STATE.get('seat')}) "
+            f"\u26d4 WAKE STREAM NOT COVERED {detail} "
             f"\u2014 attach under Monitor (persistent), EXACTLY: {attach}\n\n"
         )
     return (
-        f"⛔ WAKE STREAM NOT COVERED (state={st}, seat={_WATCH_STATE.get('seat')}) "
+        f"⛔ WAKE STREAM NOT COVERED {detail} "
         f"— mail will NOT wake this session until a reader is attached.\n"
         f"   Attach NOW under the Monitor tool, persistent=true, EXACTLY:\n"
         f"   {attach}\n"
         f"   Nothing to arm — the bridge owns the watcher and respawns it. "
         f"Never launch engram-inbox-wait yourself; never `tail -F` the FIFO; "
         f"never run the loop in a foreground shell. Verify with memory_status "
-        f"(wake stream: covered) — this banner clears within ~10s of attach.\n\n"
+        f"(wake stream: covered) — this banner clears {recovery}.\n\n"
     )
 
 
