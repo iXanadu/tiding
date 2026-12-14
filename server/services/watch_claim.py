@@ -117,13 +117,13 @@ def _claim_key(seat: str, listen_set: list[str] | None,
     return f"watch/{seat}"
 
 
-def _shared_key_clause(param: int) -> str:
+def watch_key_clause(seat_sql: str, exempt_param: int) -> str:
     """SQL matching a seat's claim row(s) by key. A shared role's rows are
     `watch/<seat>` (pre-fix, still beaten by watchers that claimed before the
     deploy) and `watch/<seat>@<host>`. Beat and release still CAS on the
     random nonce, so widening the key match cannot touch another box's row."""
-    return (f"(key = 'watch/' || ${param} OR (${param} = ANY($EXEMPT) "
-            f"AND key LIKE 'watch/' || ${param} || '@%'))")
+    return (f"(key = 'watch/' || {seat_sql} OR ({seat_sql} = ANY(${exempt_param}) "
+            f"AND key LIKE 'watch/' || {seat_sql} || '@%'))")
 
 
 def mint_nonce() -> str:
@@ -383,7 +383,7 @@ async def watch_beat(seat: str, nonce: str,
                        END,
                 last_used_at = NOW()
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
-              AND """ + _shared_key_clause(2).replace("$EXEMPT", "$7") + """
+              AND """ + watch_key_clause("$2", 7) + """
               AND metadata->>'nonce' = $5
             RETURNING 1
             """,
@@ -405,7 +405,7 @@ async def watch_release(seat: str, nonce: str) -> dict:
             """
             DELETE FROM memories
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
-              AND """ + _shared_key_clause(2).replace("$EXEMPT", "$6") + """
+              AND """ + watch_key_clause("$2", 6) + """
               AND metadata->>'nonce' = $5
             RETURNING 1
             """,
@@ -444,7 +444,7 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
                        >= NOW() - make_interval(secs => $5) AS fresh
             FROM memories
             WHERE namespace=$1 AND scope=$3 AND user_id=$4
-              AND """ + _shared_key_clause(2).replace("$EXEMPT", "$6") + """
+              AND """ + watch_key_clause("$2", 6) + """
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID,
             WATCH_EXPIRY_SECONDS, sorted(SEAT_EXEMPT_IDENTITIES),

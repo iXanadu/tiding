@@ -813,14 +813,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   box's role with the launcher's team (it has no backup). Do not sweep it
   until he says so.
 
-- **SEAT-SWEEP-1** *(measured 2026-10-08)* Seats taken by Codex sessions
-  are never released when the session exits, so seat rows pile up: 47 of 68
-  were idle over 7 days and were released by hand 2026-10-08 (evidence
-  `inferred`, so liveness guards stay on). Since SEAT-DEAD-HOLDER-1 they no
-  longer block a launch, but they clutter the roster. Fix: a periodic sweep
-  releasing seats with no seat, presence or watch activity for 7 days, with
-  evidence `inferred`. Housekeeping, after the launch.
-
 - **CODEX-ENV-DROP-1** *(blocked-external, measured 2026-10-08)* The
   launcher passes five engram env overrides to each Codex daemon, but the
   engram bridge it spawns receives only three. `ENGRAM_WAKE_BY_LAUNCHER` and
