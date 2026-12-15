@@ -701,7 +701,7 @@ The install script auto-detects macOS (LaunchDaemon) vs Linux (systemd).
 
 ## Testing
 
-Tests run against an **isolated** `engram_test` database — never the production `engram` DB. The conftest creates `engram_test` on first run (installs pgvector + pg_trgm) and hard-asserts the test session is targeting it. This is enforced because some test fixtures (e.g. `_cleanup_inbox`) issue `DELETE FROM memories` and would obliterate real data on a shared host.
+The suite creates and verifies an isolated database (`engram_test` by default) with pgvector and pg_trgm on a disposable Postgres instance specified by `ENGRAM_TEST_DB_PORT` (required) and `_HOST`, `_USER`, `_PASSWORD` as needed. For parallel runs, set a unique name such as `ENGRAM_TEST_DB_NAME=engram_test_1` and remove it afterwards with `dropdb -h "$ENGRAM_TEST_DB_HOST" -p "${ENGRAM_TEST_DB_PORT:?}" -U "$ENGRAM_TEST_DB_USER" engram_test_1`.
 
 ```bash
 pytest tests/ -v
