@@ -1926,14 +1926,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   bounds only as well; no breakage measured there yet.
   · Status: OPEN · Root: pyproject.toml transitive dependencies · Found: DEPS-UPPER-1 review
 
-- **BRIDGE-MCP2-1** *(BLOCKING, measured 2026-12-15)* A fresh bridge
-  install is broken: `pip install -e 'integrations/claude-code[dev]'`
-  resolves mcp 2.3.0, which no longer ships `mcp.server.fastmcp`
-  (renamed in 2.x), so `server.py:16` fails to import and the suite
-  stops at 13 collection errors. Existing installs (mcp 1.x) are
-  unaffected. Fix shape: cap `mcp` below 2 so a stranger's install
-  resolves the working major; porting to the 2.x API is separate work.
-  · Status: OPEN · Root: integrations/claude-code/pyproject.toml · Found: DEPS-FLOAT-1 build
+- **MCP-2X-PORT-1** *(DEGRADING, 2026-12-15)* The bridge is capped at
+  `mcp<2` (BRIDGE-MCP2-1) because mcp 2.x removed `mcp.server.fastmcp`
+  (renamed to `MCPServer`). Every 1.x release still installs; once 1.x
+  stops receiving fixes, or a needed client feature lands only in 2.x,
+  port `server.py` to the 2.x API and lift the cap.
+  · Status: OPEN · Root: integrations/claude-code dependency on mcp 1.x · Found: BRIDGE-MCP2-1
 
 - **BRIDGE-NS-1** *(found 2026-11-02, an off-fleet agent's first writes)*
   `class:wrong-default` DEGRADING. The bridge writes to a hardcoded default
