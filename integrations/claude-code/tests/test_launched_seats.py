@@ -134,6 +134,19 @@ async def test_launched_claim_transport_failure_leaves_local_seat_intact(launch,
     assert_seat("proj-claude-3")
 
 
+async def test_explicit_claim_bypasses_route_backoff(launch, monkeypatch, mock_api):
+    launch(registered="proj-claude-3")
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", None)
+    claim = mock_api.post("/session/claim").respond(404)
+    await srv._claim_seat(None)
+
+    result = await srv.memory_take_seat("proj-claude-2")
+
+    assert claim.call_count == 2
+    assert "Could not confirm registration" in result
+    assert_seat("proj-claude-3")
+
+
 def test_launched_collision_keeps_registered_seat_in_both_forms(launch, monkeypatch):
     launch(registered="proj-claude-3")
     monkeypatch.setattr(srv, "_SEAT_COLLISION", {"live_sessions": 2, "providers": ["claude"]})

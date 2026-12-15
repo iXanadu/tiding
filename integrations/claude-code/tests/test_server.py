@@ -908,7 +908,13 @@ async def test_no_session_key_retries_instead_of_latching(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_persistent_claim_failure_surfaces_once(monkeypatch):
+@pytest.mark.parametrize("error", [
+    RuntimeError("server exploded"),
+    httpx.ConnectError("connection refused"),
+    httpx.HTTPStatusError("500: unavailable", request=httpx.Request("POST", "/session/claim"),
+                          response=httpx.Response(500)),
+])
+async def test_persistent_claim_failure_surfaces_once(monkeypatch, error):
     """BRIDGE-1's other half: the streak must SPEAK. Below the threshold,
     silence (blips are normal); at it, one banner; never a nag."""
     from engram_mcp import server as srv
@@ -922,7 +928,7 @@ async def test_persistent_claim_failure_surfaces_once(monkeypatch):
     monkeypatch.setattr(srv, "compute_identity", lambda _d: ("proj-claude@host", []))
 
     async def _broken_claim(**kw):
-        raise RuntimeError("server exploded")
+        raise error
 
     monkeypatch.setattr(srv._client, "session_claim", _broken_claim)
 
@@ -934,10 +940,48 @@ async def test_persistent_claim_failure_surfaces_once(monkeypatch):
     await srv._claim_seat("/tmp/proj")
     banner = srv._seat_claim_health_banner()
     assert "SEAT CLAIM FAILING" in banner
-    assert "RuntimeError: server exploded" in banner, (
+    assert srv._SEAT_CLAIM_FAILURES == 3
+    assert f"{type(error).__name__}: {error}" in banner, (
         "the bare except used to swallow the reason; the banner must carry it"
     )
     assert srv._seat_claim_health_banner() == "", "once means once"
+
+
+async def test_claim_route_404_reprobes_hourly(monkeypatch, mock_api):
+    from engram_mcp import server as srv
+
+    monkeypatch.setattr(srv, "_SEAT_CLAIMED", False)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_FAILURES", 0)
+    monkeypatch.setattr(srv, "_SEAT_LAST_CLAIM_ERROR", None)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_BANNER_SHOWN", False)
+    monkeypatch.setattr(srv, "_EXIT_NOTICE", {})
+    monkeypatch.setattr(srv, "resolve_session_key", lambda: "claude-k")
+    monkeypatch.setattr(srv, "compute_identity", lambda _d: ("assistant@host", []))
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", None)
+    now = 100.0
+    monkeypatch.setattr(srv.time, "monotonic", lambda: now)
+    claim = mock_api.post("/session/claim").respond(404, html="<h1>Not Found</h1>")
+
+    await srv._claim_seat(None)
+    assert claim.call_count == 1
+    assert srv._SEAT_CLAIM_FAILURES == 0
+    assert srv._seat_claim_health_banner() == ""
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    assert (
+        "  seat claim: not offered by this server route (404 on /session/claim); "
+        "this session's address is assistant@host"
+    ) in (await memory_status()).splitlines()
+
+    now += 3599
+    await srv._claim_seat(None)
+    assert claim.call_count == 1
+    claim.respond(200, json={"seat": "assistant"})
+    now += 1
+    await srv._claim_seat(None)
+    assert claim.call_count == 2
+    assert "seat claim: ok (registered)" in await memory_status()
+    await srv._claim_seat(None)
+    assert claim.call_count == 3
 
 
 @pytest.mark.asyncio

@@ -721,6 +721,8 @@ _SEAT_CLAIM_FAILURES = 0
 _SEAT_LAST_CLAIM_ERROR: str | None = None
 _SEAT_CLAIM_BANNER_SHOWN = False
 _AUTH_BANNER_SHOWN = False
+_SEAT_CLAIM_REPROBE_SECONDS = 3600
+_SEAT_CLAIM_REPROBE_AT: float | None = None
 _SEAT_CLAIM_BANNER_AFTER = 3  # consecutive failures before speaking up
 # ID-2: set when the server REFUSED to register this session's runtime seat
 # (name held by another session) and the bridge reverted to the granted seat.
@@ -748,7 +750,8 @@ async def _refresh_seat_registration(
 ) -> str | None:
     """Claim — and REFRESH — this session's unique inbox address.
 
-    Runs on every heartbeat (which is itself throttled), not once per session.
+    Refresh on every heartbeat unless the route returned 404. Explicit
+    requests bypass the hourly probe interval.
     The refresh is the load-bearing part and was missing in the first cut:
 
     A seat row's ``last_used_at`` is its liveness signal. Claiming once meant
@@ -773,6 +776,11 @@ async def _refresh_seat_registration(
     it: a session must never fail to start because the address service is down.
     """
     global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
+    global _SEAT_CLAIM_REPROBE_AT
+    if _SEAT_CLAIM_REPROBE_AT is not None:
+        if requested is None and time.monotonic() < _SEAT_CLAIM_REPROBE_AT:
+            return
+        _SEAT_CLAIM_REPROBE_AT = None
     session_key = resolve_session_key()
     if not session_key:
         # Nothing to key on — keep the locally-resolved seat FOR NOW. Not
@@ -903,6 +911,11 @@ async def _refresh_seat_registration(
             # announcement.)
             _SEAT_REVERT_NOTICE = None
     except Exception as e:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
+            _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
+            _SEAT_CLAIM_FAILURES = 0
+            _SEAT_LAST_CLAIM_ERROR = None
+            return
         if requested is not None and isinstance(e, (PrimaryUnreachable, StandbyReadError)):
             raise
         # Best-effort: the next heartbeat retries. A transient server blip must
@@ -2342,7 +2355,13 @@ async def memory_status() -> str:
         # BRIDGE-1: the claim path's health is part of this session's status —
         # "never claimed" and "not running" look identical from the server, so
         # the one place that KNOWS must say.
-        if _SEAT_CLAIMED and not _SEAT_CLAIM_FAILURES:
+        if _SEAT_CLAIM_REPROBE_AT is not None:
+            reader_identity, _ = compute_identity(None)
+            lines.append(
+                "  seat claim: not offered by this server route (404 on /session/claim); "
+                f"this session's address is {reader_identity}"
+            )
+        elif _SEAT_CLAIMED and not _SEAT_CLAIM_FAILURES:
             lines.append("  seat claim: ok (registered)")
         elif _SEAT_CLAIM_FAILURES:
             lines.append(
