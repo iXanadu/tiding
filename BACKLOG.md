@@ -1647,15 +1647,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   rehearsal before deploy.
   · Status: OPEN · Root: backup script · Found: review run
 
-- **BRIDGE-TEST-HERMETIC-1** *(found 2026-12-15, first review seat on a
-  second builder machine)* The bridge test suite reads the host's real
-  identity and environment. Where a seat's environment carries a live
-  memory API URL, about 100 bridge tests send real requests instead of
-  hitting their mocks and fail; on the primary box they pass by accident.
-  Fix shape: isolate HOME and the memory-related environment variables in
-  the bridge test conftest, so the suite never sees host config.
-  · Status: OPEN · Root: test harness · Found: review run
-
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
   message nobody threaded has no thread_id. Per-message resolve works. Still

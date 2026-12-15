@@ -1,5 +1,6 @@
 import os
 import sys
+from tempfile import TemporaryDirectory
 
 # Test THIS tree, not whichever tree the shared venv's editable install
 # points at. Dev (~/projects/engram) and prod (/opt/srv/engram) share
@@ -15,11 +16,23 @@ for _m in [m for m in list(sys.modules) if m == "engram_mcp" or m.startswith("en
 import pytest
 import respx
 
+# Settings, identity paths and the server client are bound before fixtures run.
+_home = TemporaryDirectory()
+_env = pytest.MonkeyPatch()
+_env.setenv("HOME", _home.name)
+for _name in list(os.environ):
+    if _name.upper().startswith(("MEMORY_", "ENGRAM_", "TIDING_")):
+        _env.delenv(_name)
+
 import engram_mcp.client as client_mod
-import engram_mcp.config as config
 import engram_mcp.identity as identity
 from engram_mcp.client import MemoryClient
 from engram_mcp.identity import reset_session_pin
+
+
+def pytest_unconfigure():
+    _env.undo()
+    _home.cleanup()
 
 
 @pytest.fixture(autouse=True)
@@ -55,42 +68,6 @@ def _reset_server_time(monkeypatch):
     test's banner (found live: test_identity leaked into test_server's
     exact-match assertions)."""
     monkeypatch.setattr(client_mod, "_LAST_SERVER_TIME", None)
-
-
-@pytest.fixture(autouse=True)
-def _isolate_settings(monkeypatch):
-    """Pin bridge settings to deterministic values for every test.
-
-    Settings load from the developer's real ~/.config/engram/identity (or an
-    ENGRAM_IDENTITY-selected file) at import time — without this pin the suite
-    would assert against whatever that box's live credentials say (this bit us
-    when the identity file's namespace flipped fleet-ward and stale assertions
-    kept passing/failing by machine, not by code).
-    """
-    monkeypatch.setattr(config.settings, "memory_api_url", "http://localhost:8920")
-    monkeypatch.setattr(config.settings, "memory_namespace", "fleet")
-    monkeypatch.setattr(config.settings, "memory_read_namespaces", "")
-    monkeypatch.setattr(config.settings, "memory_default_scope", "machine")
-    # Launch-env addressing must not leak into the suite. A session launched by
-    # a launcher carries ENGRAM_CHANNELS (appends channels to every computed
-    # listen_set), ENGRAM_INBOX_IDENTITY (replaces the computed seat),
-    # ENGRAM_SESSION_KEY (names the seat file) and ENGRAM_PROVIDER — every one
-    # of which changes what compute_identity() returns. Scrubbing only channels
-    # meant the suite PASSED on a bare terminal and FAILED with 14 identity
-    # errors inside an agent session, purely from the environment: the result
-    # depended on who started the shell rather than on the code. Tests that
-    # exercise these set them explicitly.
-    for _var in (
-        "ENGRAM_CHANNELS",
-        identity.INBOX_IDENTITY_ENV,
-        identity.SESSION_KEY_ENV,
-        "ENGRAM_PROVIDER",
-    ):
-        monkeypatch.delenv(_var, raising=False)
-    # The bridge captures launcher policy at import, before fixtures can scrub
-    # the environment. Existing tests model a hand-started bridge by default.
-    import engram_mcp.server as server_mod
-    monkeypatch.setattr(server_mod, "_LAUNCHER_SEAT", None)
 
 
 @pytest.fixture(autouse=True)

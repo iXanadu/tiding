@@ -10,8 +10,7 @@ import engram_mcp.scoping as scoping
 
 
 def test_env_prefix_maps_when_legacy_absent(monkeypatch):
-    monkeypatch.setenv("TIDING_PROVIDER", "grok")
-    monkeypatch.delenv("ENGRAM_PROVIDER", raising=False)
+    monkeypatch.setattr(os, "environ", {"TIDING_PROVIDER": "grok"})
     config._apply_env_prefix_compat()
     assert os.environ["ENGRAM_PROVIDER"] == "grok"
 
