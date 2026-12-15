@@ -359,7 +359,8 @@ async def watch_claim(
 
 
 async def watch_beat(seat: str, nonce: str,
-                     fetched_through: str | None = None) -> dict:
+                     fetched_through: str | None = None, *,
+                     wait_renewal: bool = False) -> dict:
     """One beat. Returns ``holder`` or ``displaced`` — never ambiguity.
 
     The beat is a CAS on the nonce: if this process no longer holds the
@@ -369,6 +370,9 @@ async def watch_beat(seat: str, nonce: str,
     watch. On a LOST RESPONSE (timeout, 5xx) — treat as holder-unknown and
     STOP EMITTING until a beat succeeds; emitting while unsure is how two
     watchers deliver the same mail twice.
+
+    A held wait may extend a live claim only. An explicit beat can still
+    reassert an expired but unstolen claim after FIFO reattachment.
     """
     seat = (seat or "").strip().lower()
     pool = await get_pool()
@@ -381,14 +385,17 @@ async def watch_beat(seat: str, nonce: str,
                     || CASE WHEN $6::text IS NULL THEN '{}'::jsonb
                             ELSE jsonb_build_object('fetched_through', $6::text)
                        END,
-                last_used_at = NOW()
+                last_used_at = CASE WHEN $8 THEN last_used_at ELSE NOW() END
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
               AND """ + watch_key_clause("$2", 7) + """
               AND metadata->>'nonce' = $5
+              AND (NOT $8 OR (metadata->>'last_beat')::timestamptz
+                             >= NOW() - make_interval(secs => $9))
             RETURNING 1
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID, nonce,
             fetched_through, sorted(SEAT_EXEMPT_IDENTITIES),
+            wait_renewal, WATCH_EXPIRY_SECONDS,
         )
     if beat:
         return {"verdict": "holder", "seat": seat}

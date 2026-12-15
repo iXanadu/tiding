@@ -148,6 +148,12 @@ def _decode_response(resp: httpx.Response, *, primary_path: str | None) -> dict:
     if primary_path is None:
         raise StandbyReadError("Invalid standby response (data_as_of: unknown)")
 
+    # An opted-in wait has already sent HTTP 200 by the time a credential
+    # can be revoked mid-hold. Decode that late failure like an ordinary one.
+    if (primary_path == "/memory/inbox/wait" and resp.is_success
+            and resp.headers.get("X-Watch-Status") == "renewed" and body.get("status_code")):
+        resp = httpx.Response(body["status_code"], request=resp.request, json=body)
+
     # Only live primary responses update the clock and auth state used by
     # primary-only presence and watch operations.
     _record_primary_response(resp, primary_path)
@@ -451,6 +457,8 @@ class MemoryClient:
         reader_identity: str | None = None,
         since: str | None = None,
         timeout_seconds: float = 300.0,
+        watch_nonce: str | None = None,
+        watch_renewed: asyncio.Event | None = None,
     ) -> dict:
         """Held POST /memory/inbox/wait — mail AND wakes, until timeout.
 
@@ -467,6 +475,18 @@ class MemoryClient:
         if since:
             payload["since"] = since
         http_timeout = httpx.Timeout(timeout_seconds + 30.0, connect=10.0)
+        if watch_nonce:
+            payload["watch_nonce"] = watch_nonce
+        if watch_nonce and watch_renewed is not None:
+            path = "/memory/inbox/wait"
+            async with self._client.stream(
+                "POST", path, json=payload, timeout=http_timeout,
+                headers={"X-Watch-Ack": "early"},
+            ) as response:
+                if response.is_success and response.headers.get("X-Watch-Status") == "renewed":
+                    watch_renewed.set()
+                await response.aread()
+                return _decode_response(response, primary_path=path)
         return await self._request(
             "POST",
             "/memory/inbox/wait",

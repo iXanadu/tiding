@@ -778,3 +778,41 @@ async def test_inbox_read_handlers_preserve_policy_refusals(secured_inbox, monke
                                  json={"listen_set": [address], "reader_identity": address,
                                        "timeout_seconds": 0})
     assert_refusal(response, "inbox_address_not_held")
+
+
+async def test_watch_wait_checks_write_access_and_rechecks_credentials(secured_inbox, monkeypatch):
+    from server.routers import memory
+    from server.services.watch_claim import mint_nonce, watch_claim, watch_release, watch_status
+
+    client, project, actors = secured_inbox
+    seat = await claim(client, actors["holder"], claim_data(project))
+    nonce = mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", [seat])
+    data = {"listen_set": [seat], "reader_identity": seat, "watch_nonce": nonce,
+            "timeout_seconds": 300}
+    path = "/memory/inbox/wait"
+    clock = 0
+    last = None
+
+    async def revoke(gen, delay):
+        nonlocal clock, last
+        assert clock == 0
+        last = await watch_status(seat)
+        await principal_service.deactivate_principal(f"{project}-holder")
+        clock += 30
+
+    monkeypatch.setattr(memory, "monotonic", lambda: clock)
+    monkeypatch.setattr(memory.inbox_notify, "wait_for_change", revoke)
+    try:
+        before = await watch_status(seat)
+        denied = await client.post(path, headers=actors["reader"], json=data)
+        assert denied.status_code == 403
+        assert await watch_status(seat) == before
+        response = await client.post(
+            path, headers={**actors["holder"], "X-Watch-Ack": "early"}, json=data)
+        assert response.headers["X-Watch-Status"] == "renewed"
+        assert response.json()["status_code"] == 401
+        assert last and last != before
+        assert await watch_status(seat) == last
+    finally:
+        await watch_release(seat, nonce)
