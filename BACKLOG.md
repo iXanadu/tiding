@@ -661,13 +661,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   `backlog/KEY-DEFAULT-RETIRE-1`.
   · Status: OPEN · Root: key rollout · Found: inbox drain
 
-- **SWEEP-LAPTOP-1** *(DEGRADING, 2026-12-01)* The owner's laptop missed
-  the 2026-11-30 bridge sweeps (it was offline): it lacks the launched-seat
-  rule and the standby read fallback, the fallback it most needs. When it
-  is online: pull and reinstall the bridge there, add the standby address
-  to its identity files, and check that it can reach the standby.
-  · Status: OPEN · Root: rollout · Found: sweep
-
 - **SEAT-ASSIGN-2** *(DEGRADING, measured 2026-11-23; finishes the owner
   ruling of 2026-09-22, "seats are assigned, not claimed")*
   `class:two-validations-disagree` **A seat a launcher assigns is not
