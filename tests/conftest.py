@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 
 # The embedding model is pinned to a revision and loaded from the local HF
 # cache; the test suite must never reach the network for it. Without this, a
@@ -18,7 +19,14 @@ from server.config import settings
 from server.db import init_pool, close_pool
 from server.embeddings import init_client, close_client
 
-TEST_DB_NAME = "engram_test"
+TEST_DB_NAME = os.environ.get("ENGRAM_TEST_DB_NAME", "engram_test")
+if len(TEST_DB_NAME) > 63 or not re.fullmatch(r"engram_test[a-z0-9_]*", TEST_DB_NAME):
+    raise pytest.UsageError(
+        "ENGRAM_TEST_DB_NAME must start with engram_test and contain only "
+        "lowercase ASCII letters, digits and underscores (63 characters maximum)."
+    )
+if TEST_DB_NAME == settings.db_name:
+    raise pytest.UsageError("ENGRAM_TEST_DB_NAME must differ from the configured database name.")
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -112,8 +120,7 @@ async def _ensure_test_db_exists() -> None:
 async def services():
     """Initialize DB pool and embedding client once for the entire test session.
 
-    Forces all tests to run against ``engram_test``, not the production
-    ``engram`` DB. The fixture creates the test DB on first use; schema +
+    The fixture creates the selected test DB on first use. Schema and
     migrations run on connect via init_pool.
 
     Tests are destructive (``_cleanup_inbox`` etc.) and would obliterate
@@ -134,9 +141,8 @@ async def services():
         val = getattr(settings, f"test_db_{field}")
         if val is not None:
             setattr(settings, f"db_{field}", val)
-    if settings.db_name != TEST_DB_NAME:
-        await _ensure_test_db_exists()
-        settings.db_name = TEST_DB_NAME
+    await _ensure_test_db_exists()
+    settings.db_name = TEST_DB_NAME
     assert settings.db_name == TEST_DB_NAME, (
         f"Refusing to run destructive tests against {settings.db_name!r}. "
         f"Tests must target {TEST_DB_NAME!r}."

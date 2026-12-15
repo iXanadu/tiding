@@ -1644,14 +1644,20 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
-- **TEST-DB-NAME-1** *(found 2026-12-15, while staffing two builders)*
-  The server test suite always uses one fixed database name
-  (`TEST_DB_NAME = "engram_test"` in `tests/conftest.py`), so two test
-  runs on the same test instance, even single files, reset each other's
-  data. Server builders therefore run one at a time. Fix shape: an optional
-  per-run name override (default unchanged) that conftest creates and
-  drops, still refusing any production port. · Status: OPEN · Root: test
-  harness · Found: PM staffing
+- **TEST-POOL-1** *(found 2026-12-15, TEST-DB-NAME-1 build)* One full
+  server suite holds up to 11 connections (pool max 10 plus the NOTIFY
+  listener), more during the standby and backup tests, and the test role
+  is capped at 20. Two suites that start together run out of connections;
+  starting them about 2 minutes apart works. Fix shape: a smaller pool for
+  the test session, or a higher cap on the test role (admin).
+  · Status: OPEN · Root: test harness · Found: parallel suite run
+
+- **TEST-PG-PORT-1** *(found 2026-12-15, TEST-DB-NAME-1 review)* The
+  test guard (TEST-PG-2) requires an explicit test port but accepts the
+  production port if someone sets it, so a mistyped port would create a
+  test database on the production instance. Fix shape: refuse the
+  configured production port unless an explicit override names it.
+  · Status: OPEN · Root: test harness · Found: source review
 
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
