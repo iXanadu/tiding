@@ -97,16 +97,22 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 TMP="$OUT_DIR/.engram-$STAMP.dump.partial"
 OUT="$OUT_DIR/engram-$STAMP.dump"
 
-dump_pid=
+scratch=
+child_pid=
 cleanup () {
-  if [[ -n "$dump_pid" ]]; then
-    kill "$dump_pid" 2>/dev/null || true
-    wait "$dump_pid" 2>/dev/null || true
+  if [[ -n "$child_pid" ]]; then
+    kill "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
   fi
-  rm -f "$TMP" /tmp/engram-pgdump-err.$$
+  if [[ -n "$scratch" ]]; then rm -rf -- "$scratch"; fi
+  if [[ -n "$TMP" ]]; then rm -f "$TMP"; fi
 }
 trap 'exit 143' TERM
+trap 'exit 129' INT
 trap cleanup EXIT
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/engram-backup.XXXXXXXX") ||
+  die "cannot create backup scratch directory under '${TMPDIR:-/tmp}'"
 
 export PGPASSWORD="$DB_PASS"
 
@@ -119,15 +125,14 @@ export PGPASSWORD="$DB_PASS"
 log "dumping ${DB_NAME}@${DB_HOST}:${DB_PORT} -> $OUT"
 pg_dump --format=custom --compress=6 --no-owner --no-privileges \
         --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
-        --dbname="$DB_NAME" --file="$TMP" 2>/tmp/engram-pgdump-err.$$ &
-dump_pid=$!
-if ! wait "$dump_pid"; then
-  dump_pid=
-  sed 's/^/backup-db:   /' /tmp/engram-pgdump-err.$$ >&2 || true
+        --dbname="$DB_NAME" --file="$TMP" 2>"$scratch/pgdump.err" &
+child_pid=$!
+if ! wait "$child_pid"; then
+  child_pid=
+  sed 's/^/backup-db:   /' "$scratch/pgdump.err" >&2 || true
   die "pg_dump failed — NO usable backup was produced"
 fi
-dump_pid=
-rm -f /tmp/engram-pgdump-err.$$
+child_pid=
 
 [[ -s "$TMP" ]] || die "pg_dump produced an empty file — NO usable backup"
 
@@ -135,26 +140,27 @@ rm -f /tmp/engram-pgdump-err.$$
 # The whole lesson of 2026-07-23 is that an untested recovery path is not a
 # recovery path. Reading the archive's table of contents proves the file is a
 # well-formed, non-truncated pg_dump rather than 40MB of nothing.
-if ! pg_restore --list "$TMP" >/tmp/engram-toc.$$ 2>/dev/null; then
-  rm -f /tmp/engram-toc.$$
+pg_restore --list "$TMP" >"$scratch/toc" 2>/dev/null &
+child_pid=$!
+if ! wait "$child_pid"; then
+  child_pid=
   die "dump is unreadable by pg_restore (truncated or corrupt) — NOT keeping it"
 fi
+child_pid=
 
 # The memories table is the fleet's actual asset; a dump without it is a
 # well-formed file that would have saved nobody.
-if ! grep -qi "TABLE DATA.* memories" /tmp/engram-toc.$$; then
-  rm -f /tmp/engram-toc.$$
+if ! grep -qi "TABLE DATA.* memories" "$scratch/toc"; then
   die "dump contains no 'memories' table data — refusing to keep a useless backup"
 fi
-TOC_LINES=$(wc -l < /tmp/engram-toc.$$ | tr -d ' ')
-rm -f /tmp/engram-toc.$$
+TOC_LINES=$(wc -l < "$scratch/toc" | tr -d ' ')
 
 MANIFEST="${OUT%.dump}.manifest"
 # Two successive runs can reuse a timestamp. Never inherit the prior counts.
 rm -f "$MANIFEST" || log "WARNING: could not clear prior manifest"
 mv "$TMP" "$OUT"
+TMP=
 chmod 600 "$OUT"
-trap - EXIT
 
 # --- manifest: ground truth that travels WITH the dump ---------------------
 # COPY text escapes embedded tabs and newlines. Read column positions from

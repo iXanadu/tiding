@@ -1637,16 +1637,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
-- **BACKUP-TMPDIR-1** *(found 2026-12-15, first review seat on a second
-  builder machine)* `scripts/backup-db.sh` writes its pg_dump error and
-  table-of-contents scratch files to fixed `/tmp` paths. A seat whose
-  sandbox only allows writes inside the project cannot run the backup
-  tests (5 fail). Fix shape: mktemp under `${TMPDIR:-/tmp}` with cleanup on
-  every exit path; the tests point TMPDIR at their own temp dir. This is
-  the production backup script, so it needs a review and a PM-run backup
-  rehearsal before deploy.
-  · Status: OPEN · Root: backup script · Found: review run
-
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
   message nobody threaded has no thread_id. Per-message resolve works. Still
