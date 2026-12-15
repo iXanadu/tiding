@@ -99,6 +99,7 @@ async def test_signal_key_in_escaped_json(client):
     ("PUT", "/admin/inbox-authz/seat-homes/worker", {"project": "<token>"}, {}),
     ("POST", "/memory/set", {}, {"X-Engram-Model": "<token>"}),
     ("POST", "/memory/send", {}, {"X-Engram-Project": "<token>"}),
+    ("POST", "/memory/send", {}, {"X-Engram-Seat": "<token>"}),
 ])
 async def test_write_metadata_refuses_tokens(client, principal_token, method, path, params, headers):
     response = await client.request(
@@ -166,3 +167,13 @@ async def test_prose_still_stores_and_existing_values_still_read(client, db_pool
     finally:
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM memories WHERE key = $1", partition["key"])
+
+
+async def test_raw_token_in_seat_skips_read_log(client, db_pool, principal_token):
+    project = f"seat-probe-{uuid4()}"
+    response = await client.get("/whoami", headers={
+        "X-Engram-Project": project,
+        "X-Engram-Seat": "x" * 64 + " " + principal_token,
+    })
+    assert response.status_code == 401
+    assert not await db_pool.fetchval("SELECT 1 FROM request_log WHERE project = $1", project)

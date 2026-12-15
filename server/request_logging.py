@@ -61,9 +61,10 @@ class RequestLogMiddleware:
 
         machine = request.headers.get("x-engram-machine")
         project = request.headers.get("x-engram-project")
+        seat = request.headers.get("x-engram-seat")
         if (settings.standby_mode or not settings.request_log_enabled
                 or not should_log(path)
-                or any(contains_raw_token(value) for value in (log_path, machine, project) if value)):
+                or any(contains_raw_token(value) for value in (log_path, machine, project, seat) if value)):
             return await self.app(scope, receive, send)
 
         started = time.perf_counter()
@@ -131,4 +132,5 @@ class RequestLogMiddleware:
                 # they exist for: separating our own fleet's traffic by origin.
                 machine=_clip(machine),
                 project=_clip(project),
+                seat=_clip(seat),
             )

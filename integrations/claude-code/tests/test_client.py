@@ -207,3 +207,24 @@ def test_provenance_explicit_project_dir_still_wins(monkeypatch):
     headers = c._provenance_headers("/Users/dev/projects/engram")
     assert headers["X-Engram-Project"] == "engram"
     assert headers["X-Engram-Cwd"] == "/Users/dev/projects/engram"
+
+
+async def test_seat_header_follows_session_on_tools_and_watcher(mock_api, client, monkeypatch):
+    from engram_mcp import identity
+
+    monkeypatch.setattr(identity, "_SESSION_SEAT", None)
+    monkeypatch.delenv(identity.INBOX_IDENTITY_ENV, raising=False)
+    monkeypatch.setattr(identity, "resolve_inbox_identity", lambda _: None)
+    mock_api.route().respond(200, json={})
+
+    await client.namespaces()
+    monkeypatch.setenv(identity.INBOX_IDENTITY_ENV, "worker-1@host")
+    await client.namespaces()
+    monkeypatch.setenv(identity.INBOX_IDENTITY_ENV, "worker-2")
+    await client.watch_beat("worker-2", "nonce")
+    identity.take_seat("worker-3")
+    await client.inbox_wait(["worker-3@host"], watch_nonce="nonce", watch_renewed=lambda: None)
+
+    assert [call.request.headers.get("X-Engram-Seat") for call in mock_api.calls] == [
+        None, "worker-1", "worker-2", "worker-3",
+    ]

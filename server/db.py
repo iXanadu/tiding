@@ -274,6 +274,8 @@ CREATE TABLE IF NOT EXISTS request_log (
     -- costs no client change and no fleet sweep.
     machine       TEXT,
     project       TEXT,
+    -- Seat is client-asserted and unauthenticated. NULL means an older bridge or no seat.
+    seat          TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at);
@@ -351,6 +353,7 @@ MIGRATE_SQL = """
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS via_public BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS project TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS principal_key TEXT;
 CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at);
