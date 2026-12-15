@@ -1712,9 +1712,11 @@ class _RenewedWait(Response):
             result = await self.poll(renewed)
             body = result.model_dump_json(by_alias=True).encode()
         except HTTPException as exc:
+            scope.setdefault("state", {})["wait_error_status"] = exc.status_code
             body = JSONResponse({"status_code": exc.status_code, "detail": exc.detail}).body
         except Exception:
             logger.exception("inbox_wait failed after renewal")
+            scope.setdefault("state", {})["wait_error_status"] = 500
             body = JSONResponse({"status_code": 500, "detail": "internal error"}).body
         await send({"type": "http.response.body", "body": body})
 

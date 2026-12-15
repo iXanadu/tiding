@@ -6,15 +6,14 @@ PrincipalAuthMiddleware) and a forged Host header (400 from TrustedHost) are
 exactly the events an operator needs to see, and an inner middleware would be
 short-circuited before it could record them.
 
-Reading ``request.state`` AFTER ``call_next`` returns is what makes that work:
-the inner auth middleware has populated it on the same request object by then,
-so being outermost costs no principal attribution.
+The ASGI scope shares request state with auth and the held wait, even
+when they finish in a different task.
 """
-import logging
 import time
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from server.config import settings
 from server.services.request_log import record_request, should_log
@@ -25,8 +24,6 @@ from server.write_validation import (
     has_raw_token_query_or_provenance,
     is_write_request,
 )
-
-logger = logging.getLogger(__name__)
 
 # Client-supplied, so bounded before it reaches the table — an unbounded
 # header is a free write amplifier.
@@ -46,32 +43,66 @@ def _clip(value):
     return value.strip()[:_MAX_PROVENANCE] or None
 
 
-class RequestLogMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
-        path = request.scope["path"]
+class RequestLogMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        request = Request(scope)
+        path = scope["path"]
         log_path = redact_path(path)
         if (not settings.standby_mode and is_write_request(request.method, path)
                 and (contains_raw_token(log_path) or has_raw_token_query_or_provenance(request))):
-            return JSONResponse({"detail": RAW_TOKEN_REFUSAL}, status_code=422)
+            refusal = JSONResponse({"detail": RAW_TOKEN_REFUSAL}, status_code=422)
+            return await refusal(scope, receive, send)
 
         machine = request.headers.get("x-engram-machine")
         project = request.headers.get("x-engram-project")
         if (settings.standby_mode or not settings.request_log_enabled
                 or not should_log(path)
                 or any(contains_raw_token(value) for value in (log_path, machine, project) if value)):
-            return await call_next(request)
+            return await self.app(scope, receive, send)
 
         started = time.perf_counter()
+        finished = None
         status = 500
+
+        # The app can keep working after a disconnect or the last byte.
+        def finish():
+            nonlocal finished
+            if finished is None:
+                finished = time.perf_counter()
+
+        async def logged_receive() -> Message:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                finish()
+            return message
+
+        async def logged_send(message: Message) -> None:
+            nonlocal status
+            try:
+                await send(message)
+            except OSError:
+                finish()
+                raise
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                finish()
+
         try:
-            response = await call_next(request)
-            status = response.status_code
-            return response
+            await self.app(scope, logged_receive, logged_send)
+            status = getattr(request.state, "wait_error_status", status)
+        except Exception:
+            status = 500
+            raise
         finally:
-            # In a finally so an unhandled exception downstream still leaves a
-            # trace — a 500 that vanishes from the trail is the case you most
-            # want recorded.
-            duration_ms = int((time.perf_counter() - started) * 1000)
+            finish()
+            duration_ms = int((finished - started) * 1000)
             principal = getattr(request.state, "principal", None)
             await record_request(
                 principal=(principal or {}).get("name") if principal else None,
