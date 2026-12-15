@@ -715,7 +715,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   occupancy of the recipient seat and filter a seat's inbox by it, then
   retire the guard. Depends on TOKEN-BIND-1 (a holder must be able to
   prove its occupancy) and on launcher changes outside this repo. Design
-  note in project memory (`design/SEAT-EXHAUST-1`).
+  note in project memory (`design/SEAT-EXHAUST-1`). Also covers the
+  watch-claim P4 catch-up handing a launch-named successor the previous
+  holder's gap mail (folded in from WAKE-LINE-RECIPIENT-1).
 
 - **OWN-BYPASS-1** *(BLOCKING, data integrity; measured 2026-10-07 from
   the audit trail of a 2026-09-30 incident)* A non-admin principal wrote a
@@ -867,13 +869,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   project or a session. Needs a design pass and an owner decision on how
   launchers obtain such credentials. Detail in project memory
   (`threat/inbox-lifecycle-2026-11-23`, section 3).
-
-- **WAKE-LINE-RECIPIENT-1** *(DEGRADING, peer report 2026-11-25; `to`
-  half shipped 2026-12-10)* `class:absence-vs-failure` Mail wake lines now
-  carry `to`. Left: establish why that watcher emitted mail sent 37 minutes
-  before its seat was launched, on a reused session key and seat number
-  (see SEND-ADVISORY-STALE-1, SEAT-EXHAUST-2).
-  · Status: OPEN · Root: watcher wake line · Found: peer report
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
   Cursor session has no engram tools and no wake stream: no FIFO exists for
