@@ -125,6 +125,8 @@ def _auth_error_code(e: Exception) -> int | None:
 
 # InboxWaitRequest.timeout_seconds is capped at 300 server-side.
 HELD_WAIT_TIMEOUT_SECONDS = 300.0
+# Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
+WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
 # server WATCHER_STALE_AFTER_SECONDS = 300; keep ≥3× slack.
 WATCHER_PRESENCE_EVERY_SECONDS = 100.0
 
@@ -250,7 +252,16 @@ async def _held_wait_interruptible(
 ):
     """Acknowledge renewal per request, never cache it across server changes."""
     held = claim_state is not None and claim_state.held
-    renewed = asyncio.Event()
+    next_beat = time.monotonic() + (poll_interval if poll_interval else 1e9)
+    explicit_beats = False
+
+    def renewed():
+        nonlocal next_beat
+        # Once progress stalls, buffered acknowledgements cannot silence beats.
+        now = time.monotonic()
+        if not explicit_beats and now < next_beat:
+            next_beat = now + WATCH_RENEWAL_TIMEOUT_SECONDS
+
     wait_task = asyncio.create_task(client.inbox_wait(
         listen_set=listen_set,
         reader_identity=reader_identity,
@@ -259,7 +270,6 @@ async def _held_wait_interruptible(
         watch_nonce=claim_state.nonce if held else None,
         watch_renewed=renewed,
     ))
-    next_beat = time.monotonic() + (poll_interval if poll_interval else 1e9)
     next_presence = time.monotonic() + WATCHER_PRESENCE_EVERY_SECONDS
     try:
         while True:
@@ -289,7 +299,8 @@ async def _held_wait_interruptible(
                 return result
             now = time.monotonic()
             if poll_interval and now >= next_beat:
-                if held and not renewed.is_set():
+                if held:
+                    explicit_beats = True
                     await _require_watch_beat(client, claim_state)
                 next_beat = now + poll_interval
             if now >= next_presence:

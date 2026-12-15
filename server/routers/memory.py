@@ -1703,9 +1703,13 @@ class _RenewedWait(Response):
         self.poll = poll
 
     async def __call__(self, scope, receive, send):
+        async def renewed():
+            # Leading JSON whitespace keeps the body readable by earlier bridges.
+            await send({"type": "http.response.body", "body": b"\n", "more_body": True})
+
         await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
         try:
-            result = await self.poll()
+            result = await self.poll(renewed)
             body = result.model_dump_json(by_alias=True).encode()
         except HTTPException as exc:
             body = JSONResponse({"status_code": exc.status_code, "detail": exc.detail}).body
@@ -1766,13 +1770,15 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             return InboxWaitResponse(status="timeout", watch_status=status, messages=[],
                                      waited_seconds=round(monotonic() - started, 1))
 
-    async def poll():
+    async def poll(renewed=None):
         while True:
             now = monotonic()
             if now >= refresh_at:
                 stopped = await refresh(now)
                 if stopped:
                     return stopped
+                if renewed is not None:
+                    await renewed()
             msgs = []
             # Snapshot BEFORE the listing so a NOTIFY during the query is not lost.
             gen = inbox_notify.generation()

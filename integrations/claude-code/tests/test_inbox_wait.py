@@ -978,20 +978,27 @@ def test_wait_cursor_fallback_parses_mixed_iso_offsets():
     assert _wait_cursor(result) == "2026-12-14T00:00:00.5Z"
 
 
-@pytest.mark.parametrize("acknowledged", [False, True])
+@pytest.mark.parametrize(("progress", "expected_beats"), [
+    pytest.param(None, [45, 90, 135, 180, 225, 270, 300], id="no-ack"),
+    pytest.param(range(30, 300, 30), [], id="healthy"),
+    pytest.param([], [60, 105, 150, 195, 240, 285], id="headers-only"),
+    pytest.param([30, 60, 150], [120, 165, 210, 255], id="stall-then-late-renewal"),
+])
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
-async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, acknowledged):
+async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, progress, expected_beats):
     clock = 1000.0
     finish = asyncio.Event()
+    chunks = asyncio.Queue()
     beat_times = []
 
     class HeldBody(httpx.AsyncByteStream):
         async def __aiter__(self):
-            await finish.wait()
+            while await chunks.get():
+                yield b"\n"
             yield b'{"status":"timeout","watch_status":"renewed"}'
 
     async def respond(request):
-        if acknowledged:
+        if progress is not None:
             return httpx.Response(200, headers={"X-Watch-Status": "renewed"}, stream=HeldBody())
         await finish.wait()
         return httpx.Response(200, json={"status": "timeout"})
@@ -1000,7 +1007,11 @@ async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, acknowle
         nonlocal clock
         await asyncio.sleep(0)
         clock += timeout
+        if progress and clock - 1000 in progress:
+            chunks.put_nowait(True)
+            await asyncio.sleep(0)
         if clock >= 1300:
+            chunks.put_nowait(False)
             finish.set()
             await asyncio.gather(*tasks)
             return tasks, set()
@@ -1025,7 +1036,9 @@ async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, acknowle
     assert body["watch_nonce"] == json.loads(claim.calls[0].request.content)["nonce"]
     assert wait.calls[0].request.headers["X-Watch-Ack"] == "early"
     assert body["timeout_seconds"] == 300
-    assert beat_times == ([] if acknowledged else [45, 90, 135, 180, 225, 270, 300])
+    assert beat_times == expected_beats
+    renewals = sorted([0, *(progress or []), *beat_times, 300])
+    assert all(end - start < 150 for start, end in zip(renewals, renewals[1:]))
     assert beats.call_count == len(beat_times)
 
 
@@ -1097,7 +1110,7 @@ async def test_reader_loss_closes_renewing_wait(monkeypatch):
     started = asyncio.Event()
 
     async def wait(**kwargs):
-        kwargs["watch_renewed"].set()
+        kwargs["watch_renewed"]()
         started.set()
         try:
             await asyncio.Event().wait()
