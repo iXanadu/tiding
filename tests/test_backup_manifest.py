@@ -126,9 +126,20 @@ async def test_backup_manifest(databases, tmp_path, outcome):
     }
 
 
-async def test_unrecognized_columns_keep_dump_without_manifest(databases, tmp_path):
+@pytest.mark.parametrize("failure", ["unrecognized_columns", "truncated_copy"])
+async def test_count_failure_keeps_dump_without_manifest(databases, tmp_path, monkeypatch, failure):
     admin, writer, source, _ = databases
-    await writer.execute("ALTER TABLE memories RENAME embedding TO old_embedding")
+    if failure == "unrecognized_columns":
+        await writer.execute("ALTER TABLE memories RENAME embedding TO old_embedding")
+    else:
+        wrapper = tmp_path / "pg_restore"
+        wrapper.write_text("""#!/bin/bash
+PATH=${PATH#*:}
+if [[ $1 != --data-only ]]; then exec pg_restore "$@"; fi
+pg_restore "$@" | awk '{ print } /^COPY / && ++blocks == 3 { exit }'
+""")
+        wrapper.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     old = tmp_path / "engram-old.dump"
     old.touch()
     os.utime(old, (1, 1))
