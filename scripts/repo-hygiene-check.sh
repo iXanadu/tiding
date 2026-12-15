@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# repo-hygiene-check.sh — grep tracked files for never-in-git patterns.
+# repo-hygiene-check.sh — scan text and flag images for human review.
 #
 # Doctrine: assume any repo might slip public (docs/backlog-standard.md).
 # This catches the mechanical residue: key material, private/overlay IPs,
@@ -7,7 +7,15 @@
 # names that must never appear (people, clients, internal hosts).
 #
 # Usage:
-#   scripts/repo-hygiene-check.sh [repo-root]        # exit 1 on findings
+#   scripts/repo-hygiene-check.sh [repo-root]
+#   Exit 1 for text findings or a missing denylist, 2 outside Git,
+#   3 for outstanding image reviews alone. Text findings take precedence.
+#
+# After opening an image and checking its pixels, append one line to
+# .hygiene-images using the reported hash and path, separated by one space
+# (hash first). Stage .hygiene-images with the image.
+# Only records in the index count. If two blobs appear, review both versions
+# or reconcile the staged file and working copy before rerunning.
 #
 # Denylist (optional, NEVER tracked — add to .gitignore):
 #   <repo>/.hygiene-denylist  OR  ~/.config/repo-hygiene/denylist
@@ -152,6 +160,49 @@ if [ "$denylist_found" -eq 0 ] && [ "$ALLOW_NO_DENYLIST" -eq 0 ]; then
   echo "    One case-insensitive extended-regex per line, '#' for comments."
   echo "    To deliberately run without one, pass --no-denylist."
   echo
+fi
+
+# A staged image can ship even if the working copy was reverted or deleted.
+reviews=$(git show :.hygiene-images 2>/dev/null || true)
+pending=0
+shopt -s nocasematch
+while IFS= read -r -d '' path; do
+  case "$path" in
+    *.png|*.jpg|*.jpeg|*.gif|*.webp|*.bmp|*.tif|*.tiff|*.heic|*.ico) ;;
+    *) continue ;;
+  esac
+  head=$(git rev-parse --verify -q "HEAD:$path" || true)
+  staged=$(git rev-parse --verify -q ":$path" || true)
+  working=
+  if [ -f "$path" ] && [ ! -L "$path" ]; then
+    working=$(git hash-object -- "$path")
+  fi
+  display="$path"
+  if [[ "$path" = *[[:cntrl:]]* || "$path" = *\\* ]]; then
+    printf -v display '%q' "$path"
+  fi
+  missing=
+  for blob in "$staged" "$working"; do
+    [ -n "$blob" ] && [ "$blob" != "$head" ] && [ "$blob" != "$missing" ] || continue
+    if grep -Fxq -- "$blob $display" <<< "$reviews"; then continue; fi
+    missing="${missing:+$missing }$blob"
+  done
+  [ -n "$missing" ] || continue
+  mark=
+  case "${path##*/}" in *shot*|*screen*|*capture*|*grab*) mark='!!! ' ;; esac
+  printf '%sREQUIRED-REVIEW %s (blob: %s)\n' "$mark" "$display" "$missing"
+  pending=$((pending + 1))
+done < <(git ls-files -z --cached --others --exclude-standard)
+shopt -u nocasematch
+
+if [ "$pending" -gt 0 ]; then
+  noun=images
+  if [ "$pending" -eq 1 ]; then noun=image; fi
+  if [ "$fail" -eq 0 ]; then
+    printf 'repo-hygiene: text clean — '
+  fi
+  echo "$pending $noun NOT checked. Open each image and stage its review in .hygiene-images (see script header)."
+  if [ "$fail" -eq 0 ]; then exit 3; fi
 fi
 
 if [ "$fail" -eq 0 ]; then
