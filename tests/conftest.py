@@ -1,3 +1,4 @@
+import asyncio
 import os
 import pathlib
 import re
@@ -164,9 +165,32 @@ async def services():
     settings.host = "127.0.0.1"
     settings.api_token = ""
     settings.require_auth = False
-    await init_pool()
+    primary = await init_pool()
     await init_client()
-    yield
+
+    # Both await and async with go through _acquire. Passing asyncpg a
+    # timeout directly would also change its default release timeout.
+    acquire = asyncpg.Pool._acquire
+    wait_seconds = 1.0
+
+    async def bounded_acquire(pool, timeout):
+        if pool is not primary:
+            return await acquire(pool, timeout)
+        deadline = asyncio.timeout(wait_seconds)
+        try:
+            async with deadline:
+                return await acquire(pool, timeout)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            pytest.fail(
+                f"Test pool (size {pool.get_max_size()}) exhausted after {wait_seconds:g}s. "
+                "Check for held connections and settings.db_pool_max_size in services."
+            )
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(asyncpg.Pool, "_acquire", bounded_acquire)
+        yield
     await close_client()
     await close_pool()
 

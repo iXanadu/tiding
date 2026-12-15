@@ -1637,13 +1637,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
-- **TEST-POOL-TIMEOUT-1** *(found 2026-12-15, TEST-POOL-1 review)* The
-  test session runs with a primary pool of 2 and asyncpg's acquire has no
-  timeout, so a future test that holds two pool connections and needs a
-  third hangs until the run is killed instead of failing. Fix shape: a
-  bounded acquire timeout in the test session so such a test fails with a
-  clear message.
-  · Status: OPEN · Root: test harness · Found: source review
+- **BRIDGE-TEST-HERMETIC-1** *(found 2026-12-15, first review seat on a
+  second builder machine)* The bridge test suite reads the host's real
+  identity and environment. Where a seat's environment carries a live
+  memory API URL, about 100 bridge tests send real requests instead of
+  hitting their mocks and fail; on the primary box they pass by accident.
+  Fix shape: isolate HOME and the memory-related environment variables in
+  the bridge test conftest, so the suite never sees host config.
+  · Status: OPEN · Root: test harness · Found: review run
 
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
