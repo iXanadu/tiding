@@ -155,6 +155,8 @@ CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
 CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories (namespace);
 CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, scope, user_id);
+CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_base
+    ON memories (namespace, scope, lower(split_part(user_id, '@', 1)));
 -- IDLE-CPU-1: lets the inbox/wake long-poll's `created_at > cursor` range
 -- predicate walk the index instead of sorting the reader's whole inbox.
 CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_created

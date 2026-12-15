@@ -652,17 +652,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **SIGNAL-QUERY-INDEX-1** *(DEGRADING, 2026-12-12)* `class:perf`
-  The mail signal now matches recipients by base name (the part before
-  `@`), which the user_id index cannot serve: one signal poll went from
-  about 5 ms (index scan) to about 47 ms (parallel full scan of the inbox)
-  on the production-sized table, and grows with the inbox. Fine at today's
-  poll rate. Fix shape: an expression index on the base name, rolled with
-  the standby schema check in lockstep. A collation-dependent range
-  predicate was measured and rejected (sort order of `@` differs by
-  platform). · Status: OPEN · Root: `server/services/mail_signal.py`
-  · Found: SIGNAL-HOST-ADDR-1 review
-
 - **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12)* `class:credential-lifecycle`
   The 2026-12-09 per-box key rollout added named keys but never retired
   the shared `default` key of the four agent principals. All four are
