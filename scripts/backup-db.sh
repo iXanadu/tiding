@@ -97,7 +97,15 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 TMP="$OUT_DIR/.engram-$STAMP.dump.partial"
 OUT="$OUT_DIR/engram-$STAMP.dump"
 
-cleanup () { rm -f "$TMP"; }
+dump_pid=
+cleanup () {
+  if [[ -n "$dump_pid" ]]; then
+    kill "$dump_pid" 2>/dev/null || true
+    wait "$dump_pid" 2>/dev/null || true
+  fi
+  rm -f "$TMP" /tmp/engram-pgdump-err.$$
+}
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 export PGPASSWORD="$DB_PASS"
@@ -107,14 +115,18 @@ export PGPASSWORD="$DB_PASS"
 # tables from it. That matters here — the realistic disaster is "one table got
 # wiped", not "the disk died", and plain SQL would force an all-or-nothing
 # restore over a live database.
+# Waiting on the child lets bash handle TERM while pg_dump is blocked on a lock.
 log "dumping ${DB_NAME}@${DB_HOST}:${DB_PORT} -> $OUT"
-if ! pg_dump --format=custom --compress=6 --no-owner --no-privileges \
-             --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
-             --dbname="$DB_NAME" --file="$TMP" 2>/tmp/engram-pgdump-err.$$; then
+pg_dump --format=custom --compress=6 --no-owner --no-privileges \
+        --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
+        --dbname="$DB_NAME" --file="$TMP" 2>/tmp/engram-pgdump-err.$$ &
+dump_pid=$!
+if ! wait "$dump_pid"; then
+  dump_pid=
   sed 's/^/backup-db:   /' /tmp/engram-pgdump-err.$$ >&2 || true
-  rm -f /tmp/engram-pgdump-err.$$
   die "pg_dump failed — NO usable backup was produced"
 fi
+dump_pid=
 rm -f /tmp/engram-pgdump-err.$$
 
 [[ -s "$TMP" ]] || die "pg_dump produced an empty file — NO usable backup"
@@ -137,42 +149,66 @@ fi
 TOC_LINES=$(wc -l < /tmp/engram-toc.$$ | tr -d ' ')
 rm -f /tmp/engram-toc.$$
 
+MANIFEST="${OUT%.dump}.manifest"
+# Two successive runs can reuse a timestamp. Never inherit the prior counts.
+rm -f "$MANIFEST" || log "WARNING: could not clear prior manifest"
 mv "$TMP" "$OUT"
 chmod 600 "$OUT"
 trap - EXIT
 
 # --- manifest: ground truth that travels WITH the dump ---------------------
-# A restorer is told to "compare row counts against live" — but in the disaster
-# this exists for, THERE IS NO LIVE DATABASE to compare against. Without a
-# reference captured at dump time, a restore that silently loses half its rows
-# verifies as "thousands, not zero" and passes.
-#
-# So record the counts here, beside the dump, where they ride into the same
-# snapshot. Best-effort: a manifest failure must never invalidate a good dump.
-MANIFEST="${OUT%.dump}.manifest"
-if command -v psql >/dev/null; then
+# COPY text escapes embedded tabs and newlines. Read column positions from
+# the archive because upgraded databases can have a different column order.
+archive_counts () {
+  pg_restore --data-only --schema=public -t memories -t principals -t principal_aliases \
+             --file=- "$OUT" | LC_ALL=C awk -F '\t' '
+    /^COPY public\.(memories|principals|principal_aliases) \(.*\) FROM stdin;$/ {
+      sub(/^COPY public\./, "")
+      table = substr($0, 1, index($0, " ") - 1)
+      sub(/^[^(]*\(/, "")
+      sub(/\) FROM stdin;$/, "")
+      fields = split($0, columns, ", ")
+      if (table == "memories") {
+        for (i = 1; i <= fields; i++) {
+          if (columns[i] == "key") key = i
+          if (columns[i] == "embedding") embedding = i
+        }
+      }
+      next
+    }
+    table && $0 == "\\." { complete[table]++; table = ""; next }
+    table {
+      if (NF != fields) exit 1
+      rows[table]++
+      if (table == "memories") {
+        if ($key ~ /^inbox\//) inbox++
+        if ($embedding != "\\N") embedded++
+      }
+    }
+    END {
+      if (!key || !embedding || complete["memories"] != 1 ||
+          complete["principals"] != 1 || complete["principal_aliases"] != 1) exit 1
+      print "memories_total=" rows["memories"]+0
+      print "memories_inbox=" inbox+0
+      print "memories_embedded=" embedded+0
+      print "principals=" rows["principals"]+0
+      print "principal_aliases=" rows["principal_aliases"]+0
+    }'
+}
+
+if COUNTS=$(archive_counts); then
   {
-    echo "# engram backup manifest — counts captured from the SOURCE at dump time."
+    echo "# engram backup manifest — counts come from the dump's own snapshot."
     echo "# A restore that does not match these numbers is incomplete, even if it is non-empty."
     echo "dump_file=$(basename "$OUT")"
     echo "captured_utc=$STAMP"
     echo "source_db=${DB_NAME}@${DB_HOST}:${DB_PORT}"
-    for pair in \
-      "memories_total|select count(*) from memories" \
-      "memories_inbox|select count(*) from memories where key like 'inbox/%'" \
-      "memories_embedded|select count(*) from memories where embedding is not null" \
-      "principals|select count(*) from principals" \
-      "principal_aliases|select count(*) from principal_aliases"; do
-      k="${pair%%|*}"; q="${pair#*|}"
-      v=$(psql --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
-               --dbname="$DB_NAME" --no-psqlrc -tAq -c "$q" 2>/dev/null | tr -d ' ')
-      echo "${k}=${v:-unknown}"
-    done
+    echo "$COUNTS"
   } > "$MANIFEST" 2>/dev/null && chmod 600 "$MANIFEST" \
     && log "manifest written: $(basename "$MANIFEST")" \
     || log "WARNING: manifest could not be written (dump itself is still good)"
 else
-  log "WARNING: psql not found — no manifest written, restore cannot self-verify"
+  log "WARNING: could not read counts from dump — no manifest written"
 fi
 
 SIZE=$(du -h "$OUT" | cut -f1 | tr -d ' ')

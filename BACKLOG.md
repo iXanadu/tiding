@@ -652,18 +652,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **BACKUP-MANIFEST-1** *(DEGRADING, reported by the box admin with
-  measurements 2026-11-24)* `class:two-validations-disagree` The backup
-  script writes its manifest counts with separate queries after the dump
-  has finished, outside the dump's snapshot, so on a live database the
-  counts run ahead of what the dump holds (measured: 7 and 3 rows of
-  about 176 thousand). The script's header says a restore that does not
-  match the manifest is incomplete, which is false for such a dump. FIX,
-  one of: take the counts before the dump inside one exported snapshot
-  and dump from that snapshot; or document the counts as "at or after"
-  and state a tolerance for restorers.
-  · Status: OPEN · Root: scripts/backup-db.sh · Found: restore rehearsal
-
 - **SIGNAL-QUERY-INDEX-1** *(DEGRADING, 2026-12-12)* `class:perf`
   The mail signal now matches recipients by base name (the part before
   `@`), which the user_id index cannot serve: one signal poll went from
