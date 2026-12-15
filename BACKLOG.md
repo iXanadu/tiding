@@ -652,20 +652,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **IDLE-CPU-1** *(DEGRADING, residual; main fix shipped 2026-11-11)* The
-  long-poll's full-inbox rescan is fixed (`since` pushed into SQL + composite
-  index): rows read dropped 69-94% and idle CPU fell from pinned to mostly
-  idle. Residual spikes (~35% of a core, ~150-230k rows/s) come from other
-  callers. Attributed: one app client lists `/memory/inbox` every ~3.4s
-  (~236 ms each, ~80% of the residual server time); the listing has no
-  cursor, so `user_id = ANY(...)` + ORDER BY sorts the whole partition
-  (~73k rows/scan). FIX (engram): rewrite `inbox_list` as a per-address
-  LATERAL (index range + LIMIT per user_id, merged) so every listing uses
-  the composite index. Client side: move that poll onto PERF-POLL-1.
-  Re-measured 2026-12-11: that client's listing is ~320 ms p50; about two
-  thirds was the handled-verdict reply lookups scanning the whole table
-  (indexed 2026-12-11). The listing scan itself is 50-80 ms of the rest.
-
 - **BACKUP-MANIFEST-1** *(DEGRADING, reported by the box admin with
   measurements 2026-11-24)* `class:two-validations-disagree` The backup
   script writes its manifest counts with separate queries after the dump

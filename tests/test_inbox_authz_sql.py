@@ -22,8 +22,8 @@ BASELINE_COUNTS = {
 }
 # SHA-256 of the exact off-mode SQL strings, including whitespace.
 BASELINE_INBOX_QUERY_SHA256 = [
-    "62dfde35acd0ddb4831d4ca4d2439aeddcd4d02799e9f360b11c60036a899090",  # list
-    "b05d1fac5c0796d8f0edcd43e92c5f6f5c279076f8a256159964a12ae65bb8cc",  # cursor list
+    "0e29ed386a41b5d0793a8fc5d6ab45ea67ecd613c9346ef5445e60b0af604976",  # list
+    "80a08f172b5d5ddcb4a975c9fd3317b14c7e951a6e7beb3c120ac25f72ca8a32",  # cursor list
     "79f861cb1548a996387a185c04aa7c788e91d5d2ddf3df578dfc73637f482663",  # unread count
     "f8181bbaf216aff56e4adad7604953696712ec09fc57512981c8295739ae2dcb",  # unread by sender
     "56e4192ea5ef94b04724e6e4ba79593898cb515fe6196dcad43e2d83d1ae63c6",  # get

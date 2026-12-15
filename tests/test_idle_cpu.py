@@ -7,11 +7,13 @@ SQL without changing what a waiter sees.
 """
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
-from server.services.memory_service import inbox_list, wake_list_fresh
+from server.services.memory_service import INBOX_NAMESPACE, inbox_list, wake_list_fresh
 
 
 ADDR = "idlecpu-probe"
@@ -127,6 +129,85 @@ async def test_inbox_list_created_after(client, db_pool):
 
     assert await inbox_list(**kw, created_after=base + timedelta(hours=1)) == []
     await _cleanup(db_pool)
+
+
+@pytest.mark.asyncio
+async def test_inbox_list_matches_single_partition_query(db_pool, monkeypatch):
+    """Compare with the original ANY query, breaking timestamp ties by row id."""
+    other, alias, sent = "idlecpu-other", "idlecpu-alias", "idlecpu-sent"
+    monkeypatch.setattr("server.services.memory_service.expand_listen_set",
+                        AsyncMock(return_value=[alias]))
+    base = datetime.now(timezone.utc)
+    mail = [
+        (ADDR, 0, {}),
+        (other, 1, {"status": None}),
+        (alias, 2, {"status": "open"}),
+        (ADDR, 2, {"from_principal": "sender"}),
+        (other, 2, {"read_by": ["someone"]}),
+        (ADDR, 2, {}),
+        (sent, 3, {"from_principal": "sender"}),
+        (sent, 4, {"from_principal": "someone"}),
+        (ADDR, 5, {"read_by": ["reader"]}),
+        (other, 6, {"read_labels_by_principal": {"sender": ["reader"]}}),
+        (other, 7, {"status": "resolved"}),
+        (ADDR, 8, {"status": "superseded"}),
+        (ADDR, 9, {"archived": True}),
+    ]
+    listen = [ADDR.upper(), other, ADDR]
+    cases = [
+        dict(limit=20, newest_first=True, created_after=base + timedelta(seconds=2)),
+        dict(limit=3),
+        dict(limit=20, expand_addresses=False),
+        dict(limit=20, reader_identity=None),
+        dict(limit=20, unread_only=False, include_resolved=True),
+        dict(limit=3, scoped_reader="sender", newest_first=True),
+        dict(limit=20, scoped_reader="sender", sent_to=[sent, ADDR, sent]),
+        dict(limit=4, scoped_reader="sender", sent_to=[sent], created_after=base,
+             include_resolved=True),
+        dict(limit=20, listen_set=[], expand_addresses=False, scoped_reader="sender", sent_to=[sent]),
+        dict(limit=20, sent_to=[sent]),
+    ]
+    async with db_pool.acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.executemany(
+                """INSERT INTO memories (namespace, scope, user_id, key, value, created_at, metadata)
+                   VALUES ($1, 'inbox', $2, $3, 'body', $4, $5)""",
+                [(INBOX_NAMESPACE, addr, f"inbox/idlecpu-{i}", base + timedelta(seconds=t),
+                  json.dumps(md)) for i, (addr, t, md) in enumerate(mail)])
+            for case in cases:
+                kw = dict(listen_set=listen, reader_identity="reader", unread_only=True,
+                          include_resolved=False, newest_first=False, expand_addresses=True,
+                          scoped_reader=None, sent_to=[], created_after=None) | case
+                addresses = [a.lower() for a in kw["listen_set"]]
+                if addresses and kw["expand_addresses"]:
+                    addresses.append(alias)
+                order = "DESC" if kw["newest_first"] else "ASC"
+                read_by = ("metadata->'read_labels_by_principal'->$9::text"
+                           if kw["scoped_reader"] is not None else "metadata->'read_by'")
+                expected = await conn.fetch(
+                    f"""
+                    SELECT key FROM (
+                        SELECT key, created_at, id FROM memories
+                        WHERE namespace = $1 AND scope = $2
+                          AND (user_id = ANY($3::text[]) OR
+                               (user_id = ANY($10::text[]) AND metadata->>'from_principal' = $9))
+                          AND COALESCE((metadata->>'archived')::bool, false) = false
+                          AND ($7::bool OR COALESCE(metadata->>'status', $8) = $8)
+                          AND (NOT $4::bool OR $5::text IS NULL
+                               OR NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text)
+                          AND ($11::timestamptz IS NULL OR created_at > $11)
+                        ORDER BY created_at DESC, id DESC LIMIT $6
+                    ) recent ORDER BY created_at {order}, id {order}
+                    """,
+                    INBOX_NAMESPACE, "inbox", addresses, kw["unread_only"], kw["reader_identity"],
+                    kw["limit"], kw["include_resolved"], "open", kw["scoped_reader"],
+                    kw["sent_to"], kw["created_after"])
+                actual = await inbox_list(connection=conn, **kw)
+                assert [m.id for m in actual] == [r["key"] for r in expected], case
+        finally:
+            await tx.rollback()
 
 
 @pytest.mark.asyncio
