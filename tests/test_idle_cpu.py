@@ -300,19 +300,30 @@ async def test_created_at_index_is_in_the_schema(db_pool):
 
 @pytest.mark.asyncio
 async def test_handled_verdict_lookups_are_indexed(db_pool):
-    """INBOX-HANDLED-SCAN-1: the reply lookups behind every listing's handled
-    verdict must not scan the whole table, and must use the index when the
-    table is big enough for the planner to care."""
+    """INBOX-HANDLED-SCAN-1: the reply and thread lookups behind every
+    listing's handled verdict use their indexes, whatever rows and planner
+    statistics earlier tests left behind."""
     async with db_pool.acquire() as conn:
-        defs = {r["indexname"]: r["indexdef"] for r in await conn.fetch(
-            "SELECT indexname, indexdef FROM pg_indexes WHERE indexname = ANY($1)",
-            ["idx_memories_ns_scope_in_reply_to", "idx_memories_ns_scope_thread"])}
-        assert "in_reply_to" in defs.get("idx_memories_ns_scope_in_reply_to", "")
-        assert "thread_id" in defs.get("idx_memories_ns_scope_thread", "")
-        async with conn.transaction():
-            await conn.execute("SET LOCAL enable_seqscan = off")
-            plan = "\n".join(r[0] for r in await conn.fetch(
-                "EXPLAIN SELECT 1 FROM memories WHERE namespace = $1 AND scope = $2"
-                " AND metadata->>'in_reply_to' = ANY($3::text[])",
-                "fleet", "inbox", ["inbox/x"]))
-    assert "idx_memories_ns_scope_in_reply_to" in plan
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute("""
+                TRUNCATE memories;
+                INSERT INTO memories (id, namespace, scope, key, value, metadata)
+                SELECT i, 'fleet', 'inbox', i::text, '',
+                       jsonb_build_object('in_reply_to', i, 'thread_id', i)
+                FROM generate_series(1, 500) i;
+                ANALYZE memories;
+            """)
+            for field, index in (
+                ("in_reply_to", "idx_memories_ns_scope_in_reply_to"),
+                ("thread_id", "idx_memories_ns_scope_thread"),
+            ):
+                plan = [r[0] for r in await conn.fetch(
+                    "EXPLAIN SELECT 1 FROM memories WHERE namespace = $1 AND scope = $2"
+                    f" AND metadata->>'{field}' = ANY($3::text[])",
+                    "fleet", "inbox", ["1"])]
+                assert any(index in line for line in plan), plan
+                assert any("Index Cond:" in line and field in line for line in plan), plan
+        finally:
+            await tx.rollback()

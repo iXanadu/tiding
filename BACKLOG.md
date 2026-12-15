@@ -760,13 +760,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
 
-- **IDLE-CPU-PLAN-FLAKE-1** *(DEGRADING, found 2026-12-15 at the
-  LOG-NO-SEAT-1 gate)* `tests/test_idle_cpu.py::test_handled_verdict_lookups_are_indexed`
-  failed once in a full server run (1034 passed, load ~4) and passed 9/9
-  alone. It asserts an EXPLAIN plan names one index, so planner statistics
-  left by earlier tests can pick another. Make it robust or pin the stats.
-  · Status: OPEN · Root: plan-dependent test · Found: PM gate
-
 - **ACCEPT-HF-1** *(found 2026-10-07; pre-existing, not caused by TEST-PG-1)*
   `scripts/accept.sh` errors on all 16 rows: the spawned scratch server
   fails to load the embedding model (huggingface RepositoryNotFound on the
