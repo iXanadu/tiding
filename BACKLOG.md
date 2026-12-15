@@ -1633,11 +1633,33 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   shows held waits are only ~9k of them: the request target is now (c).
   SLICE 2a SHIPPED 2026-12-14 (cd4fde6): the bridge watcher holds one
   wait per cycle (server `cursor` = watermark − 1 µs) and slower beats;
-  bridges updated fleet-wide. Left: the heavy integration's half (its own
-  ledger), the 24 h after-measure.
+  bridges updated fleet-wide. 24 h after-measure (2026-12-15): −30.9%
+  (175,556 → 121,268/day); the 80% target is NOT met, and about half of the
+  remaining bridge traffic is sessions still on pre-2a bridges.
+  SLICE 3 (2026-12-15): a held wait carrying the watcher's nonce renews its
+  watch claim, so in-hold watch beats drop from 7 to 0 per 300 s hold.
+  Left: the heavy integration's half (its own ledger), a re-measure once
+  every session runs a current bridge.
   Cross-project: (c) needs the integration owner's half. ORDER:
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
+
+- **WAIT-RENEW-HANG-1** *(found 2026-12-15, slice 3 review)* After a held
+  wait sends its early "renewed" header, the bridge stops beating for the
+  rest of the hold. If that hold stalls and never reaches its 30 s refresh,
+  the claim expires at 150 s while the client is still waiting; before
+  slice 3 the separate beats kept it alive. Rare (needs a stuck wait with a
+  healthy database); the watcher learns it was displaced when the wait
+  returns. Fix shape: the bridge resumes beating if no response arrives
+  within the expiry window. · Status: OPEN · Root: PERF-POLL-1 slice 3 ·
+  Found: source review
+
+- **REQLOG-EARLY-1** *(found 2026-12-15, slice 3 review)* The request log
+  records a held wait that opted into early headers at the moment the
+  headers go out: a 300 s wait shows as a short 200, even when its body
+  later carries a 401. Request timing and status stats for waits are
+  skewed. Fix shape: log streamed responses when the body completes.
+  · Status: OPEN · Root: PERF-POLL-1 slice 3 · Found: source review
 
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a

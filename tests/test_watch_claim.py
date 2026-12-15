@@ -7,6 +7,7 @@ a seat it was not listening on, while every liveness probe passed).
 """
 
 import asyncio
+import json
 import uuid
 
 import pytest
@@ -209,7 +210,8 @@ async def _send_mail(client, to):
 
 
 @pytest.mark.asyncio
-async def test_a_beating_but_mute_holder_is_displaceable(client, db_pool):
+@pytest.mark.parametrize("renew_by_wait", [False, True])
+async def test_a_beating_but_mute_holder_is_displaceable(client, db_pool, renew_by_wait):
     """The wild specimen, as a protocol rule: a holder that BEATS but never
     FETCHES looked exactly like coverage (huddle-fast, DM-deaf), and a naive
     exclusive claim would have LOCKED OUT the working watcher behind it."""
@@ -217,7 +219,6 @@ async def test_a_beating_but_mute_holder_is_displaceable(client, db_pool):
     seat = _seat()
     na, nb = mint_nonce(), mint_nonce()
     assert (await watch_claim(seat, na, "ab", "/tmp/p", _ls(seat)))["verdict"] == "granted"
-    await watch_beat(seat, na)   # alive and beating…
 
     mid = await _send_mail(client, seat)   # …mail arrives…
     # …and outwaits the mute grace with fetched_through never advancing
@@ -232,6 +233,13 @@ async def test_a_beating_but_mute_holder_is_displaceable(client, db_pool):
                WHERE key = $1""",
             f"watch/{seat}", MUTE_GRACE_SECONDS + 3600)
 
+    if renew_by_wait:
+        response = await client.post("/memory/inbox/wait", json={
+            **_wait_payload(seat, na), "timeout_seconds": 0, "since": "2020-01-01T00:00:00Z"})
+        assert response.json()["watch_status"] == "renewed"
+        assert mid in [m["id"] for m in response.json()["messages"]]
+    else:
+        await watch_beat(seat, na)
     rb = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
     assert rb["verdict"] == "granted" and rb.get("stolen"), (
         "a beating-but-mute holder kept its monopoly — K2 regression: the "
@@ -401,3 +409,146 @@ async def test_status_names_the_holding_sessions_key(db_pool):
         assert st["state"] == "covered" and st["session_key"] is None
     finally:
         await watch_release(seat, w)
+
+
+def _wait_payload(seat, nonce):
+    return {"listen_set": _ls(seat), "reader_identity": f"{seat}@host",
+            "watch_nonce": nonce, "timeout_seconds": 300}
+
+
+async def _age_watch(pool, seat, seconds):
+    await pool.execute(
+        """UPDATE memories SET metadata = jsonb_set(metadata, '{last_beat}',
+           to_jsonb((NOW() - make_interval(secs => $2))::text))
+           WHERE key = $1""", f"watch/{seat}", seconds)
+
+
+async def test_wait_without_nonce_leaves_explicit_beats_in_charge(client):
+    seat, nonce = _seat(), mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    before = await watch_status(seat)
+    response = await client.post("/memory/inbox/wait", json={
+        "listen_set": _ls(seat), "reader_identity": seat, "timeout_seconds": 0})
+    assert response.json()["status"] == "timeout"
+    assert "watch_status" not in response.json()
+    assert await watch_status(seat) == before
+    assert (await watch_beat(seat, nonce))["verdict"] == "holder"
+    assert (await watch_status(seat))["last_beat"] != before["last_beat"]
+
+
+async def test_wait_renews_on_entry_and_every_refresh(client, db_pool, monkeypatch):
+    from server.routers import memory
+
+    seat, nonce = _seat(), mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    clock = 0
+    before_tick = (await watch_status(seat))["last_beat"]
+
+    async def tick(gen, delay):
+        nonlocal clock, before_tick
+        status = await watch_status(seat)
+        assert status["state"] == "covered"
+        assert status["last_beat"] != before_tick
+        assert delay == 30
+        await _age_watch(db_pool, seat, delay)
+        before_tick = (await watch_status(seat))["last_beat"]
+        clock += delay
+
+    monkeypatch.setattr(memory, "monotonic", lambda: clock)
+    monkeypatch.setattr(memory.inbox_notify, "is_connected", lambda: True)
+    monkeypatch.setattr(memory.inbox_notify, "wait_for_change", tick)
+    monkeypatch.setattr(memory.settings, "inbox_authz_mode", "off")
+    response = await client.post("/memory/inbox/wait", json=_wait_payload(seat, nonce),
+                                 headers={"X-Watch-Ack": "early"})
+    assert response.headers["X-Watch-Status"] == "renewed"
+    assert response.json()["status"] == "timeout"
+    assert response.json()["watch_status"] == "renewed"
+    assert clock == 300
+    final = await watch_status(seat)
+    assert final["state"] == "covered" and final["last_beat"] != before_tick
+
+
+@pytest.mark.parametrize("loss", ["expired", "released", "stolen"])
+async def test_wait_stops_on_next_tick_after_claim_loss(client, db_pool, monkeypatch, loss):
+    from server.routers import memory
+    from server.services.session_registry import seat_claim
+
+    occupant, nonce = mint_nonce(), mint_nonce()
+    project = "wait" + uuid.uuid4().hex[:8]
+    seat = (await seat_claim(session_key=project, project=project, provider="claude",
+                             session_nonce=occupant, host="h"))["seat"]
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    clock = 0
+    after_loss = None
+
+    async def take_over(gen, delay):
+        nonlocal clock, after_loss
+        assert clock == 0
+        if loss == "expired":
+            await _age_watch(db_pool, seat, WATCH_EXPIRY_SECONDS + 1)
+        elif loss == "released":
+            await watch_release(seat, nonce)
+        else:
+            result = await watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat),
+                                       seat_nonce=occupant)
+            assert result["displaced_reason"] == "claim-follows-seat"
+        after_loss = await watch_status(seat)
+        clock += delay
+
+    monkeypatch.setattr(memory, "monotonic", lambda: clock)
+    monkeypatch.setattr(memory.inbox_notify, "is_connected", lambda: True)
+    monkeypatch.setattr(memory.inbox_notify, "wait_for_change", take_over)
+    monkeypatch.setattr(memory.settings, "inbox_authz_mode", "report")
+    try:
+        response = await client.post("/memory/inbox/wait", json=_wait_payload(seat, nonce),
+                                     headers={"X-Watch-Ack": "early"})
+        assert response.headers["X-Watch-Status"] == "renewed"
+        assert response.json()["watch_status"] == "displaced"
+        assert response.json()["waited_seconds"] == clock == 30
+        assert await watch_status(seat) == after_loss
+    finally:
+        await db_pool.execute(
+            "DELETE FROM memories WHERE project=$1 OR key=$2 OR user_id=$1",
+            project, f"watch/{seat}")
+
+
+async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
+    from server.main import app
+    from server.routers import memory
+
+    seat, nonce = _seat(), mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    initial = await watch_status(seat)
+    incoming = asyncio.Queue()
+    incoming.put_nowait({"type": "http.request", "body": json.dumps(_wait_payload(seat, nonce)).encode()})
+    acknowledged = asyncio.Event()
+    body = bytearray()
+    clock = 0
+    last = None
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert dict(message["headers"])[b"x-watch-status"] == b"renewed"
+            acknowledged.set()
+        elif message["type"] == "http.response.body":
+            body.extend(message.get("body", b""))
+
+    async def disconnect(gen, delay):
+        nonlocal clock, last
+        assert clock == 0
+        await asyncio.wait_for(acknowledged.wait(), 2)
+        last = await watch_status(seat)
+        incoming.put_nowait({"type": "http.disconnect"})
+        clock += 30
+
+    monkeypatch.setattr(memory, "monotonic", lambda: clock)
+    monkeypatch.setattr(memory.inbox_notify, "wait_for_change", disconnect)
+    scope = {"type": "http", "method": "POST", "path": "/memory/inbox/wait",
+             "query_string": b"", "headers": [(b"host", b"localhost"),
+             (b"content-type", b"application/json"), (b"x-watch-ack", b"early")]}
+    await asyncio.wait_for(app(scope, incoming.get, send), 5)
+    assert json.loads(body)["watch_status"] == "disconnected"
+    assert last and initial["last_beat"] != last["last_beat"]
+    assert await watch_status(seat) == last
+    await _age_watch(db_pool, seat, WATCH_EXPIRY_SECONDS + 1)
+    assert (await watch_status(seat))["state"] == "expired"

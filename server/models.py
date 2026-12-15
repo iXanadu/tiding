@@ -1,6 +1,6 @@
 import re
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -974,7 +974,7 @@ class InboxUnreadSummaryResponse(BaseModel):
 
 # --- Inbox long-poll wait (any-harness wake primitive) --------------------
 
-class InboxWaitRequest(BaseModel):
+class _WaitRequest(BaseModel):
     """Block until new mail arrives (or timeout). Lets ANY harness — anything
     that can POST — implement wake-on-message without engram's watcher binary."""
     listen_set: list[str]
@@ -998,7 +998,17 @@ class InboxWaitRequest(BaseModel):
         return v
 
 
-class WakePollRequest(InboxWaitRequest):
+class InboxWaitRequest(_WaitRequest):
+    watch_nonce: str | None = Field(default=None, min_length=8, max_length=64)
+
+    @model_validator(mode="after")
+    def watch_has_reader(self):
+        if self.watch_nonce and not (self.reader_identity or "").split("@", 1)[0].strip():
+            raise ValueError("watch_nonce requires a reader_identity naming the seat")
+        return self
+
+
+class WakePollRequest(_WaitRequest):
     """Historic ``/memory/wake/poll`` is one non-blocking fetch.
 
     ``timeout_seconds`` defaulted to 30 on the shared wait model, but the
@@ -1010,6 +1020,8 @@ class WakePollRequest(InboxWaitRequest):
 
 class InboxWaitResponse(BaseModel):
     status: str                 # "ok" (messages) | "timeout" (none arrived)
+    watch_status: Literal["renewed", "displaced", "disconnected"] | None = Field(
+        default=None, exclude_if=lambda status: status is None)
     messages: list["InboxMessage"]
     waited_seconds: float
     guidance: str | None = None

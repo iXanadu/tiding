@@ -232,20 +232,32 @@ class WatchDisplaced(Exception):
     """Watch claim lost while a held wait was in flight."""
 
 
+class WatchUnknown(Exception):
+    """Pause delivery until the next confirmed beat."""
+
+
+async def _require_watch_beat(client, claim_state):
+    verdict = await claim_state.beat(client)
+    if verdict == "displaced":
+        raise WatchDisplaced()
+    if verdict == "unknown":
+        raise WatchUnknown()
+
+
 async def _held_wait_interruptible(
     client, listen_set, reader_identity, since, hold_s, *,
     poll_interval, claim_state, project_dir, watched,
 ):
-    """Hold /memory/inbox/wait, but keep beating coverage on poll_interval.
-
-    WATCH_EXPIRY_SECONDS is 150; a 300 s hold without beats would expire the
-    claim. Slice the wait so orphan / FIFO / claim-beat still run.
-    """
+    """Acknowledge renewal per request, never cache it across server changes."""
+    held = claim_state is not None and claim_state.held
+    renewed = asyncio.Event()
     wait_task = asyncio.create_task(client.inbox_wait(
         listen_set=listen_set,
         reader_identity=reader_identity,
         since=since,
         timeout_seconds=hold_s,
+        watch_nonce=claim_state.nonce if held else None,
+        watch_renewed=renewed,
     ))
     next_beat = time.monotonic() + (poll_interval if poll_interval else 1e9)
     next_presence = time.monotonic() + WATCHER_PRESENCE_EVERY_SECONDS
@@ -257,20 +269,28 @@ async def _held_wait_interruptible(
             if _fifo_mode():
                 _maybe_sweep_fifo_orphans(_FIFO_PATH)
                 if not _fifo_has_reader(_FIFO_PATH):
-                    _reattach_fifo(reason="no reader on the FIFO (probe)")
+                    # Close the HTTP hold before blocking on the FIFO. Otherwise
+                    # the server would keep a readerless claim covered.
+                    break
             slice_s = 1.0
             if poll_interval:
                 slice_s = min(slice_s, max(0.0, next_beat - time.monotonic()))
             slice_s = min(slice_s, max(0.0, next_presence - time.monotonic()))
             done, _ = await asyncio.wait({wait_task}, timeout=slice_s or 0.05)
             if wait_task in done:
-                return wait_task.result()
+                result = wait_task.result()
+                if held:
+                    status = result.get("watch_status")
+                    if status == "displaced":
+                        claim_state.log_displacement()
+                        raise WatchDisplaced()
+                    if status != "renewed":
+                        await _require_watch_beat(client, claim_state)
+                return result
             now = time.monotonic()
             if poll_interval and now >= next_beat:
-                if claim_state is not None:
-                    wv = await claim_state.beat(client)
-                    if wv == "displaced":
-                        raise WatchDisplaced()
+                if held and not renewed.is_set():
+                    await _require_watch_beat(client, claim_state)
                 next_beat = now + poll_interval
             if now >= next_presence:
                 await _beat(client, reader_identity, project_dir)
@@ -304,13 +324,15 @@ async def _fetch_cycle(
                 poll_interval=poll_interval, claim_state=claim_state,
                 project_dir=project_dir, watched=watched,
             )
-        except WatchDisplaced:
+        except (WatchDisplaced, WatchUnknown):
             raise
         except Exception as e:
             if _auth_error_code(e) or not _wait_fallback_error(e):
                 raise
             print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
                   file=sys.stderr, flush=True)
+            if claim_state is not None and claim_state.held:
+                await _require_watch_beat(client, claim_state)
             fresh = await _poll(client, listen_set, reader_identity, seen)
             wakes = await _wake_poll_cycle(
                 client, listen_set, reader_identity, seen)
@@ -1378,6 +1400,7 @@ class _WatchClaimState:
         # and a holder that beats without advancing it while mail waits is
         # displaceable — the beating-but-mute monopoly cannot form.
         self.fetched_through: str | None = None
+        self.reported_through: str | None = None
         self.catch_up_after: str | None = None   # P4, set on a stolen grant
 
     async def release(self, client) -> bool:
@@ -1433,6 +1456,7 @@ class _WatchClaimState:
             v = r.get("verdict")
             if v == "granted":
                 self.held = True
+                self.reported_through = None
                 global _ACTIVE_CLAIM
                 _ACTIVE_CLAIM = self
                 if r.get("stolen"):
@@ -1479,6 +1503,7 @@ class _WatchClaimState:
                       "verdict", file=sys.stderr, flush=True)
             return "unknown"
         if r.get("verdict") == "holder":
+            self.reported_through = self.fetched_through
             # OBS (2026-08-21): the pause was logged but the resume never was,
             # so a log ending at the pause line read as a STUCK watcher when it
             # had recovered on the next beat and gone quiet. Say when emission
@@ -1489,6 +1514,11 @@ class _WatchClaimState:
                 print("inbox-wait: watch beat recovered — emission resumed",
                       file=sys.stderr, flush=True)
             return "holder"
+        self.log_displacement()
+        return "displaced"
+
+    @staticmethod
+    def log_displacement():
         # WATCH-DISPLACE-ORPHAN-1: "exiting for supervisor respawn" states an
         # ASSUMPTION — that a supervisor is alive to respawn us. When the
         # bridge is already gone we are re-parented to pid 1, nothing will
@@ -1504,11 +1534,10 @@ class _WatchClaimState:
                   "likely UNCOVERED: mail will queue there but will not "
                   "interrupt it. Whatever supervises the displacing session "
                   "must start its watcher.", file=sys.stderr, flush=True)
-            return "displaced"
+            return
         print("inbox-wait: DISPLACED — another watcher holds this seat; "
               "exiting for supervisor respawn (our bridge is alive, so a "
               "respawn is expected)", file=sys.stderr, flush=True)
-        return "displaced"
 
 
 def _orphaned() -> bool:
@@ -1830,28 +1859,17 @@ async def _run(args) -> int:
                 _maybe_sweep_fifo_orphans(_FIFO_PATH)
                 if not _fifo_has_reader(_FIFO_PATH):
                     _reattach_fifo(reason="no reader on the FIFO (probe)")
-            if claim_state is not None:
-                wv = await claim_state.beat(client)
-                if wv == "displaced":
-                    if _orphaned():
-                        return EXIT_DISPLACED
-                    # Keep the FIFO writer. Re-claim in this process within
-                    # expiry (~150s); exiting made the supervisor re-attach
-                    # and re-survey (WATCH-RECLAIM-1 F2).
-                    claim_state.drop_hold()
-                    code = await claim_state.acquire(
-                        client, args.project_dir or "", listen_set)
-                    if code is not None:
-                        return code
-                    continue
-                if wv == "unknown":
-                    await _sleep_unless_orphaned(args.poll_interval)
-                    continue
             now_m = time.monotonic()
             if now_m - last_watcher_presence >= WATCHER_PRESENCE_EVERY_SECONDS:
                 await _beat(client, reader_identity, args.project_dir or None)
                 last_watcher_presence = now_m
             try:
+                # Wait renewals never report delivery. Only a successful
+                # explicit beat can publish a newly emitted watermark.
+                if claim_state is not None and (
+                    not args.follow or claim_state.fetched_through != claim_state.reported_through
+                ):
+                    await _require_watch_beat(client, claim_state)
                 fresh, wakes, wait_result, used_fallback = await _fetch_cycle(
                     client, listen_set, reader_identity, seen, since,
                     follow=bool(args.follow), deadline=deadline,
@@ -1860,6 +1878,9 @@ async def _run(args) -> int:
                     project_dir=args.project_dir or None,
                     watched=watched,
                 )
+            except WatchUnknown:
+                await _sleep_unless_orphaned(args.poll_interval)
+                continue
             except WatchDisplaced:
                 if _orphaned():
                     return EXIT_DISPLACED

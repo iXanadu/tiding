@@ -1,10 +1,14 @@
 """Tests for engram-inbox-wait, the shell-callable inbox watcher."""
 
+import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
+import pytest
 import respx
 
+from engram_mcp import inbox_wait as iw
 from engram_mcp.client import MemoryClient
 from engram_mcp.inbox_wait import (
     _emit,
@@ -972,3 +976,140 @@ def test_wait_cursor_fallback_parses_mixed_iso_offsets():
         "wakes": [],
     }
     assert _wait_cursor(result) == "2026-12-14T00:00:00.5Z"
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, acknowledged):
+    clock = 1000.0
+    finish = asyncio.Event()
+    beat_times = []
+
+    class HeldBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await finish.wait()
+            yield b'{"status":"timeout","watch_status":"renewed"}'
+
+    async def respond(request):
+        if acknowledged:
+            return httpx.Response(200, headers={"X-Watch-Status": "renewed"}, stream=HeldBody())
+        await finish.wait()
+        return httpx.Response(200, json={"status": "timeout"})
+
+    async def tick(tasks, timeout):
+        nonlocal clock
+        await asyncio.sleep(0)
+        clock += timeout
+        if clock >= 1300:
+            finish.set()
+            await asyncio.gather(*tasks)
+            return tasks, set()
+        return set(), tasks
+
+    def beat(request):
+        beat_times.append(clock - 1000)
+        return httpx.Response(200, json={"verdict": "holder"})
+
+    monkeypatch.setattr(iw, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(iw.asyncio, "wait", tick)
+    monkeypatch.setattr(iw, "discover_session_process", lambda: None)
+    claim = respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    release = respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    wait = respx_mock.post("/memory/inbox/wait").mock(side_effect=respond)
+    beats = respx_mock.post("/session/watch/beat").mock(side_effect=beat)
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True, timeout=300,
+                          poll_interval=45))
+    assert rc == 0 and wait.call_count == release.call_count == 1
+    body = json.loads(wait.calls[0].request.content)
+    assert body["watch_nonce"] == json.loads(claim.calls[0].request.content)["nonce"]
+    assert wait.calls[0].request.headers["X-Watch-Ack"] == "early"
+    assert body["timeout_seconds"] == 300
+    assert beat_times == ([] if acknowledged else [45, 90, 135, 180, 225, 270, 300])
+    assert beats.call_count == len(beat_times)
+
+
+@pytest.mark.parametrize("fallback", [404, 405, "timeout"])
+@respx.mock(base_url="http://localhost:8920")
+async def test_claim_fallback_beats_before_poll(respx_mock, fallback):
+    client = MemoryClient()
+    state = iw._WatchClaimState("seat")
+    state.held = True
+    wait = respx_mock.post("/memory/inbox/wait")
+    if fallback == "timeout":
+        wait.mock(side_effect=httpx.ReadTimeout("timeout"))
+    else:
+        wait.respond(fallback, json={"detail": "unavailable"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": [_msg(1)]})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    try:
+        fresh, _, _, used_fallback = await iw._fetch_cycle(
+            client, ["seat"], "seat@host", set(), None, follow=True, deadline=None,
+            poll_interval=45, claim_state=state, project_dir=None, watched=None)
+        assert fresh == [_msg(1)] and used_fallback
+        assert [call.request.url.path for call in respx_mock.calls] == [
+            "/memory/inbox/wait", "/session/watch/beat", "/memory/inbox", "/memory/wake/poll"]
+    finally:
+        await client.close()
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_displaced_wait_stops_before_emit(respx_mock, capsys):
+    client = MemoryClient()
+    state = iw._WatchClaimState("seat")
+    state.held = True
+    respx_mock.post("/memory/inbox/wait").respond(
+        200, headers={"X-Watch-Status": "renewed"},
+        json={"watch_status": "displaced", "wakes": [{"id": "stale"}]})
+    try:
+        with pytest.raises(iw.WatchDisplaced):
+            await iw._fetch_cycle(
+                client, ["seat"], "seat@host", set(), None, follow=True, deadline=None,
+                poll_interval=45, claim_state=state, project_dir=None, watched=None)
+        assert not capsys.readouterr().out
+    finally:
+        await client.close()
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_claim_reports_emission_once_and_honors_late_refusal(respx_mock, capsys):
+    headers = {"X-Watch-Status": "renewed"}
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=[
+        httpx.Response(200, headers=headers, json={
+            "status": "ok", "watch_status": "renewed", "messages": [_msg(1)]}),
+        httpx.Response(200, headers=headers, json={"status": "timeout", "watch_status": "renewed"}),
+        httpx.Response(200, headers=headers, json={"status_code": 401, "detail": "revoked"}),
+    ])
+    beat = respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    release = respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True, poll_interval=45))
+    assert rc == iw.EXIT_AUTH_FAILED
+    assert "inbox/1" in capsys.readouterr().out
+    assert beat.call_count == release.call_count == 1
+    assert json.loads(beat.calls[0].request.content)["fetched_through"] == _msg(1)["created_at"]
+
+
+async def test_reader_loss_closes_renewing_wait(monkeypatch):
+    closed = asyncio.Event()
+    started = asyncio.Event()
+
+    async def wait(**kwargs):
+        kwargs["watch_renewed"].set()
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    state = iw._WatchClaimState("seat")
+    state.held = True
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda path: None)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda path: not started.is_set())
+    await asyncio.wait_for(iw._held_wait_interruptible(
+        SimpleNamespace(inbox_wait=wait), ["seat"], "seat@host", None, 300,
+        poll_interval=45, claim_state=state, project_dir=None, watched=None), 3)
+    assert closed.is_set()
