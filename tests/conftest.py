@@ -136,6 +136,16 @@ async def services():
             "never falls back to the configured database port.",
             returncode=2,
         )
+    if (
+        settings.test_db_port == settings.db_port
+        and os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") != str(settings.test_db_port)
+    ):
+        pytest.exit(
+            f"ENGRAM_TEST_DB_PORT={settings.test_db_port} matches the configured "
+            f"database port {settings.db_port}. Only if this instance is disposable, "
+            f"set ENGRAM_TEST_DB_ALLOW_PORT={settings.test_db_port}.",
+            returncode=2,
+        )
     # TEST-PG-1: run against the non-archived test instance.
     for field in ("host", "port", "user", "password"):
         val = getattr(settings, f"test_db_{field}")

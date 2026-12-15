@@ -1652,13 +1652,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the test session, or a higher cap on the test role (admin).
   · Status: OPEN · Root: test harness · Found: parallel suite run
 
-- **TEST-PG-PORT-1** *(found 2026-12-15, TEST-DB-NAME-1 review)* The
-  test guard (TEST-PG-2) requires an explicit test port but accepts the
-  production port if someone sets it, so a mistyped port would create a
-  test database on the production instance. Fix shape: refuse the
-  configured production port unless an explicit override names it.
-  · Status: OPEN · Root: test harness · Found: source review
-
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
   message nobody threaded has no thread_id. Per-message resolve works. Still
