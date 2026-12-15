@@ -1917,15 +1917,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
 
-- **DEPS-FLOAT-1** *(DEGRADING, found in review 2026-12-14)*
-  The server caps fastapi, starlette, transformers and sentence-transformers,
-  but torch, tokenizers and huggingface-hub still float. A fresh install
-  today resolves torch 2.15 (production runs 2.10); the suite passed on it,
-  but the next torch release can break a stranger's first install the way
-  Transformers 5.27 did. The bridge (`integrations/claude-code`) has lower
-  bounds only as well; no breakage measured there yet.
-  · Status: OPEN · Root: pyproject.toml transitive dependencies · Found: DEPS-UPPER-1 review
-
 - **MCP-2X-PORT-1** *(DEGRADING, 2026-12-15)* The bridge is capped at
   `mcp<2` (BRIDGE-MCP2-1) because mcp 2.x removed `mcp.server.fastmcp`
   (renamed to `MCPServer`). Every 1.x release still installs; once 1.x
