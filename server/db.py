@@ -555,8 +555,8 @@ async def init_pool() -> asyncpg.Pool:
     global pool
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
-        min_size=2,
-        max_size=10,
+        min_size=min(2, settings.db_pool_max_size),
+        max_size=settings.db_pool_max_size,
         init=_init_connection,
     )
     try:

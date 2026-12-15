@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlencode
 
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger("engram.config")
@@ -49,6 +50,7 @@ class Settings(BaseSettings):
     db_name: str = "engram"
     db_user: str = "engram"
     db_password: str = "engram"
+    db_pool_max_size: PositiveInt = 10
     # Where the TEST suite puts engram_test. Tests create, clone and drop
     # databases; on an instance that archives WAL for PITR that churn lands in
     # the backup archive (measured 2026-10-07: test churn filled a backup
