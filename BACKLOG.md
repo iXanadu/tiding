@@ -1644,6 +1644,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
+- **TEST-DB-NAME-1** *(found 2026-12-15, while staffing two builders)*
+  The server test suite always uses one fixed database name
+  (`TEST_DB_NAME = "engram_test"` in `tests/conftest.py`), so two test
+  runs on the same test instance, even single files, reset each other's
+  data. Server builders therefore run one at a time. Fix shape: an optional
+  per-run name override (default unchanged) that conftest creates and
+  drops, still refusing any production port. · Status: OPEN · Root: test
+  harness · Found: PM staffing
+
 - **WAIT-RENEW-HANG-1** *(found 2026-12-15, slice 3 review)* After a held
   wait sends its early "renewed" header, the bridge stops beating for the
   rest of the hold. If that hold stalls and never reaches its 30 s refresh,
