@@ -1736,14 +1736,8 @@ async def inbox_list(
     blind exactly when the inbox is busy. Newest-first keeps new arrivals in
     the window regardless of backlog size (its ``seen`` set dedups the rest).
 
-    ``created_after`` (IDLE-CPU-1) adds ``created_at > created_after`` to the
-    SQL. The long-poll (/inbox/wait) used to fetch the newest ``limit`` unread
-    rows and drop the ones at or before its cursor in Python, so every 2s poll
-    sorted the reader's whole unread inbox. Rows newer than the cursor are
-    always a prefix of the ``created_at DESC`` order, so filtering before the
-    inner LIMIT returns exactly the rows the Python filter used to keep — and
-    the range predicate lets the planner use idx_memories_ns_scope_uid_created
-    for the ``user_id = ANY(...)`` shape. None = no predicate (unchanged).
+    ``created_after`` restricts the window to messages strictly newer than
+    the cursor. Equal timestamps are ordered by row id in the same direction.
     """
     listen_set = [addr.lower() for addr in listen_set]
     if not listen_set and not sent_to:
@@ -1758,25 +1752,17 @@ async def inbox_list(
     # PROJECT-RENAME-1: a renamed project's old and new names are one
     # mailbox — same read-time reasoning as the admin expansion above.
         listen_set += await expand_listen_set(listen_set)
-    # Always select the NEWEST `limit` messages (inner DESC LIMIT), then present
-    # them in the caller's reading order (outer sort). Selecting the oldest N
-    # would hide the most-recent mail once the backlog exceeds `limit` — wrong
-    # for an inbox, where newest is most relevant (a small limit made the newest
-    # messages invisible; caught by projalpha 2026-07-19). Display callers get
-    # the newest N oldest-first for reading; the watcher (newest_first) keeps
-    # newest-first.
+    # A row outside its address's newest N cannot be in the global newest N.
+    # Each address must contribute only once, even when both routes match.
+    addresses = list(dict.fromkeys(listen_set + (sent_to or [])))
     display_order = "DESC" if newest_first else "ASC"
-    # The clause is spliced in only when set (not `$9 IS NULL OR ...`): a
-    # cached generic plan for the OR form cannot turn it into an index range
-    # bound, which is the whole point. Without it the SQL is byte-identical.
     read_by = _inbox_read_by_sql(9, scoped=scoped_reader is not None)
-    recipients = "user_id = ANY($3::text[])"
+    sender_clause = ""
     scope_args = ()
     if scoped_reader is not None or sent_to:
-        recipients = f"""({recipients}
-                       OR (user_id = ANY($10::text[])
-                           AND metadata->>'from_principal' = $9::text))"""
-        scope_args = (scoped_reader, sent_to or [])
+        sender_clause = "AND (addr = ANY($10::text[]) OR metadata->>'from_principal' = $9::text)"
+        scope_args = (scoped_reader, listen_set)
+    # Keep the cursor a range bound even in a cached generic plan.
     after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""
     after_args = (created_after,) if created_after is not None else ()
     pool = await get_pool()
@@ -1784,30 +1770,39 @@ async def inbox_list(
         rows = await conn.fetch(
             f"""
             SELECT key, value, user_id, metadata, created_at FROM (
-                SELECT key, value, user_id, metadata, created_at
-                FROM memories
-                WHERE namespace = $1
-                  AND scope = $2
-                  AND {recipients}
-                  AND COALESCE((metadata->>'archived')::bool, false) = false
-                  AND (
-                      $7::bool
-                      OR COALESCE(metadata->>'status', $8) = $8
-                  )
-                  AND (
-                      NOT $4::bool
-                      OR $5::text IS NULL
-                      OR NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text
-                  )
-                  {after_clause}
-                ORDER BY created_at DESC
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT id, key, value, user_id, metadata, created_at
+                    FROM memories
+                    WHERE namespace = $1
+                      AND scope = $2
+                      AND user_id = addr
+                      {sender_clause}
+                      AND COALESCE((metadata->>'archived')::bool, false) = false
+                      AND (
+                          $7::bool
+                          -- Coalescing the text before comparison makes Postgres
+                          -- underestimate open mail and sort whole mailboxes.
+                          OR COALESCE(metadata->>'status' = $8, true)
+                      )
+                      AND (
+                          NOT $4::bool
+                          OR $5::text IS NULL
+                          OR NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text
+                      )
+                      {after_clause}
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT $6
+                ) mail
+                ORDER BY created_at DESC, id DESC
                 LIMIT $6
             ) recent
-            ORDER BY created_at {display_order}
+            ORDER BY created_at {display_order}, id {display_order}
             """,
             INBOX_NAMESPACE,
             INBOX_SCOPE,
-            listen_set,
+            addresses,
             unread_only,
             reader_identity,
             limit,
