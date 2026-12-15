@@ -24,6 +24,9 @@ async def databases(tmp_path, monkeypatch):
     for key, value in (("PGHOST", host), ("PGPORT", port), ("PGUSER", user)):
         monkeypatch.setenv(key, value)
 
+    scratch = tmp_path / "scratch space"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
     source = f"engram_bm_{uuid4().hex}"
     target = source + "_restore"
     (tmp_path / "env").write_text(
@@ -48,6 +51,7 @@ async def databases(tmp_path, monkeypatch):
             INSERT INTO principal_aliases(principal_id, alias, source) SELECT id, 'old', 'test' FROM p;
         """)
         yield admin, writer, source, target
+        assert not list(scratch.iterdir())
 
 
 @pytest.mark.parametrize("outcome", ["restore", "cancel_dump", "terminate_script"])
@@ -69,6 +73,8 @@ async def test_backup_manifest(databases, tmp_path, outcome):
                 )):
                     assert backup.returncode is None
                     await asyncio.sleep(0.02)
+            (private,) = Path(os.environ["TMPDIR"]).iterdir()
+            assert private.is_dir() and private.stat().st_mode & 0o077 == 0
             if outcome == "cancel_dump":
                 assert await admin.fetchval("SELECT pg_cancel_backend($1)", pid)
             elif outcome == "terminate_script":
@@ -96,7 +102,7 @@ async def test_backup_manifest(databases, tmp_path, outcome):
     stdout, _ = await asyncio.wait_for(backup.communicate(), 30)
     assert not await admin.fetch(sessions, *args)
     if outcome != "restore":
-        assert backup.returncode != 0
+        assert backup.returncode == (143 if outcome == "terminate_script" else 1)
         assert not list(tmp_path.glob("*.dump"))
         return
 
@@ -156,3 +162,38 @@ pg_restore "$@" | awk '{ print } /^COPY / && ++blocks == 3 { exit }'
     assert await admin.fetchval(
         "SELECT count(*) FROM pg_stat_activity WHERE datname=$1", source
     ) == 1
+
+
+async def failed_backup(tmp_path, code):
+    out = tmp_path / "backups"
+    backup = await asyncio.create_subprocess_exec(
+        "/bin/bash", SCRIPT, "--env-file", tmp_path / "env", "--out-dir", out,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(backup.communicate(), 5)
+    assert backup.returncode == code
+    assert not list(out.iterdir())
+    return stderr.decode()
+
+
+@pytest.mark.parametrize(("listing", "code", "diagnostic"), [
+    ("exit 1", 1, "unreadable"),
+    ("echo 'TABLE DATA public other'", 1, "no 'memories'"),
+    ("kill -TERM $PPID; exec sleep 10", 143, None),
+    ("kill -INT $PPID; exec sleep 10", 129, None),
+])
+async def test_backup_list_failure(databases, tmp_path, monkeypatch, listing, code, diagnostic):
+    wrapper = tmp_path / "pg_restore"
+    wrapper.write_text(f'#!/bin/bash\n[[ $1 == --list ]] || exit 2\n{listing}\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    stderr = await failed_backup(tmp_path, code)
+    if diagnostic:
+        assert diagnostic in stderr
+
+
+async def test_backup_scratch_creation_failure(databases, tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "missing"))
+    stderr = await failed_backup(tmp_path, 1)
+    assert "cannot create backup scratch directory" in stderr
+    assert "dumping " not in stderr
