@@ -1,0 +1,147 @@
+"""Exercise the backup script against two private, disposable databases."""
+
+import asyncio
+import os
+from contextlib import AsyncExitStack
+from pathlib import Path
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+from server.db import SCHEMA_SQL, _render_migrate_sql
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/backup-db.sh"
+
+
+@pytest.fixture
+async def databases(tmp_path, monkeypatch):
+    host = os.getenv("ENGRAM_TEST_DB_HOST")
+    port = os.getenv("ENGRAM_TEST_DB_PORT")
+    user = os.getenv("ENGRAM_TEST_DB_USER")
+    if (host, port, user) != ("localhost", "5433", "engram"):
+        pytest.skip("requires the local disposable Postgres instance")
+    for key, value in (("PGHOST", host), ("PGPORT", port), ("PGUSER", user)):
+        monkeypatch.setenv(key, value)
+
+    source = f"engram_bm_{uuid4().hex}"
+    target = source + "_restore"
+    (tmp_path / "env").write_text(
+        f"ENGRAM_DB_HOST={host}\nENGRAM_DB_PORT={port}\n"
+        f"ENGRAM_DB_USER={user}\nENGRAM_DB_NAME={source}\n"
+    )
+    async with AsyncExitStack() as stack:
+        admin = await asyncpg.connect(database="postgres")
+        stack.push_async_callback(admin.close)
+        for name in (source, target):
+            await admin.execute(f"CREATE DATABASE {name}")
+            stack.push_async_callback(admin.execute, f"DROP DATABASE {name}")
+        writer = await asyncpg.connect(database=source)
+        stack.push_async_callback(writer.close)
+        await writer.execute(SCHEMA_SQL)
+        await writer.execute(_render_migrate_sql())
+        await writer.execute("""
+            INSERT INTO memories(namespace, key, value, embedding)
+            VALUES ('test', 'inbox/old', E'line\\nnext', array_fill(1::real, ARRAY[768])),
+                   ('test', 'other', 'plain', NULL);
+            WITH p AS (INSERT INTO principals(name, type) VALUES ('old', 'agent') RETURNING id)
+            INSERT INTO principal_aliases(principal_id, alias, source) SELECT id, 'old', 'test' FROM p;
+        """)
+        yield admin, writer, source, target
+
+
+@pytest.mark.parametrize("outcome", ["restore", "cancel_dump", "terminate_script"])
+async def test_backup_manifest(databases, tmp_path, outcome):
+    admin, writer, source, target = databases
+    sessions = "SELECT pid FROM pg_stat_activity WHERE datname=$1 AND pid<>$2"
+    args = (source, writer.get_server_pid())
+    async with writer.transaction():
+        # pg_dump requests ACCESS SHARE after acquiring its snapshot.
+        await writer.execute("LOCK TABLE memories IN ACCESS EXCLUSIVE MODE")
+        backup = await asyncio.create_subprocess_exec(
+            "/bin/bash", SCRIPT, "--env-file", tmp_path / "env", "--out-dir", tmp_path,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(10):
+                while not (pid := await admin.fetchval(
+                    sessions + " AND application_name='pg_dump' AND wait_event_type='Lock'", *args
+                )):
+                    assert backup.returncode is None
+                    await asyncio.sleep(0.02)
+            if outcome == "cancel_dump":
+                assert await admin.fetchval("SELECT pg_cancel_backend($1)", pid)
+            elif outcome == "terminate_script":
+                backup.terminate()
+                await asyncio.wait_for(backup.wait(), 5)
+                assert not await admin.fetch(sessions, *args)
+            else:
+                await writer.execute("""
+                    DELETE FROM memories WHERE key='inbox/old';
+                    DELETE FROM principals WHERE name='old';
+                    INSERT INTO memories(namespace, key, value, embedding)
+                    SELECT 'test', 'inbox/' || i, 'new', array_fill(1::real, ARRAY[768])
+                    FROM generate_series(1, 2) i;
+                    WITH p AS (INSERT INTO principals(name, type)
+                               VALUES ('a','agent'), ('b','agent') RETURNING id, name)
+                    INSERT INTO principal_aliases(principal_id, alias, source)
+                    SELECT id, name, 'test' FROM p;
+                """)
+        except BaseException:
+            if backup.returncode is None:
+                backup.kill()
+            await backup.wait()
+            raise
+
+    stdout, _ = await asyncio.wait_for(backup.communicate(), 30)
+    assert not await admin.fetch(sessions, *args)
+    if outcome != "restore":
+        assert backup.returncode != 0
+        assert not list(tmp_path.glob("*.dump"))
+        return
+
+    assert backup.returncode == 0
+    dump = Path(stdout.decode().splitlines()[-1])
+    restore = await asyncio.create_subprocess_exec("pg_restore", "--no-comments", "-e", "-d", target, dump)
+    assert await restore.wait() == 0
+    restored = await asyncpg.connect(database=target)
+    try:
+        counts = await restored.fetchrow("""
+            SELECT count(*) AS memories_total,
+                   count(*) FILTER (WHERE key LIKE 'inbox/%') AS memories_inbox,
+                   count(embedding) AS memories_embedded,
+                   (SELECT count(*) FROM principals) AS principals,
+                   (SELECT count(*) FROM principal_aliases) AS principal_aliases
+            FROM memories
+        """)
+    finally:
+        await restored.close()
+    lines = dump.with_suffix(".manifest").read_text().splitlines()
+    manifest = dict(line.split("=", 1) for line in lines if not line.startswith("#"))
+    assert manifest == {
+        "dump_file": dump.name,
+        "captured_utc": dump.stem.removeprefix("engram-"),
+        "source_db": f"{source}@localhost:5433",
+        **{key: str(value) for key, value in counts.items()},
+    }
+
+
+async def test_unrecognized_columns_keep_dump_without_manifest(databases, tmp_path):
+    admin, writer, source, _ = databases
+    await writer.execute("ALTER TABLE memories RENAME embedding TO old_embedding")
+    old = tmp_path / "engram-old.dump"
+    old.touch()
+    os.utime(old, (1, 1))
+    old.with_suffix(".manifest").touch()
+    backup = await asyncio.create_subprocess_exec(
+        "/bin/bash", SCRIPT, "--env-file", tmp_path / "env", "--out-dir", tmp_path,
+        "--keep", "1", stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await asyncio.wait_for(backup.communicate(), 30)
+    assert backup.returncode == 0
+    dump = Path(stdout.decode().splitlines()[-1])
+    assert list(tmp_path.glob("*.dump")) == [dump]
+    assert not list(tmp_path.glob("*.manifest"))
+    assert await admin.fetchval(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname=$1", source
+    ) == 1
