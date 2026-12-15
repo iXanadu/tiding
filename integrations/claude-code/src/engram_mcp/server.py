@@ -2957,6 +2957,10 @@ async def memory_inbox(
         head = f"Inbox empty for {reader_identity} (listen_set={listen_set})."
     else:
         header = f"Inbox for {reader_identity} (listen_set={listen_set}) — {len(msgs)} message(s):\n"
+        hidden = result.get("hidden_count") or 0
+        if hidden > 0:
+            header += (f"{hidden} more not shown. Ack or resolve the messages shown "
+                       "in the default view, or use a larger limit to see more.\n")
         head = header + "\n\n---\n\n".join(_format_inbox_message(m) for m in msgs)
     return _append_guidance(head, result)
 

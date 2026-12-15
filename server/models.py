@@ -935,6 +935,7 @@ class InboxListRequest(BaseModel):
 
 class InboxListResponse(BaseModel):
     status: str
+    hidden_count: int = 0
     messages: list[InboxMessage]
     guidance: str | None = None
     refused_addresses: list[str] | None = None

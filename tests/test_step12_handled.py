@@ -139,12 +139,16 @@ async def test_unhandled_only_serves_the_sweep_view(client, db_pool):
     await _send(client, f"{PFX}a6", intent="action",
                 from_=f"{PFX}w6-grok-2", from_lane=f"{PFX}w6-grok",
                 in_reply_to=answered, thread_id=answered)
-    await _send(client, f"{PFX}w6", intent="fyi", from_="peer")  # chatter
+    newest = await _send(client, f"{PFX}w6", intent="action", from_="peer")
+    chatter = await _send(client, f"{PFX}w6", intent="fyi", from_="peer")
     r = await client.post("/memory/inbox", json={
-        "listen_set": [f"{PFX}w6"], "reader_identity": f"{PFX}w6@x",
+        "listen_set": [f"{PFX}w6"], "limit": 1, "mark_delivered": True,
+        "reader_identity": f"{PFX}w6@x",
         "unread_only": False, "unhandled_only": True})
     ids = [m["id"] for m in r.json()["messages"]]
-    assert open_ask in ids
-    assert answered not in ids
-    assert len(ids) == 1
+    assert ids == [newest]
+    assert r.json()["hidden_count"] == 1
+    assert not await db_pool.fetchval(
+        "SELECT bool_or(metadata ? 'delivered_to') FROM memories WHERE key = ANY($1::text[])",
+        [open_ask, answered, chatter])
     await _clear(db_pool)

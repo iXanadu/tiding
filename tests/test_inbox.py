@@ -73,6 +73,34 @@ async def test_send_and_list_inbox(client, db_pool):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("newest_first", [False, True])
+async def test_inbox_hidden_count(client, db_pool, newest_first):
+    await _cleanup_inbox(db_pool)
+    ids = []
+    for i in range(6):
+        result = await client.post("/memory/send", json={
+            "to": "cap", "body": str(i), "from_": "peer"})
+        ids.append(result.json()["id"])
+    reader = "cap@hosta"
+    await client.post(f"/memory/inbox/{ids[0]}/ack", json={"reader_identity": reader})
+    await client.post(f"/memory/inbox/{ids[1]}/resolve", json={"reader_identity": reader})
+    for unread, history, total in [(True, False, 4), (False, False, 5), (False, True, 6)]:
+        result = await client.post("/memory/inbox", json={
+            "listen_set": ["cap"], "reader_identity": reader, "limit": 2,
+            "newest_first": newest_first, "mark_delivered": True,
+            "unread_only": unread, "include_resolved": history})
+        data = result.json()
+        assert [m["id"] for m in data["messages"]] == (
+            ids[-2:][::-1] if newest_first else ids[-2:])
+        assert data["hidden_count"] == total - 2
+    delivered = await db_pool.fetch(
+        "SELECT key FROM memories WHERE metadata->'delivered_to' ? $1 AND key = ANY($2::text[])",
+        reader, ids)
+    assert {r["key"] for r in delivered} == set(ids[-2:])
+    await _cleanup_inbox(db_pool)
+
+
+@pytest.mark.asyncio
 async def test_ack_marks_read_per_reader(client, db_pool):
     await _cleanup_inbox(db_pool)
 
