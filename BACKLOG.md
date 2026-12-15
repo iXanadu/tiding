@@ -1653,13 +1653,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   drops, still refusing any production port. · Status: OPEN · Root: test
   harness · Found: PM staffing
 
-- **REQLOG-EARLY-1** *(found 2026-12-15, slice 3 review)* The request log
-  records a held wait that opted into early headers at the moment the
-  headers go out: a 300 s wait shows as a short 200, even when its body
-  later carries a 401. Request timing and status stats for waits are
-  skewed. Fix shape: log streamed responses when the body completes.
-  · Status: OPEN · Root: PERF-POLL-1 slice 3 · Found: source review
-
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a
   message nobody threaded has no thread_id. Per-message resolve works. Still
