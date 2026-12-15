@@ -22,6 +22,7 @@ _READ_POST_PATHS = frozenset({
 _PROVENANCE_HEADERS = (
     "x-engram-machine",
     "x-engram-project",
+    "x-engram-seat",
     "x-engram-cwd",
     "x-engram-model",
     "x-engram-model-source",

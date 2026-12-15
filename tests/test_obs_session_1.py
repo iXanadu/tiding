@@ -94,3 +94,21 @@ async def test_migration_is_idempotent_on_an_existing_table(db_pool):
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_name='request_log'")}
     assert {"machine", "project"} <= cols
+
+
+@pytest.mark.asyncio
+async def test_same_project_distinguishes_seats_and_legacy_calls(client, db_pool):
+    from uuid import uuid4
+
+    project = f"seat-probe-{uuid4()}"
+    for seat in ("worker-1", "worker-2", "x" * 100, None):
+        headers = {"X-Engram-Project": project}
+        if seat:
+            headers["X-Engram-Seat"] = seat
+        response = await client.get("/whoami", headers=headers)
+        assert response.status_code == 401
+
+    rows = await db_pool.fetch(
+        "SELECT seat FROM request_log WHERE project = $1 ORDER BY id", project,
+    )
+    assert [row["seat"] for row in rows] == ["worker-1", "worker-2", "x" * 64, None]

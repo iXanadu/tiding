@@ -10,7 +10,10 @@ from datetime import datetime, timezone
 
 import httpx
 
-from engram_mcp.identity import derive_project_name, remember_project_dir
+from engram_mcp.identity import (
+    _is_valid_seat, derive_project_name, identity_anchor_dir, remember_project_dir,
+    resolve_session_identity,
+)
 from engram_mcp.model import resolve_model
 
 # TIME-1: the server's clock as of the LAST response seen, captured from the
@@ -190,6 +193,13 @@ def auth_is_refused() -> bool:
     return _AUTH_FAILURES >= AUTH_REFUSAL_LIMIT
 
 
+async def _attach_seat(request: httpx.Request) -> None:
+    # A watcher can change seats between requests on the same connection.
+    seat = (resolve_session_identity(identity_anchor_dir()) or "").partition("@")[0]
+    if _is_valid_seat(seat):
+        request.headers["X-Engram-Seat"] = seat
+
+
 class MemoryClient:
     """Async HTTP client for the engram semantic memory REST API.
 
@@ -214,13 +224,14 @@ class MemoryClient:
         timeout = 30.0
         if standby_url:
             timeout = httpx.Timeout(30.0, connect=_FALLBACK_CONNECT_TIMEOUT)
+        hooks = {"request": [_attach_seat]}
         self._client = httpx.AsyncClient(
-            base_url=self.base_url, headers=headers, timeout=timeout,
+            base_url=self.base_url, headers=headers, timeout=timeout, event_hooks=hooks,
         )
         self._standby = None
         if standby_url:
             self._standby = httpx.AsyncClient(
-                base_url=standby_url.rstrip("/"), headers=headers, timeout=timeout,
+                base_url=standby_url.rstrip("/"), headers=headers, timeout=timeout, event_hooks=hooks,
             )
 
     @property

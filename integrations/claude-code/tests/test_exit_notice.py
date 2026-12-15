@@ -121,3 +121,9 @@ def test_pid_guard_missing_pid_is_failsafe_skip(captured, monkeypatch):
     })
     srv._exit_notice()
     assert captured == []
+
+
+def test_exit_notice_seat_header(mock_api):
+    route = mock_api.post("/session/death").respond(200)
+    assert srv._post_exit_notice_sync("http://localhost:8920", "", {"seat": "worker-1"})
+    assert route.calls.last.request.headers["X-Engram-Seat"] == "worker-1"

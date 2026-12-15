@@ -1225,9 +1225,12 @@ def _post_exit_notice_sync(url: str, token: str, payload: dict) -> bool:
     """Split out so tests can stub the wire. Returns True when posted."""
     try:
         import httpx
+        headers = {"X-Engram-Seat": payload["seat"]}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         r = httpx.post(
             f"{url.rstrip('/')}/session/death", json=payload,
-            headers={"Authorization": f"Bearer {token}"} if token else {},
+            headers=headers,
             timeout=3.0,
         )
         return 200 <= r.status_code < 300
