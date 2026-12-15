@@ -100,6 +100,7 @@ from server.services.memory_service import (
     inbox_counts,
     inbox_unread_by_sender,
     inbox_list,
+    inbox_list_page,
     inbox_resolve,
     inbox_resolve_thread,
     inbox_send,
@@ -1362,7 +1363,7 @@ async def list_inbox(req: InboxListRequest, request: Request):
         requested = listen_set
         enforced = policy.mode == "enforce"
         async with inbox_read_scope(policy, listen_set, admin_expansion=True) as (allowed, refused, conn):
-            messages = await inbox_list(
+            messages, hidden_count = await inbox_list_page(
                 listen_set=allowed,
                 reader_identity=req.reader_identity,
                 unread_only=req.unread_only,
@@ -1378,6 +1379,7 @@ async def list_inbox(req: InboxListRequest, request: Request):
             )
             counts = await inbox_counts(allowed, expand_addresses=not enforced, connection=conn)
         return InboxListResponse(
+            hidden_count=hidden_count,
             status="ok",
             messages=messages,
             **_inbox_refusal_fields(refused),

@@ -1702,7 +1702,13 @@ async def _mark_delivered(conn, messages, reader_identity: str | None) -> None:
         logger.warning("delivery mark failed for %d row(s)", len(ids), exc_info=True)
 
 
-async def inbox_list(
+async def inbox_list(*args, **kwargs) -> list[InboxMessage]:
+    """Waiters and previews need only the bounded message window."""
+    messages, _ = await inbox_list_page(*args, **kwargs, count_hidden=False)
+    return messages
+
+
+async def inbox_list_page(
     listen_set: list[str],
     reader_identity: str | None = None,
     unread_only: bool = True,
@@ -1717,7 +1723,8 @@ async def inbox_list(
     connection=None,
     scoped_reader: str | None = None,
     sent_to: list[str] | None = None,
-) -> list[InboxMessage]:
+    count_hidden: bool = True,
+) -> tuple[list[InboxMessage], int]:
     """List inbox messages addressed to any member of ``listen_set``.
 
     When ``unread_only`` is True and ``reader_identity`` is given, messages
@@ -1741,7 +1748,7 @@ async def inbox_list(
     """
     listen_set = [addr.lower() for addr in listen_set]
     if not listen_set and not sent_to:
-        return []
+        return [], 0
     # ADMIN-ADDR-1: a reader on the bare shared role also receives the
     # DECLARED broadcast form `admin@fleet`. Done here, server-side, so the
     # new form is deliverable to every already-running admin session without
@@ -1765,15 +1772,7 @@ async def inbox_list(
     # Keep the cursor a range bound even in a cached generic plan.
     after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""
     after_args = (created_after,) if created_after is not None else ()
-    pool = await get_pool()
-    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
-        rows = await conn.fetch(
-            f"""
-            SELECT key, value, user_id, metadata, created_at FROM (
-                SELECT mail.*
-                FROM unnest($3::text[]) AS addresses(addr)
-                CROSS JOIN LATERAL (
-                    SELECT id, key, value, user_id, metadata, created_at
+    match = f"""
                     FROM memories
                     WHERE namespace = $1
                       AND scope = $2
@@ -1791,7 +1790,27 @@ async def inbox_list(
                           OR $5::text IS NULL
                           OR NOT COALESCE({read_by}, '[]'::jsonb) ? $5::text
                       )
-                      {after_clause}
+                      {after_clause}"""
+    # Handled verdicts depend on replies outside this mailbox. Apply the
+    # limit to surviving asks only after the batched verdict lookup.
+    if unhandled_only:
+        intent_param = 9 + len(scope_args) + len(after_args)
+        match += f" AND lower(trim(metadata->>'intent')) = ANY(${intent_param}::text[])"
+        after_args += (list(ASK_INTENTS),)
+    args = (
+        INBOX_NAMESPACE, INBOX_SCOPE, addresses, unread_only, reader_identity,
+        None if unhandled_only else limit, include_resolved, INBOX_OPEN,
+        *scope_args, *after_args,
+    )
+    pool = await get_pool()
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT key, value, user_id, metadata, created_at FROM (
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT id, key, value, user_id, metadata, created_at{match}
                     ORDER BY created_at DESC, id DESC
                     LIMIT $6
                 ) mail
@@ -1800,21 +1819,24 @@ async def inbox_list(
             ) recent
             ORDER BY created_at {display_order}, id {display_order}
             """,
-            INBOX_NAMESPACE,
-            INBOX_SCOPE,
-            addresses,
-            unread_only,
-            reader_identity,
-            limit,
-            include_resolved,
-            INBOX_OPEN,
-            *scope_args,
-            *after_args,
+            *args,
         )
         messages = [_row_to_inbox_message(dict(r)) for r in rows]
-        # Step 12: annotate ask-class letters with the structural verdict —
-        # inside the same connection scope, one batched query per rung.
         await _mark_handled(conn, messages)
+        hidden_count = 0
+        if unhandled_only:
+            messages = [m for m in messages if m.handled is not True and m.status == INBOX_OPEN]
+            hidden_count = max(0, len(messages) - limit)
+            messages = messages[:limit] if newest_first else messages[hidden_count:]
+        elif count_hidden and len(messages) == limit:
+            hidden_count = await conn.fetchval(
+                f"""
+                SELECT greatest(count(*) - $6::bigint, 0)
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (SELECT 1 {match}) mail
+                """,
+                *args,
+            )
         # DELIVERY IS STRUCTURAL. `read_by` is a voluntary ack, so it measures
         # whether an agent remembers to be polite — cursor acked 6/6 inbound
         # over 18h while grok acked essentially none, and BOTH were reading
@@ -1827,16 +1849,7 @@ async def inbox_list(
         # observable from here and this field must never be read as "seen".
         if mark_delivered:
             await _mark_delivered(conn, messages, reader_identity)
-    if unhandled_only:
-        # Sweep/climb view: open asks whose verdict is not True (False or
-        # unknown). Chatter and handled asks drain out.
-        messages = [
-            m for m in messages
-            if (m.intent or "").strip().lower() in ASK_INTENTS
-            and m.handled is not True
-            and m.status == INBOX_OPEN
-        ]
-    return messages
+    return messages, hidden_count
 
 
 # --- Presence / liveness roster (MSG-4) ----------------------------------

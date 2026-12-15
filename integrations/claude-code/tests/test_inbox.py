@@ -356,13 +356,15 @@ async def test_memory_inbox_empty(respx_mock):
     assert "empty" in result.lower()
 
 
+@pytest.mark.parametrize("hidden", [None, 0, 77])
 @respx.mock(base_url="http://localhost:8920")
-async def test_memory_inbox_with_messages(respx_mock):
+async def test_memory_inbox_with_messages(respx_mock, hidden):
     respx_mock.post("/memory/inbox").mock(
         return_value=httpx.Response(
             200,
             json={
                 "status": "ok",
+                "hidden_count": hidden,
                 "messages": [
                     {
                         "id": "inbox/m1",
@@ -385,6 +387,12 @@ async def test_memory_inbox_with_messages(respx_mock):
     assert "inbox/m1" in result
     assert "projgamma@macbook" in result
     assert "the body" in result
+    notices = [line for line in result.splitlines() if "more not shown" in line]
+    if hidden:
+        assert len(notices) == 1
+        assert all(word in notices[0].lower() for word in ("77", "ack", "resolve", "larger limit"))
+    else:
+        assert not notices
 
 
 # --- memory_ack ---

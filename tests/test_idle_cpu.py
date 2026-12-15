@@ -9,11 +9,11 @@ SQL without changing what a waiter sees.
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from server.services.memory_service import INBOX_NAMESPACE, inbox_list, wake_list_fresh
+from server.services.memory_service import INBOX_NAMESPACE, inbox_list, inbox_list_page, wake_list_fresh
 
 
 ADDR = "idlecpu-probe"
@@ -164,7 +164,7 @@ async def test_inbox_list_matches_single_partition_query(db_pool, monkeypatch):
         dict(limit=20, scoped_reader="sender", sent_to=[sent, ADDR, sent]),
         dict(limit=4, scoped_reader="sender", sent_to=[sent], created_after=base,
              include_resolved=True),
-        dict(limit=20, listen_set=[], expand_addresses=False, scoped_reader="sender", sent_to=[sent]),
+        dict(limit=1, listen_set=[], expand_addresses=False, scoped_reader="sender", sent_to=[sent]),
         dict(limit=20, sent_to=[sent]),
     ]
     async with db_pool.acquire() as conn:
@@ -188,8 +188,8 @@ async def test_inbox_list_matches_single_partition_query(db_pool, monkeypatch):
                            if kw["scoped_reader"] is not None else "metadata->'read_by'")
                 expected = await conn.fetch(
                     f"""
-                    SELECT key FROM (
-                        SELECT key, created_at, id FROM memories
+                    SELECT key, total FROM (
+                        SELECT key, created_at, id, count(*) OVER () AS total FROM memories
                         WHERE namespace = $1 AND scope = $2
                           AND (user_id = ANY($3::text[]) OR
                                (user_id = ANY($10::text[]) AND metadata->>'from_principal' = $9))
@@ -204,8 +204,11 @@ async def test_inbox_list_matches_single_partition_query(db_pool, monkeypatch):
                     INBOX_NAMESPACE, "inbox", addresses, kw["unread_only"], kw["reader_identity"],
                     kw["limit"], kw["include_resolved"], "open", kw["scoped_reader"],
                     kw["sent_to"], kw["created_after"])
-                actual = await inbox_list(connection=conn, **kw)
+                observed = Mock(wraps=conn)
+                actual, hidden = await inbox_list_page(connection=observed, **kw)
                 assert [m.id for m in actual] == [r["key"] for r in expected], case
+                assert hidden == expected[0]["total"] - len(expected), case
+                assert len(observed.method_calls) == (2 if len(actual) == kw["limit"] else 1), case
         finally:
             await tx.rollback()
 
