@@ -1653,16 +1653,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   drops, still refusing any production port. · Status: OPEN · Root: test
   harness · Found: PM staffing
 
-- **WAIT-RENEW-HANG-1** *(found 2026-12-15, slice 3 review)* After a held
-  wait sends its early "renewed" header, the bridge stops beating for the
-  rest of the hold. If that hold stalls and never reaches its 30 s refresh,
-  the claim expires at 150 s while the client is still waiting; before
-  slice 3 the separate beats kept it alive. Rare (needs a stuck wait with a
-  healthy database); the watcher learns it was displaced when the wait
-  returns. Fix shape: the bridge resumes beating if no response arrives
-  within the expiry window. · Status: OPEN · Root: PERF-POLL-1 slice 3 ·
-  Found: source review
-
 - **REQLOG-EARLY-1** *(found 2026-12-15, slice 3 review)* The request log
   records a held wait that opted into early headers at the moment the
   headers go out: a 300 s wait shows as a short 200, even when its body

@@ -429,6 +429,8 @@ async def test_wait_without_nonce_leaves_explicit_beats_in_charge(client):
     before = await watch_status(seat)
     response = await client.post("/memory/inbox/wait", json={
         "listen_set": _ls(seat), "reader_identity": seat, "timeout_seconds": 0})
+    assert "X-Watch-Status" not in response.headers
+    assert response.content.startswith(b"{")
     assert response.json()["status"] == "timeout"
     assert "watch_status" not in response.json()
     assert await watch_status(seat) == before
@@ -461,6 +463,7 @@ async def test_wait_renews_on_entry_and_every_refresh(client, db_pool, monkeypat
     response = await client.post("/memory/inbox/wait", json=_wait_payload(seat, nonce),
                                  headers={"X-Watch-Ack": "early"})
     assert response.headers["X-Watch-Status"] == "renewed"
+    assert response.content.startswith(b"\n" * 10 + b"{")
     assert response.json()["status"] == "timeout"
     assert response.json()["watch_status"] == "renewed"
     assert clock == 300
@@ -503,6 +506,7 @@ async def test_wait_stops_on_next_tick_after_claim_loss(client, db_pool, monkeyp
         response = await client.post("/memory/inbox/wait", json=_wait_payload(seat, nonce),
                                      headers={"X-Watch-Ack": "early"})
         assert response.headers["X-Watch-Status"] == "renewed"
+        assert response.content.startswith(b"{")
         assert response.json()["watch_status"] == "displaced"
         assert response.json()["waited_seconds"] == clock == 30
         assert await watch_status(seat) == after_loss
@@ -522,6 +526,7 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
     incoming = asyncio.Queue()
     incoming.put_nowait({"type": "http.request", "body": json.dumps(_wait_payload(seat, nonce)).encode()})
     acknowledged = asyncio.Event()
+    refreshed = asyncio.Event()
     body = bytearray()
     clock = 0
     last = None
@@ -532,11 +537,18 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
             acknowledged.set()
         elif message["type"] == "http.response.body":
             body.extend(message.get("body", b""))
+            if body == b"\n" and message.get("more_body"):
+                refreshed.set()
 
     async def disconnect(gen, delay):
         nonlocal clock, last
-        assert clock == 0
-        await asyncio.wait_for(acknowledged.wait(), 2)
+        if clock == 0:
+            await asyncio.wait_for(acknowledged.wait(), 2)
+            assert not body
+            clock += 30
+            return
+        assert clock == 30
+        await asyncio.wait_for(refreshed.wait(), 2)
         last = await watch_status(seat)
         incoming.put_nowait({"type": "http.disconnect"})
         clock += 30
@@ -547,6 +559,7 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
              "query_string": b"", "headers": [(b"host", b"localhost"),
              (b"content-type", b"application/json"), (b"x-watch-ack", b"early")]}
     await asyncio.wait_for(app(scope, incoming.get, send), 5)
+    assert body.startswith(b"\n{")
     assert json.loads(body)["watch_status"] == "disconnected"
     assert last and initial["last_beat"] != last["last_beat"]
     assert await watch_status(seat) == last

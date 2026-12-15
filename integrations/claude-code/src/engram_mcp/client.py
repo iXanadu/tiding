@@ -1,9 +1,11 @@
 import asyncio
 import email.utils
 import ipaddress
+import json
 import logging
 import re
 import socket
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 import httpx
@@ -128,9 +130,10 @@ def _record_primary_response(resp: httpx.Response, path: str) -> None:
         _note_auth_ok()
 
 
-def _decode_response(resp: httpx.Response, *, primary_path: str | None) -> dict:
+def _decode_response(resp: httpx.Response, *, primary_path: str | None,
+                     content: bytearray | None = None) -> dict:
     try:
-        body = resp.json()
+        body = resp.json() if content is None else json.loads(content)
     except ValueError:
         if primary_path is None:
             raise StandbyReadError("Invalid standby response (data_as_of: unknown)") from None
@@ -458,7 +461,7 @@ class MemoryClient:
         since: str | None = None,
         timeout_seconds: float = 300.0,
         watch_nonce: str | None = None,
-        watch_renewed: asyncio.Event | None = None,
+        watch_renewed: Callable[[], None] | None = None,
     ) -> dict:
         """Held POST /memory/inbox/wait — mail AND wakes, until timeout.
 
@@ -484,7 +487,16 @@ class MemoryClient:
                 headers={"X-Watch-Ack": "early"},
             ) as response:
                 if response.is_success and response.headers.get("X-Watch-Status") == "renewed":
-                    watch_renewed.set()
+                    watch_renewed()
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        # Only leading newlines acknowledge refreshes. HTTP chunks
+                        # may combine several of them with the final JSON.
+                        if not content and chunk.startswith(b"\n"):
+                            watch_renewed()
+                            chunk = chunk.lstrip(b"\n")
+                        content.extend(chunk)
+                    return _decode_response(response, primary_path=path, content=content)
                 await response.aread()
                 return _decode_response(response, primary_path=path)
         return await self._request(
