@@ -13,7 +13,7 @@
 #
 # After opening an image and checking its pixels, append one line to
 # .hygiene-images using the reported hash and path, separated by one space
-# (hash first). Stage .hygiene-images with the image.
+# (hash first). Stage and commit .hygiene-images with the image.
 # Only records in the index count. If two blobs appear, review both versions
 # or reconcile the staged file and working copy before rerunning.
 #
@@ -171,7 +171,6 @@ while IFS= read -r -d '' path; do
     *.png|*.jpg|*.jpeg|*.gif|*.webp|*.bmp|*.tif|*.tiff|*.heic|*.ico) ;;
     *) continue ;;
   esac
-  head=$(git rev-parse --verify -q "HEAD:$path" || true)
   staged=$(git rev-parse --verify -q ":$path" || true)
   working=
   if [ -f "$path" ] && [ ! -L "$path" ]; then
@@ -183,7 +182,7 @@ while IFS= read -r -d '' path; do
   fi
   missing=
   for blob in "$staged" "$working"; do
-    [ -n "$blob" ] && [ "$blob" != "$head" ] && [ "$blob" != "$missing" ] || continue
+    [ -n "$blob" ] && [ "$blob" != "$missing" ] || continue
     if grep -Fxq -- "$blob $display" <<< "$reviews"; then continue; fi
     missing="${missing:+$missing }$blob"
   done

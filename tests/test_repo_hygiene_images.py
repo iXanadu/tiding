@@ -60,14 +60,23 @@ def test_staged_formats_and_case():
         assert f"REQUIRED-REVIEW {name}" in output
 
 
-def test_head_image_only_returns_when_modified():
-    image = Path("logo.png")
+@pytest.mark.parametrize("image_only", [True, False], ids=["image-only", "with-review"])
+def test_committed_image_requires_review(image_only):
+    image = Path("secret.png")
     image.touch()
-    git("add", image)
-    git("commit", "-qm", "Logo")
+    reviews = Path(".hygiene-images")
+    reviews.write_text(f"{git('hash-object', image)} {image}\n")
+    git("add", image, reviews)
     assert image.name not in check(0)
-    image.write_bytes(b"changed")
-    assert image.name in check(3)
+    if image_only:
+        git("commit", "-qm", "Image only", "--only", "--", image)
+        git("restore", "--staged", "--", reviews)
+        assert "REQUIRED-REVIEW secret.png" in check(3)
+    else:
+        git("commit", "-qm", "Image and review")
+        assert image.name not in check(0)
+        image.write_bytes(b"changed")
+        assert image.name in check(3)
 
 
 def test_review_requires_staged_record_and_exact_blob():
