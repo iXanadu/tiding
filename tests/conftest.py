@@ -153,6 +153,7 @@ async def services():
             setattr(settings, f"db_{field}", val)
     await _ensure_test_db_exists()
     settings.db_name = TEST_DB_NAME
+    settings.db_pool_max_size = 2
     assert settings.db_name == TEST_DB_NAME, (
         f"Refusing to run destructive tests against {settings.db_name!r}. "
         f"Tests must target {TEST_DB_NAME!r}."

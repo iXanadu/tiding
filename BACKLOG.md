@@ -1644,13 +1644,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
-- **TEST-POOL-1** *(found 2026-12-15, TEST-DB-NAME-1 build)* One full
-  server suite holds up to 11 connections (pool max 10 plus the NOTIFY
-  listener), more during the standby and backup tests, and the test role
-  is capped at 20. Two suites that start together run out of connections;
-  starting them about 2 minutes apart works. Fix shape: a smaller pool for
-  the test session, or a higher cap on the test role (admin).
-  · Status: OPEN · Root: test harness · Found: parallel suite run
+- **TEST-POOL-TIMEOUT-1** *(found 2026-12-15, TEST-POOL-1 review)* The
+  test session runs with a primary pool of 2 and asyncpg's acquire has no
+  timeout, so a future test that holds two pool connections and needs a
+  third hangs until the run is killed instead of failing. Fix shape: a
+  bounded acquire timeout in the test session so such a test fails with a
+  clear message.
+  · Status: OPEN · Root: test harness · Found: source review
 
 - **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
   given a root-only DM's own id answers "Nothing to resolve", because a

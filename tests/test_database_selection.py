@@ -6,7 +6,8 @@ import asyncpg
 import pytest
 
 from conftest import services
-from server.config import settings
+from server import db
+from server.config import Settings, settings
 
 
 def load_test_db_name(monkeypatch, name=None, configured="engram"):
@@ -67,3 +68,17 @@ async def test_database_port(monkeypatch, app_port, override, allowed):
         with pytest.raises(pytest.exit.Exception, match="5433.*5433.*ENGRAM_TEST_DB_ALLOW_PORT"):
             await anext(setup)
         connect.assert_not_called()
+
+
+async def test_primary_pool_max_size(monkeypatch):
+    monkeypatch.delenv("ENGRAM_DB_POOL_MAX_SIZE", raising=False)
+    assert Settings(_env_file=None).db_pool_max_size == 10
+
+    monkeypatch.setenv("ENGRAM_DB_POOL_MAX_SIZE", "1")
+    monkeypatch.setattr(db, "settings", Settings(_env_file=None))
+    create_pool = AsyncMock(side_effect=ConnectionError("mock pool"))
+    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
+    with pytest.raises(ConnectionError, match="mock pool"):
+        await db.init_pool()
+    assert create_pool.await_args.kwargs["max_size"] == 1
+    assert create_pool.await_args.kwargs["min_size"] <= 1
