@@ -36,7 +36,7 @@ Generic semantic memory service for AI agents. FastAPI + pgvector + in-process s
 ## Commands
 
 - Run server: `uvicorn server.main:app --host 0.0.0.0 --port 8920`
-- Run server tests: `pytest tests/ -v` creates and verifies an isolated database (`engram_test` by default) with pgvector and pg_trgm on a disposable Postgres instance specified by `ENGRAM_TEST_DB_PORT` (required) and `_HOST`, `_USER`, `_PASSWORD` as needed. For parallel runs, set a unique name such as `ENGRAM_TEST_DB_NAME=engram_test_1` and remove it afterwards with `dropdb -h "$ENGRAM_TEST_DB_HOST" -p "${ENGRAM_TEST_DB_PORT:?}" -U "$ENGRAM_TEST_DB_USER" engram_test_1`.
+- Run server tests: `pytest tests/ -v` creates and verifies an isolated database (`engram_test` by default) with pgvector and pg_trgm on a disposable Postgres instance specified by `ENGRAM_TEST_DB_PORT` (required) and `_HOST`, `_USER`, `_PASSWORD` as needed. If the test port matches the configured application database port, set `ENGRAM_TEST_DB_ALLOW_PORT` to that port number only if the instance is disposable. For parallel runs, set a unique name such as `ENGRAM_TEST_DB_NAME=engram_test_1` and remove it afterwards with `dropdb -h "$ENGRAM_TEST_DB_HOST" -p "${ENGRAM_TEST_DB_PORT:?}" -U "$ENGRAM_TEST_DB_USER" engram_test_1`.
 - Run MCP tests: `cd integrations/claude-code && PYENV_VERSION=cc-memory-3.12 pytest tests/ -v`
 - Health check: `curl http://localhost:8920/health`
 

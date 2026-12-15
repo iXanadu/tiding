@@ -1,8 +1,11 @@
 import runpy
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
+from conftest import services
 from server.config import settings
 
 
@@ -34,3 +37,33 @@ def test_configured_database_is_refused(monkeypatch):
     name = "engram_test_live"
     with pytest.raises(pytest.UsageError, match="configured database"):
         load_test_db_name(monkeypatch, name, configured=name)
+
+
+@pytest.mark.parametrize(("app_port", "override", "allowed"), [
+    (5433, None, False),
+    (5433, "5434", False),
+    (5433, "5433", True),
+    (5434, None, True),
+])
+async def test_database_port(monkeypatch, app_port, override, allowed):
+    monkeypatch.setattr(settings, "db_port", app_port)
+    monkeypatch.setattr(settings, "test_db_port", 5433)
+    for field in ("host", "user", "password"):
+        monkeypatch.setattr(settings, f"test_db_{field}", None)
+    if override is None:
+        monkeypatch.delenv("ENGRAM_TEST_DB_ALLOW_PORT", raising=False)
+    else:
+        monkeypatch.setenv("ENGRAM_TEST_DB_ALLOW_PORT", override)
+
+    connect = AsyncMock(side_effect=ConnectionError("mock connection"))
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    setup = services.__wrapped__()
+    if allowed:
+        with pytest.raises(ConnectionError, match="mock connection"):
+            await anext(setup)
+        connect.assert_awaited_once()
+        assert settings.db_port == 5433
+    else:
+        with pytest.raises(pytest.exit.Exception, match="5433.*5433.*ENGRAM_TEST_DB_ALLOW_PORT"):
+            await anext(setup)
+        connect.assert_not_called()
