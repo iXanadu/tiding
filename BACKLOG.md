@@ -661,6 +661,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   `backlog/KEY-DEFAULT-RETIRE-1`.
   · Status: OPEN · Root: key rollout · Found: inbox drain
 
+- **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
+  KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
+  service's alert sender authenticates as an agent principal (it borrowed
+  that agent's shared key), so its sends carry the agent's identity and
+  full write reach. Interim: a named key on the same principal. Lasting
+  fix: a dedicated send-only service principal for unattended senders,
+  with its own grants. Needs a decision on the principal shape.
+  · Status: OPEN · Root: credential provisioning · Found: request log
+
 - **SEAT-ASSIGN-2** *(DEGRADING, measured 2026-11-23; finishes the owner
   ruling of 2026-09-22, "seats are assigned, not claimed")*
   `class:two-validations-disagree` **A seat a launcher assigns is not
