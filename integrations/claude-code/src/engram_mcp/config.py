@@ -100,15 +100,20 @@ class Settings(BaseSettings):
     memory_read_namespaces: str = ""  # empty = search every namespace the token can read (server resolves from the principal's perms); set a CSV only to narrow
     memory_default_scope: str = "machine"
 
-    def namespace_for(self, principal: dict) -> tuple[str, bool]:
-        """Return the target and whether multiple grants prevented selection."""
+    def namespace_for(self, principal: dict) -> tuple[str, str]:
+        """Return the write target and its source for whoami and doctor."""
+        if "memory_namespace" in self.model_fields_set:
+            return self.memory_namespace, "configured"
         grants = set(principal.get("write_namespaces") or [])
-        if "memory_namespace" in self.model_fields_set or grants & {"*", self.memory_namespace}:
-            return self.memory_namespace, False
+        source = f"default ({self.memory_namespace})"
+        if grants & {"*", self.memory_namespace}:
+            return self.memory_namespace, source
         grants.discard("shared")
         if len(grants) == 1:
-            return next(iter(grants)), False
-        return self.memory_namespace, len(grants) > 1
+            return next(iter(grants)), "auto-selected: the token's only writable namespace"
+        if len(grants) > 1:
+            source += ": several writable namespaces, set memory_namespace to choose"
+        return self.memory_namespace, source
 
     model_config = SettingsConfigDict(
         env_prefix="",

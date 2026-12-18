@@ -88,8 +88,11 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/js
 # → raw token shown ONCE; store it in the provider's config (never the repo)
 
 # 2. Point the agent at the same server (MCP bridge env block, or your
-#    client's settings). Do NOT set memory_namespace — the namespace is
-#    decided by the token, server-side (see design/provider-credentials.md):
+#    client's settings). The bridge uses memory_namespace from the environment
+#    or identity file when set. Otherwise it keeps fleet if the token can
+#    write there (including via *). If it can't, the bridge ignores shared
+#    and selects the sole remaining writable namespace, falling back to fleet
+#    when none or several remain.
 #      memory_api_url   = http://localhost:8920
 #      memory_api_token = <grok's token>
 #      ENGRAM_INBOX_IDENTITY = <project>-grok        # if sharing a folder
