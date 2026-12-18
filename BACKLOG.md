@@ -769,15 +769,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
 
-- **ESTATE-HINT-WHO-1** *(DEGRADING, found 2026-12-15 by the PM)* The
-  empty-inbox hint (`server/services/inbox_guidance.py`, estate line) says
-  open-but-acked mail was acked "by a PREDECESSOR" whenever unread is 0 and
-  open > 0, without checking who acked it. Seen twice in one session: mail
-  this same reader acked with memory_reply (not resolved) was labelled a
-  predecessor's. Say "acked but not resolved" unless the acker is known to
-  be another reader.
-  · Status: OPEN · Root: inbox guidance text · Found: PM inbox sweep
-
 - **ACCEPT-HF-1** *(found 2026-10-07; pre-existing, not caused by TEST-PG-1)*
   `scripts/accept.sh` errors on all 16 rows: the spawned scratch server
   fails to load the embedding model (huggingface RepositoryNotFound on the

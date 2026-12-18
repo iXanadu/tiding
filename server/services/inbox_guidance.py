@@ -109,24 +109,17 @@ def inbox_list_guidance(
             "    pass include_resolved=true to see the full history.\n"
             if drained and not open_n else ""
         )
-        # An INHERITED ESTATE. Acks are per-reader and never transfer, so mail a
-        # predecessor read-but-never-resolved stays open, is unacked by nobody,
-        # and is invisible in this view. A successor reads "no unread" and
-        # concludes nothing is waiting while real asks sit on its own addresses.
-        # Measured 2026-08-20: a 27h owner question and a 44h "urgent" peer ask
-        # were both sitting exactly here, at addresses whose sessions restarted.
+        # Read receipts identify readers, not which session used the seat.
         estate = (
-            f"  • \u26a0\ufe0f  {open_n} message(s) are OPEN on your addresses and NOT\n"
-            "    shown here — already acked, but by a PREDECESSOR at one of\n"
-            "    these addresses, not by you. Acks are per-reader and never\n"
-            "    transfer. Zero unread is NOT an empty estate: call\n"
-            "    memory_inbox with unread_only=false and read them before\n"
-            "    concluding nothing is waiting on you.\n"
+            f"  • \u26a0\ufe0f  {open_n} message(s) are OPEN on your addresses. The default\n"
+            "    unread view hides mail that was acked (by you or an earlier session at this seat)\n"
+            "    but not resolved. Read it with memory_inbox(unread_only=false).\n"
+            "    Use memory_resolve for finished threads.\n"
             if open_n else ""
         )
         return (
             digest
-            + "No open messages right now. Polling cadence:\n"
+            + "No messages in this view. Polling cadence:\n"
             "  • memory_search automatically shows a 📬 INBOX banner when there is\n"
             "    unread mail — you do not need to poll memory_inbox on a timer.\n"
             "  • Call memory_inbox when the banner appears, at session startup,\n"
