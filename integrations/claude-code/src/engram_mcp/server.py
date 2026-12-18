@@ -137,6 +137,11 @@ def _read_launcher_seat() -> _LauncherSeat | None:
     )
 
 
+# Snapshot both before any tool call. A watcher may start or respawn after
+# the launch directory's config has changed.
+_PRESENCE_DIR = identity_anchor_dir()
+_PRESENCE_PROJECT = derive_project_name(_PRESENCE_DIR)
+
 _LAUNCHER_SEAT = _read_launcher_seat()
 # The repair eligibility check and the server grant must see the same
 # registration, even when the background heartbeat or another tool is due.
@@ -1155,7 +1160,11 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                     # per-process identity) so its watch claim follows the
                     # seat — a corpse's watch on a re-granted name is
                     # displaced at once instead of waited out.
-                    env={**os.environ, "ENGRAM_SEAT_NONCE": _SESSION_NONCE},
+                    env={
+                        **os.environ,
+                        "ENGRAM_SEAT_NONCE": _SESSION_NONCE,
+                        "ENGRAM_PRESENCE_PROJECT": _PRESENCE_PROJECT,
+                    },
                 )
             _WATCHER_SUP["proc"] = proc
             while proc.poll() is None:
@@ -1402,7 +1411,7 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
         _last_activity_beat = now
     # watch-claim v2: the bridge, not the agent, owns the watcher. Lazily
     # started here because the event loop is guaranteed live on a tool call.
-    _ensure_watcher_supervisor(project_dir)
+    _ensure_watcher_supervisor(_PRESENCE_DIR)
     # BRIDGE-2: backoff-and-STOP. BRIDGE-1 rightly treats claim/presence
     # failures as transient and keeps retrying — but a 401/403 is a FINAL
     # answer, not a blip, and retrying it forever is what put weeks of silent
@@ -1414,14 +1423,9 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     try:
         reader_identity, _listen_set = compute_identity(project_dir or None)
         identity = reader_identity.split("@", 1)[0]
-        # Derive the project group directly — never peek at listen_set
-        # positions (its shape now varies with overrides AND channels) — and
-        # from the ANCHOR, so a cross-project memory call cannot move the
-        # presence row's project any more than it can move the seat.
-        project = _own_project()
         resp = await _client.presence_update(
             identity=identity,
-            project=project,
+            project=_PRESENCE_PROJECT,
             state="running",
             provider=resolve_provider(),
             channels=resolve_channels() or None,

@@ -1272,6 +1272,10 @@ async def _poll(client, listen_set, reader_identity, seen: set) -> list:
     return fresh
 
 
+# Supervised watchers inherit the bridge's startup project across respawns.
+_PRESENCE_PROJECT = os.environ.get("ENGRAM_PRESENCE_PROJECT")
+
+
 async def _beat(client, reader_identity: str, project_dir: str | None) -> None:
     """Tell the server an EAR is alive at this address (MSG-5, SEAT-7).
 
@@ -1288,7 +1292,7 @@ async def _beat(client, reader_identity: str, project_dir: str | None) -> None:
     try:
         await client.presence_update(
             identity=reader_identity.split("@", 1)[0],
-            project=derive_project_name(project_dir),
+            project=_PRESENCE_PROJECT or derive_project_name(project_dir),
             project_dir=project_dir,
             watcher=True,
         )
@@ -1301,7 +1305,7 @@ async def _farewell(client, reader_identity: str, project_dir: str | None) -> No
     try:
         await client.presence_farewell(
             identity=reader_identity.split("@", 1)[0],
-            project=derive_project_name(project_dir),
+            project=_PRESENCE_PROJECT or derive_project_name(project_dir),
             project_dir=project_dir,
         )
     except Exception:
