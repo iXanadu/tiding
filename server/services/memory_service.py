@@ -2784,8 +2784,23 @@ async def roster_list(
 async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
     """Return presence facts and current death certificates for recipients.
 
-    A session can be stopped before its first heartbeat. Without presence,
-    only an explicit certificate speaks for the seat. Absence alone is silent.
+    Used to warn a sender at the moment of the mistake: a message whose whole
+    purpose is coordination (``intent=action|proceed|escalate``) sent to a
+    session that stopped heartbeating two days ago cannot achieve that
+    purpose, even though delivery succeeds. A peer spent a turn
+    dividing work with a counterparty that had been dead 42 hours; the roster
+    would have said so in one call, and the call was never made. Putting the
+    answer in the send response removes the need to remember to ask.
+
+    Heartbeat advisories deliberately skip ``intent=fyi``. Sending to a
+    not-yet-running session is legitimate and frequent — queued mail is a
+    feature. A direct send still warns on a certified exit, even for FYI.
+
+    ABSENT IS NOT DEAD, enforced here by omission: an address with neither
+    presence nor a current death certificate does not appear in the result.
+    A brand-new session that has never heartbeated must not be flagged for
+    that silence. If the spawner stopped it before its first heartbeat,
+    the result contains only the explicit death certificate.
     """
     addresses = [a.lower() for a in addresses if a]
     if not addresses:

@@ -265,7 +265,7 @@ async def test_certified_holder_warning(client, db_pool, intent, reply, beat):
     assert f"project lane '{PROJECT}'" in warnings[0]
 
 
-@pytest.mark.parametrize("target", ["live", "successor", "project", "owner", "machine", "group"])
+@pytest.mark.parametrize("target", ["live", "successor", "project", "owner", "machine"])
 async def test_no_dead_holder_warning(client, monkeypatch, target):
     seat = await _claim(client, S1_KEY, S1_NONCE, f"{PROJECT}-claude-3")
     await _beat(client, seat, S1_NONCE)
@@ -276,7 +276,29 @@ async def test_no_dead_holder_warning(client, monkeypatch, target):
         await _beat(client, seat, S2_NONCE)
     if target == "owner":
         monkeypatch.setattr(settings, "owner_principal_name", seat)
-    to = {"project": PROJECT, "machine": "machine:hosta",
-          "group": [seat, PROJECT]}.get(target, seat)
+    to = {"project": PROJECT, "machine": "machine:hosta"}.get(target, seat)
     payload = await _send_action(client, to)
     assert not payload.get("recipient_warnings"), payload
+
+
+@pytest.mark.asyncio
+async def test_list_action_warns_for_certified_seat(client):
+    seat = await _claim(client, S1_KEY, S1_NONCE, f"{PROJECT}-claude-3")
+    await _beat(client, seat, S1_NONCE)
+    await _certify(seat)
+
+    payload = await _send_action(client, [seat, PROJECT])
+    warnings = payload.get("recipient_warnings") or []
+    assert any(w.startswith(f"{seat}:") and "spawner CERTIFIED the session dead at" in w
+               and "(by launcher)" in w for w in warnings), warnings
+    assert not any("holder is gone" in w for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_qualified_action_keeps_exact_address_farewell(client):
+    target = f"{PROJECT}-claude-3@hosta"
+    await _beat(client, target, S1_NONCE)
+    await _farewell(client, target, S1_NONCE)
+    payload = await _send_action(client, target)
+    assert any(w.startswith(f"{target}:") and "OBSERVED the session exit" in w
+               for w in _exit_warning(payload)), payload

@@ -1256,15 +1256,23 @@ async def send_inbox(req: InboxSendRequest, request: Request):
             # action DM to the owner was stamped "freshest listener
             # <project>-claude-2: last heartbeat 142h ago — do not expect a
             # reply", and agents concluded the owner was unreachable.
-            live = await recipient_liveness([
-                t.split("@", 1)[0] if direct else t for t, _ in corrected
+            addresses = [
+                t for t, _ in corrected
                 if not (_hud_owner and t.split("@", 1)[0] == _hud_owner)
-            ])
+            ]
+            # Certificates follow the bare seat. Heartbeats and farewells
+            # still speak only for the address the sender used.
+            bare = first_to.split("@", 1)[0]
+            if direct and addresses and bare != first_to:
+                addresses.append(bare)
+            live = await recipient_liveness(addresses)
+            if direct and live.get(bare, {}).get("death"):
+                live = {bare: live[bare]}
             for addr, info in live.items():
                 death = info.get("death")
-                if death:
+                if direct and death:
                     project = death["project"]
-                    if direct and project and addr not in (project, death["lane"]):
+                    if project and addr not in (project, death["lane"]):
                         warnings.append(
                             f"{first_to}: holder is gone (certified exit). "
                             f"Delivered and stored. Send to project lane '{project}' "
@@ -1278,26 +1286,36 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 # went quiet. Both are stated as observations — the sender
                 # decides what silence means, because the store cannot
                 # (MSG-8: a busy agent and a dead one are both silent).
-                if (info["is_stale"] or info["watcher_alive"] is False
-                        or info.get("farewell_at")):
+                facts = []
+                if "age_seconds" in info and (
+                    death or info["is_stale"] or info["watcher_alive"] is False
+                    or info.get("farewell_at")
+                ):
                     hrs = info["age_seconds"] / 3600.0
                     age = f"{hrs:.1f}h" if hrs >= 1 else f"{int(info['age_seconds'])}s"
-                    facts = f"last heartbeat {age} ago"
+                    heartbeat = f"last heartbeat {age} ago"
                     # A project address is judged by its freshest listener;
                     # name it so the reader knows WHOSE silence this is.
                     listener = info.get("listener")
                     if listener and listener != addr:
-                        facts = f"freshest listener {listener}: " + facts
+                        heartbeat = f"freshest listener {listener}: " + heartbeat
+                    facts.append(heartbeat)
                     if info["watcher_alive"] is False:
-                        facts += ", watcher silent"
+                        facts.append("watcher silent")
                     # The one fact here that needs no window to elapse. A seat
                     # abandoned inside the 5-minute watcher window warned about
                     # nothing before this — the exact case that cost a peer a
                     # blocking work item sent to an empty chair.
                     if info.get("farewell_at"):
-                        facts += ", watcher OBSERVED the session exit"
+                        facts.append("watcher OBSERVED the session exit")
+                if death:
+                    certificate = f"spawner CERTIFIED the session dead at {str(death['died_at'])[:19]}"
+                    if death.get("certified_by"):
+                        certificate += f" (by {death['certified_by']})"
+                    facts.append(certificate)
+                if facts:
                     warnings.append(
-                        f"{addr}: {facts} — delivered and stored, but do not "
+                        f"{addr}: {', '.join(facts)} — delivered and stored, but do not "
                         "expect a reply. Check memory_roster before dividing "
                         "work or handing off."
                     )
