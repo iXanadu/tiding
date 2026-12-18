@@ -121,6 +121,7 @@ async def create_principal(
             is_admin=req.is_admin,
             password=req.password,
             token=req.token,
+            actor=_caller,
             read_namespaces=req.read_namespaces,
             write_namespaces=req.write_namespaces,
         )
