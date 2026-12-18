@@ -780,17 +780,15 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
     }
 
 
-async def _claim_rows(conn, project: str, session_key: str, *, checking: bool,
-                      assigned_seat: str | None = None):
+async def _claim_rows(conn, project: str, session_key: str, *, checking: bool):
     created = ", created_at" if checking else ""
     return await conn.fetch(
         f"""
         SELECT key, metadata, last_used_at{created} FROM memories
         WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
           AND metadata->>'session_key' = $5
-          AND ($6::text IS NULL OR key = 'seat/' || $6)
         """,
-        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, assigned_seat,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key,
     )
 
 
@@ -932,7 +930,7 @@ async def seat_claim(
             )
         except Exception:
             pass
-        if checking:
+        if checking or assigned_seat:
             await transaction.enter_async_context(conn.transaction())
             await lock_names(conn, "session", [json.dumps([project, session_key])])
         exact_nonce = bool(authz and authz.mode == "enforce")
@@ -964,8 +962,46 @@ async def seat_claim(
         #
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
-        held_rows = await _claim_rows(
-            conn, project, session_key, checking=checking, assigned_seat=assigned_seat)
+        held_rows = await _claim_rows(conn, project, session_key, checking=checking)
+        previous = []
+        if assigned_seat:
+            # Only the assigned name can reconnect. Keep the other names locked
+            # with the target and retire them only if the assignment succeeds.
+            target = f"seat/{assigned_seat}"
+            previous = [row for row in held_rows if row["key"] != target]
+            held_rows = [row for row in held_rows if row["key"] == target]
+        previous_names = [row["key"].removeprefix("seat/") for row in previous]
+        displaced = []
+        for row in previous:
+            prior = _md(row)
+            displaced.extend(prior.get("superseded_nonces") or [])
+            old_nonce = prior.get("session_nonce")
+            if session_nonce and old_nonce and old_nonce != session_nonce:
+                displaced.append(old_nonce)
+
+        async def finish_grant(seat, moved_from):
+            await _supersede_presence_exit(conn, seat, project, session_nonce)
+            for row in moved_from:
+                old = row["key"].removeprefix("seat/")
+                if checking and assigned_seat:
+                    reason = await _claim_home_refusal(conn, old, project)
+                    if reason and authz.refuse(reason, old, partial=True):
+                        continue
+                    if not authz.admin and _md(row).get("claimant_principal") != authz.name:
+                        if authz.refuse("seat_claimant_required", old, partial=True):
+                            continue
+                # ID-2 / R8: a name with undelivered mail ages out in place.
+                if await _address_holds_mail(conn, old):
+                    continue
+                await conn.execute(
+                    """
+                    DELETE FROM memories
+                    WHERE namespace = $1 AND scope = $2 AND user_id = $3
+                      AND project = $4 AND key = $5 AND metadata->>'session_key' = $6
+                    """,
+                    SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, row["key"], session_key,
+                )
+
         # A lane_reserved notice (set above) rides the same warning channel
         # every claim consumer already renders — no new field, degraded-loud.
         warning = lane_notice
@@ -973,12 +1009,13 @@ async def seat_claim(
             held_names = [row["key"].removeprefix("seat/") for row in held_rows]
             if runtime_seat and preferred:
                 held_names.append(preferred)
-            async with seat_attempt(conn, authz, held_names) as keep:
+            async with seat_attempt(conn, authz, held_names + previous_names) as keep:
                 if checking:
-                    refreshed = await _claim_rows(
-                        conn, project, session_key, checking=True, assigned_seat=assigned_seat)
+                    refreshed = await _claim_rows(conn, project, session_key, checking=True)
                     held_rows = []
                     for row in refreshed:
+                        if assigned_seat and row["key"] != target:
+                            continue
                         name = row["key"].removeprefix("seat/")
                         reason = await _claim_home_refusal(conn, name, project)
                         if reason and authz.refuse(reason, name, partial=True):
@@ -1023,7 +1060,7 @@ async def seat_claim(
                             if history and (history["mail_blocked"] or
                                             (not claimant and history["claimant"] not in (None, caller))):
                                 held_mail_block = True
-                        superseded = list(held_md.get("superseded_nonces") or [])
+                        superseded = displaced + list(held_md.get("superseded_nonces") or [])
                         same_process = (
                             bool(mine)
                             or not session_nonce
@@ -1189,24 +1226,9 @@ async def seat_claim(
                                 if moved:
                                     if checking:
                                         await seat_homes.record_grant(conn, preferred, project)
-                                    await _supersede_presence_exit(
-                                        conn, preferred, project, session_nonce)
+                                    await finish_grant(preferred, [held])
                                     if report_mail_block:
                                         authz.record_seat_mail_block(preferred)
-                                    # Free the old name — unless it still holds
-                                    # undelivered mail (R8: never hand a stranger a seat
-                                    # with mail; the row ages out instead, and the
-                                    # duplicate-collapse below cleans it once drained).
-                                    if not await _address_holds_mail(conn, seat):
-                                        await conn.execute(
-                                            """
-                                            DELETE FROM memories
-                                            WHERE namespace = $1 AND scope = $2
-                                              AND user_id = $3 AND project = $4 AND key = $5
-                                            """,
-                                            SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
-                                            project, held["key"],
-                                        )
                                     keep()
                                     return {"seat": preferred, "is_new": False,
                                             "reclaimed_from": None, "warning": None,
@@ -1254,8 +1276,7 @@ async def seat_claim(
                             )
                             if report_mail_block:
                                 authz.record_seat_mail_block(seat)
-                            await _supersede_presence_exit(
-                                conn, seat, project, session_nonce)
+                            await finish_grant(seat, previous)
                             # Collapse the duplicates this session accumulated while the
                             # lookup was non-deterministic. One session holds ONE seat per
                             # project — the invariant the UNIQUE index never expressed,
@@ -1345,7 +1366,7 @@ async def seat_claim(
                         if not is_reserved_lane(seat, project) \
                         else _PARKED_REASON_TEXT["reserved-lane"]
                 continue
-            async with seat_attempt(conn, authz, [seat]) as keep:
+            async with seat_attempt(conn, authz, [seat, *previous_names]) as keep:
                 if checking:
                     reason = await _claim_home_refusal(conn, seat, project)
                     if reason and authz.refuse(reason, seat, partial=True):
@@ -1355,7 +1376,7 @@ async def seat_claim(
                 # The runtime flag marks a DELIBERATELY-CHOSEN name. It applies
                 # only when the granted candidate IS the requested name — a
                 # fallback to base/ordinal is an allocation, not a choice.
-                meta = _meta(session_key, session_nonce, provider, host,
+                meta = _meta(session_key, session_nonce, provider, host, displaced,
                              runtime=runtime_seat and seat == preferred,
                              preferred=distinct_preferred, assigned_by=assigned_by,
                              claimant=authz.name if checking else None)
@@ -1472,8 +1493,7 @@ async def seat_claim(
                     if await _try_insert(conn, seat, project, meta, checking=checking):
                         if checking:
                             await seat_homes.record_grant(conn, seat, project)
-                        await _supersede_presence_exit(
-                            conn, seat, project, session_nonce)
+                        await finish_grant(seat, previous)
                         # LANE-4: a newly allocated occupant may inherit the
                         # lane's read-cursor (succession) — see
                         # _apply_lane_inheritance for the conditions.
@@ -1511,8 +1531,7 @@ async def seat_claim(
                                        older_than=takeover_cutoff):
                     if checking:
                         await seat_homes.record_grant(conn, seat, project)
-                    await _supersede_presence_exit(
-                        conn, seat, project, session_nonce)
+                    await finish_grant(seat, previous)
                     await _apply_lane_inheritance(conn, seat, project, provider,
                                                   host, session_key)
                     if report_mail_block:

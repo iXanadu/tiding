@@ -427,6 +427,21 @@ async def test_fixed_assignment_ignores_leftover_until_own_write(launch, registr
     assert identity.resolve_session_identity(None) == "proj-claude-4"
 
 
+async def test_mismatched_assignment_releases_grant(launch, monkeypatch, mock_api):
+    monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+    launch()
+    mock_api.post("/session/claim").respond(200, json={"seat": "proj-claude-7"})
+    release = mock_api.post("/session/release").respond(200, json={"released": "proj-claude-7"})
+    await srv._claim_seat(None)
+    assert release.call_count == 1
+    assert json.loads(release.calls[0].request.content) == {
+        "project": "proj", "session_key": "test-launch",
+        "session_nonce": srv._SESSION_NONCE, "evidence": "performed",
+    }
+    assert identity.ASSIGNMENT_REFUSAL and not srv._SEAT_CLAIMED
+    assert identity.current_seat() is None
+
+
 async def test_held_assignment_stays_unseated(launch, monkeypatch, capsys, mock_api):
     monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
     root = launch()

@@ -883,7 +883,16 @@ async def _refresh_seat_registration(
         )
         granted = (resp.get("seat") or "").strip().lower()
         if assignment and granted != preferred:
-            _refuse_assignment(preferred, {"reason": "assignment_not_honored", "seat": preferred})
+            detail = {"reason": "assignment_not_honored", "seat": preferred}
+            if granted:
+                try:
+                    await _client.session_release(
+                        session_key, project, project_dir=project_dir or None,
+                        evidence="performed", session_nonce=_SESSION_NONCE,
+                    )
+                except Exception as exc:
+                    detail["release_error"] = type(exc).__name__
+            _refuse_assignment(preferred, detail)
             return
         previously_registered = _EXIT_NOTICE.get("seat")
         # EXIT-NOTICE-1: remember what to say goodbye AS. Refreshed on every

@@ -1768,10 +1768,32 @@ async def test_assigned_restart_after_holder_expires(client, db_pool):
 
 
 @pytest.mark.asyncio
-async def test_assignment_overrides_other_continuity_row(client, db_pool):
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_assignment_overrides_other_continuity_row(client, db_pool, assigned):
     await _clear(db_pool)
-    await _claim(client, "same", preferred_seat=f"{PROJ}-claude-7")
-    assert (await _claim(client, "same", **ASSIGNMENT)).json()["seat"] == ASSIGNMENT["preferred_seat"]
+    old = f"{PROJ}-claude-7"
+    first = await _claim(client, "same", preferred_seat=old, session_nonce="before")
+    assert first.json()["seat"] == old
+    result = await _claim(client, "same", session_nonce="after", **ASSIGNMENT)
+    assert result.json()["seat"] == ASSIGNMENT["preferred_seat"]
+    seats = (await client.post("/session/seats", json={"project": PROJ})).json()["seats"]
+    assert [row["seat"] for row in seats if row["session_key"] == "same"] == [
+        ASSIGNMENT["preferred_seat"]
+    ]
+    stranger = await _claim(client, "stranger", preferred_seat=old,
+                            assigned_by="launcher" if assigned else None)
+    assert stranger.status_code == 200
+    assert stranger.json()["seat"] == old
+
+
+@pytest.mark.asyncio
+async def test_assignment_move_preserves_displacement(client, db_pool):
+    await _clear(db_pool)
+    await _claim(client, "same", preferred_seat=f"{PROJ}-claude-7", session_nonce="before")
+    moved = await _claim(client, "same", session_nonce="after", **ASSIGNMENT)
+    assert moved.json()["seat"] == ASSIGNMENT["preferred_seat"]
+    stale = await _claim(client, "same", session_nonce="before", **ASSIGNMENT)
+    assert stale.status_code == 409
 
 
 @pytest.mark.asyncio
