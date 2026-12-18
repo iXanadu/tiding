@@ -15,6 +15,7 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from acceptance._pg_guard import pg_port_error
 import server
 from server.config import settings
 from server.db import init_pool, close_pool
@@ -128,25 +129,16 @@ async def services():
     real data if pointed at prod — see lesson/tests-shared-db-destructive.
     The assertion below is a hard safety rail.
     """
-    # TEST-PG-2: without an explicit test port the suite would fall back to the
-    # configured (possibly production) port and issue CREATE DATABASE there.
-    if settings.test_db_port is None:
-        pytest.exit(
+    error = pg_port_error(
+        settings,
+        missing_port=(
             "TEST-PG-2: set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST/USER/"
             "PASSWORD as needed) to a disposable Postgres instance. The suite "
-            "never falls back to the configured database port.",
-            returncode=2,
-        )
-    if (
-        settings.test_db_port == settings.db_port
-        and os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") != str(settings.test_db_port)
-    ):
-        pytest.exit(
-            f"ENGRAM_TEST_DB_PORT={settings.test_db_port} matches the configured "
-            f"database port {settings.db_port}. Only if this instance is disposable, "
-            f"set ENGRAM_TEST_DB_ALLOW_PORT={settings.test_db_port}.",
-            returncode=2,
-        )
+            "never falls back to the configured database port."
+        ),
+    )
+    if error:
+        pytest.exit(error, returncode=2)
     # TEST-PG-1: run against the non-archived test instance.
     for field in ("host", "port", "user", "password"):
         val = getattr(settings, f"test_db_{field}")
