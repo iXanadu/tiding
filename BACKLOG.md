@@ -737,6 +737,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
 
+- **SEAT-ASSIGN-3** *(DEGRADING, review residual 2026-12-18)* Two
+  assigned claims that cross (session A assigned the seat B left, B
+  assigned the seat A left) can deadlock in one transaction; one gets a
+  500 and its bridge retries on the next beat. Rare. Also, in enforce
+  mode, an assigned claim does not retire a leftover seat recorded under
+  a different claimant (prod runs report mode). Evidence: verdict 2426.
+  · Status: OPEN · Root: seat claim · Found: SEAT-ASSIGN-2 r2 review
+
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
   box's role with the launcher's team (it has no backup). Do not sweep it
