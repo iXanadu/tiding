@@ -769,13 +769,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
 
-- **ACCEPT-DRIFT-1** *(DEGRADING, found 2026-12-17)* With the harness
-  running, 4 acceptance rows fail (watcher liveness field absent; wake FIFO
-  missing at step 6 and 6b) and the channel-restart row cannot run. Decide
-  fix-the-code vs fix-the-assertion after ACCEPT-SAFE-1 reruns them against
-  the tree under test.
-  · Status: OPEN · Root: unknown · Found: acceptance run
-
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
   box's role with the launcher's team (it has no backup). Do not sweep it
