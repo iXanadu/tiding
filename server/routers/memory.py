@@ -1197,10 +1197,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
         # 42 hours dead and started building its half — the roster would have
         # said so, and asking it is a step you have to remember to take.
         #
-        # Scoped by INTENT, not liveness alone. Sending to a session that is
-        # not running yet is legitimate and common (queued mail is a feature),
-        # so `fyi` is silent by design; only a message whose purpose is
-        # coordination is broken by a dead recipient.
+        # FYI suppresses heartbeat advisories, but a certified exit is
+        # conclusive even for queued mail addressed to a single seat.
         warnings: list[str] = []
         if relay_warning:
             warnings.append(relay_warning)
@@ -1247,7 +1245,9 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                         "message will NOT enter the room. To speak in the room, "
                         "memory_reply to the huddle kickoff message."
                     )
-        if (req.intent or "").lower() != "fyi":
+        fyi = (req.intent or "").lower() == "fyi"
+        direct = len(corrected) == 1 and not first_to.startswith("machine:")
+        if direct or not fyi:
             # OWNER-LIVENESS-1 (2026-10-07): the owner is a PERSON who reads
             # through the launcher's DM surface, never through a seat, so no
             # presence row can speak for that address. But the owner's name
@@ -1256,51 +1256,70 @@ async def send_inbox(req: InboxSendRequest, request: Request):
             # action DM to the owner was stamped "freshest listener
             # <project>-claude-2: last heartbeat 142h ago — do not expect a
             # reply", and agents concluded the owner was unreachable.
-            live = await recipient_liveness([
+            addresses = [
                 t for t, _ in corrected
                 if not (_hud_owner and t.split("@", 1)[0] == _hud_owner)
-            ])
+            ]
+            # Certificates follow the bare seat. Heartbeats and farewells
+            # still speak only for the address the sender used.
+            bare = first_to.split("@", 1)[0]
+            if direct and addresses and bare != first_to:
+                addresses.append(bare)
+            live = await recipient_liveness(addresses)
+            if direct and live.get(bare, {}).get("death"):
+                live = {bare: live[bare]}
             for addr, info in live.items():
+                death = info.get("death")
+                if direct and death:
+                    project = death["project"]
+                    if project and addr not in (project, death["lane"]):
+                        warnings.append(
+                            f"{first_to}: holder is gone (certified exit). "
+                            f"Delivered and stored. Send to project lane '{project}' "
+                            "to reach live seats."
+                        )
+                    continue
+                if fyi or (direct and first_to != addr):
+                    continue
                 # Facts, not verdicts (the store attests, consumers judge):
                 # warn on a stale heartbeat or a watcher that beat and then
                 # went quiet. Both are stated as observations — the sender
                 # decides what silence means, because the store cannot
                 # (MSG-8: a busy agent and a dead one are both silent).
-                if (info["is_stale"] or info["watcher_alive"] is False
-                        or info.get("farewell_at") or info.get("death")):
+                facts = []
+                if "age_seconds" in info and (
+                    death or info["is_stale"] or info["watcher_alive"] is False
+                    or info.get("farewell_at")
+                ):
                     hrs = info["age_seconds"] / 3600.0
                     age = f"{hrs:.1f}h" if hrs >= 1 else f"{int(info['age_seconds'])}s"
-                    facts = f"last heartbeat {age} ago"
+                    heartbeat = f"last heartbeat {age} ago"
                     # A project address is judged by its freshest listener;
                     # name it so the reader knows WHOSE silence this is.
                     listener = info.get("listener")
                     if listener and listener != addr:
-                        facts = f"freshest listener {listener}: " + facts
+                        heartbeat = f"freshest listener {listener}: " + heartbeat
+                    facts.append(heartbeat)
                     if info["watcher_alive"] is False:
-                        facts += ", watcher silent"
+                        facts.append("watcher silent")
                     # The one fact here that needs no window to elapse. A seat
                     # abandoned inside the 5-minute watcher window warned about
                     # nothing before this — the exact case that cost a peer a
                     # blocking work item sent to an empty chair.
                     if info.get("farewell_at"):
-                        facts += ", watcher OBSERVED the session exit"
-                    # LANE-4: the spawner said so. Strongest fact here — it
-                    # performed the kill — and the one that a stale-window
-                    # cannot dilute.
-                    death = info.get("death")
-                    if death:
-                        facts += (
-                            f", spawner CERTIFIED the session dead at "
-                            f"{str(death.get('died_at'))[:19]}"
-                            + (f" (by {death.get('certified_by')})"
-                               if death.get("certified_by") else "")
-                        )
+                        facts.append("watcher OBSERVED the session exit")
+                if death:
+                    certificate = f"spawner CERTIFIED the session dead at {str(death['died_at'])[:19]}"
+                    if death.get("certified_by"):
+                        certificate += f" (by {death['certified_by']})"
+                    facts.append(certificate)
+                if facts:
                     warnings.append(
-                        f"{addr}: {facts} — delivered and stored, but do not "
+                        f"{addr}: {', '.join(facts)} — delivered and stored, but do not "
                         "expect a reply. Check memory_roster before dividing "
                         "work or handing off."
                     )
-                elif info.get("holder_changed"):
+                elif info.get("holder_changed") and info["listener"] == addr:
                     # SEND-ADVISORY-STALE-1: a successor claimed this name
                     # and has not heartbeated yet. Mail is queued for them;
                     # do not describe the predecessor's exit as theirs.

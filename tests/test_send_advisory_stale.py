@@ -8,9 +8,13 @@ first heartbeat; a claim is the moment the name changes hands.
 """
 
 import json
+from datetime import datetime, timezone
 
 import asyncpg
 import pytest
+
+from server.config import settings
+from server.services.session_registry import death_certify
 
 
 PROJECT = "staleadv1"
@@ -83,7 +87,8 @@ def _exit_warning(payload):
     return [w for w in warns
             if "do not expect a reply" in w
             or "OBSERVED the session exit" in w
-            or "CERTIFIED the session dead" in w]
+            or "CERTIFIED the session dead" in w
+            or "holder is gone" in w]
 
 
 @pytest.mark.asyncio
@@ -221,3 +226,79 @@ async def test_farewell_merge_keeps_a_concurrent_sessions_write(
     assert md.get("farewell_at"), md
     assert md.get("farewell_nonce") == S1_NONCE, md
     assert "concurrent" in (md.get("sessions") or {}), md
+
+
+async def _certify(seat):
+    await death_certify(
+        session_key=S1_KEY, session_nonce=S1_NONCE, seat=seat,
+        lane=f"{PROJECT}-claude", project=PROJECT, provider="claude",
+        host="hosta", died_at=datetime.now(timezone.utc), cause="stopped",
+        graceful=True, certified_by="launcher",
+    )
+
+
+@pytest.mark.parametrize("intent,reply,beat", [
+    ("action", False, True),
+    ("fyi", True, True),
+    ("fyi", False, False),
+])
+async def test_certified_holder_warning(client, db_pool, intent, reply, beat):
+    seat = await _claim(client, S1_KEY, S1_NONCE, f"{PROJECT}-claude-3")
+    if beat:
+        await _beat(client, seat, S1_NONCE)
+    await _certify(seat)
+    target = f"{seat}@hosta" if reply else seat
+    r = await client.post("/memory/send", json={
+        "to": target, "from_": "peer-claude-2", "intent": intent,
+        "body": "handoff", "in_reply_to": "inbox/parent" if reply else None,
+    })
+    assert r.status_code == 200, r.text
+    payload = r.json()
+    assert await db_pool.fetchval(
+        "SELECT user_id FROM memories WHERE scope = 'inbox' AND key = $1",
+        payload["id"],
+    ) == target
+    warnings = payload.get("recipient_warnings") or []
+    assert len(warnings) == 1, warnings
+    assert len(warnings[0].splitlines()) == 1
+    assert f"{target}: holder is gone" in warnings[0]
+    assert f"project lane '{PROJECT}'" in warnings[0]
+
+
+@pytest.mark.parametrize("target", ["live", "successor", "project", "owner", "machine"])
+async def test_no_dead_holder_warning(client, monkeypatch, target):
+    seat = await _claim(client, S1_KEY, S1_NONCE, f"{PROJECT}-claude-3")
+    await _beat(client, seat, S1_NONCE)
+    if target != "live":
+        await _certify(seat)
+    if target == "successor":
+        assert await _claim(client, S2_KEY, S2_NONCE, f"{PROJECT}-claude-3") == seat
+        await _beat(client, seat, S2_NONCE)
+    if target == "owner":
+        monkeypatch.setattr(settings, "owner_principal_name", seat)
+    to = {"project": PROJECT, "machine": "machine:hosta"}.get(target, seat)
+    payload = await _send_action(client, to)
+    assert not payload.get("recipient_warnings"), payload
+
+
+@pytest.mark.asyncio
+async def test_list_action_warns_for_certified_seat(client):
+    seat = await _claim(client, S1_KEY, S1_NONCE, f"{PROJECT}-claude-3")
+    await _beat(client, seat, S1_NONCE)
+    await _certify(seat)
+
+    payload = await _send_action(client, [seat, PROJECT])
+    warnings = payload.get("recipient_warnings") or []
+    assert any(w.startswith(f"{seat}:") and "spawner CERTIFIED the session dead at" in w
+               and "(by launcher)" in w for w in warnings), warnings
+    assert not any("holder is gone" in w for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_qualified_action_keeps_exact_address_farewell(client):
+    target = f"{PROJECT}-claude-3@hosta"
+    await _beat(client, target, S1_NONCE)
+    await _farewell(client, target, S1_NONCE)
+    payload = await _send_action(client, target)
+    assert any(w.startswith(f"{target}:") and "OBSERVED the session exit" in w
+               for w in _exit_warning(payload)), payload
