@@ -13,9 +13,8 @@ from pathlib import Path
 
 import httpx
 from mcp import types
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
-from mcp.server.fastmcp.server import Settings as FastMCPSettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from engram_mcp.client import (
     MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
@@ -641,29 +640,18 @@ def _get_version() -> str:
 VERSION = _get_version()
 
 
-class _EngramMCP(FastMCP):
-    def __init__(self, *args, **kwargs):
-        # FastMCP constructs Settings internally and defaults to the launch
-        # directory's .env. Disable that source while constructing our server.
-        config = FastMCPSettings.model_config
-        env_file = config["env_file"]
-        config["env_file"] = None
+class _EngramMCP(MCPServer):
+    async def call_tool(self, name: str, arguments: dict, context=None):
         try:
-            super().__init__(*args, **kwargs)
-        finally:
-            config["env_file"] = env_file
-
-    async def call_tool(self, name: str, arguments: dict):
-        try:
-            return await super().call_tool(name, arguments)
+            return await super().call_tool(name, arguments, context)
         except ToolError as exc:
-            # FastMCP prefixes raised exceptions with the tool name. These
-            # errors carry their own text, including the standby stamp on line 1.
+            # Preserve the standby stamp on line one even when the SDK masks
+            # or prefixes the original exception.
             error = exc.__cause__
             if not isinstance(error, (PrimaryUnreachable, StandbyReadError)):
                 raise
             return types.CallToolResult(
-                isError=True,
+                is_error=True,
                 content=[types.TextContent(type="text", text=str(error))],
             )
 

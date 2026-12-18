@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mcp.types import LATEST_PROTOCOL_VERSION
+from mcp_types.version import LATEST_HANDSHAKE_VERSION
 
 
 # The bridge must be imported after installing the filesystem probes.
@@ -45,10 +45,6 @@ os.stat = guard_stat(os.stat)
 os.lstat = guard_stat(os.lstat)
 sys.addaudithook(audit)
 
-from mcp.server.fastmcp.server import Settings as FastMCPSettings
-
-original_config = FastMCPSettings.model_config.copy()
-
 from engram_mcp import server
 
 
@@ -63,9 +59,6 @@ assert not accesses, f'project .env accessed: {accesses}'
 assert os.getcwd() == server.identity_anchor_dir() == cwd
 assert server.settings.memory_api_token == sys.argv[2]
 assert not server.mcp.settings.debug
-assert server.mcp.settings.port == 8000
-assert type(server.mcp.settings) is FastMCPSettings, 'FastMCP changed its settings class'
-assert FastMCPSettings.model_config == original_config, 'FastMCP settings override leaked'
 """
 
 
@@ -96,7 +89,7 @@ def _initialize_bridge(tmp_path, access, *, identity=None):
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": LATEST_PROTOCOL_VERSION,
+            "protocolVersion": LATEST_HANDSHAKE_VERSION,
             "capabilities": {},
             "clientInfo": {"name": "bridge-test", "version": "1"},
         },
@@ -114,7 +107,7 @@ def _initialize_bridge(tmp_path, access, *, identity=None):
     response = json.loads(proc.stdout)
     assert response["id"] == request["id"]
     assert response["result"]["serverInfo"]["name"] == "claude-memory"
-    assert response["result"]["protocolVersion"] == LATEST_PROTOCOL_VERSION
+    assert response["result"]["protocolVersion"] == LATEST_HANDSHAKE_VERSION
 
 
 def test_bridge_initializes_with_denied_project_envfile(tmp_path):

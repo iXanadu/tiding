@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from mcp import types
+from mcp import Client
 
 from engram_mcp import client as client_module
 from engram_mcp import server
@@ -30,12 +30,8 @@ def snapshot(**fields):
 
 
 async def call_tool(tool_name, **arguments):
-    # Exercise FastMCP and the MCP protocol handler, including error framing.
-    handler = server.mcp._mcp_server.request_handlers[types.CallToolRequest]
-    response = await handler(types.CallToolRequest(
-        params=types.CallToolRequestParams(name=tool_name, arguments=arguments)
-    ))
-    return response.root
+    async with Client(server.mcp) as client:
+        return await client.call_tool(tool_name, arguments)
 
 
 @pytest.fixture
@@ -74,7 +70,7 @@ async def test_fallback_read_result_marks_snapshot(
     )
     standby = respx_mock.request(method, STANDBY + path).respond(json=snapshot(**body))
     result = await call_tool(tool, **arguments)
-    assert not result.isError
+    assert not result.is_error
     assert result.content[0].text.splitlines()[0] == STANDBY_LINE
     assert expected in result.content[0].text
     assert primary.call_count == 2
@@ -103,7 +99,7 @@ async def test_snapshot_at_primary_url_has_same_standby_label(
     route = respx_mock.request(method, PRIMARY + path).respond(json=snapshot(**body))
     try:
         result = await call_tool(tool_name, **arguments)
-        assert not result.isError
+        assert not result.is_error
         assert result.content[0].text.splitlines()[0] == STANDBY_LINE
         assert route.call_count == 1
         assert len(respx_mock.calls) == 1
@@ -117,7 +113,7 @@ async def test_snapshot_refusal_at_primary_has_same_standby_label(bridge, respx_
     )
     standby = respx_mock.route(host="standby.example.org").respond(json=snapshot(**GET_RESULT))
     result = await call_tool("memory_get", key="sample")
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text.splitlines() == [STANDBY_LINE, "standby-stale: Dump too old"]
     assert standby.call_count == 0
 
@@ -136,7 +132,7 @@ async def test_snapshot_stamp_allows_only_strict_utc_text(bridge, respx_mock, st
         json={**snapshot(**GET_RESULT), "data_as_of": stamp},
     )
     result = await call_tool("memory_get", key="sample")
-    assert not result.isError
+    assert not result.is_error
     assert result.content[0].text.splitlines() == [
         f"Read from standby (data_as_of: {expected})", "**sample**", "saved value",
     ]
@@ -222,7 +218,7 @@ async def test_fallback_status_only_uses_health_and_whoami(bridge, respx_mock, m
     respx_mock.get(STANDBY + "/whoami").respond(json=snapshot(**WHOAMI))
     respx_mock.route(host="standby.example.org").respond(403, json=snapshot(code="standby-read-only"))
     result = await call_tool("memory_status")
-    assert not result.isError
+    assert not result.is_error
     output = result.content[0].text
     assert output.splitlines()[0] == STANDBY_LINE
     assert "Memory service: degraded" in output
@@ -252,7 +248,7 @@ async def test_status_rechecks_primary_health_when_primary_answers_whoami(
     respx_mock.get(STANDBY + "/health").respond(json=snapshot(status="degraded"))
     respx_mock.get(PRIMARY + "/whoami").respond(identity_status, json=WHOAMI)
     result = await call_tool("memory_status")
-    assert not result.isError
+    assert not result.is_error
     assert result.content[0].text.splitlines()[0] == "Memory service: ok"
     assert "primary-version" in result.content[0].text
     assert "data_as_of" not in result.content[0].text
@@ -293,7 +289,7 @@ async def test_standby_refusal_marks_snapshot_and_surfaces_code(
         503, json=snapshot(code="standby-stale", detail="Dump too old"),
     )
     result = await call_tool(tool, **arguments)
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text.splitlines() == [STANDBY_LINE, "standby-stale: Dump too old"]
 
 
@@ -301,7 +297,7 @@ async def test_unmarked_fallback_response_is_rejected(bridge, respx_mock):
     respx_mock.post(PRIMARY + "/memory/get").mock(side_effect=httpx.ConnectError("offline"))
     respx_mock.post(STANDBY + "/memory/get").respond(json=GET_RESULT)
     result = await call_tool("memory_get", key="sample")
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text == "Invalid standby response (data_as_of: unknown)"
 
 
@@ -316,7 +312,7 @@ async def test_get_and_keys_keep_inbox_addresses_and_reserved_scopes_on_primary(
     standby = respx_mock.route(host="standby.example.org").respond(json=snapshot(**GET_RESULT))
     value = "inbox/sample" if scope == "shared" else "sample"
     result = await call_tool(tool_name, scope=scope, **{field: value})
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text == "primary unreachable"
     assert primary.call_count == 2
     assert standby.call_count == 0
@@ -333,7 +329,7 @@ async def test_search_keeps_reserved_scopes_on_primary(bridge, respx_mock, scope
     result = await call_tool("memory_search", query="sample", scope=scope)
     assert standby.call_count == 0
     assert primary.call_count == 2
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text == "primary unreachable"
 
 
@@ -349,7 +345,7 @@ async def test_get_and_keys_keep_whitespace_prefixed_inbox_addresses_on_primary(
     result = await call_tool(tool_name, scope="shared", **{field: value})
     assert standby.call_count == 0
     assert primary.call_count == 2
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text == "primary unreachable"
 
 
@@ -359,7 +355,7 @@ async def test_missing_snapshot_stamp_is_reported_as_unknown(bridge, respx_mock)
         503, json={"standby": True, "data_as_of": None, "code": "standby-stale"},
     )
     result = await call_tool("memory_status")
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text.splitlines() == [
         "Read from standby (data_as_of: unknown)", "standby-stale",
     ]
@@ -394,7 +390,7 @@ async def test_primary_only_tools_report_one_error_and_never_reach_standby(
     standby = respx_mock.route(host="standby.example.org").respond(json=snapshot())
     old_seat = server.current_seat()
     result = await call_tool(tool, **arguments)
-    assert result.isError
+    assert result.is_error
     assert [part.text for part in result.content] == ["primary unreachable"]
     assert primary.called
     assert standby.call_count == 0
@@ -416,7 +412,7 @@ async def test_launcher_seat_registration_reports_primary_unreachable(bridge, re
     )
     standby = respx_mock.route(host="standby.example.org").respond(json=snapshot())
     result = await call_tool("memory_take_seat", name="tools-codex-2")
-    assert result.isError
+    assert result.is_error
     assert result.content[0].text == "primary unreachable"
     assert primary.call_count == 2
     assert standby.call_count == 0
