@@ -1564,12 +1564,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
 
-- **RESOLVE-ROOT-1** *(found 2026-10-14 at wrapup)* `memory_resolve_thread`
-  given a root-only DM's own id answers "Nothing to resolve", because a
-  message nobody threaded has no thread_id. Per-message resolve works. Still
-  works → DEGRADING. Fix shape: also match `key = thread_id` for the root.
-  · Status: OPEN (owner drives) · Found: wrapup drain
-
 - **RENAME-ACK-1** *(measured 2026-10-12, first fresh session after the
   first PROJECT-RENAME-1 relabel)* `class:stale-binding`
   **A renamed project's successor inherits every old message as unread.**

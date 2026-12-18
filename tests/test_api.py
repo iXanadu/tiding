@@ -925,6 +925,17 @@ async def test_search_snippet_truncates_and_says_so(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_resolve_thread_drains_standalone_dm(client):
+    box = "standalone-dm"
+    sent = await client.post("/memory/send", json={"to": box, "from_": "peer", "body": "Done"})
+    request = {"thread_id": sent.json()["id"], "listen_set": [box], "reader_identity": box}
+    response = await client.post("/memory/inbox/resolve-thread", json=request)
+    assert response.json()["resolved"] == 1
+    again = await client.post("/memory/inbox/resolve-thread", json=request)
+    assert again.json()["resolved"] == 0
+
+
+@pytest.mark.asyncio
 async def test_resolve_thread_drains_a_closed_room_in_one_call(client, db_pool):
     """A closed room whose mail stays `open` reads as a live conversation.
 

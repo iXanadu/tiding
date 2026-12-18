@@ -168,6 +168,23 @@ async def test_supersede_requires_original_sending_principal(secured_inbox, db_p
 
 
 @pytest.mark.asyncio
+async def test_resolve_thread_drains_root_and_replies_by_root_id(secured_inbox):
+    client, project, actors = secured_inbox
+    own = f"{project}-holder"
+    root = await send(client, actors["reader"], own)
+    reply = await send(client, actors["reader"], own, thread_id=root)
+    await send(client, actors["peer"], own, thread_id=root)
+    url = "/memory/inbox/resolve-thread"
+    request = {"listen_set": [own], "reader_identity": own}
+    denied = await client.post(url, headers=actors["peer"], json={**request, "thread_id": root})
+    assert_refusal(denied, "inbox_address_not_held")
+    response = await client.post(url, headers=actors["holder"], json={**request, "thread_id": reply})
+    assert response.json()["resolved"] == 0
+    response = await client.post(url, headers=actors["holder"], json={**request, "thread_id": root})
+    assert response.json()["resolved"] == 3
+
+
+@pytest.mark.asyncio
 async def test_thread_resolution_touches_held_recipients_only(secured_inbox, db_pool):
     client, project, actors = secured_inbox
     own, other = f"{project}-holder", f"{project}-peer"
