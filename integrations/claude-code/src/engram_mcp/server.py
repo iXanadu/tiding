@@ -61,7 +61,7 @@ from engram_mcp.scoping import (
 class _Principal:
     name: str | None
     namespace: str
-    ambiguous: bool
+    namespace_source: str
 
 
 _PRINCIPAL_CACHE: _Principal | None = None
@@ -2485,6 +2485,7 @@ async def memory_whoami(project_dir: str = "") -> str:
         f"Server: {settings.memory_api_url}",
         f"Config source: {CONFIG_SOURCE}",
         f"This bridge writes to namespace: {namespace}",
+        f"Namespace source: {principal.namespace_source}",
     ]
     # SEAT-SELF-LOOKUP (2026-08-21): the principal is the TOKEN's name, shared
     # by every session on this box — it is not who you are to your peers. The
@@ -2509,11 +2510,6 @@ async def memory_whoami(project_dir: str = "") -> str:
         write = ", ".join(who.get("write_namespaces", [])) or "(none)"
     lines.append(f"Can READ namespaces:  {read}")
     lines.append(f"Can WRITE namespaces: {write}")
-    if principal.ambiguous:
-        lines.append(
-            f"Keeping {namespace} because this token has multiple writable namespaces. "
-            "Set memory_namespace to choose one."
-        )
     grants = who.get("write_namespaces", write_list)
     if grants is not None and "*" not in grants and namespace not in grants:
         lines.append(f"⚠ {namespace} is not writable by this token.")

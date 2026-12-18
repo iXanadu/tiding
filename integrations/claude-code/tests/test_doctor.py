@@ -10,7 +10,7 @@ from engram_mcp.config import settings as cfg
 
 
 @respx.mock(base_url="http://localhost:8920")
-async def test_healthy_client_all_pass(respx_mock):
+async def test_healthy_client_all_pass(respx_mock, capsys):
     respx_mock.get("/health").mock(return_value=httpx.Response(200, json={"status": "ok"}))
     respx_mock.get("/whoami").mock(return_value=httpx.Response(200, json={
         "name": "hostc", "read_namespaces": ["team"], "write_namespaces": ["team"]}))
@@ -21,6 +21,7 @@ async def test_healthy_client_all_pass(respx_mock):
     with patch.object(cfg, "memory_api_token", "engram_test"):
         rc = await doctor.run()
     assert rc == 0
+    assert "Namespace source: auto-selected: the token's only writable namespace" in capsys.readouterr().out
     for call in respx_mock.calls:
         if call.request.method == "POST":
             assert json.loads(call.request.content)["namespace"] == "team"

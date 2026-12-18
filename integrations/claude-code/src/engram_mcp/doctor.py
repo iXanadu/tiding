@@ -87,7 +87,8 @@ async def run() -> int:
 
         # 4. real memory roundtrip (the thing that actually matters)
         if authed:
-            ns, _ = settings.namespace_for(who)
+            ns, source = settings.namespace_for(who)
+            results.append(_line(PASS, f"Namespace source: {source}"))
             uid = "doctor-probe"
             try:
                 s = await c.post(f"{url}/memory/set", headers=headers, json={

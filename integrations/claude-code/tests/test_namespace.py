@@ -47,6 +47,7 @@ async def test_explicit_fleet_stays_pinned(respx_mock, monkeypatch, tmp_path, so
     out = await server.memory_whoami()
     await server.memory_store("sample", "value")
     assert json.loads(store.calls.last.request.content)["namespace"] == "fleet"
+    assert "Namespace source: configured" in out.splitlines()
     assert "fleet is not writable by this token" in out
 
 
@@ -56,7 +57,10 @@ async def test_ambiguous_grants_explain_fallback(respx_mock):
     respx_mock.get("/whoami").respond(json={"write_namespaces": grants})
     respx_mock.get("/namespaces").respond(json={"write": grants})
     out = await server.memory_whoami()
-    assert "multiple writable namespaces" in out
+    assert (
+        "Namespace source: default (fleet): several writable namespaces, set memory_namespace to choose"
+        in out.splitlines()
+    )
     assert "fleet is not writable by this token" in out
 
 
@@ -71,4 +75,14 @@ async def test_whoami_refresh_reports_revocation_without_retargeting(respx_mock)
     permissions.respond(json={"write": []})
     out = await server.memory_whoami()
     assert "This bridge writes to namespace: team" in out
+    assert "Namespace source: auto-selected: the token's only writable namespace" in out.splitlines()
     assert "team is not writable by this token" in out
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_whoami_reports_default_when_fleet_is_writable(respx_mock):
+    grants = ["fleet", "team"]
+    respx_mock.get("/whoami").respond(json={"write_namespaces": grants})
+    respx_mock.get("/namespaces").respond(json={"write": grants})
+    out = await server.memory_whoami()
+    assert "Namespace source: default (fleet)" in out.splitlines()
