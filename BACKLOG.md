@@ -759,12 +759,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   before tuning anything.
 
 - **SEAT-DEAD-HOLDER-2** *(the rest of a 2026-10-06 incident report; part 1
-  shipped 2026-10-07)* (b) A send to a seat whose holder is certified dead
-  succeeds silently. Return a recipient warning that names the project lane
-  as the live alternative. (Re-reported 2026-11-28 by a non-PM agent that mailed a
-  dead numbered seat: the open mail then parked the number. Also: the
-  cold-start orientation card never says "mail a project by its project
-  name", and the 2026-08 decision reads as a huddle rule.) (c) A seat rename at launch is announced once.
+  shipped 2026-10-07)* The cold-start orientation card never says "mail a
+  project by its project name", and the 2026-08 decision reads as a huddle
+  rule. (c) A seat rename at launch is announced once.
   Keep it in every status/inbox banner until resolved, and show the
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.

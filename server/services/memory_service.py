@@ -2782,26 +2782,10 @@ async def roster_list(
 
 
 async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
-    """Liveness for each address that HAS a presence row. Absence is omitted.
+    """Return presence facts and current death certificates for recipients.
 
-    Used to warn a sender at the moment of the mistake: a message whose whole
-    purpose is coordination (``intent=action|proceed|escalate``) sent to a
-    session that stopped heartbeating two days ago cannot achieve that
-    purpose, and today the send reports plain success. A peer spent a turn
-    dividing work with a counterparty that had been dead 42 hours; the roster
-    would have said so in one call, and the call was never made. Putting the
-    answer in the send response removes the need to remember to ask.
-
-    Deliberately NOT a check on ``intent=fyi``. Sending to a not-yet-running
-    session is legitimate and frequent — queued mail is a feature, and the
-    owner has said so explicitly. The distinction is PURPOSE, which the
-    ``intent`` field already carries.
-
-    ABSENT IS NOT DEAD, enforced here by omission: an address with no presence
-    row simply does not appear in the result, so callers cannot render "no
-    row" as "dead". That conflation is the root of most of this defect class,
-    and a brand-new session that has never heartbeated is exactly the case
-    that must not be flagged.
+    A session can be stopped before its first heartbeat. Without presence,
+    only an explicit certificate speaks for the seat. Absence alone is silent.
     """
     addresses = [a.lower() for a in addresses if a]
     if not addresses:
@@ -2829,7 +2813,7 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
         )
         death_rows = await conn.fetch(
             """
-            SELECT metadata FROM memories
+            SELECT project, metadata FROM memories
             WHERE namespace = $1 AND scope = $2 AND user_id = $3
               AND lower(metadata->>'seat') = ANY($4::text[])
             """,
@@ -2855,6 +2839,7 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
         prior = death_by_seat.get(seat)
         if seat and (not prior or (dmd.get("died_at") or "") > (prior.get("died_at") or "")):
             death_by_seat[seat] = {
+                "project": r["project"], "lane": dmd.get("lane"),
                 "died_at": dmd.get("died_at"), "cause": dmd.get("cause"),
                 "graceful": dmd.get("graceful"),
                 "certified_by": dmd.get("certified_by"),
@@ -2891,7 +2876,20 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
             cur = best.get(addr)
             if cur is None or last_seen > cur[0]:
                 best[addr] = (last_seen, md, ident)
+
+    def current_death(ident, claim, *beats):
+        death = _death_for(ident, death_by_seat, *beats, claim.get("claimed_at"))
+        nonce = claim.get("session_nonce")
+        if (death and nonce and death.get("session_nonce")
+                and death["session_nonce"] != nonce):
+            return None
+        return death
+
     out: dict[str, dict] = {}
+    for seat in death_by_seat.keys() - best.keys():
+        death = current_death(seat, claim_by_seat.get(seat, {}))
+        if death:
+            out[seat] = {"death": death}
     for addr, (last_seen, md, ident) in best.items():
         age = (now - last_seen).total_seconds()
         watcher_alive, watcher_seen = _watcher_state(md, now)
@@ -2914,11 +2912,7 @@ async def recipient_liveness(addresses: list[str]) -> dict[str, dict]:
             if last_seen < claim_at:
                 last_seen = claim_at
                 age = (now - last_seen).total_seconds()
-        death = _death_for(
-            ident, death_by_seat, last_seen, watcher_seen, claim_at)
-        if (death and claim_nonce and death.get("session_nonce")
-                and death["session_nonce"] != claim_nonce):
-            death = None
+        death = current_death(ident, claim or {}, last_seen, watcher_seen)
         sessions = md.get("sessions") or {}
         holder_changed = bool(
             claim_nonce
@@ -3158,8 +3152,8 @@ async def reply_seat_retarget(in_reply_to: str | None, to: str) -> str | None:
     info = (await recipient_liveness([seat])).get(seat)
     # ABSENT IS NOT LIVE here: with no presence row we cannot show the seat
     # is listening, and the lane is the safe (pre-fix) behaviour.
-    if (info is None or info["is_stale"] or info.get("farewell_at")
-            or info.get("death")):
+    if (info is None or info.get("death") or info["is_stale"]
+            or info.get("farewell_at")):
         return None
     return seat
 

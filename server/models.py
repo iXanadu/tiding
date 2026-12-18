@@ -901,11 +901,7 @@ class InboxSendResponse(BaseModel):
     ids: list[str] | None = None  # all ids when 'to' was a list (fan-out)
     corrected_from: str | None = None
     guidance: str | None = None
-    # Recipients that have a presence row and look dead/stale, when the intent
-    # was one that expects to WAKE somebody. Delivery still succeeded — the
-    # message is stored and will be read whenever that address next runs — so
-    # this is a warning, never an error. Empty/absent when every recipient
-    # looks live or has no presence row at all (absent is not dead).
+    # Advisory only. A certified seat exit also warns on direct FYI mail.
     recipient_warnings: list[str] | None = None
     # SEND-COST-1: what this message cost — agents woken, and whether a seat
     # recipient has acted since the sender's previous message. Named with the
