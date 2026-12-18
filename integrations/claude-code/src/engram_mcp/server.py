@@ -13,9 +13,8 @@ from pathlib import Path
 
 import httpx
 from mcp import types
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
-from mcp.server.fastmcp.server import Settings as FastMCPSettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from engram_mcp.client import (
     MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
@@ -136,6 +135,11 @@ def _read_launcher_seat() -> _LauncherSeat | None:
         project=_own_project(),
     )
 
+
+# Snapshot both before any tool call. A watcher may start or respawn after
+# the launch directory's config has changed.
+_PRESENCE_DIR = identity_anchor_dir()
+_PRESENCE_PROJECT = derive_project_name(_PRESENCE_DIR)
 
 _LAUNCHER_SEAT = _read_launcher_seat()
 # The repair eligibility check and the server grant must see the same
@@ -636,29 +640,18 @@ def _get_version() -> str:
 VERSION = _get_version()
 
 
-class _EngramMCP(FastMCP):
-    def __init__(self, *args, **kwargs):
-        # FastMCP constructs Settings internally and defaults to the launch
-        # directory's .env. Disable that source while constructing our server.
-        config = FastMCPSettings.model_config
-        env_file = config["env_file"]
-        config["env_file"] = None
+class _EngramMCP(MCPServer):
+    async def call_tool(self, name: str, arguments: dict, context=None):
         try:
-            super().__init__(*args, **kwargs)
-        finally:
-            config["env_file"] = env_file
-
-    async def call_tool(self, name: str, arguments: dict):
-        try:
-            return await super().call_tool(name, arguments)
+            return await super().call_tool(name, arguments, context)
         except ToolError as exc:
-            # FastMCP prefixes raised exceptions with the tool name. These
-            # errors carry their own text, including the standby stamp on line 1.
+            # Preserve the standby stamp on line one even when the SDK masks
+            # or prefixes the original exception.
             error = exc.__cause__
             if not isinstance(error, (PrimaryUnreachable, StandbyReadError)):
                 raise
             return types.CallToolResult(
-                isError=True,
+                is_error=True,
                 content=[types.TextContent(type="text", text=str(error))],
             )
 
@@ -1155,7 +1148,11 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                     # per-process identity) so its watch claim follows the
                     # seat — a corpse's watch on a re-granted name is
                     # displaced at once instead of waited out.
-                    env={**os.environ, "ENGRAM_SEAT_NONCE": _SESSION_NONCE},
+                    env={
+                        **os.environ,
+                        "ENGRAM_SEAT_NONCE": _SESSION_NONCE,
+                        "ENGRAM_PRESENCE_PROJECT": _PRESENCE_PROJECT,
+                    },
                 )
             _WATCHER_SUP["proc"] = proc
             while proc.poll() is None:
@@ -1402,7 +1399,7 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
         _last_activity_beat = now
     # watch-claim v2: the bridge, not the agent, owns the watcher. Lazily
     # started here because the event loop is guaranteed live on a tool call.
-    _ensure_watcher_supervisor(project_dir)
+    _ensure_watcher_supervisor(_PRESENCE_DIR)
     # BRIDGE-2: backoff-and-STOP. BRIDGE-1 rightly treats claim/presence
     # failures as transient and keeps retrying — but a 401/403 is a FINAL
     # answer, not a blip, and retrying it forever is what put weeks of silent
@@ -1414,14 +1411,9 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     try:
         reader_identity, _listen_set = compute_identity(project_dir or None)
         identity = reader_identity.split("@", 1)[0]
-        # Derive the project group directly — never peek at listen_set
-        # positions (its shape now varies with overrides AND channels) — and
-        # from the ANCHOR, so a cross-project memory call cannot move the
-        # presence row's project any more than it can move the seat.
-        project = _own_project()
         resp = await _client.presence_update(
             identity=identity,
-            project=project,
+            project=_PRESENCE_PROJECT,
             state="running",
             provider=resolve_provider(),
             channels=resolve_channels() or None,

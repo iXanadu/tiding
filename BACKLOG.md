@@ -769,20 +769,19 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
 
-- **ESTATE-HINT-WHO-1** *(DEGRADING, found 2026-12-15 by the PM)* The
-  empty-inbox hint (`server/services/inbox_guidance.py`, estate line) says
-  open-but-acked mail was acked "by a PREDECESSOR" whenever unread is 0 and
-  open > 0, without checking who acked it. Seen twice in one session: mail
-  this same reader acked with memory_reply (not resolved) was labelled a
-  predecessor's. Say "acked but not resolved" unless the acker is known to
-  be another reader.
-  · Status: OPEN · Root: inbox guidance text · Found: PM inbox sweep
+- **ACCEPT-SAFE-1** *(DEGRADING, found 2026-12-17 while closing a harness
+  item)* The acceptance harness falls back to the ordinary database settings
+  when no test database is configured, ignores the test database name
+  setting, and its spawned bridges import the installed bridge rather than
+  the tree under test.
+  · Status: IN-PROGRESS (order/ACCEPT-SAFE-1) · Root: acceptance/conftest.py · Found: builder report
 
-- **ACCEPT-HF-1** *(found 2026-10-07; pre-existing, not caused by TEST-PG-1)*
-  `scripts/accept.sh` errors on all 16 rows: the spawned scratch server
-  fails to load the embedding model (huggingface RepositoryNotFound on the
-  metadata HEAD). The unit suites are unaffected. Likely the spawned env lacks
-  the offline/cache settings prod uses.
+- **ACCEPT-DRIFT-1** *(DEGRADING, found 2026-12-17)* With the harness
+  running, 4 acceptance rows fail (watcher liveness field absent; wake FIFO
+  missing at step 6 and 6b) and the channel-restart row cannot run. Decide
+  fix-the-code vs fix-the-assertion after ACCEPT-SAFE-1 reruns them against
+  the tree under test.
+  · Status: OPEN · Root: unknown · Found: acceptance run
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
@@ -1048,26 +1047,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   SPAWNER has that data because it started them, so the deployed-reader list
   is asked for, not derived. Same principle as the liveness split, pointed at
   deploys.
-
-- **ROST-2** A one-off cross-project call registers a session on that
-  project's roster, permanently. `_heartbeat(project_dir)` writes the presence
-  row with the SESSION's identity but the project derived from the CALL's
-  `project_dir` — two different sources — so any session that makes a single
-  memory call scoped to another project appears on that project's roster,
-  frozen at that instant, until the 48h horizon hides it. Measured
-  2026-08-02: `presence/engram-claude` sat under project `projbeta`
-  (created and last-used the same minute, 22.5h stale) purely because this
-  session wrote one research note with `project_dir=projbeta`;
-  `presence/projdelta-grok-4` sits under `abouthr` the same way.
-  The row is factually TRUE — that identity did touch that project — but the
-  roster presents "identities that have touched this project" as "sessions on
-  this project", and a peer correctly read it as a misregistered session and
-  began writing remediation instructions for a project that had nothing wrong
-  with it. Accurate data, wrong meaning attached — the same defect class as
-  `state: running`. Options: don't write presence for cross-project calls
-  (heartbeat only your own project); or mark such rows visiting/transient so
-  the roster can distinguish them; or serve them under a separate field.
-  Whichever, "touched once" must stop rendering as "is here".
 
 - **AUDIT-2** *(STORE HALF DONE 2026-08-20 — `principals.updated_at` plus
   audit rows on update / token-regenerate / deactivate, so "when did this
@@ -1839,13 +1818,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   is already `fleet`); DB/venv names may keep old names indefinitely.
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
-
-- **MCP-2X-PORT-1** *(DEGRADING, 2026-12-15)* The bridge is capped at
-  `mcp<2` (BRIDGE-MCP2-1) because mcp 2.x removed `mcp.server.fastmcp`
-  (renamed to `MCPServer`). Every 1.x release still installs; once 1.x
-  stops receiving fixes, or a needed client feature lands only in 2.x,
-  port `server.py` to the 2.x API and lift the cap.
-  · Status: OPEN · Root: integrations/claude-code dependency on mcp 1.x · Found: BRIDGE-MCP2-1
 
 - **BRIDGE-NS-1** *(found 2026-11-02, an off-fleet agent's first writes)*
   `class:wrong-default` DEGRADING. The bridge writes to a hardcoded default
