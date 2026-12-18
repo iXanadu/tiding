@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -25,7 +26,6 @@ import pytest
 from .driver import ACCEPT_TOKEN
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-ACCEPT_DB = "engram_accept"
 
 _AUTH = {"Authorization": f"Bearer {ACCEPT_TOKEN}"}
 
@@ -36,52 +36,55 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def settings_target(field: str) -> str:
-    """The DB target the scratch server must use: the test instance when
-    configured (TEST-PG-1), else the ordinary db_* setting."""
+def settings_target() -> dict:
     from server.config import settings
-    val = getattr(settings, f"test_db_{field}")
-    if val is None:
-        val = getattr(settings, f"db_{field}")
-    return str(val)
 
-
-async def _ensure_db():
-    sys.path.insert(0, str(REPO_ROOT))
-    from server.config import settings
-    # TEST-PG-1: the scratch DB lives on the non-archived test instance when
-    # configured, and the spawned server inherits the same target below.
-    for field in ("host", "port", "user", "password"):
-        val = getattr(settings, f"test_db_{field}")
-        if val is not None:
-            setattr(settings, f"db_{field}", val)
-
-    admin_dsn = (
-        f"postgresql://{settings.db_user}"
-        + (f":{settings.db_password}" if settings.db_password else "")
-        + f"@{settings.db_host}:{settings.db_port}/postgres"
-    )
-    conn = await asyncpg.connect(admin_dsn)
-    try:
-        exists = await conn.fetchval(
-            "SELECT 1 FROM pg_database WHERE datname = $1", ACCEPT_DB
+    # Match the server suite's TEST-PG-2 port guard, including host aliases.
+    if settings.test_db_port is None:
+        raise pytest.UsageError(
+            "Set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST, ENGRAM_TEST_DB_USER, "
+            "ENGRAM_TEST_DB_PASSWORD as needed) to a disposable Postgres instance."
         )
+    if (
+        settings.test_db_port == settings.db_port
+        and os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") != str(settings.test_db_port)
+    ):
+        raise pytest.UsageError(
+            f"ENGRAM_TEST_DB_PORT={settings.test_db_port} matches the configured "
+            f"database port {settings.db_port}. Only if this instance is disposable, "
+            f"set ENGRAM_TEST_DB_ALLOW_PORT={settings.test_db_port}."
+        )
+
+    name = os.environ.get("ENGRAM_TEST_DB_NAME", "engram_accept")
+    if not re.fullmatch(r"[a-zA-Z0-9_]{1,63}", name) or name == settings.db_name:
+        raise pytest.UsageError(
+            "ENGRAM_TEST_DB_NAME must differ from the configured database name "
+            "and contain 1–63 ASCII letters, digits or underscores."
+        )
+    return {
+        "host": settings.test_db_host or "localhost",
+        "port": settings.test_db_port,
+        "user": settings.test_db_user or "engram",
+        "password": settings.test_db_password or "",
+        "database": name,
+    }
+
+
+async def _ensure_db(target: dict):
+    name = target["database"]
+    conn = await asyncpg.connect(**{**target, "database": "postgres"})
+    try:
+        exists = await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name)
         if not exists:
-            await conn.execute(f'CREATE DATABASE "{ACCEPT_DB}"')
+            await conn.execute(f'CREATE DATABASE "{name}"')
     finally:
         await conn.close()
-    dsn = (
-        f"postgresql://{settings.db_user}"
-        + (f":{settings.db_password}" if settings.db_password else "")
-        + f"@{settings.db_host}:{settings.db_port}/{ACCEPT_DB}"
-    )
-    conn = await asyncpg.connect(dsn)
+    conn = await asyncpg.connect(**target)
     try:
         await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
     finally:
         await conn.close()
-    return dsn
 
 
 @pytest.fixture(scope="session")
@@ -89,15 +92,16 @@ def accept_server():
     """A real uvicorn server, this checkout, scratch DB, scratch port."""
     import asyncio
 
-    dsn = asyncio.run(_ensure_db())
+    target = settings_target()
+    asyncio.run(_ensure_db(target))
     port = _free_port()
     env = {
         **os.environ,
-        "ENGRAM_DB_NAME": ACCEPT_DB,
-        "ENGRAM_DB_HOST": settings_target("host"),
-        "ENGRAM_DB_PORT": settings_target("port"),
-        "ENGRAM_DB_USER": settings_target("user"),
-        "ENGRAM_DB_PASSWORD": settings_target("password"),
+        "ENGRAM_DB_NAME": target["database"],
+        "ENGRAM_DB_HOST": target["host"],
+        "ENGRAM_DB_PORT": str(target["port"]),
+        "ENGRAM_DB_USER": target["user"],
+        "ENGRAM_DB_PASSWORD": target["password"],
         # Match launchd even when the parent allows online model lookups.
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
@@ -140,7 +144,7 @@ def accept_server():
         proc.kill()
         raise RuntimeError(f"accept server never became healthy: {last_err}")
 
-    yield {"url": url, "dsn": dsn, "proc": proc}
+    yield {"url": url, "target": target, "proc": proc}
 
     proc.kill()
     proc.wait(timeout=15)
@@ -178,7 +182,7 @@ def registry(accept_server):
             import asyncio
 
             async def _q():
-                conn = await asyncpg.connect(accept_server["dsn"])
+                conn = await asyncpg.connect(**accept_server["target"])
                 try:
                     return await conn.fetch(
                         """
@@ -199,7 +203,7 @@ def registry(accept_server):
             import asyncio
 
             async def _q():
-                conn = await asyncpg.connect(accept_server["dsn"])
+                conn = await asyncpg.connect(**accept_server["target"])
                 try:
                     await conn.execute(
                         "DELETE FROM memories WHERE key LIKE 'watch/%'")
@@ -215,7 +219,7 @@ def registry(accept_server):
             import asyncio
 
             async def _q():
-                conn = await asyncpg.connect(accept_server["dsn"])
+                conn = await asyncpg.connect(**accept_server["target"])
                 try:
                     await conn.execute(
                         "DELETE FROM memories WHERE key = $1", f"watch/{seat}")
@@ -228,7 +232,7 @@ def registry(accept_server):
             import asyncio
 
             async def _q():
-                conn = await asyncpg.connect(accept_server["dsn"])
+                conn = await asyncpg.connect(**accept_server["target"])
                 try:
                     return await conn.execute(
                         """
