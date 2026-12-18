@@ -31,7 +31,6 @@ from engram_mcp.identity import (
     _is_valid_seat,
     _normalize_seat,
     admin_was_fallback,
-    compute_identity,
     current_seat,
     derive_project_name,
     hostname,
@@ -762,7 +761,6 @@ _SEAT_RENAME_ANNOUNCED = False
 
 
 def _refuse_assignment(seat: str, detail: dict) -> None:
-    global _SEAT_CLAIMED
     if detail.get("reason") == "assigned_seat_held":
         holder = detail.get("seat") or seat
         key = detail.get("session_key_short") or "unknown"
@@ -770,10 +768,26 @@ def _refuse_assignment(seat: str, detail: dict) -> None:
         message = f"is held by {holder} (session {key}, last beat {beat})"
     else:
         message = "was refused"
-    session_identity.ASSIGNMENT_REFUSAL = (
-        f"⛔ UNSEATED — assigned seat {seat} {message}; tell your manager"
+    _mark_unseated(f"⛔ UNSEATED — assigned seat {seat} {message}; tell your manager",
+                   f"UNSEATED: {detail}")
+
+
+def compute_identity(project_dir: str | None) -> tuple[str, list[str]]:
+    return session_identity.compute_identity(project_dir, on_conflict=_refuse_inherited_identity)
+
+
+def _refuse_inherited_identity(name: str, project: str) -> None:
+    banner = (
+        f"⛔ UNSEATED — inherited identity {name!r} contradicts project {project!r}. "
+        "Check the launch environment and seat file."
     )
-    print(f"UNSEATED: {detail}", file=sys.stderr, flush=True)
+    _mark_unseated(banner, banner)
+
+
+def _mark_unseated(banner: str, log: str) -> None:
+    global _SEAT_CLAIMED
+    session_identity.ASSIGNMENT_REFUSAL = banner
+    print(log, file=sys.stderr, flush=True)
     _SEAT_CLAIMED = False
     session_identity.clear_seat()
     _EXIT_NOTICE.clear()
@@ -843,6 +857,8 @@ async def _refresh_seat_registration(
         project = _own_project()
         if requested is None:
             reader_identity, _ = compute_identity(project_dir or None)
+            if session_identity.ASSIGNMENT_REFUSAL:
+                return
             preferred = reader_identity.split("@", 1)[0]
         else:
             preferred = requested
@@ -1475,6 +1491,8 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     # watch-claim v2: the bridge, not the agent, owns the watcher. Lazily
     # started here because the event loop is guaranteed live on a tool call.
     if not session_identity.ASSIGNMENT:
+        if not _WATCHER_SUP["started"]:
+            compute_identity(project_dir)
         _ensure_watcher_supervisor(_PRESENCE_DIR)
     # BRIDGE-2: backoff-and-STOP. BRIDGE-1 rightly treats claim/presence
     # failures as transient and keeps retrying — but a 401/403 is a FINAL
@@ -2210,6 +2228,12 @@ async def memory_take_seat(
         seat = _normalize_seat(name)
     except ValueError as e:
         return f"Error: {e}"
+
+    # A hand-started session can replace a refused launch with a deliberate
+    # seat. Its watcher inherited the refusal at spawn and needs a fresh env.
+    if session_identity.ASSIGNMENT_REFUSAL:
+        session_identity.ASSIGNMENT_REFUSAL = None
+        _kill_watcher_child()
 
     # ID-2: register the runtime seat with the server NOW, synchronously —
     # not on the next heartbeat. Before this, the tool set the seat locally
@@ -3505,6 +3529,7 @@ async def _background_beat() -> None:
 
 
 async def _amain() -> None:
+    compute_identity(identity_anchor_dir())
     # Resolve a binding assignment before the first tool can use the address.
     if session_identity.ASSIGNMENT:
         await _heartbeat(None, activity=False)

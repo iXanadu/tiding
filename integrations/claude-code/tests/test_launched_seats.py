@@ -487,3 +487,67 @@ async def test_held_assignment_stays_unseated(launch, monkeypatch, capsys, mock_
         assert "holder-k" in body and "tell your manager" in body
         assert "UNSEATED" in body and "rename" not in body
     assert claim.call_count == 1
+
+
+@pytest.mark.parametrize("source", ["assigned", "env", "file"])
+async def test_foreign_launch_stays_unseated(launch, registry, monkeypatch, capsys, mock_api, source):
+    if source == "assigned":
+        monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+    root = launch(assigned="proj-claude-2" if source == "file" else "project-claude-2")
+    (root / ".engram.cfg").write_text("project = proj\ngroups = team\n")
+    if source == "file":
+        identity._write_seat_file("project-claude-2")
+    registry.return_value = {"seat": "project-claude-2"}
+    monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(srv, "_refresh_watch_state", AsyncMock())
+    monkeypatch.setattr(srv._client, "presence_update", AsyncMock(return_value={}))
+    watchers = []
+    monkeypatch.setattr(srv, "_ensure_watcher_supervisor",
+                        lambda _: watchers.append(identity.compute_identity(None)))
+    await srv._heartbeat(None, activity=False)
+    await srv._claim_seat(None)
+    registry.assert_not_awaited()
+    reader, listening = identity.compute_identity(None)
+    assert watchers == [(reader, listening)]
+    assert reader == f"proj@{identity.hostname()}"
+    assert {addr.split("@")[0] for addr in listening} == {"proj", "proj-claude", "team"}
+    assert srv._client.presence_update.await_args.kwargs["identity"] == "proj"
+    assert not srv._EXIT_NOTICE and not srv._SEAT_CLAIMED
+
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    mock_api.post("/memory/roster").respond(200, json={"status": "ok", "entries": []})
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=""))
+    banner = identity.ASSIGNMENT_REFUSAL
+    assert "UNSEATED" in banner and "project-claude-2" in banner and "'proj'" in banner
+    for name in ("memory_status", "memory_roster"):
+        result = await srv.mcp.call_tool(name, {})
+        body = result.structured_content["result"]
+        assert result.content[0].text == body
+        assert body.count(banner) == 1
+    assert capsys.readouterr().err.count(banner) == 1
+    registry.assert_not_awaited()
+
+
+async def test_folder_declared_cross_project_identity(launch, registry):
+    root = launch(assigned=None)
+    (root / ".engram.cfg").write_text("project = proj\ninbox_identity = reviewer\n")
+    registry.return_value = {"seat": "reviewer"}
+    await srv._claim_seat(str(root))
+    assert registry.await_args.kwargs["preferred_seat"] == "reviewer"
+
+
+async def test_hand_started_explicit_seat_supersedes_foreign_env(launch, registry, monkeypatch):
+    root = launch(key=None, assigned="other-claude-2")
+    (root / ".engram.cfg").write_text("project = proj\ninbox_identity = reviewer\n")
+    monkeypatch.setattr(identity, "derive_session_key", lambda: "auto-test")
+    await srv._claim_seat(str(root))
+    registry.assert_not_awaited()
+    assert identity.ASSIGNMENT_REFUSAL
+    assert not identity.identity_override_notice()
+
+    registry.return_value = {"seat": "auditor"}
+    result = await srv.memory_take_seat("auditor", project_dir=str(root))
+    assert "Registered server-side" in result
+    registry.assert_awaited_once()
+    assert not identity.ASSIGNMENT_REFUSAL
+    assert_seat("auditor")

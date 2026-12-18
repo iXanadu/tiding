@@ -43,6 +43,7 @@ from engram_mcp.fence import _defang, _fence_body, _owner_badge
 from engram_mcp.identity import (
     compute_identity,
     derive_project_name,
+    identity_matches_project,
     discover_session_process,
     process_is_gone,
     reader_to_address,
@@ -87,11 +88,9 @@ def _identity_conflict(reader_identity: str, project: str,
 
     Returns the refusal message, or None when the identity is coherent.
     """
-    if explicit:
+    if explicit or identity_matches_project(reader_identity, project):
         return None
     name = reader_identity.split("@", 1)[0]
-    if name == project or name.startswith(f"{project}-"):
-        return None
     return (
         f"inbox-wait: REFUSING to start — resolved identity {name!r} "
         f"contradicts --project-dir (which resolves to project {project!r}).\n"
