@@ -1762,11 +1762,28 @@ def test_transcript_hint_only_on_the_empty_branch():
 
 
 # --- ESTATE-1: zero unread is not an empty estate -------------------------
-# Acks are per-reader and never transfer. Mail a predecessor read but never
-# resolved stays OPEN, is unacked by nobody, and vanishes from the default
-# unread-only view. The successor reads "no unread" and concludes nothing is
-# waiting. Measured 2026-08-20: a 27h owner question and a 44h "urgent" peer
-# ask were both sitting exactly there, on addresses whose sessions restarted.
+
+@pytest.mark.asyncio
+async def test_self_acked_open_mail_points_to_resolution(client, db_pool):
+    await _cleanup_inbox(db_pool)
+    reader = {"reader_identity": "engram@hosta"}
+    sent = await client.post("/memory/send", json={
+        "to": "engram", "body": "check this", "from_": "projgamma@hostb",
+    })
+    ack = await client.post(f"/memory/inbox/{sent.json()['id']}/ack", json=reader)
+    assert ack.status_code == 200, ack.text
+
+    response = await client.post("/memory/inbox", json={
+        **reader, "listen_set": ["engram"], "unread_only": True,
+    })
+    data = response.json()
+    assert data["messages"] == []
+    hint = data["guidance"]
+    assert "1 open" in hint
+    assert "predecessor" not in hint.lower()
+    assert "acked" in hint and "not resolved" in hint
+    assert "memory_resolve" in hint
+
 
 def test_zero_unread_with_open_mail_warns_about_the_estate():
     from server.services.inbox_guidance import inbox_list_guidance
@@ -1777,7 +1794,7 @@ def test_zero_unread_with_open_mail_warns_about_the_estate():
     )
 
     assert "12 message(s) are OPEN" in text
-    assert "PREDECESSOR" in text
+    assert "acked (by you or an earlier session at this seat)" in text
     assert "unread_only=false" in text
 
 
@@ -1791,7 +1808,8 @@ def test_nothing_open_is_not_claimed_while_mail_is_open():
     )
 
     assert "12 open" in text          # the digest says so...
-    assert "Nothing open." not in text  # ...so this line must not appear
+    assert "Nothing open." not in text
+    assert "No open messages" not in text
 
 
 def test_genuinely_empty_estate_says_nothing_open_and_skips_the_warning():
