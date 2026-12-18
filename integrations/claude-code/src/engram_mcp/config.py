@@ -89,9 +89,8 @@ class Settings(BaseSettings):
     ~/.claude.json; every provider's config has its own failure mode).
     Provider configs carry at most the non-secret ENGRAM_IDENTITY selector.
 
-    Namespace is NOT a client decision: writes are attributed by the token
-    and the server canonicalizes legacy aliases. memory_namespace stays on
-    its default unless you know exactly why you're overriding it.
+    An explicit memory_namespace pins the target. Otherwise the bridge
+    chooses from the token's write grants. The server enforces access.
     """
 
     memory_api_url: str = "http://localhost:8920"
@@ -100,6 +99,16 @@ class Settings(BaseSettings):
     memory_namespace: str = "fleet"
     memory_read_namespaces: str = ""  # empty = search every namespace the token can read (server resolves from the principal's perms); set a CSV only to narrow
     memory_default_scope: str = "machine"
+
+    def namespace_for(self, principal: dict) -> tuple[str, bool]:
+        """Return the target and whether multiple grants prevented selection."""
+        grants = set(principal.get("write_namespaces") or [])
+        if "memory_namespace" in self.model_fields_set or grants & {"*", self.memory_namespace}:
+            return self.memory_namespace, False
+        grants.discard("shared")
+        if len(grants) == 1:
+            return next(iter(grants)), False
+        return self.memory_namespace, len(grants) > 1
 
     model_config = SettingsConfigDict(
         env_prefix="",

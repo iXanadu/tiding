@@ -1,4 +1,6 @@
 """Client doctor — reach + operate memory, and the Host-400 diagnostic."""
+import json
+
 import httpx
 import respx
 from unittest.mock import patch
@@ -11,7 +13,7 @@ from engram_mcp.config import settings as cfg
 async def test_healthy_client_all_pass(respx_mock):
     respx_mock.get("/health").mock(return_value=httpx.Response(200, json={"status": "ok"}))
     respx_mock.get("/whoami").mock(return_value=httpx.Response(200, json={
-        "name": "hostc", "read_namespaces": ["fleet"]}))
+        "name": "hostc", "read_namespaces": ["team"], "write_namespaces": ["team"]}))
     respx_mock.post("/memory/set").mock(return_value=httpx.Response(200, json={"status": "ok", "key": "k"}))
     respx_mock.post("/memory/search").mock(return_value=httpx.Response(200, json={
         "status": "ok", "results": [{"key": "k"}]}))
@@ -19,6 +21,9 @@ async def test_healthy_client_all_pass(respx_mock):
     with patch.object(cfg, "memory_api_token", "engram_test"):
         rc = await doctor.run()
     assert rc == 0
+    for call in respx_mock.calls:
+        if call.request.method == "POST":
+            assert json.loads(call.request.content)["namespace"] == "team"
 
 
 @respx.mock(base_url="http://localhost:8920")

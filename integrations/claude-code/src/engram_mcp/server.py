@@ -57,7 +57,14 @@ from engram_mcp.scoping import (
 )
 
 
-_PRINCIPAL_CACHE: dict | None = None
+@dataclass(frozen=True)
+class _Principal:
+    name: str | None
+    namespace: str
+    ambiguous: bool
+
+
+_PRINCIPAL_CACHE: _Principal | None = None
 _PRINCIPAL_FETCHED = False  # latches only on a DEFINITIVE answer — see _get_principal_name
 _PRINCIPAL_RETRY_AT = 0.0  # monotonic deadline gating the next attempt after a transient failure
 PRINCIPAL_RETRY_SECONDS = 30.0
@@ -193,6 +200,22 @@ def _format_recency(created_at_raw) -> str:
     return f"📅 {dt.date().isoformat()} ({rel})"
 
 
+def _cache_principal(who: dict) -> _Principal:
+    global _PRINCIPAL_CACHE, _PRINCIPAL_FETCHED
+    if _PRINCIPAL_CACHE is None:
+        _PRINCIPAL_CACHE = _Principal(who.get("name"), *settings.namespace_for(who))
+        _PRINCIPAL_FETCHED = True
+    return _PRINCIPAL_CACHE
+
+
+async def _memory_namespace() -> str:
+    if "memory_namespace" not in settings.model_fields_set:
+        await _get_principal_name()
+        if _PRINCIPAL_CACHE:
+            return _PRINCIPAL_CACHE.namespace
+    return settings.memory_namespace
+
+
 async def _get_principal_name() -> str | None:
     """Fetch the authenticated principal's name via /whoami, cached.
 
@@ -212,9 +235,9 @@ async def _get_principal_name() -> str | None:
     dead store misfiled everything while memory_whoami — a fresh call —
     reported the correct principal).
     """
-    global _PRINCIPAL_CACHE, _PRINCIPAL_FETCHED, _PRINCIPAL_RETRY_AT
+    global _PRINCIPAL_FETCHED, _PRINCIPAL_RETRY_AT
     if _PRINCIPAL_FETCHED:
-        return _PRINCIPAL_CACHE.get("name") if _PRINCIPAL_CACHE else None
+        return _PRINCIPAL_CACHE.name if _PRINCIPAL_CACHE else None
     if not settings.memory_api_token:
         _PRINCIPAL_FETCHED = True
         return None
@@ -225,15 +248,12 @@ async def _get_principal_name() -> str | None:
         # This lookup also runs inside write tools. Cache only primary identity.
         result = await _client.whoami(allow_standby=False)
     except Exception:
-        _PRINCIPAL_CACHE = None
         _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
         return None
     if standby_line(result):
         _PRINCIPAL_RETRY_AT = now + PRINCIPAL_RETRY_SECONDS
         return None
-    _PRINCIPAL_CACHE = result
-    _PRINCIPAL_FETCHED = True
-    return _PRINCIPAL_CACHE.get("name") if _PRINCIPAL_CACHE else None
+    return _cache_principal(result).name
 
 
 async def _resolve_partition_with_identity(
@@ -1524,10 +1544,11 @@ async def memory_store(
         return _identity_error_message(e)
     reader_identity, listen_set = compute_identity(project_dir or None)
     await _heartbeat(project_dir or None)
+    namespace = await _memory_namespace()
     result = await _client.store(
         key=key,
         value=value,
-        namespace=settings.memory_namespace,
+        namespace=namespace,
         scope=resolved_scope,
         user_id=user_id,
         project=project,
@@ -1540,7 +1561,7 @@ async def memory_store(
     proj_suffix = f", project: {project}" if project else ""
     # Prefer the CANONICAL namespace the server says it wrote to (it
     # canonicalizes legacy aliases); fall back to config for older servers.
-    stored_ns = result.get("namespace") or settings.memory_namespace
+    stored_ns = result.get("namespace") or namespace
     # MEM-1: say so when the write REPLACED an existing value. Memory identity
     # has no session dimension, so a peer session writing the same key (the
     # classic case: two sessions both writing 'wip/current') is destroyed
@@ -1821,7 +1842,7 @@ async def memory_get(
         user_id = "*"
     result = await _client.get(
         key=key,
-        namespace=settings.memory_namespace,
+        namespace=await _memory_namespace(),
         scope=resolved_scope,
         user_id=user_id,
         project=project,
@@ -1883,7 +1904,7 @@ async def memory_forget(
     try:
         result = await _client.forget(
             key=key,
-            namespace=settings.memory_namespace,
+            namespace=await _memory_namespace(),
             scope=resolved_scope,
             user_id=user_id,
             project=project,
@@ -1949,7 +1970,7 @@ async def memory_flag_deletion(
     try:
         result = await _client.flag_deletion(
             key=key,
-            namespace=settings.memory_namespace,
+            namespace=await _memory_namespace(),
             scope=resolved_scope,
             user_id=resolved_user_id,
             reason=reason,
@@ -2015,7 +2036,7 @@ async def memory_supersede(
     try:
         result = await _client.supersede(
             key=key,
-            namespace=namespace or settings.memory_namespace,
+            namespace=namespace or await _memory_namespace(),
             project=None if scope == "shared" else project,
             target_user_id=target_user_id,
             reason=reason,
@@ -2319,6 +2340,8 @@ async def memory_status() -> str:
                     identity_error = exc
                 else:
                     primary_answered = not standby_line(identity)
+                    if primary_answered:
+                        _cache_principal(identity)
             if primary_answered:
                 result = await _client.health(allow_standby=False)
                 identity = None
@@ -2455,11 +2478,13 @@ async def memory_whoami(project_dir: str = "") -> str:
             + f"Snapshot read grants: {read}\n"
             + f"Snapshot write grants on primary: {write}"
         )
+    principal = _cache_principal(who)
+    namespace = principal.namespace
     lines = [
         f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})",
         f"Server: {settings.memory_api_url}",
         f"Config source: {CONFIG_SOURCE}",
-        f"This bridge writes to namespace: {settings.memory_namespace}",
+        f"This bridge writes to namespace: {namespace}",
     ]
     # SEAT-SELF-LOOKUP (2026-08-21): the principal is the TOKEN's name, shared
     # by every session on this box — it is not who you are to your peers. The
@@ -2472,31 +2497,26 @@ async def memory_whoami(project_dir: str = "") -> str:
         lines.append(f"Listening on: {listen}")
     except Exception as e:  # pragma: no cover - defensive
         lines.append(f"Inbox identity: (could not resolve — {e!r})")
-    write_list: list[str] = []
     try:
         ns = await _client.namespaces()
         read = ", ".join(ns.get("read", [])) or "(none)"
-        write_list = ns.get("write", [])
-        write = ", ".join(write_list) or "(none)"
+        write_list = ns.get("write")
+        write = ", ".join(write_list or []) or "(none)"
     except Exception:
         # Fall back to the raw (possibly wildcard) lists from /whoami.
         read = ", ".join(who.get("read_namespaces", [])) or "(none)"
-        write_list = [w for w in who.get("write_namespaces", []) if w != "*"]
+        write_list = who.get("write_namespaces")
         write = ", ".join(who.get("write_namespaces", [])) or "(none)"
     lines.append(f"Can READ namespaces:  {read}")
     lines.append(f"Can WRITE namespaces: {write}")
-    if write_list and settings.memory_namespace not in write_list:
+    if principal.ambiguous:
         lines.append(
-            f"⚠ Configured namespace '{settings.memory_namespace}' is not in this "
-            f"token's write set — it is probably a LEGACY ALIAS the server "
-            f"canonicalizes (writes actually land in: {write}). Remove the "
-            f"memory_namespace override from your config; the bridge default "
-            f"is already canonical."
+            f"Keeping {namespace} because this token has multiple writable namespaces. "
+            "Set memory_namespace to choose one."
         )
-    lines.append(
-        "Note: you don't pick namespaces — writes are attributed by this token, "
-        "and the server canonicalizes legacy alias names."
-    )
+    grants = who.get("write_namespaces", write_list)
+    if grants is not None and "*" not in grants and namespace not in grants:
+        lines.append(f"⚠ {namespace} is not writable by this token.")
     return "\n".join(lines)
 
 
