@@ -305,6 +305,14 @@ async def test_unmarked_fallback_response_is_rejected(bridge, respx_mock):
     assert result.content[0].text == "Invalid standby response (data_as_of: unknown)"
 
 
+def assert_primary_read_paths(primary, tool_name):
+    paths = [call.request.url.path for call in primary.calls]
+    if tool_name == "memory_get":
+        assert paths == ["/whoami"] * 2 + ["/memory/get"] * 2
+    else:
+        assert paths == ["/memory/keys"] * 2
+
+
 @pytest.mark.parametrize(("tool_name", "field"), [("memory_get", "key"), ("memory_keys", "prefix")])
 @pytest.mark.parametrize("scope", ["inbox", "presence", "seat", "wake", "INBOX", "shared"])
 async def test_get_and_keys_keep_inbox_addresses_and_reserved_scopes_on_primary(
@@ -318,7 +326,7 @@ async def test_get_and_keys_keep_inbox_addresses_and_reserved_scopes_on_primary(
     result = await call_tool(tool_name, scope=scope, **{field: value})
     assert result.isError
     assert result.content[0].text == "primary unreachable"
-    assert primary.call_count == 2
+    assert_primary_read_paths(primary, tool_name)
     assert standby.call_count == 0
 
 
@@ -348,7 +356,7 @@ async def test_get_and_keys_keep_whitespace_prefixed_inbox_addresses_on_primary(
     standby = respx_mock.route(host="standby.example.org").respond(json=snapshot(**GET_RESULT))
     result = await call_tool(tool_name, scope="shared", **{field: value})
     assert standby.call_count == 0
-    assert primary.call_count == 2
+    assert_primary_read_paths(primary, tool_name)
     assert result.isError
     assert result.content[0].text == "primary unreachable"
 

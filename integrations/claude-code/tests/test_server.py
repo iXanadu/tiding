@@ -7,7 +7,7 @@ import pytest
 import respx
 from unittest.mock import patch
 
-from engram_mcp.config import settings as cfg
+from engram_mcp.config import Settings, settings as cfg
 from engram_mcp.server import (
     VERSION,
     memory_store,
@@ -496,6 +496,7 @@ async def test_memory_whoami_shows_identity_and_namespaces(respx_mock):
     }))
     with patch.object(cfg, "memory_api_token", "engram_test"):
         out = await memory_whoami()
+    assert "This bridge writes to namespace: claude-code" in out
     assert "Principal: claude-code" in out
     assert "admin=False" in out
     # namespaces come from /namespaces (wildcard-expanded), not the raw /whoami list
@@ -510,12 +511,7 @@ async def test_memory_whoami_anonymous_when_no_token():
 
 
 @respx.mock(base_url="http://localhost:8920")
-async def test_memory_whoami_flags_legacy_alias_namespace(respx_mock):
-    """Configured namespace outside the token's write set -> alias warning.
-
-    This is the exact confusion a live Grok session hit: config said
-    'claude-code', the server canonicalizes to 'fleet', and whoami printed
-    both without explanation."""
+async def test_memory_whoami_reports_unwritable_override(respx_mock):
     respx_mock.get("/whoami").mock(return_value=httpx.Response(200, json={
         "name": "grok", "type": "agent", "is_admin": False,
         "read_namespaces": ["fleet"], "write_namespaces": ["fleet"],
@@ -523,12 +519,13 @@ async def test_memory_whoami_flags_legacy_alias_namespace(respx_mock):
     respx_mock.get("/namespaces").mock(return_value=httpx.Response(200, json={
         "status": "ok", "read": ["fleet", "grok"], "write": ["fleet"],
     }))
-    with patch.object(cfg, "memory_api_token", "engram_test"), \
-         patch.object(cfg, "memory_namespace", "claude-code"):
+    config = Settings(memory_api_token="engram_test", memory_namespace="claude-code")
+    with patch("engram_mcp.server.settings", config):
         out = await memory_whoami()
-    assert "LEGACY ALIAS" in out
+    assert "claude-code is not writable by this token" in out
+    assert "LEGACY ALIAS" not in out
     assert "Config source:" in out
-    assert "you don't pick namespaces" in out
+    assert "This bridge writes to namespace: claude-code" in out
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -554,7 +551,7 @@ async def test_store_head_prefers_server_canonical_namespace(respx_mock):
             200, json={"status": "ok", "key": "k", "namespace": "fleet"}
         )
     )
-    with patch.object(cfg, "memory_namespace", "claude-code"):
+    with patch("engram_mcp.server.settings", Settings(memory_namespace="claude-code")):
         result = await memory_store(key="k", value="v")
     assert "namespace: fleet" in result
     assert "namespace: claude-code" not in result
