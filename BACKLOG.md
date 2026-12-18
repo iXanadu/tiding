@@ -731,12 +731,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
-- **SEAT-ASSIGN-3** *(DEGRADING, review residual 2026-12-18)* Two
-  assigned claims that cross (session A assigned the seat B left, B
-  assigned the seat A left) can deadlock in one transaction; one gets a
-  500 and its bridge retries on the next beat. Rare. Also, in enforce
-  mode, an assigned claim does not retire a leftover seat recorded under
-  a different claimant (prod runs report mode). Evidence: verdict 2426.
+- **SEAT-ASSIGN-3** *(DEGRADING, review residual 2026-12-18; the deadlock
+  half shipped the same day)* In enforce mode, an assigned claim does not
+  retire a leftover seat recorded under a different (or no) claimant; the
+  grant succeeds and the leftover row stays. Prod runs report mode. Needs a
+  threat model before any build: the claimant check is what stops one
+  principal from deleting another's seat row. Take it up with the enforce
+  flip. Evidence: verdict 2426.
   · Status: OPEN · Root: seat claim · Found: SEAT-ASSIGN-2 r2 review
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
