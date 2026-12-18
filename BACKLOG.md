@@ -731,12 +731,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
-- **SEAT-DEAD-HOLDER-2** *(the rest of a 2026-10-06 incident report; part 1
-  shipped 2026-10-07)* (c) A seat rename at launch is announced once.
-  Keep it in every status/inbox banner until resolved, and show the
-  declared seat's queued mail in the granted seat's inbox. Frozen messaging.
-  Owner 2026-10-07: revisit after the launch.
-
 - **SEAT-ASSIGN-3** *(DEGRADING, review residual 2026-12-18)* Two
   assigned claims that cross (session A assigned the seat B left, B
   assigned the seat A left) can deadlock in one transaction; one gets a
