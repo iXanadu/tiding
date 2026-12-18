@@ -42,7 +42,7 @@ SCHEMA_COLUMNS = {
     "principals": "id:uuid name type is_admin:boolean is_key_admin:boolean token_hash token_lookup password_hash "
                   "read_namespaces:text[] write_namespaces:text[] active:boolean "
                   "created_at:timestamptz updated_at:timestamptz",
-    "principal_keys": "id:uuid principal_id:uuid name token_hash token_lookup "
+    "principal_keys": "issuer:jsonb id:uuid principal_id:uuid name token_hash token_lookup "
                       "created_at:timestamptz last_used_at:timestamptz active:boolean",
     "principal_aliases": "id:uuid principal_id:uuid alias source",
     "consent_grants": "id:uuid granter_id:uuid grantee_id:uuid granted_at:timestamptz "

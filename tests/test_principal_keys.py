@@ -687,3 +687,48 @@ async def test_key_admin_other_routes(client, key_admin, method, path):
     _, headers, _ = key_admin
     response = await client.request(method, path, headers=headers, json={"is_key_admin": True})
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("role", ["is_admin", "is_key_admin"])
+async def test_promotion_refuses_delegated_keys(client, db_pool, principals, key_admin, role):
+    actor, delegate, admin = key_admin
+    target, _ = await principals("ordinary")
+    path = f"/admin/principals/{target['name']}"
+    for key in ("desk", "mobile"):
+        issued = await client.post(path + "/keys", headers=delegate, json={"name": key})
+        assert issued.status_code == 200
+    granted = await client.patch(
+        f"/admin/principals/{actor['name']}", headers=admin, json={"is_admin": True},
+    )
+    assert granted.status_code == 200
+    before = await stored_principal_state(db_pool, target["name"])
+    response = await client.patch(path, headers=admin, json={role: True, "read_namespaces": ["sample"]})
+    after = await stored_principal_state(db_pool, target["name"])
+    identity = await client.get("/whoami", headers=bearer(issued.json()["raw_token"]))
+    assert identity.status_code == 200
+    assert (response.status_code, identity.json()[role]) == (409, False)
+    assert before == after
+    detail = response.json()["detail"].lower()
+    assert all(word in detail for word in ("desk", "mobile", "rotate", "revoke"))
+    assert "default" not in detail
+
+
+@pytest.mark.parametrize("remedy", ["rotate", "revoke"])
+async def test_promotion_after_admin_remedy(client, principals, key_admin, remedy):
+    _, delegate, admin = key_admin
+    target, _ = await principals("ordinary")
+    path = f"/admin/principals/{target['name']}"
+    rotated = await client.post(path + "/token", headers=delegate)
+    assert rotated.status_code == 200
+    blocked = await client.patch(path, headers=admin, json={"is_admin": True})
+    assert blocked.status_code == 409
+    assert "default" in blocked.json()["detail"]
+    if remedy == "rotate":
+        result = await client.post(path + "/token", headers=admin)
+    else:
+        result = await client.delete(path + "/keys/default", headers=admin)
+    assert result.status_code == 200
+    promoted = await client.patch(path, headers=admin, json={"is_admin": True})
+    assert promoted.status_code == 200
+    assert promoted.json()["is_admin"] is True
+    assert (await client.get("/whoami", headers=bearer(rotated.json()["raw_token"]))).status_code == 401

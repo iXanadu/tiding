@@ -200,6 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (id)
 -- the migration adds it.
 
 CREATE TABLE IF NOT EXISTS principal_keys (
+    issuer          JSONB NOT NULL DEFAULT '{"is_admin": true}',
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     principal_id    UUID NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
     name            TEXT NOT NULL CHECK (name ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
@@ -474,6 +475,9 @@ BEGIN
     WHERE scope = 'project' AND project IS NULL;
 
     ALTER TABLE principals ADD COLUMN IF NOT EXISTS is_key_admin BOOLEAN NOT NULL DEFAULT FALSE;
+
+    -- Keys predating issuer tracking are treated as admin-issued.
+    ALTER TABLE principal_keys ADD COLUMN IF NOT EXISTS issuer JSONB NOT NULL DEFAULT '{"is_admin": true}';
 
     -- Pre-lookup databases need this column before the default-key copy.
     IF NOT EXISTS (

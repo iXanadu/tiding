@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import time
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -111,6 +112,7 @@ async def create_principal(
     token: str | None = None,
     read_namespaces: list[str] | None = None,
     write_namespaces: list[str] | None = None,
+    actor: dict | None = None,
 ) -> tuple[dict, str | None]:
     """Create a principal. Returns (principal_dict, raw_token_or_None).
 
@@ -145,7 +147,7 @@ async def create_principal(
                 name, type, is_admin, password_hash, rns, wns, raw_token is not None,
             )
             if raw_token is not None:
-                await _insert_key(conn, row["id"], "default", token_hash, token_lookup)
+                await _insert_key(conn, row["id"], "default", token_hash, token_lookup, actor)
     except asyncpg.UniqueViolationError as exc:
         if exc.constraint_name == "idx_principal_keys_lookup":
             raise TokenConflictError("Token already assigned to a key.") from None
@@ -372,7 +374,28 @@ async def update_principal(
         f"UPDATE principals p SET {', '.join(sets)} WHERE name = ${idx} "
         f"RETURNING p.*, {_HAS_TOKEN}"
     )
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        if is_admin or is_key_admin:
+            # Wait for delegated writes in _guard_key_target before taking the
+            # snapshot used to check keys.
+            principal_id = await conn.fetchval(
+                "SELECT id FROM principals WHERE name = $1 FOR NO KEY UPDATE", name,
+            )
+            if principal_id is None:
+                return None
+            conflicts = await conn.fetch(
+                """
+                SELECT name FROM principal_keys
+                WHERE principal_id = $1 AND active AND issuer->>'is_admin' IS DISTINCT FROM 'true'
+                ORDER BY name
+                """,
+                principal_id,
+            )
+            if conflicts:
+                names = ", ".join(key["name"] for key in conflicts)
+                raise KeyConflictError(
+                    f"Before promotion, have a full admin rotate or revoke these keys: {names}."
+                )
         row = await conn.fetchrow(sql, *params)
     return _principal_dict(row) if row else None
 
@@ -390,13 +413,19 @@ async def deactivate_principal(name: str) -> bool:
 _KEY_METADATA = "name, created_at, last_used_at, active"
 
 
-async def _insert_key(conn, principal_id, name, token_hash, token_lookup):
+def _issuer(actor):
+    if actor is None:
+        return json.dumps({"is_admin": True})
+    return json.dumps({"id": str(actor["id"]), "is_admin": actor["is_admin"]})
+
+
+async def _insert_key(conn, principal_id, name, token_hash, token_lookup, actor):
     return await conn.fetchrow(
         f"""
-        INSERT INTO principal_keys (principal_id, name, token_hash, token_lookup)
-        VALUES ($1, $2, $3, $4) RETURNING {_KEY_METADATA}
+        INSERT INTO principal_keys (principal_id, name, token_hash, token_lookup, issuer)
+        VALUES ($1, $2, $3, $4, $5) RETURNING {_KEY_METADATA}
         """,
-        principal_id, name, token_hash, token_lookup,
+        principal_id, name, token_hash, token_lookup, _issuer(actor),
     )
 
 
@@ -461,7 +490,7 @@ async def issue_key(principal, name, actor) -> tuple[dict, str]:
             await _guard_key_target(conn, principal, actor)
             await _lock_key(conn, principal["id"], name)
             raw, hashed = await generate_token()
-            row = await _insert_key(conn, principal["id"], name, hashed, _token_lookup(raw))
+            row = await _insert_key(conn, principal["id"], name, hashed, _token_lookup(raw), actor)
             await _audit_key(conn, "principal.key_issue", principal, name, actor)
     except asyncpg.UniqueViolationError as exc:
         if exc.constraint_name == "idx_principal_keys_active_name":
@@ -488,15 +517,15 @@ async def rotate_key(principal, name, actor) -> tuple[dict, str]:
                 raise KeyNotFoundError("Active key not found.")
             raw, hashed = await generate_token()
             if key is None:
-                row = await _insert_key(conn, principal_id, name, hashed, _token_lookup(raw))
+                row = await _insert_key(conn, principal_id, name, hashed, _token_lookup(raw), actor)
             else:
                 row = await conn.fetchrow(
                     f"""
                     UPDATE principal_keys
-                    SET token_hash = $2, token_lookup = $3, last_used_at = NULL
+                    SET token_hash = $2, token_lookup = $3, last_used_at = NULL, issuer = $4
                     WHERE id = $1 RETURNING {_KEY_METADATA}
                     """,
-                    key["id"], hashed, _token_lookup(raw),
+                    key["id"], hashed, _token_lookup(raw), _issuer(actor),
                 )
             if name == "default":
                 await conn.execute("UPDATE principals SET updated_at = NOW() WHERE id = $1", principal_id)
