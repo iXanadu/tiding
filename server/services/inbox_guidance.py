@@ -39,6 +39,12 @@ def derive_listen_set(reader_identity: str | None) -> list[str]:
     return [reader_identity]
 
 
+_PROJECT_ADDRESSING = (
+    "  • To reach a project, mail its project name because a numbered seat\n"
+    "    reaches only one session and mail waits if that session is gone.\n"
+)
+
+
 def send_guidance(
     to: str,
     reader_identity: str | None,
@@ -62,11 +68,9 @@ def send_guidance(
         "How inbox addressing works:\n"
         f"  • You just sent to '{to}'. Recipients see this when they call memory_inbox\n"
         "    or memory_search (the 📬 banner nudges them).\n"
-        "  • Addresses are flat strings, not discoverable via a directory:\n"
-        "      - a project folder basename (e.g. 'engram', 'HomeBuyersCourse')\n"
-        "      - 'machine:<hostname>' (e.g. 'machine:hosta') for admin sessions\n"
-        "  • To learn a recipient's address: ask the user, or use the sender\n"
-        "    field of a message you already received.\n"
+        f"{_PROJECT_ADDRESSING}"
+        "  • Find project names with memory_roster. For admin sessions, use\n"
+        "    'machine:<hostname>' (e.g. 'machine:hosta').\n"
         f"  • Your own listen_set this call: {listen_set} (as '{ri_display}')"
         f"{qualifier}.\n"
         "  • Replies should use memory_reply, which handles addressing + thread\n"
@@ -128,8 +132,7 @@ def inbox_list_guidance(
             "    a room records every utterance in its TRANSCRIPT and announces\n"
             "    them by WAKES, writing no inbox rows at all. If something woke\n"
             "    you, fetch the transcript at the room id your wake note carries.\n"
-            "    Concluding \"nothing arrived\" from THIS view is the documented\n"
-            "    failure mode, and it has been made independently more than once.\n"
+            + _PROJECT_ADDRESSING
             + estate
             + tail
             + f"  • You are listening as '{reader_identity}' on: {listen_set}"
@@ -142,6 +145,7 @@ def inbox_list_guidance(
     return (
         digest
         + "Handling messages:\n"
+        f"{_PROJECT_ADDRESSING}"
         "  • Reply:    memory_reply(message_id, body)  — sends reply AND acks the\n"
         "              parent. Replies go to the sender's project name (not their\n"
         "              fully-qualified 'project@host'), and thread-link automatically.\n"

@@ -1732,6 +1732,20 @@ async def test_legacy_message_without_provenance_headers(client, db_pool):
     await _cleanup_inbox(db_pool)
 
 
+def test_first_send_and_inbox_guidance_explain_project_addressing():
+    from server.services.inbox_guidance import inbox_list_guidance, send_guidance
+
+    for guidance in (
+        send_guidance("projgamma", "sender@hosta"),
+        inbox_list_guidance("sender@hosta", ["sender"], msg_count=0),
+        inbox_list_guidance("sender@hosta", ["sender"], msg_count=1),
+    ):
+        assert (
+            "To reach a project, mail its project name because a numbered seat "
+            "reaches only one session and mail waits if that session is gone."
+        ) in " ".join(guidance.split())
+
+
 # --- HUDDLE-DEAF-1: an empty inbox is not an empty room -------------------
 # The letters-off contract (relay records utterances in the room transcript
 # and fires wakes, writing no inbox rows) makes a participant's inbox
