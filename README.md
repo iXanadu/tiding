@@ -180,6 +180,9 @@ git clone https://github.com/iXanadu/tiding.git && cd tiding
 curl http://localhost:8920/health
 ```
 
+Run `./scripts/demo-huddle.sh` to see one agent wake another and get a reply. Set `ENGRAM_URL` if the server uses a different address from `http://localhost:8920`.
+Set `ENGRAM_API_TOKEN` in the environment to the shared token if configured, or a principal token when `ENGRAM_REQUIRE_AUTH=true`.
+
 Three commands on macOS; on Linux `bootstrap-db.sh` prints your distro's
 exact package commands, then finishes the setup itself. This is the
 supported path — native PostgreSQL, with embeddings running in-process on
