@@ -392,18 +392,20 @@ def test_arrival_channel_mail_after_restart_reaches_a_reused_name(
     marker = "ESTATE ROW probe — a real ask nobody answered"
     pred_key = f"{provider}-accept-estate-pred"
 
-    # ── predecessor takes a name and READS channel mail without resolving it.
+    # Listing records delivery. Only an explicit ack hides open mail from this reader.
     pred = world.session(project_dir=pdir, provider=provider,
                          session_key=pred_key)
     pred.call("memory_search", query="arm", project_dir=pdir)
 
-    registry.send(proj, marker, "please answer this")   # to the CHANNEL
+    mid = registry.send(proj, marker, "please answer this")
     pred_view = pred.call("memory_inbox", project_dir=pdir)
     assert marker in pred_view, (
         "precondition: the predecessor never saw the channel mail, so this "
         f"run cannot test inheritance. view: {pred_view[:300]}"
     )
     pred_ident = _listen_identity(pred_view)
+    ack = pred.call("memory_ack", message_id=mid, project_dir=pdir)
+    assert f"Acked {mid} as {pred_ident}@" in ack, ack
 
     # Release so the NAME returns to the pool, then die. This is the ordinary
     # graceful path — and the one that makes the name reusable.
@@ -418,36 +420,8 @@ def test_arrival_channel_mail_after_restart_reaches_a_reused_name(
     view = succ.call("memory_inbox", project_dir=pdir)
     succ_ident = _listen_identity(view)
 
-    if succ_ident != pred_ident:
-        pytest.skip(
-            "UNRUNNABLE, recorded not hidden: the allocator gave the successor "
-            f"{succ_ident!r} rather than reusing {pred_ident!r}, so no ack was "
-            "inherited and a pass here would prove nothing. Reproducing the "
-            "production shape needs name reuse; see the matrix row."
-        )
-
-    # BRANCH EXPLICITLY on whether the ack was actually inherited. A single
-    # `A or B` assertion here is how this row first passed with the production
-    # fix REMOVED: seeing the mail directly ALSO satisfies "the successor is
-    # told", so the row went green without ever exercising inheritance. Name
-    # which world you are in, then assert the claim that belongs to it.
-    inherited = marker not in view
-
-    if not inherited:
-        pytest.skip(
-            "UNRUNNABLE, recorded not hidden: the successor sees the mail as "
-            "its own unread, so no ack was inherited in this run and the "
-            "estate path was never exercised. Arrival itself SUCCEEDED here — "
-            "which is exactly why a bare assertion would have gone green and "
-            "proved nothing. Production reproduces inheritance because a "
-            "reused incarnation name carries the previous holder's read_by; "
-            "this harness frees and regrants the name without that history. "
-            "Row stays UNRUNNABLE until the harness can seed read_by for a "
-            "prior holder of the same name."
-        )
-
-    # Inheritance DID happen: the mail is invisible, so the guidance is the
-    # only thing standing between this session and a 27-hour silence.
+    assert succ_ident == pred_ident, f"reader changed from {pred_ident} to {succ_ident}"
+    assert mid not in view and marker not in view, "successor did not inherit the ack"
     assert "OPEN on your addresses" in view, (
         "ARRIVAL FAIL (after-restart/channel DM): the ack was inherited, the "
         "mail is invisible in the default view, and nothing tells the reader "
@@ -457,6 +431,9 @@ def test_arrival_channel_mail_after_restart_reaches_a_reused_name(
         "ARRIVAL FAIL: successor told 'Nothing open.' while mail is open on "
         "its own addresses — the guidance contradicting itself.\n" + view[:800]
     )
+    assert "memory_inbox(unread_only=false)" in view, view
+    open_mail = succ.call("memory_inbox", unread_only=False, project_dir=pdir)
+    assert mid in open_mail and marker in open_mail, "acked channel mail was lost"
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
