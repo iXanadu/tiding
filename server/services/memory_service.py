@@ -3383,7 +3383,7 @@ async def inbox_resolve_thread(
             SELECT id, user_id, metadata FROM memories
             WHERE namespace = $1 AND scope = $2
               AND user_id = ANY($3::text[])
-              AND metadata->>'thread_id' = $4
+              AND COALESCE(NULLIF(metadata->>'thread_id', ''), key) = $4
               AND COALESCE(metadata->>'status', $5) = $5
             ORDER BY id
             FOR UPDATE
@@ -3514,7 +3514,7 @@ async def _legacy_inbox_resolve_thread(
                    END
             WHERE namespace = $4 AND scope = $5
               AND user_id = ANY($6::text[])
-              AND metadata->>'thread_id' = $7
+              AND COALESCE(NULLIF(metadata->>'thread_id', ''), key) = $7
               AND COALESCE(metadata->>'status', $8) = $8
             RETURNING key
             """,
