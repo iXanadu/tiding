@@ -2622,7 +2622,7 @@ async def roster_list(
         # one per entry.
         seat_rows = await conn.fetch(
             """
-            SELECT key, metadata FROM memories
+            SELECT key, project, metadata, metadata->>'assigned_by' AS assigned_by FROM memories
             WHERE namespace = $1 AND scope = $2 AND user_id = $3
               AND ($4::text IS NULL OR project = $4)
             """,
@@ -2661,6 +2661,10 @@ async def roster_list(
             PRESENCE_NAMESPACE, WATCH_SCOPE, WATCH_USER_ID,
             WATCH_EXPIRY_SECONDS,
         )
+    assignments = {
+        (r["project"], r["key"].removeprefix("seat/")): r["assigned_by"]
+        for r in seat_rows if r["assigned_by"]
+    }
     superseded_by_ident = {
         r["key"].removeprefix("seat/"): _superseded_from_seat(r["metadata"])
         for r in seat_rows
@@ -2731,6 +2735,7 @@ async def roster_list(
         # inferring one from silence.
         entries.append({
             "identity": ident,
+            "assigned_by": assignments.get((r["user_id"], ident)),
             "project": r["user_id"],
             # Back-compat shim — see RosterEntry.state. A pre-2026-08-01 bridge
             # subscripts this directly and KeyErrors without it, which broke

@@ -23,6 +23,7 @@ inside this subprocess, which is unreliable (see commit 223b17b).
 """
 
 import os
+import re
 import sys
 import socket
 import subprocess
@@ -211,8 +212,9 @@ def resolve_session_identity(project_dir: str | None) -> str | None:
     Precedence, most specific first:
       1. a runtime seat taken this session (``take_seat``) — deliberate, and
          later in time than anything decided at spawn
-      2. ``ENGRAM_INBOX_IDENTITY`` — launch-time injection by a launcher
-      3. ``inbox_identity`` in .engram.cfg — the durable per-FOLDER default
+      2. a numbered launcher assignment, ahead of any predecessor's file
+      3. a sibling's seat file, then ``ENGRAM_INBOX_IDENTITY``
+      4. ``inbox_identity`` in .engram.cfg — the durable per-FOLDER default
 
     Runtime outranks launch on purpose: a session only takes a seat because
     someone decided mid-flight that it is co-working, which is strictly newer
@@ -220,6 +222,8 @@ def resolve_session_identity(project_dir: str | None) -> str | None:
     when it overrides a launcher-set seat, so the override is never silent.
     """
     global _SESSION_SEAT  # SEAT-CACHE-1: may adopt a newer seat-file value
+    if ASSIGNMENT_REFUSAL:
+        return None
     if _SESSION_SEAT:
         # SEAT-CACHE-1 (2026-08-21): the seat FILE is the reconciliation
         # channel between this process, the watcher, and the register — and
@@ -237,6 +241,10 @@ def resolve_session_identity(project_dir: str | None) -> str | None:
             _SESSION_SEAT = from_file
             return from_file
         return _SESSION_SEAT
+    # A reused launch key can point to a predecessor's file. Only a
+    # runtime write by this bridge activates reconciliation above.
+    if ASSIGNMENT:
+        return ASSIGNMENT[0]
     # SEAT-2: a seat taken by our SIBLING process this session (the bridge, if
     # we are the watcher). Sits above the launch env for the same reason the
     # in-process seat does — it is a later, better-informed decision — and is
@@ -493,6 +501,19 @@ def _is_valid_seat(value: str) -> bool:
     waves them straight through (caught by test, not by review).
     """
     return bool(value) and len(value) <= 128 and set(value) <= _SEAT_ALLOWED
+
+
+def launch_assignment() -> tuple[str, str] | None:
+    seat = os.environ.get(INBOX_IDENTITY_ENV, "").strip().lower()
+    source = os.environ.get("ENGRAM_SEAT_ASSIGNED_BY", "").strip()
+    if (source and os.environ.get(SESSION_KEY_ENV, "").strip() and _is_valid_seat(seat)
+            and re.fullmatch(r".+-(?:[2-9]|[1-9][0-9]+)", seat)):
+        return seat, source
+    return None
+
+
+ASSIGNMENT = launch_assignment()
+ASSIGNMENT_REFUSAL = os.environ.get("ENGRAM_ASSIGNMENT_REFUSAL")
 
 
 def _read_seat_at(path: str | None) -> str | None:
@@ -778,8 +799,9 @@ def take_seat(name: str) -> str:
     """Set this session's inbox seat at runtime. Returns the normalized seat."""
     global _SESSION_SEAT
     name = _normalize_seat(name)
-    _SESSION_SEAT = name
-    _write_seat_file(name)
+    written = _write_seat_file(name)
+    if written or not ASSIGNMENT:
+        _SESSION_SEAT = name
     return name
 
 
@@ -1041,6 +1063,8 @@ def compute_identity(project_dir: str | None) -> tuple[str, list[str]]:
     # LANE-2 applies to unseated sessions too: a bare hand-launched session is
     # still "the <provider> on this project" and must hear its lane.
     lane_entries = [lane, f"{lane}@{host}"] if lane else []
+    if ASSIGNMENT_REFUSAL:
+        return reader, [project, reader, *lane_entries, *groups]
     # ADMIN-ADDR-1: an admin session declares the fleet broadcast address so a
     # DELIBERATE fleet-wide announcement has a real target, distinct from the
     # bare role. The server also expands this at read time (so already-running

@@ -750,9 +750,11 @@ async def _supersede_presence_exit(
 def _meta(session_key: str, session_nonce: str | None, provider: str,
           host: str | None, superseded: list[str] | None = None,
           runtime: bool = False, preferred: str | None = None,
-          claimant: str | None = None, inherited_mail_blocked: bool = False) -> dict:
+          claimant: str | None = None, inherited_mail_blocked: bool = False,
+          assigned_by: str | None = None) -> dict:
     return {
         "kind": "seat",
+        **({"assigned_by": assigned_by} if assigned_by else {}),
         **({"claimant_principal": claimant} if claimant else {}),
         **({"inherited_mail_blocked": True} if inherited_mail_blocked else {}),
         "session_key": session_key,
@@ -778,16 +780,38 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
     }
 
 
-async def _claim_rows(conn, project: str, session_key: str, *, checking: bool):
+async def _claim_rows(conn, project: str, session_key: str, *, checking: bool,
+                      assigned_seat: str | None = None):
     created = ", created_at" if checking else ""
     return await conn.fetch(
         f"""
         SELECT key, metadata, last_used_at{created} FROM memories
         WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
           AND metadata->>'session_key' = $5
+          AND ($6::text IS NULL OR key = 'seat/' || $6)
         """,
-        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, assigned_seat,
     )
+
+
+async def _seat_holder(conn, project: str, seat: str):
+    return await conn.fetchrow(
+        """
+        SELECT metadata, last_used_at, created_at FROM memories
+        WHERE namespace = $1 AND scope = $2 AND user_id = $3
+          AND project = $4 AND key = $5
+        """,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, f"seat/{seat}",
+    )
+
+
+def _assignment_conflict(seat: str, row) -> HTTPException:
+    return HTTPException(status_code=409, detail={
+        "reason": "assigned_seat_held",
+        "seat": seat,
+        "session_key_short": (_md(row).get("session_key") or "")[:8] or None,
+        "last_beat": row["last_used_at"].isoformat() if row else None,
+    })
 
 
 async def seat_claim(
@@ -799,6 +823,7 @@ async def seat_claim(
     preferred_seat: str | None = None,
     runtime_seat: bool = False,
     authz: Decision | None = None,
+    assigned_by: str | None = None,
 ) -> dict:
     """Allocate (or re-confirm) this session's unique inbox address.
 
@@ -855,6 +880,11 @@ async def seat_claim(
     # silently unseated, never a spawn error. A RUNTIME re-seat onto a lane
     # is refused outright further down (deliberate choices get errors, not
     # silent redirects — the ID-2 ruling).
+    assigned_seat = preferred if assigned_by else None
+    if assigned_by:
+        if not preferred or is_reserved_lane(preferred, project) or is_reserved_root(preferred, project):
+            raise ValueError("assignment requires a claimable seat")
+        runtime_seat = False
     lane_notice = None
     if preferred and not runtime_seat and is_reserved_lane(preferred, project):
         lane_notice = (
@@ -934,7 +964,8 @@ async def seat_claim(
         #
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
-        held_rows = await _claim_rows(conn, project, session_key, checking=checking)
+        held_rows = await _claim_rows(
+            conn, project, session_key, checking=checking, assigned_seat=assigned_seat)
         # A lane_reserved notice (set above) rides the same warning channel
         # every claim consumer already renders — no new field, degraded-loud.
         warning = lane_notice
@@ -944,7 +975,8 @@ async def seat_claim(
                 held_names.append(preferred)
             async with seat_attempt(conn, authz, held_names) as keep:
                 if checking:
-                    refreshed = await _claim_rows(conn, project, session_key, checking=True)
+                    refreshed = await _claim_rows(
+                        conn, project, session_key, checking=True, assigned_seat=assigned_seat)
                     held_rows = []
                     for row in refreshed:
                         name = row["key"].removeprefix("seat/")
@@ -1214,7 +1246,7 @@ async def seat_claim(
                                           preferred=held_md.get("preferred_seat")
                                           or (preferred if preferred and preferred != base
                                               else None),
-                                          claimant=caller,
+                                          claimant=caller, assigned_by=assigned_by,
                                           inherited_mail_blocked=bool(report_mail_block or held_mail_block))
                                 ),
                                 SEAT_NAMESPACE, SEAT_SCOPE,
@@ -1293,7 +1325,8 @@ async def seat_claim(
         # one query per allocation, not one per candidate. Materialised
         # because the generator is bounded (MAX_SEAT_ORDINAL+1) and the
         # lookup is a single indexed `key = ANY(...)`.
-        candidates = list(seat_candidates(project, provider, preferred))
+        candidates = ([assigned_seat] if assigned_seat
+                      else list(seat_candidates(project, provider, preferred)))
         breathing = await _breathing_at(conn, candidates, project,
                                         exclude_nonce=session_nonce)
         for seat in candidates:
@@ -1324,7 +1357,7 @@ async def seat_claim(
                 # fallback to base/ordinal is an allocation, not a choice.
                 meta = _meta(session_key, session_nonce, provider, host,
                              runtime=runtime_seat and seat == preferred,
-                             preferred=distinct_preferred,
+                             preferred=distinct_preferred, assigned_by=assigned_by,
                              claimant=authz.name if checking else None)
 
                 # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
@@ -1340,14 +1373,7 @@ async def seat_claim(
                 # no transaction can serialise a foreign INSERT against our
                 # read, so a milliseconds window remains, against the unbounded
                 # one it replaced.
-                row = await conn.fetchrow(
-                    """
-                    SELECT metadata, last_used_at, created_at FROM memories
-                    WHERE namespace = $1 AND scope = $2 AND user_id = $3
-                      AND project = $4 AND key = $5
-                    """,
-                    SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, f"seat/{seat}",
-                )
+                row = await _seat_holder(conn, project, seat)
                 age = ((now - row["last_used_at"]).total_seconds()
                        if row is not None else None)
                 holds_mail = await _address_holds_mail(conn, seat)
@@ -1425,6 +1451,8 @@ async def seat_claim(
                         seat, project,
                     )
                 if d["would_skip"]:
+                    if assigned_seat:
+                        raise _assignment_conflict(seat, row)
                     if seat == distinct_preferred:
                         parked_reason = _PARKED_REASON_TEXT.get(
                             d["reason"], d["reason"])
@@ -1503,6 +1531,12 @@ async def seat_claim(
                             _join_warnings(warning, inherited_warning), distinct_preferred, seat, parked_reason),
                     }
 
+        if assigned_seat:
+            if parked_reason:
+                raise ValueError(parked_reason)
+            # An insert or takeover lost the race after the ladder ran.
+            holder = await _seat_holder(conn, project, assigned_seat)
+            raise _assignment_conflict(assigned_seat, holder)
     raise ValueError(
         f"no free seat for project {project!r} provider {provider!r} after "
         f"{MAX_SEAT_ORDINAL} candidates — this almost always means the caller's "
@@ -2230,6 +2264,7 @@ async def seat_list(
             "provider": md.get("provider"),
             "host": md.get("host"),
             "session_key": key,
+            "assigned_by": md.get("assigned_by"),
             # SEAT-16: a generated key names a PROCESS and dies with it — a
             # harness respawn arrives as a NEW key and a NEW seat. Serving
             # the distinction is what lets a consumer stop assuming every
@@ -2558,6 +2593,7 @@ async def address_register(project: str | None = None,
             "host": md.get("host"),
             "hosts_seen": pmd.get("hosts_seen"),
             "session_key": visible_key,
+            "assigned_by": md.get("assigned_by"),
             "session_key_generated": bool(
                 visible_key and visible_key.startswith(GENERATED_KEY_PREFIX)
             ),

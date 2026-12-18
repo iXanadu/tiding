@@ -66,6 +66,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
             session_nonce=req.session_nonce,
             host=req.host,
             preferred_seat=req.preferred_seat,
+            assigned_by=req.assigned_by,
             runtime_seat=req.runtime_seat,
             authz=policy,
         )

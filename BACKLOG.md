@@ -664,27 +664,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   with its own grants. Needs a decision on the principal shape.
   · Status: OPEN · Root: credential provisioning · Found: request log
 
-- **SEAT-ASSIGN-2** *(DEGRADING, measured 2026-11-23; finishes the owner
-  ruling of 2026-09-22, "seats are assigned, not claimed")*
-  `class:two-validations-disagree` **A seat a launcher assigns is not
-  binding here.** The launcher's marker for an assignment is read
-  nowhere; the assigned name is treated as an ordinary preference. If a
-  live session holds it, the newcomer is given a number with a notice (a
-  rename, where the ruling asks for a loud refusal). And a seat file kept
-  from an earlier session under the same reused session key outranks the
-  assignment with no report: two manager seats were assigned one number
-  and ran under another. Two allocators are therefore live. ORDER OF
-  WORK, each step safe alone: (1) the launcher's assignment for a
-  restarted seat equals the seat it reads back from the store; (2) here,
-  an assignment outranks a leftover seat file and a held name is refused
-  loudly, never renumbered; (3) assignment for the remaining harnesses.
-  Absorbs IDENT-DIVERGE-1 (the silent disagreement at start). Same
-  family as WATCH-GRANT-CONSISTENCY-1.
-  · Status: OPEN, draft order rev 0 sent to the launcher owner for
-  comment 2026-12-01 (`draft/SEAT-ASSIGN-2` in project memory); release
-  waits on the launcher's step 1 · Root: bridge identity resolution and
-  claim path · Found: peer report and this session's own start
-
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
   provider: all 63 ordinals (2..64) were parked by the mail guard, 62 of

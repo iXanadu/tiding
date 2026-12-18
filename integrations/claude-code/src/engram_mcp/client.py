@@ -667,6 +667,7 @@ class MemoryClient:
         preferred_seat: str | None = None,
         project_dir: str | None = None,
         runtime_seat: bool = False,
+        assigned_by: str | None = None,
     ) -> dict:
         """Claim this session's unique inbox address (SEAT-3).
 
@@ -686,6 +687,7 @@ class MemoryClient:
                 "host": host,
                 "preferred_seat": preferred_seat,
                 "runtime_seat": runtime_seat,
+                **({"assigned_by": assigned_by} if assigned_by else {}),
             },
             headers=self._provenance_headers(project_dir),
         )

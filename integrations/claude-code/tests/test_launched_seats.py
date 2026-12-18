@@ -1,6 +1,7 @@
 """Launcher seat policy at the MCP tool and the registry boundary."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -35,6 +36,8 @@ def launch(monkeypatch, tmp_path):
                 monkeypatch.delenv(var, raising=False)
             else:
                 monkeypatch.setenv(var, value)
+        monkeypatch.setattr(identity, "ASSIGNMENT", identity.launch_assignment())
+        monkeypatch.setattr(identity, "ASSIGNMENT_REFUSAL", None)
         monkeypatch.setattr(srv, "_LAUNCHER_SEAT", srv._read_launcher_seat())
         if registered:
             identity.take_seat(registered)
@@ -214,11 +217,14 @@ async def test_status_shows_snapshot_even_when_health_is_unreachable(launch, mon
     (None, "proj", "proj-claude-2"),
 ])
 async def test_first_launched_grant_reaches_watcher(launch, registry, monkeypatch, assigned, preferred, granted):
+    if assigned == "proj-claude":
+        monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
     launch(assigned=assigned)
     registry.return_value = {"seat": granted, "is_new": True}
 
     await srv._claim_seat(None)
 
+    assert registry.await_args.kwargs.get("assigned_by") is None
     assert registry.await_args.kwargs["preferred_seat"] == preferred
     assert registry.await_args.kwargs["runtime_seat"] is False
     assert_seat(granted)
@@ -232,6 +238,8 @@ async def test_first_launched_grant_reaches_watcher(launch, registry, monkeypatc
 async def test_hand_started_runtime_seat_still_stages_before_claim(launch, registry, monkeypatch, key):
     launch(key=key)
     monkeypatch.setattr(identity, "derive_session_key", lambda: "auto-test")
+    identity._write_seat_file("proj-previous")
+    assert identity.resolve_session_identity(None) == "proj-previous"
 
     async def grant(**claim):
         assert claim["session_key"] == "auto-test"
@@ -402,3 +410,65 @@ async def test_concurrent_codex_repairs_cannot_both_claim(launch, registry):
     assert "seat_fixed_by_launcher" in await second
     registry.assert_awaited_once()
     assert_seat("proj-codex-2")
+
+
+async def test_fixed_assignment_ignores_leftover_until_own_write(launch, registry, monkeypatch):
+    monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+    launch(assigned=" Proj-Claude-2 ")
+    identity._write_seat_file("proj-claude-7")
+    assert identity.resolve_session_identity(None) == "proj-claude-2"
+    assert identity.read_seat_file() == "proj-claude-7"
+    registry.return_value = {"seat": "proj-claude-2"}
+    await srv._claim_seat(None)
+    assert registry.call_args.kwargs["assigned_by"] == "launcher"
+    assert registry.call_args.kwargs["preferred_seat"] == "proj-claude-2"
+    identity.take_seat("proj-claude-2")
+    identity._write_seat_file("proj-claude-4")
+    assert identity.resolve_session_identity(None) == "proj-claude-4"
+
+
+async def test_held_assignment_stays_unseated(launch, monkeypatch, capsys, mock_api):
+    monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+    root = launch()
+    (root / ".engram.cfg").write_text("project = proj\ngroups = team\n")
+    identity._write_seat_file("proj-claude-7")
+    detail = {"reason": "assigned_seat_held", "seat": "proj-claude-2",
+              "session_key_short": "holder-k", "last_beat": "2026-01-01T00:00:00Z"}
+    claim = mock_api.post("/session/claim").respond(409, json={"detail": detail})
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=""))
+    monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(srv, "_refresh_watch_state", AsyncMock())
+    monkeypatch.setattr(srv._client, "presence_update", AsyncMock(return_value={}))
+    watcher_addresses = []
+    monkeypatch.setattr(srv, "_ensure_watcher_supervisor",
+                        lambda _: watcher_addresses.append(identity.compute_identity(None)))
+    await srv._heartbeat(None, activity=False)
+    await srv._claim_seat(None)
+    assert watcher_addresses == [identity.compute_identity(None)]
+    assert srv._client.presence_update.await_args.kwargs["identity"] == "proj"
+    reader, listening = identity.compute_identity(None)
+    assert reader == f"proj@{identity.hostname()}"
+    assert {addr.split("@")[0] for addr in listening} == {"proj", "proj-claude", "team"}
+    assert not srv._EXIT_NOTICE and not srv._SEAT_CLAIMED
+    assert identity.read_seat_file() == "proj-claude-7"
+    assert claim.call_count == 1
+    assert json.loads(claim.calls[0].request.content)["assigned_by"] == "launcher"
+    log = capsys.readouterr().err
+    assert log.count("assigned_seat_held") == 1 and detail["last_beat"] in log
+    monkeypatch.setattr(srv, "_heartbeat", AsyncMock())
+    mock_api.post("/memory/roster").respond(200, json={"status": "ok", "entries": [
+        {"identity": "proj-claude-2", "project": "proj", "assigned_by": "launcher", "collision": True},
+    ]})
+    for name, args in [("memory_status", {}), ("memory_take_seat", {"name": "proj-claude-2"}),
+                       ("memory_roster", {})]:
+        result = await srv.mcp.call_tool(name, args)
+        body = result.structured_content["result"]
+        assert result.content[0].text == body
+        if name == "memory_roster":
+            assert "assigned_by=launcher" in body
+            assert "Relaunch one per identity" not in body
+        assert body.count("assigned seat proj-claude-2 is held by") == 1
+        assert "holder-k" in body and "tell your manager" in body
+        assert "UNSEATED" in body and "rename" not in body
+    assert claim.call_count == 1
