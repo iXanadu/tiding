@@ -971,6 +971,10 @@ async def seat_claim(
             previous = [row for row in held_rows if row["key"] != target]
             held_rows = [row for row in held_rows if row["key"] == target]
         previous_names = [row["key"].removeprefix("seat/") for row in previous]
+        if assigned_seat and not checking:
+            # Crossed restarts share seat names but hold different session locks.
+            # Use the same lock order as checking-mode seat_attempt before writing.
+            await lock_names(conn, "seat", [assigned_seat, *previous_names])
         displaced = []
         for row in previous:
             prior = _md(row)

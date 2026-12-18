@@ -1787,6 +1787,38 @@ async def test_assignment_overrides_other_continuity_row(client, db_pool, assign
 
 
 @pytest.mark.asyncio
+async def test_crossed_assigned_reclaims(client, db_pool):
+    await _clear(db_pool)
+    seats = [f"{PROJ}-claude-7", ASSIGNMENT["preferred_seat"]]
+    keys = ["restart-a", "restart-b"]
+    for key, seat in zip(keys, seats):
+        initial = await _claim(client, key, preferred_seat=seat, assigned_by="launcher")
+        assert initial.json()["seat"] == seat
+
+    for _ in range(50):
+        for seat in seats:
+            await _age_seat(db_pool, seat, SEAT_GRACE_SECONDS + 1)
+        seats.reverse()
+        results = await asyncio.gather(*(
+            _claim(client, key, preferred_seat=seat, assigned_by="launcher")
+            for key, seat in zip(keys, seats)
+        ))
+        assert [r.status_code for r in results] == [200, 200]
+        assert [r.json()["seat"] for r in results] == seats
+        rows = await db_pool.fetch(
+            """
+            SELECT metadata->>'session_key', key FROM memories
+            WHERE scope = 'seat' AND project = $1 ORDER BY 1
+            """,
+            PROJ,
+        )
+        assert [tuple(row) for row in rows] == [
+            (key, f"seat/{seat}") for key, seat in zip(keys, seats)
+        ]
+    await _clear(db_pool)
+
+
+@pytest.mark.asyncio
 async def test_assignment_move_preserves_displacement(client, db_pool):
     await _clear(db_pool)
     await _claim(client, "same", preferred_seat=f"{PROJ}-claude-7", session_nonce="before")
