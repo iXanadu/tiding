@@ -82,3 +82,27 @@ async def test_primary_pool_max_size(monkeypatch):
         await db.init_pool()
     assert create_pool.await_args.kwargs["max_size"] == 1
     assert create_pool.await_args.kwargs["min_size"] <= 1
+
+
+@pytest.mark.parametrize(("test_port", "override", "expected_error"), [
+    (5433, None, "matches the configured database port"),
+    (5434, None, None),
+    (5433, "5433", None),
+    (5433, "5434", "matches the configured database port"),
+    (None, None, "missing port"),
+])
+def test_pg_port_guard(monkeypatch, test_port, override, expected_error):
+    from acceptance._pg_guard import pg_port_error
+
+    target = Settings(_env_file=None, db_host="localhost", test_db_host="127.0.0.1",
+                      db_port=5433, test_db_port=test_port)
+    if override is None:
+        monkeypatch.delenv("ENGRAM_TEST_DB_ALLOW_PORT", raising=False)
+    else:
+        monkeypatch.setenv("ENGRAM_TEST_DB_ALLOW_PORT", override)
+
+    error = pg_port_error(target, missing_port="missing port")
+    if expected_error is None:
+        assert error is None
+    else:
+        assert expected_error in error

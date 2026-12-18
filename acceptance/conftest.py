@@ -23,6 +23,7 @@ import asyncpg
 import httpx
 import pytest
 
+from ._pg_guard import pg_port_error
 from .driver import ACCEPT_TOKEN
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -39,21 +40,15 @@ def _free_port() -> int:
 def settings_target() -> dict:
     from server.config import settings
 
-    # Match the server suite's TEST-PG-2 port guard, including host aliases.
-    if settings.test_db_port is None:
-        raise pytest.UsageError(
+    error = pg_port_error(
+        settings,
+        missing_port=(
             "Set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST, ENGRAM_TEST_DB_USER, "
             "ENGRAM_TEST_DB_PASSWORD as needed) to a disposable Postgres instance."
-        )
-    if (
-        settings.test_db_port == settings.db_port
-        and os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") != str(settings.test_db_port)
-    ):
-        raise pytest.UsageError(
-            f"ENGRAM_TEST_DB_PORT={settings.test_db_port} matches the configured "
-            f"database port {settings.db_port}. Only if this instance is disposable, "
-            f"set ENGRAM_TEST_DB_ALLOW_PORT={settings.test_db_port}."
-        )
+        ),
+    )
+    if error:
+        raise pytest.UsageError(error)
 
     name = os.environ.get("ENGRAM_TEST_DB_NAME", "engram_accept")
     if not re.fullmatch(r"[a-zA-Z0-9_]{1,63}", name) or name == settings.db_name:
