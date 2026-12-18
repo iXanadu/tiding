@@ -5,7 +5,7 @@ description = "MCP server providing persistent semantic memory for Claude Code v
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
-    "mcp[cli]>=1.0.0,<2",
+    "mcp[cli]>=2,<3",
     "httpx>=0.27.0,<0.30",
     "pydantic-settings>=2.5.0,<2.17",
 ]

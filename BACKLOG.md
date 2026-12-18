@@ -1048,26 +1048,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   is asked for, not derived. Same principle as the liveness split, pointed at
   deploys.
 
-- **ROST-2** A one-off cross-project call registers a session on that
-  project's roster, permanently. `_heartbeat(project_dir)` writes the presence
-  row with the SESSION's identity but the project derived from the CALL's
-  `project_dir` — two different sources — so any session that makes a single
-  memory call scoped to another project appears on that project's roster,
-  frozen at that instant, until the 48h horizon hides it. Measured
-  2026-08-02: `presence/engram-claude` sat under project `projbeta`
-  (created and last-used the same minute, 22.5h stale) purely because this
-  session wrote one research note with `project_dir=projbeta`;
-  `presence/projdelta-grok-4` sits under `abouthr` the same way.
-  The row is factually TRUE — that identity did touch that project — but the
-  roster presents "identities that have touched this project" as "sessions on
-  this project", and a peer correctly read it as a misregistered session and
-  began writing remediation instructions for a project that had nothing wrong
-  with it. Accurate data, wrong meaning attached — the same defect class as
-  `state: running`. Options: don't write presence for cross-project calls
-  (heartbeat only your own project); or mark such rows visiting/transient so
-  the roster can distinguish them; or serve them under a separate field.
-  Whichever, "touched once" must stop rendering as "is here".
-
 - **AUDIT-2** *(STORE HALF DONE 2026-08-20 — `principals.updated_at` plus
   audit rows on update / token-regenerate / deactivate, so "when did this
   token die" is now answerable from the store. Rotation rows record WHICH
@@ -1838,13 +1818,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   is already `fleet`); DB/venv names may keep old names indefinitely.
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
-
-- **MCP-2X-PORT-1** *(DEGRADING, 2026-12-15)* The bridge is capped at
-  `mcp<2` (BRIDGE-MCP2-1) because mcp 2.x removed `mcp.server.fastmcp`
-  (renamed to `MCPServer`). Every 1.x release still installs; once 1.x
-  stops receiving fixes, or a needed client feature lands only in 2.x,
-  port `server.py` to the 2.x API and lift the cap.
-  · Status: OPEN · Root: integrations/claude-code dependency on mcp 1.x · Found: BRIDGE-MCP2-1
 
 - **BRIDGE-NS-1** *(found 2026-11-02, an off-fleet agent's first writes)*
   `class:wrong-default` DEGRADING. The bridge writes to a hardcoded default
