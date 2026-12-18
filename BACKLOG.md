@@ -769,11 +769,19 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
 
-- **ACCEPT-HF-1** *(found 2026-10-07; pre-existing, not caused by TEST-PG-1)*
-  `scripts/accept.sh` errors on all 16 rows: the spawned scratch server
-  fails to load the embedding model (huggingface RepositoryNotFound on the
-  metadata HEAD). The unit suites are unaffected. Likely the spawned env lacks
-  the offline/cache settings prod uses.
+- **ACCEPT-SAFE-1** *(DEGRADING, found 2026-12-17 while closing a harness
+  item)* The acceptance harness falls back to the ordinary database settings
+  when no test database is configured, ignores the test database name
+  setting, and its spawned bridges import the installed bridge rather than
+  the tree under test.
+  · Status: IN-PROGRESS (order/ACCEPT-SAFE-1) · Root: acceptance/conftest.py · Found: builder report
+
+- **ACCEPT-DRIFT-1** *(DEGRADING, found 2026-12-17)* With the harness
+  running, 4 acceptance rows fail (watcher liveness field absent; wake FIFO
+  missing at step 6 and 6b) and the channel-restart row cannot run. Decide
+  fix-the-code vs fix-the-assertion after ACCEPT-SAFE-1 reruns them against
+  the tree under test.
+  · Status: OPEN · Root: unknown · Found: acceptance run
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
