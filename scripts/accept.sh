@@ -2,10 +2,9 @@
 # ACCEPT-1: per-provider identity acceptance harness (assertion list v2,
 # ratified 2026-08-13 — see project memory `backlog/ACCEPT-1`).
 #
-# Spawns a real server (scratch port, `engram_accept` DB) and real bridge
-# sessions per provider; asserts the spawn-to-despawn lifecycle as WORLD
-# outcomes. ~30s. Never touches prod state.
-#
+# Spawns a scratch server and real bridge sessions per provider.
+# Set ENGRAM_TEST_DB_PORT to a disposable Postgres instance.
+# ENGRAM_TEST_DB_NAME defaults to engram_accept. Give parallel runs unique names.
 # Usage: scripts/accept.sh [extra pytest args]
 set -euo pipefail
 cd "$(dirname "$0")/.."

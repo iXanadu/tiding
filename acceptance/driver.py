@@ -135,6 +135,7 @@ class SessionSim:
             # leak prod endpoints or a real seat.
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": self.home,
+            "PYTHONPATH": str(REPO_ROOT / "integrations" / "claude-code" / "src"),
             "MEMORY_API_URL": server_url,
             "MEMORY_API_TOKEN": ACCEPT_TOKEN,
             "ENGRAM_PROVIDER": provider,
