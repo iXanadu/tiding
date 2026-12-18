@@ -745,16 +745,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   a different claimant (prod runs report mode). Evidence: verdict 2426.
   · Status: OPEN · Root: seat claim · Found: SEAT-ASSIGN-2 r2 review
 
-- **LAUNCH-ID-GUARD-1** *(DEGRADING, found 2026-12-18)* A session
-  launched in one project with another project's injected seat identity
-  (a launcher leaked a stale environment) is seated under the foreign
-  name. Its watcher then refuses (the identity contradicts the project
-  dir), leaving the session without a wake stream. The launcher half is
-  being fixed by the launcher's team. Engram's half: the bridge refuses an
-  injected identity whose project does not match the folder's
-  `.engram.cfg`, loudly, the same way the watcher does, instead of seating it.
-  · Status: OPEN · Root: bridge identity resolution · Found: live launch
-
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
   box's role with the launcher's team (it has no backup). Do not sweep it
