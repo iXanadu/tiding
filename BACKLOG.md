@@ -753,9 +753,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   before tuning anything.
 
 - **SEAT-DEAD-HOLDER-2** *(the rest of a 2026-10-06 incident report; part 1
-  shipped 2026-10-07)* The cold-start orientation card never says "mail a
-  project by its project name", and the 2026-08 decision reads as a huddle
-  rule. (c) A seat rename at launch is announced once.
+  shipped 2026-10-07)* (c) A seat rename at launch is announced once.
   Keep it in every status/inbox banner until resolved, and show the
   declared seat's queued mail in the granted seat's inbox. Frozen messaging.
   Owner 2026-10-07: revisit after the launch.
@@ -1204,8 +1202,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
     lists the files. **In the seven weeks after it, engram shipped three more
     pieces of exactly that code (22 Aug, 23 Aug, 9 Sep) — and the 22 Aug one
     evicted a live session on 2026-09-22.**
-  · **2026-08-05** `decision/address-project-not-seat` — address
-    `<project>-<provider>`, not numbered seats. Measured 2026-09-22: roughly
+  · **2026-08-05** `decision/address-project-not-seat` — send project mail
+    to `<project>`. Reserve numbered seats for direct conversations.
+    Measured 2026-09-22: roughly
     300 messages in one overnight run went to role names, the rest to
     numbered seats. Almost none went where this says.
   · **2026-09-09** `decision/seat-architecture-review-2026-09-09` — mail

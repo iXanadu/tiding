@@ -12,6 +12,10 @@ Everything here is served by plain HTTP (`POST /memory/send`, `/memory/inbox`,
 
 ## Addresses
 
+To reach a project, mail its project name (e.g. `projgamma`) because a numbered
+seat (e.g. `projgamma-claude-2`) reaches only one session and mail waits if
+that session is gone.
+
 An address is a flat lowercase string. There are four kinds:
 
 | Kind | Example | Reaches |
