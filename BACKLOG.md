@@ -1805,12 +1805,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Adoption (owner direction 2026-08-18: make a stranger's install one button)
 
-- **BRIDGE-NS-2** *(DEGRADING, found 2026-12-17 in BRIDGE-NS-1 review)*
-  When no namespace is configured the bridge now picks the token's only
-  writable one, silently. Say "auto-selected; not configured" in doctor and
-  whoami, and fix docs/multi-provider.md, which still says the namespace is
-  decided server-side.
-  · Status: OPEN · Root: integrations/claude-code · Found: review
 - **REMOTE-AGENT-1** *(reported 2026-10-21 by the first bridge-less fleet
   member; guide docs/remote-agents.md)* Remaining:
   (c) the inbox digest counts every message on the address, while the listing
