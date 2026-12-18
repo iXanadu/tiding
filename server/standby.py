@@ -39,7 +39,7 @@ SCHEMA_COLUMNS = {
     "memories": "id:bigint namespace key value scope user_id project tags tags_search "
                 "embedding:vector(768) search_text created_at:timestamptz "
                 "last_used_at:timestamptz expires_at:timestamptz metadata:jsonb owner custodian",
-    "principals": "id:uuid name type is_admin:boolean token_hash token_lookup password_hash "
+    "principals": "id:uuid name type is_admin:boolean is_key_admin:boolean token_hash token_lookup password_hash "
                   "read_namespaces:text[] write_namespaces:text[] active:boolean "
                   "created_at:timestamptz updated_at:timestamptz",
     "principal_keys": "id:uuid principal_id:uuid name token_hash token_lookup "

@@ -521,14 +521,27 @@ Require admin principal when `require_auth=true`. Open otherwise.
 
 ### Principal Management
 
-All under `/admin/principals`. Require admin when `require_auth=true`.
+With `require_auth=true`, a full admin can delegate key management by sending
+`{"is_key_admin": true}` to `PATCH /admin/principals/{name}`. The flag defaults
+to false. Set it to false to revoke the grant. A principal with `is_admin`
+still has full admin access.
+
+A key admin can list, issue, rotate and revoke named keys and regenerate the
+default token. The grant excludes admins, key admins (including the caller),
+the owner and owner relays, including protected aliases. Issuing a key gives
+the caller access to the target's permissions. All other principal routes
+require full admin access.
 
 - `POST /admin/principals` — Create a principal (returns raw token once).
 - `GET /admin/principals` — List principals (filterable by type, active status).
 - `GET /admin/principals/{name}` — Get a specific principal.
-- `PATCH /admin/principals/{name}` — Update permissions, status, token/password.
+- `PATCH /admin/principals/{name}` — Update permissions, status or password.
 - `DELETE /admin/principals/{name}` — Deactivate a principal.
-- `POST /admin/principals/{name}/token` — Regenerate token.
+- `POST /admin/principals/{name}/token` — Regenerate the default token.
+- `GET /admin/principals/{name}/keys` — List key metadata.
+- `POST /admin/principals/{name}/keys` — Issue a named key.
+- `POST /admin/principals/{name}/keys/{key_name}/rotate` — Rotate a named key.
+- `DELETE /admin/principals/{name}/keys/{key_name}` — Revoke a named key.
 - `POST /admin/principals/{name}/aliases` — Add an alias (e.g., HA UUID → principal name).
 - `GET /admin/principals/{name}/aliases` — List aliases.
 - `DELETE /admin/principals/{name}/aliases` — Remove an alias.

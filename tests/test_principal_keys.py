@@ -586,3 +586,104 @@ async def test_legacy_lookup_conflicts_fail_closed(db_pool, principals, known_lo
     finally:
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM principals WHERE name = ANY($1::text[])", names)
+
+
+@pytest_asyncio.fixture
+async def key_admin(client, principals):
+    _, token = await principals("operator", is_admin=True)
+    actor, raw = await principals("delegate")
+    response = await client.patch(
+        f"/admin/principals/{actor['name']}", headers=bearer(token), json={"is_key_admin": True},
+    )
+    assert response.status_code == 200
+    assert (await client.get("/whoami", headers=bearer(raw))).json()["is_key_admin"] is True
+    return actor, bearer(raw), bearer(token)
+
+
+async def test_key_admin_grant(client, key_admin):
+    actor, headers, admin = key_admin
+    assert actor["is_key_admin"] is False
+    path = f"/admin/principals/{actor['name']}"
+    assert (await client.get(path, headers=admin)).json()["is_key_admin"] is True
+    revoked = await client.patch(path, headers=admin, json={"is_key_admin": False})
+    assert revoked.json()["is_key_admin"] is False
+    assert (await client.get(path + "/keys", headers=headers)).status_code == 403
+
+
+async def test_key_admin_ordinary_keys(client, db_pool, principals, key_admin):
+    actor, headers, _ = key_admin
+    target, _ = await principals("ordinary")
+    path = f"/admin/principals/{target['name']}"
+    assert (await client.post(path + "/keys", headers=headers, json={"name": "desk"})).status_code == 200
+    listing = await client.get(path + "/keys", headers=headers)
+    assert [k["name"] for k in listing.json()["keys"]] == ["default", "desk"]
+    assert (await client.post(path + "/keys/desk/rotate", headers=headers)).status_code == 200
+    assert (await client.delete(path + "/keys/desk", headers=headers)).status_code == 200
+    assert (await client.post(path + "/token", headers=headers)).status_code == 200
+    rows = await db_pool.fetch(
+        "SELECT action, principal_id, detail::json->>'by' AS actor FROM audit_log WHERE target_principal_id = $1", target["id"],
+    )
+    assert {r["action"] for r in rows} == {
+        "principal.key_issue", "principal.key_list", "principal.key_rotate",
+        "principal.key_revoke", "principal.token_regenerate",
+    }
+    assert all(str(r["principal_id"]) == actor["id"] and r["actor"] == actor["name"] for r in rows)
+
+
+@pytest.mark.parametrize("kind", ["admin", "peer", "self", "owner", "relay", "owner-alias", "relay-alias"])
+async def test_key_admin_denied_targets(client, db_pool, principals, key_admin, monkeypatch, kind):
+    actor, headers, admin = key_admin
+    target = actor if kind == "self" else (await principals("target", is_admin=kind == "admin"))[0]
+    name = target["name"]
+    if kind == "peer":
+        await client.patch(f"/admin/principals/{name}", headers=admin, json={"is_key_admin": True})
+    if kind.startswith(("owner", "relay")):
+        monkeypatch.setattr(settings, "owner_principal_name", name if kind.startswith("owner") else "owner")
+        monkeypatch.setattr(settings, "owner_relay_principals", name if kind.startswith("relay") else "")
+    if kind.endswith("-alias"):
+        await ps.add_alias(name, name + "-alias", "test")
+        name = f"%20{name.upper()}-ALIAS%20"
+    await ps.issue_key(target, "desk", None)
+    path = f"/admin/principals/{name}"
+    before = await stored_principal_state(db_pool, target["name"])
+    for method, suffix, body in [
+        ("GET", "/keys", None), ("POST", "/keys", {"name": "phone"}),
+        ("POST", "/keys/desk/rotate", None), ("DELETE", "/keys/desk", None), ("POST", "/token", None),
+    ]:
+        response = await client.request(method, path + suffix, headers=headers, json=body)
+        assert response.status_code == 403
+    after = await stored_principal_state(db_pool, target["name"])
+    if kind != "self":
+        assert before == after
+        return
+
+    # Authentication updates the caller's last_used_at even on a denied request.
+    def state(snapshot):
+        row, keys, aliases = snapshot
+        return row, [{k: v for k, v in key.items() if k != "last_used_at"} for key in keys], aliases
+
+    assert state(before) == state(after)
+
+
+def other_admin_routes():
+    from server.main import app
+
+    allowed = {
+        ("GET", "/admin/principals/{name}/keys"),
+        ("POST", "/admin/principals/{name}/keys"),
+        ("POST", "/admin/principals/{name}/keys/{key_name}/rotate"),
+        ("DELETE", "/admin/principals/{name}/keys/{key_name}"),
+        ("POST", "/admin/principals/{name}/token"),
+    }
+    for route in app.routes:
+        if route.path.startswith("/admin/"):
+            for method in route.methods:
+                if (method, route.path) not in allowed:
+                    yield method, route.path.format(**dict.fromkeys(route.param_convertors, "ordinary"))
+
+
+@pytest.mark.parametrize(("method", "path"), other_admin_routes())
+async def test_key_admin_other_routes(client, key_admin, method, path):
+    _, headers, _ = key_admin
+    response = await client.request(method, path, headers=headers, json={"is_key_admin": True})
+    assert response.status_code == 403

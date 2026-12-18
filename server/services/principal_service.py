@@ -88,6 +88,7 @@ def _principal_dict(row) -> dict:
         "name": row["name"],
         "type": row["type"],
         "is_admin": row["is_admin"],
+        "is_key_admin": row["is_key_admin"],
         "has_token": row["has_token"],
         "has_password": row["password_hash"] is not None,
         "read_namespaces": list(row["read_namespaces"]),
@@ -213,7 +214,7 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT p.id, p.name, p.type, p.is_admin, p.password_hash, p.read_namespaces,
+            SELECT p.id, p.name, p.type, p.is_admin, p.is_key_admin, p.password_hash, p.read_namespaces,
                    p.write_namespaces, p.active, p.created_at, p.updated_at,
                    k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
                    k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token
@@ -328,6 +329,7 @@ async def update_principal(
     read_namespaces: list[str] | None = None,
     write_namespaces: list[str] | None = None,
     active: bool | None = None,
+    is_key_admin: bool | None = None,
 ) -> dict | None:
     pool = await get_pool()
     sets: list[str] = []
@@ -337,6 +339,10 @@ async def update_principal(
     if is_admin is not None:
         sets.append(f"is_admin = ${idx}")
         params.append(is_admin)
+        idx += 1
+    if is_key_admin is not None:
+        sets.append(f"is_key_admin = ${idx}")
+        params.append(is_key_admin)
         idx += 1
     if password is not None:
         sets.append(f"password_hash = ${idx}")
@@ -403,9 +409,29 @@ async def _audit_key(conn, action, principal, key_name, actor):
     )
 
 
+class KeyTargetForbidden(Exception):
+    pass
+
+
+async def _guard_key_target(conn, principal, actor):
+    if not settings.require_auth or not actor or actor.get("is_admin"):
+        return
+    # Serialize against a concurrent promotion until the key transaction commits.
+    ordinary = await conn.fetchval(
+        """
+        SELECT NOT (is_admin OR is_key_admin) FROM principals
+        WHERE id = $1 FOR NO KEY UPDATE
+        """,
+        principal["id"],
+    )
+    if not ordinary:
+        raise KeyTargetForbidden
+
+
 async def list_keys(principal, actor) -> list[dict]:
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
+        await _guard_key_target(conn, principal, actor)
         rows = await conn.fetch(
             f"""
             SELECT {_KEY_METADATA} FROM principal_keys WHERE principal_id = $1
@@ -432,6 +458,7 @@ async def issue_key(principal, name, actor) -> tuple[dict, str]:
     pool = await get_pool()
     try:
         async with pool.acquire() as conn, conn.transaction():
+            await _guard_key_target(conn, principal, actor)
             await _lock_key(conn, principal["id"], name)
             raw, hashed = await generate_token()
             row = await _insert_key(conn, principal["id"], name, hashed, _token_lookup(raw))
@@ -448,6 +475,7 @@ async def rotate_key(principal, name, actor) -> tuple[dict, str]:
     pool = await get_pool()
     try:
         async with pool.acquire() as conn, conn.transaction():
+            await _guard_key_target(conn, principal, actor)
             await _lock_key(conn, principal_id, name)
             key = await conn.fetchrow(
                 """
@@ -482,6 +510,7 @@ async def rotate_key(principal, name, actor) -> tuple[dict, str]:
 async def revoke_key(principal, name, actor) -> dict:
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
+        await _guard_key_target(conn, principal, actor)
         await _lock_key(conn, principal["id"], name)
         row = await conn.fetchrow(
             f"""

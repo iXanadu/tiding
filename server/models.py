@@ -603,6 +603,7 @@ class PrincipalCreate(BaseModel):
 
 class PrincipalUpdate(BaseModel):
     is_admin: bool | None = None
+    is_key_admin: bool | None = None
     password: str | None = None
     read_namespaces: list[str] | None = None
     write_namespaces: list[str] | None = None
@@ -624,6 +625,7 @@ class PrincipalResponse(BaseModel):
     name: str
     type: str
     is_admin: bool
+    is_key_admin: bool
     has_token: bool
     has_password: bool
     read_namespaces: list[str]
