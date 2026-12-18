@@ -1734,3 +1734,81 @@ async def test_shift_change_after_death_certificate_keeps_the_name_and_mail(
     b = (await _claim(client, "shift-2", preferred_seat=name)).json()
     assert b["seat"] == name, b
     await _clear(db_pool)
+
+
+ASSIGNMENT = {"preferred_seat": f"{PROJ}-claude-2", "assigned_by": "launcher"}
+
+
+@pytest.mark.asyncio
+async def test_held_assignment_refuses_without_renumbering(client, db_pool):
+    await _clear(db_pool)
+    await _claim(client, "holder-key-long", **ASSIGNMENT)
+    denied = await _claim(client, "new", **ASSIGNMENT)
+    assert denied.status_code == 409
+    detail = denied.json()["detail"]
+    assert detail["reason"] == "assigned_seat_held"
+    assert detail["seat"] == ASSIGNMENT["preferred_seat"]
+    assert detail["session_key_short"] == "holder-k"
+    assert datetime.fromisoformat(detail["last_beat"]).tzinfo
+    assert "holder-key-long" not in denied.text
+    seats = (await client.post("/session/seats", json={"project": PROJ})).json()["seats"]
+    assert [row["session_key"] for row in seats] == ["holder-key-long"]
+
+
+@pytest.mark.asyncio
+async def test_assigned_restart_after_holder_expires(client, db_pool):
+    await _clear(db_pool)
+    seat = ASSIGNMENT["preferred_seat"]
+    await _claim(client, "old", preferred_seat=seat)
+    await _age_seat(db_pool, seat, SEAT_GRACE_SECONDS + 1)
+    result = (await _claim(client, "new", **ASSIGNMENT)).json()
+    assert result["seat"] == seat and result["reclaimed_from"] == "old"
+    rows = (await client.post("/session/seats", json={"project": PROJ})).json()["seats"]
+    assert rows[0]["assigned_by"] == "launcher"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_assignment_overrides_other_continuity_row(client, db_pool, assigned):
+    await _clear(db_pool)
+    old = f"{PROJ}-claude-7"
+    first = await _claim(client, "same", preferred_seat=old, session_nonce="before")
+    assert first.json()["seat"] == old
+    result = await _claim(client, "same", session_nonce="after", **ASSIGNMENT)
+    assert result.json()["seat"] == ASSIGNMENT["preferred_seat"]
+    seats = (await client.post("/session/seats", json={"project": PROJ})).json()["seats"]
+    assert [row["seat"] for row in seats if row["session_key"] == "same"] == [
+        ASSIGNMENT["preferred_seat"]
+    ]
+    stranger = await _claim(client, "stranger", preferred_seat=old,
+                            assigned_by="launcher" if assigned else None)
+    assert stranger.status_code == 200
+    assert stranger.json()["seat"] == old
+
+
+@pytest.mark.asyncio
+async def test_assignment_move_preserves_displacement(client, db_pool):
+    await _clear(db_pool)
+    await _claim(client, "same", preferred_seat=f"{PROJ}-claude-7", session_nonce="before")
+    moved = await _claim(client, "same", session_nonce="after", **ASSIGNMENT)
+    assert moved.json()["seat"] == ASSIGNMENT["preferred_seat"]
+    stale = await _claim(client, "same", session_nonce="before", **ASSIGNMENT)
+    assert stale.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_assigned_reconnect_visible_in_roster_and_register(client, db_pool):
+    await _clear(db_pool)
+    seat = ASSIGNMENT["preferred_seat"]
+    await _claim(client, "same", session_nonce="before", **ASSIGNMENT)
+    result = (await _claim(client, "same", session_nonce="after", **ASSIGNMENT)).json()
+    assert result["seat"] == seat and not result["is_new"]
+    await client.post("/memory/presence", json={
+        "identity": seat, "project": PROJ, "state": "running",
+        "provider": "claude", "session_nonce": "after",
+    })
+    roster = await client.post("/memory/roster", json={"project": PROJ})
+    register = await client.get("/session/addresses", params={"project": PROJ})
+    for response in (roster, register):
+        assert response.json()["entries"][0]["assigned_by"] == "launcher"
+    await _clear(db_pool)

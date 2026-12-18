@@ -1164,6 +1164,7 @@ class AddressWatch(BaseModel):
 
 class RosterEntry(BaseModel):
     identity: str
+    assigned_by: str | None = None
     project: str
     # ⚠️ BACK-COMPAT SHIM, restored 2026-08-01 hours after removal. REMOVE ONLY
     # when no pre-2026-08-01 bridge is still running anywhere on the fleet.
@@ -1350,14 +1351,26 @@ class SeatClaimRequest(BaseModel):
     session_nonce: str | None = None
     host: str | None = Field(default=None, max_length=MAX_ADDR)
     # What the caller would LIKE (e.g. a launcher's "<project>-<provider>").
-    # A preference, never an assignment — the server grants it when free.
+    # A launcher can make a numbered preference binding with assigned_by.
     preferred_seat: str | None = Field(default=None, max_length=MAX_ADDR)
+    assigned_by: str | None = Field(default=None, max_length=MAX_ADDR)
+
     # ID-2: preferred_seat was chosen DELIBERATELY mid-session
     # (memory_take_seat), so continuity must MOVE the registration to it
     # rather than answer with the seat already held. Without this the tool
     # and the registry fought — the runtime seat was silently reverted
     # within one heartbeat.
     runtime_seat: bool = False
+
+    @model_validator(mode="after")
+    def numbered_assignment(self):
+        if self.assigned_by is not None:
+            self.assigned_by = self.assigned_by.strip() or None
+        if self.assigned_by and not re.fullmatch(
+            r".+-(?:[2-9]|[1-9][0-9]+)", (self.preferred_seat or "").strip()
+        ):
+            raise ValueError("an assignment requires a numbered seat")
+        return self
 
     @field_validator("session_key", "project", mode="before")
     @classmethod
@@ -1427,6 +1440,7 @@ class SeatReleaseResponse(BaseModel):
 
 class SeatEntry(BaseModel):
     seat: str
+    assigned_by: str | None = None
     project: str | None = None
     provider: str | None = None
     host: str | None = None
@@ -1576,6 +1590,7 @@ class AddressEntry(BaseModel):
     """
     address: str
     entry_type: str  # "seat" | "mail-only"
+    assigned_by: str | None = None
     project: str | None = None
     provider: str | None = None
     host: str | None = None

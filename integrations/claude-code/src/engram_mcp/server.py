@@ -16,6 +16,7 @@ from mcp import types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from engram_mcp import identity as session_identity
 from engram_mcp.client import (
     MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
 )
@@ -663,17 +664,27 @@ VERSION = _get_version()
 class _EngramMCP(MCPServer):
     async def call_tool(self, name: str, arguments: dict, context=None):
         try:
-            return await super().call_tool(name, arguments, context)
+            result = await super().call_tool(name, arguments, context)
         except ToolError as exc:
             # Preserve the standby stamp on line one even when the SDK masks
             # or prefixes the original exception.
             error = exc.__cause__
             if not isinstance(error, (PrimaryUnreachable, StandbyReadError)):
                 raise
-            return types.CallToolResult(
+            result = types.CallToolResult(
                 is_error=True,
                 content=[types.TextContent(type="text", text=str(error))],
             )
+        banner = session_identity.ASSIGNMENT_REFUSAL
+        if banner and isinstance(result, types.CallToolResult):
+            for item in result.content:
+                if isinstance(item, types.TextContent) and banner not in item.text:
+                    item.text += f"\n\n{banner}"
+                    break
+            data = result.structured_content
+            if data and isinstance(data.get("result"), str) and banner not in data["result"]:
+                data["result"] += f"\n\n{banner}"
+        return result
 
 
 mcp = _EngramMCP(
@@ -750,6 +761,25 @@ _SEAT_RENAME_NOTICE: str | None = None
 _SEAT_RENAME_ANNOUNCED = False
 
 
+def _refuse_assignment(seat: str, detail: dict) -> None:
+    global _SEAT_CLAIMED
+    if detail.get("reason") == "assigned_seat_held":
+        holder = detail.get("seat") or seat
+        key = detail.get("session_key_short") or "unknown"
+        beat = detail.get("last_beat") or "unknown"
+        message = f"is held by {holder} (session {key}, last beat {beat})"
+    else:
+        message = "was refused"
+    session_identity.ASSIGNMENT_REFUSAL = (
+        f"⛔ UNSEATED — assigned seat {seat} {message}; tell your manager"
+    )
+    print(f"UNSEATED: {detail}", file=sys.stderr, flush=True)
+    _SEAT_CLAIMED = False
+    session_identity.clear_seat()
+    _EXIT_NOTICE.clear()
+    _kill_watcher_child()
+
+
 async def _claim_seat(project_dir: str | None) -> None:
     if _LAUNCHER_SEAT is None:
         await _refresh_seat_registration(project_dir)
@@ -782,7 +812,8 @@ async def _refresh_seat_registration(
     that (its key no longer holds the row), allocates a fresh seat, and the
     seat file carries the change to the watcher.
 
-    FAILURE IS NON-FATAL BY DESIGN. On any error — engram unreachable, an old
+    A refused assignment leaves only the shared addresses active.
+    On transient failures — engram unreachable, an old
     server with no /session/claim, no resolvable session key — the session
     keeps the seat it resolves locally today (env, .engram.cfg, or its project
     name). The registry is an upgrade over that fallback, never a dependency of
@@ -790,6 +821,9 @@ async def _refresh_seat_registration(
     """
     global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
     global _SEAT_CLAIM_REPROBE_AT
+    if session_identity.ASSIGNMENT_REFUSAL:
+        return
+    assignment = session_identity.ASSIGNMENT
     if _SEAT_CLAIM_REPROBE_AT is not None:
         if requested is None and time.monotonic() < _SEAT_CLAIM_REPROBE_AT:
             return
@@ -845,8 +879,21 @@ async def _refresh_seat_registration(
             preferred_seat=send_preferred,
             project_dir=project_dir or None,
             runtime_seat=runtime,
+            assigned_by=assignment[1] if assignment else None,
         )
         granted = (resp.get("seat") or "").strip().lower()
+        if assignment and granted != preferred:
+            detail = {"reason": "assignment_not_honored", "seat": preferred}
+            if granted:
+                try:
+                    await _client.session_release(
+                        session_key, project, project_dir=project_dir or None,
+                        evidence="performed", session_nonce=_SESSION_NONCE,
+                    )
+                except Exception as exc:
+                    detail["release_error"] = type(exc).__name__
+            _refuse_assignment(preferred, detail)
+            return
         previously_registered = _EXIT_NOTICE.get("seat")
         # EXIT-NOTICE-1: remember what to say goodbye AS. Refreshed on every
         # claim, so a runtime re-seat is followed without any re-arm.
@@ -924,6 +971,13 @@ async def _refresh_seat_registration(
             # announcement.)
             _SEAT_REVERT_NOTICE = None
     except Exception as e:
+        if assignment and isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
+            try:
+                detail = e.response.json()["detail"]
+            except (KeyError, ValueError, TypeError):
+                detail = str(e)
+            _refuse_assignment(preferred, detail if isinstance(detail, dict) else {"detail": detail})
+            return
         if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
             _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
             _SEAT_CLAIM_FAILURES = 0
@@ -1170,6 +1224,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                     # displaced at once instead of waited out.
                     env={
                         **os.environ,
+                        "ENGRAM_ASSIGNMENT_REFUSAL": session_identity.ASSIGNMENT_REFUSAL or "",
                         "ENGRAM_SEAT_NONCE": _SESSION_NONCE,
                         "ENGRAM_PRESENCE_PROJECT": _PRESENCE_PROJECT,
                     },
@@ -1419,7 +1474,8 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
         _last_activity_beat = now
     # watch-claim v2: the bridge, not the agent, owns the watcher. Lazily
     # started here because the event loop is guaranteed live on a tool call.
-    _ensure_watcher_supervisor(_PRESENCE_DIR)
+    if not session_identity.ASSIGNMENT:
+        _ensure_watcher_supervisor(_PRESENCE_DIR)
     # BRIDGE-2: backoff-and-STOP. BRIDGE-1 rightly treats claim/presence
     # failures as transient and keeps retrying — but a 401/403 is a FINAL
     # answer, not a blip, and retrying it forever is what put weeks of silent
@@ -1428,6 +1484,10 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     if auth_is_refused():
         return
     await _claim_seat(project_dir)
+    if session_identity.ASSIGNMENT:
+        if not (_SEAT_CLAIMED or session_identity.ASSIGNMENT_REFUSAL):
+            return
+        _ensure_watcher_supervisor(_PRESENCE_DIR)
     try:
         reader_identity, _listen_set = compute_identity(project_dir or None)
         identity = reader_identity.split("@", 1)[0]
@@ -1456,7 +1516,7 @@ def _seat_collision_banner(project_dir: str | None = None) -> str:
     another LIVE session (server-detected via per-process nonces). Empty
     string when clear. Prepended to memory tool results so the collision is
     impossible to miss at the moment it matters (SU-1 interrogate pattern)."""
-    if not _SEAT_COLLISION:
+    if session_identity.ASSIGNMENT_REFUSAL or not _SEAT_COLLISION:
         _SHOWN_ONCE.discard("banner:collision")
         return ""
     n = _SEAT_COLLISION.get("live_sessions", 2)
@@ -2074,10 +2134,13 @@ async def memory_supersede(
 
 async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: str) -> str:
     async with _LAUNCHED_CLAIM_LOCK:
+        if session_identity.ASSIGNMENT_REFUSAL:
+            return session_identity.ASSIGNMENT_REFUSAL
         registered = _EXIT_NOTICE.get("seat")
         seat = (name or "").strip().lower()
         assigned = seat == launcher.assigned_name
-        if not assigned and not launcher.allows_codex_repair(seat, registered):
+        if not assigned and (session_identity.ASSIGNMENT
+                             or not launcher.allows_codex_repair(seat, registered)):
             return (
                 "⛔ SEAT NOT TAKEN (seat_fixed_by_launcher) — A launcher fixed this seat. "
                 f"{_keep_launched_seat()} Tell your manager."
@@ -2086,6 +2149,8 @@ async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: s
             return f"⛔ Invalid seat name. {_keep_launched_seat()} Tell your manager."
 
         granted = await _refresh_seat_registration(project_dir or None, requested=seat)
+        if session_identity.ASSIGNMENT_REFUSAL:
+            return session_identity.ASSIGNMENT_REFUSAL
         if granted is None:
             return (
                 f"⚠ Could not confirm registration for {seat!r}. "
@@ -2319,7 +2384,9 @@ async def memory_status() -> str:
     """Check the health of the memory service and show connection status."""
     warning = _client.standby_warning
     launcher_line = ""
-    if _LAUNCHER_SEAT is not None:
+    if session_identity.ASSIGNMENT_REFUSAL:
+        launcher_line = session_identity.ASSIGNMENT_REFUSAL
+    elif _LAUNCHER_SEAT is not None:
         launcher_line = (
             "  seat fixed by a launcher "
             f"(session key: {_LAUNCHER_SEAT.session_key!r}, "
@@ -2373,7 +2440,9 @@ async def memory_status() -> str:
         # BRIDGE-1: the claim path's health is part of this session's status —
         # "never claimed" and "not running" look identical from the server, so
         # the one place that KNOWS must say.
-        if _SEAT_CLAIM_REPROBE_AT is not None:
+        if session_identity.ASSIGNMENT_REFUSAL:
+            lines.append("  seat claim: refused")
+        elif _SEAT_CLAIM_REPROBE_AT is not None:
             reader_identity, _ = compute_identity(None)
             lines.append(
                 "  seat claim: not offered by this server route (404 on /session/claim); "
@@ -2788,9 +2857,10 @@ async def memory_roster(
             others = [h for h in (e.get("hosts_seen") or []) if h != row_host]
             if others:
                 shared_role_hosts.append((e["identity"], row_host, others))
+        assignment = f" assigned_by={e['assigned_by']}" if e.get("assigned_by") else ""
         lines.append(
             f"  {ident:<28} [{e.get('provider') or '?'}] "
-            f"project={e['project']} last spoke {age}s ago{stale}{ear}{clash}"
+            f"project={e['project']}{assignment} last spoke {age}s ago{stale}{ear}{clash}"
         )
     head = (
         f"Addresses on record ({len(entries)}) — a directory, not a liveness "
@@ -2844,7 +2914,7 @@ async def memory_roster(
             f"queues, but nothing reads it until a new session takes the seat. "
             f"Do not hand work to these chairs."
         )
-    if collisions:
+    if collisions and not session_identity.ASSIGNMENT_REFUSAL:
         head += (
             f"\n\n⛔ SEAT COLLISION on: {', '.join(collisions)} — multiple live "
             f"sessions share one inbox identity (shared acks; they cannot "
@@ -3435,6 +3505,9 @@ async def _background_beat() -> None:
 
 
 async def _amain() -> None:
+    # Resolve a binding assignment before the first tool can use the address.
+    if session_identity.ASSIGNMENT:
+        await _heartbeat(None, activity=False)
     beat = asyncio.create_task(_background_beat())
     try:
         await mcp.run_stdio_async()
