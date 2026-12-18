@@ -1907,11 +1907,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   `pipx install engram-mcp` wires an agent to an existing server in one
   command — Python's npx ergonomics, zero node. Pure-Python package, low
   effort; the server half stays compose/native (Postgres is load-bearing).
-- **ADOPT-2** A two-terminal demo script (`scripts/demo-huddle.sh` or a
-  doc): two fake "agents" exchange mail and one wakes the other, reachable
-  inside 10 minutes of a fresh install — the aha moment, packaged. The
-  60-second-aha curls in README are the seed; build-a-huddle.md has the
-  rest.
 - ⓘ Naming note for promotion: "engram" is a crowded term in AI-memory
   tooling — lean on distinctive vocabulary (wake-not-letter, seats,
   huddles) in posts so search finds THIS engram.
