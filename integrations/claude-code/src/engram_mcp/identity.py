@@ -22,6 +22,7 @@ Admin session:
 inside this subprocess, which is unreliable (see commit 223b17b).
 """
 
+from collections.abc import Callable
 import os
 import re
 import sys
@@ -206,8 +207,17 @@ def reset_session_pin() -> None:
     _SESSION_PROJECT_DIR = None
 
 
+def identity_matches_project(reader_identity: str, project: str) -> bool:
+    name = reader_identity.split("@", 1)[0]
+    return name == project or name.startswith(f"{project}-")
+
+
 def resolve_session_identity(project_dir: str | None) -> str | None:
-    """The session's declared inbox identity, or None to use the project name.
+    return _resolve_session_identity(project_dir)[0]
+
+
+def _resolve_session_identity(project_dir: str | None) -> tuple[str | None, bool]:
+    """Return the inbox identity and whether it was inherited from env or file.
 
     Precedence, most specific first:
       1. a runtime seat taken this session (``take_seat``) — deliberate, and
@@ -223,7 +233,7 @@ def resolve_session_identity(project_dir: str | None) -> str | None:
     """
     global _SESSION_SEAT  # SEAT-CACHE-1: may adopt a newer seat-file value
     if ASSIGNMENT_REFUSAL:
-        return None
+        return None, False
     if _SESSION_SEAT:
         # SEAT-CACHE-1 (2026-08-21): the seat FILE is the reconciliation
         # channel between this process, the watcher, and the register — and
@@ -239,19 +249,19 @@ def resolve_session_identity(project_dir: str | None) -> str | None:
         from_file = read_seat_file()
         if from_file and from_file != _SESSION_SEAT:
             _SESSION_SEAT = from_file
-            return from_file
-        return _SESSION_SEAT
+            return from_file, True
+        return _SESSION_SEAT, False
     # A reused launch key can point to a predecessor's file. Only a
     # runtime write by this bridge activates reconciliation above.
     if ASSIGNMENT:
-        return ASSIGNMENT[0]
+        return ASSIGNMENT[0], True
     # SEAT-2: a seat taken by our SIBLING process this session (the bridge, if
     # we are the watcher). Sits above the launch env for the same reason the
     # in-process seat does — it is a later, better-informed decision — and is
     # what lets a re-seat reach the watcher without restarting it.
     from_file = read_seat_file()
     if from_file:
-        return from_file
+        return from_file, True
     env = (os.environ.get(INBOX_IDENTITY_ENV) or "").strip().lower()
     declared = resolve_inbox_identity(project_dir)
     declared = declared.lower() if declared else None
@@ -284,8 +294,8 @@ def resolve_session_identity(project_dir: str | None) -> str | None:
                 f"it; the env override itself is correct and is what keeps two "
                 f"sessions in one folder distinct."
             )
-        return env
-    return declared
+        return env, True
+    return declared, False
 
 
 # Runtime seat, taken mid-session rather than injected at launch.
@@ -949,7 +959,9 @@ def resolve_provider() -> str:
     return (os.environ.get("ENGRAM_PROVIDER") or "").strip().lower() or "claude"
 
 
-def compute_identity(project_dir: str | None) -> tuple[str, list[str]]:
+def compute_identity(
+    project_dir: str | None, *, on_conflict: Callable[[str, str], None] | None = None,
+) -> tuple[str, list[str]]:
     """Return ``(reader_identity, listen_set)`` for the current call.
 
     - reader_identity uniquely names this session: ``<name>@<host>``
@@ -982,7 +994,12 @@ def compute_identity(project_dir: str | None) -> tuple[str, list[str]]:
     # call cannot move this session's addresses out from under its watcher.
     host = hostname()
     project = derive_project_name(identity_anchor_dir())
-    override = resolve_session_identity(project_dir) or ""
+    override, inherited = _resolve_session_identity(project_dir)
+    if on_conflict and inherited and override and not identity_matches_project(override, project):
+        global _IDENTITY_OVERRIDE_NOTICE
+        _IDENTITY_OVERRIDE_NOTICE = None
+        on_conflict(override, project)
+        override = None
     channels = resolve_channels()
     # LANE-2 (docs/design/immortal-addresses.md): every session listens on its
     # implicit LANE — `<project>-<provider>`, the immortal mailbox for
