@@ -655,6 +655,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   `backlog/KEY-DEFAULT-RETIRE-1`.
   · Status: OPEN · Root: key rollout · Found: inbox drain
 
+- **ADMIN-SCOPE-2** *(DEGRADING, found 2026-12-18 in the ADMIN-SCOPE-1
+  security review)* A key-admin can mint a key only for an ordinary
+  principal, but if a full admin later promotes that principal to admin, the
+  minted key keeps working as an admin credential. When a principal is
+  promoted, report (or revoke) its keys that a key-admin issued.
+  · Status: OPEN · Root: server/routers/principals.py PATCH · Found: review
 - **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
   KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
   service's alert sender authenticates as an agent principal (it borrowed
