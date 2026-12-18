@@ -1,15 +1,15 @@
-"""Principal CRUD endpoints. Gated by admin_or_open (same pattern as /admin/*)."""
+"""Principal CRUD and delegated key management."""
 
 import logging
 from typing import Annotated
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 
 from server.auth import owner_relay_names
 from server.config import settings
-from server.dependencies import admin_or_open
+from server.dependencies import admin_or_open, get_current_principal
 from server.models import (
     PRINCIPAL_KEY_NAME_PATTERN,
     AliasCreate,
@@ -47,6 +47,8 @@ class PrincipalRoute(TokenCheckedRoute):
                 ) from None
             except (ps.KeyConflictError, ps.TokenConflictError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ps.KeyTargetForbidden:
+                raise HTTPException(status_code=403, detail="Admin access required.") from None
             except ps.KeyNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
 
@@ -166,6 +168,7 @@ async def update_principal(
     updated = await ps.update_principal(
         name=name,
         is_admin=req.is_admin,
+        is_key_admin=req.is_key_admin,
         password=req.password,
         read_namespaces=req.read_namespaces,
         write_namespaces=req.write_namespaces,
@@ -182,7 +185,8 @@ async def update_principal(
             "target": name,
             "fields": sorted(
                 f for f, v in (
-                    ("is_admin", req.is_admin), ("password", req.password),
+                    ("is_admin", req.is_admin), ("is_key_admin", req.is_key_admin),
+                    ("password", req.password),
                     ("read_namespaces", req.read_namespaces),
                     ("write_namespaces", req.write_namespaces), ("active", req.active),
                 ) if v is not None
@@ -210,11 +214,19 @@ async def deactivate_principal(
     return {"status": "ok", "name": name, "active": False}
 
 
+async def _key_admin_or_open(request: Request, name: str):
+    caller = get_current_principal(request)
+    if not settings.require_auth or not caller or caller.get("is_admin") or not caller.get("is_key_admin"):
+        return admin_or_open(request)
+    await require_owner_for_protected_name(name, None)
+    return caller
+
+
 @router.post("/{name}/token", response_model=TokenResponse)
 async def regenerate_token(
     name: str,
     response: Response,
-    _caller=Depends(admin_or_open),
+    _caller=Depends(_key_admin_or_open),
 ):
     name = await _mutation_target(name, _caller)
     _, raw = await ps.rotate_key(await _key_target(name), "default", _caller)
@@ -223,14 +235,14 @@ async def regenerate_token(
 
 
 @router.get("/{name}/keys", response_model=PrincipalKeyListResponse)
-async def list_keys(name: str, caller=Depends(admin_or_open)):
+async def list_keys(name: str, caller=Depends(_key_admin_or_open)):
     keys = await ps.list_keys(await _key_target(name), caller)
     return PrincipalKeyListResponse(status="ok", keys=keys)
 
 
 @router.post("/{name}/keys", response_model=PrincipalKeyTokenResponse)
 async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
-                    caller=Depends(admin_or_open)):
+                    caller=Depends(_key_admin_or_open)):
     name = await _mutation_target(name, caller)
     if req.name == "default":
         raise HTTPException(status_code=422, detail="The default key name is reserved.")
@@ -241,7 +253,7 @@ async def issue_key(name: str, req: PrincipalKeyCreate, response: Response,
 
 @router.post("/{name}/keys/{key_name}/rotate", response_model=PrincipalKeyTokenResponse)
 async def rotate_key(name: str, key_name: KeyPath, response: Response,
-                     caller=Depends(admin_or_open)):
+                     caller=Depends(_key_admin_or_open)):
     name = await _mutation_target(name, caller)
     if key_name == "default":
         raise HTTPException(status_code=422, detail="Rotate the default key via /token.")
@@ -251,7 +263,7 @@ async def rotate_key(name: str, key_name: KeyPath, response: Response,
 
 
 @router.delete("/{name}/keys/{key_name}", response_model=PrincipalKeyResponse)
-async def revoke_key(name: str, key_name: KeyPath, caller=Depends(admin_or_open)):
+async def revoke_key(name: str, key_name: KeyPath, caller=Depends(_key_admin_or_open)):
     name = await _mutation_target(name, caller)
     key = await ps.revoke_key(await _key_target(name), key_name, caller)
     return PrincipalKeyResponse(**key)

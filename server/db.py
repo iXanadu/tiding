@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS principals (
     name                TEXT NOT NULL UNIQUE,
     type                TEXT NOT NULL CHECK (type IN ('human', 'agent')),
     is_admin            BOOLEAN NOT NULL DEFAULT FALSE,
+    is_key_admin        BOOLEAN NOT NULL DEFAULT FALSE,
     token_hash          TEXT,
     -- SHA-256 hex of the raw token: O(1) indexed lookup instead of a
     -- full bcrypt scan per auth attempt (auth-spray DoS). bcrypt hash
@@ -471,6 +472,8 @@ BEGIN
     SET project = user_id,
         user_id = COALESCE(owner, 'unknown')
     WHERE scope = 'project' AND project IS NULL;
+
+    ALTER TABLE principals ADD COLUMN IF NOT EXISTS is_key_admin BOOLEAN NOT NULL DEFAULT FALSE;
 
     -- Pre-lookup databases need this column before the default-key copy.
     IF NOT EXISTS (

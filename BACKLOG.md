@@ -639,12 +639,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   decision/authz-enforce-ready-1-ruling-2026-12-09 (role defect building as
   AUTHZ-ROLE-HOLD-1; the rest waits for enforce prep, no client changes).
 
-- **ADMIN-SCOPE-1** *(DEGRADING, found 2026-12-09)* Admin is all or
-  nothing. A service that only needs to manage keys (the companion app's
-  key-management routes) must hold a full admin key. Add a narrower grant,
-  e.g. key management for unprotected principals only, then move that
-  service's key to it.
-
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project
