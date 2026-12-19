@@ -52,6 +52,7 @@ from server.services.memory_service import (
     INBOX_OPEN,
     INBOX_RESOLVED,
     INBOX_SCOPE,
+    INBOX_STALE_AFTER_HOURS,
     PRESENCE_SCOPE,
     SEAT_EXEMPT_IDENTITIES,
     fold_shared_watches,
@@ -593,7 +594,10 @@ async def _breathing_at(conn, seats: list[str], project: str,
         SEAT_NAMESPACE, PRESENCE_SCOPE, project,
         [f"presence/{s}" for s in seats], SEAT_LIVE_SECONDS,
     )
-    now = datetime.now(timezone.utc)
+    return _breathing_seats(rows, datetime.now(timezone.utc), exclude_nonce)
+
+
+def _breathing_seats(rows, now, exclude_nonce: str | None = None) -> set[str]:
     out: set[str] = set()
     for r in rows:
         md = r["metadata"]
@@ -627,6 +631,94 @@ async def _breathing_at(conn, seats: list[str], project: str,
                 out.add(r["seat"])
                 break
     return out
+
+
+async def inbox_autoresolve_dead_seats(batch_size: int = 1000) -> int:
+    """Resolve old mail only where mail itself is blocking reuse of a seat."""
+    from server.config import settings
+
+    if batch_size <= 0:
+        return 0
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
+        mail = await conn.fetch(
+            f"""
+            WITH old AS (
+                SELECT id, split_part(user_id, '@', 1) AS seat, created_at
+                FROM memories WHERE {_OPEN_MAIL}
+                  AND created_at <= now() - make_interval(hours => $3)
+            )
+            SELECT id, seat, seat IN (
+                SELECT seat FROM seat_claimants WHERE namespace = $1
+            ) AS claimed
+            FROM old
+            WHERE NOT starts_with(seat, 'machine:')
+              AND NOT (seat = ANY($5::text[]))
+              AND NOT EXISTS (SELECT FROM address_roles WHERE role = old.seat)
+              AND NOT EXISTS (SELECT FROM ({PRINCIPAL_ADDRESSES_SQL}) p WHERE p.address = old.seat)
+            ORDER BY created_at, id
+            """,
+            INBOX_NAMESPACE, INBOX_SCOPE, INBOX_STALE_AFTER_HOURS, INBOX_OPEN,
+            [*SEAT_EXEMPT_IDENTITIES, settings.owner_principal_name.strip().lower()],
+        )
+        if not mail:
+            return 0
+        roots = await seat_homes.known_projects(conn)
+        candidates = set()
+        for seat, claimed in {(r["seat"], r["claimed"]) for r in mail}:
+            node = _parse_tree_node(seat, roots)
+            if (node and node[0] == "incarnation") or (not node and claimed):
+                candidates.add(seat)
+        if not candidates:
+            return 0
+
+        holders = await conn.fetch(
+            """
+            SELECT substr(key, 6) AS seat, project, created_at, last_used_at, metadata
+            FROM memories WHERE namespace = $1 AND scope = $2 AND key = ANY($3)
+            """,
+            SEAT_NAMESPACE, SEAT_SCOPE, [f"seat/{s}" for s in candidates],
+        )
+        presence = await conn.fetch(
+            """
+            SELECT substr(key, 10) AS seat, user_id AS project, last_used_at, metadata
+            FROM memories WHERE namespace = $1 AND scope = $2 AND key = ANY($3)
+              AND last_used_at >= now() - make_interval(secs => $4)
+            """,
+            SEAT_NAMESPACE, PRESENCE_SCOPE, [f"presence/{s}" for s in candidates],
+            SEAT_LIVE_SECONDS,
+        )
+        # Ask the allocator what it would do with an empty inbox. A live
+        # holder in ANY project protects the entire flat address.
+        now = datetime.now(timezone.utc)
+        fresh = {(r["seat"], r["project"]) for r in presence}
+        seated = {(r["seat"], r["project"]) for r in holders}
+        unseated = (r for r in presence if (r["seat"], r["project"]) not in seated)
+        candidates -= _breathing_seats(unseated, now)
+        for row in holders:
+            decision = allocation_decision(
+                root=False, lane=False, holds_mail=False,
+                age=(now - row["last_used_at"]).total_seconds(),
+                presence_fresh=(row["seat"], row["project"]) in fresh,
+                certified_dead=_cert_is_for_this_occupant(
+                    row, exact_nonce=settings.inbox_authz_mode == "enforce"),
+            )
+            if decision["would_skip"]:
+                candidates.discard(row["seat"])
+
+        ids = [r["id"] for r in mail if r["seat"] in candidates][:batch_size]
+        if not ids:
+            return 0
+        result = await conn.execute(
+            """
+            UPDATE memories SET metadata = COALESCE(metadata, '{}'::jsonb)
+                || jsonb_build_object('status', $2::text, 'resolved_at', now(),
+                                      'resolved_by', 'system:dead-seat-sweep')
+            WHERE id = ANY($1)
+            """,
+            ids, INBOX_RESOLVED,
+        )
+        return int(result.split()[-1])
 
 
 async def _claim_home_refusal(

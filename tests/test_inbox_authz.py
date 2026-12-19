@@ -913,3 +913,107 @@ async def test_parked_family_includes_custom_names_and_only_open_mail(
         {"seat": custom, "claimant": project + "-holder"},
         {"seat": legacy, "claimant": None},
     ]
+
+
+@pytest.mark.asyncio
+async def test_dead_seat_sweep_unparks_assigned_claim(secured_inbox, db_pool, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from server.services import cleanup_task
+
+    client, project, actors = secured_inbox
+    seat = project + "-codex-2"
+    data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
+    await send(client, actors["reader"], seat + "@host")
+    await db_pool.execute("UPDATE memories SET created_at = now() - interval '72 hours' "
+                          "WHERE scope = 'inbox' AND user_id = $1", seat + "@host")
+
+    async def parked():
+        response = await client.post("/session/seats", headers=actors["reader"],
+                                     json={"project": project, "include_parked": True})
+        return response.json()["parked"]
+
+    assert await parked() == [{"seat": seat, "claimant": None}]
+    refused = await client.post("/session/claim", headers=actors["peer"], json=data)
+    assert refused.status_code == 409
+    assert "seat_claimant_required" in refused.json()["detail"]
+    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(cleanup_task, "asyncio", SimpleNamespace(
+        sleep=sleep, CancelledError=asyncio.CancelledError))
+    with caplog.at_level("INFO", logger=cleanup_task.__name__):
+        await cleanup_task.inbox_autoresolve_loop()
+    assert sleep.await_args_list[0].args == (settings.inbox_autoresolve_interval_hours * 3600,)
+    assert "Inbox dead-seat sweep resolved=1" in caplog.text
+    assert await parked() == []
+    assert await claim(client, actors["peer"], data) == seat
+
+
+@pytest.mark.asyncio
+async def test_dead_seat_sweep_boundaries(secured_inbox, db_pool, monkeypatch):
+    from server.services import session_registry as registry
+
+    _, project, _ = secured_inbox
+    ns = settings.primary_namespace
+    owner, role, custom = [project + suffix for suffix in ("-owner", "-role", "-custom")]
+    monkeypatch.setattr(settings, "owner_principal_name", owner)
+    live, grace, present, stale, dead, reused, released, breathing = [
+        f"{project}-codex-{i}" for i in range(2, 10)]
+    now = datetime.now(timezone.utc).isoformat()
+    cert = dict(death_certified=True, death_certified_at=now,
+                death_certified_nonce="old", session_nonce="old")
+    expired = registry.SEAT_GRACE_SECONDS + 60
+    await db_pool.executemany(
+        """INSERT INTO memories (namespace, scope, user_id, project, key, value,
+                                 metadata, created_at, last_used_at)
+           VALUES ($1,'seat','global',$2,'seat/' || $3,'',$4,now() - interval '10 days',
+                   now() - make_interval(secs => $5))""",
+        [(ns, project, name, json.dumps(md), age) for name, md, age in [
+            (live, {}, 0), (grace, {}, expired // 2), (present, {}, expired),
+            (stale, {}, expired), (dead, cert, 0), (reused, dict(cert, session_nonce="new"), 0)]],
+    )
+    await db_pool.executemany(
+        """INSERT INTO memories (namespace, scope, user_id, key, value, metadata)
+           VALUES ($1,'presence',$2,'presence/' || $3,'',
+                   CASE WHEN $4 THEN jsonb_build_object('released_at', now()) ELSE '{}' END)""",
+        [(ns, project, name, name == released) for name in (present, breathing, released)],
+    )
+    protected = [project, project + "-codex", project + "-claude", role, owner,
+                 "machine:host", "admin", project + "-peer"]
+    await db_pool.executemany(
+        "INSERT INTO seat_claimants (namespace, project, seat) VALUES ($1,$2,$3)",
+        [(ns, project, name) for name in [*protected, custom]],
+    )
+    await db_pool.execute("INSERT INTO address_roles (role, holder) VALUES ($1,$2)", role, live)
+    try:
+        expected = {custom, stale + "@host", dead + "@host", released + "@host"}
+        targets = [live, grace, present, reused, breathing,
+                   *protected, project + "-other", "unknown-" + project + "-codex-3"]
+        rows = [(name, {}, 96) for name in expected]
+        rows.extend((name + "@host", {}, 96) for name in targets)
+        rows.extend([(custom, {}, 71), (custom, {"archived": True}, 96),
+                     (custom, {"status": "superseded"}, 96)])
+        await db_pool.executemany(
+            """INSERT INTO memories (namespace, scope, user_id, project, key, value,
+                                     metadata, created_at)
+               VALUES ($1,'inbox',$2,$3,$4,'',$5,now() - make_interval(hours => $6))""",
+            [(ns, name, project, str(i), json.dumps(md), age)
+             for i, (name, md, age) in enumerate(rows)],
+        )
+        assert await registry.inbox_autoresolve_dead_seats(batch_size=2) == 2
+        await registry.inbox_autoresolve_dead_seats()
+        result = await db_pool.fetch(
+            "SELECT user_id, metadata FROM memories WHERE project=$1 AND scope='inbox' ORDER BY id",
+            project,
+        )
+        assert len(result) == len(rows)
+        for row, (target, original, age) in zip(result, rows):
+            md = json.loads(row["metadata"])
+            assert row["user_id"] == target
+            if target in expected and not original and age == 96:
+                assert md.pop("resolved_at")
+                assert md == {"status": "resolved", "resolved_by": "system:dead-seat-sweep"}
+            else:
+                assert md == original, target
+    finally:
+        await db_pool.execute("DELETE FROM address_roles WHERE role=$1", role)
