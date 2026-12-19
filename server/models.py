@@ -1537,6 +1537,7 @@ class DeathCertResponse(BaseModel):
 
 
 class SeatListRequest(BaseModel):
+    include_parked: bool = False
     project: str | None = None
     # Direct lookup for a LAUNCHER: "what seat does the session I spawned
     # actually hold?" A launcher never calls /session/claim — the bridge
@@ -1545,7 +1546,13 @@ class SeatListRequest(BaseModel):
     session_key: str | None = Field(default=None, max_length=MAX_ADDR)
 
 
+class ParkedSeat(BaseModel):
+    seat: str
+    claimant: str | None
+
+
 class SeatListResponse(BaseModel):
+    parked: list[ParkedSeat] | None = Field(default=None, exclude_if=lambda value: value is None)
     status: str
     refusal_code: str | None = None
     seats: list[SeatEntry] = []
