@@ -759,13 +759,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   another project's suites loaded the box; the file passes alone (10/10) and
   the full rerun passed. Likely timing-sensitive: find the wait it depends on.
 
-- **SEAT-HOME-OPS-1** *(DEGRADING, found 2026-12-19 in SEAT-HOME-PIN-1 review)*
-  Role-seat homes are now pinned at first grant, but the admin seat-homes
-  report does not list those pins, no admin path can move or clear one
-  (a mistaken first grant stays until someone edits the database), and
-  docs/messaging.md still describes the earlier rule. Review: project memory
-  review/seat-home-pin-1-r1 (I1, N1, N2).
-
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
   box's role with the launcher's team (it has no backup). Do not sweep it

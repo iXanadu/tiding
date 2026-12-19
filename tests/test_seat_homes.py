@@ -402,3 +402,78 @@ async def test_admin_grant_cannot_pin_foreign_role(secured_inbox, db_pool, monke
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)
         await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", longer)
+
+
+@pytest.mark.asyncio
+async def test_report_lists_only_stored_role_pins(secured_inbox):
+    client, project, actors = secured_inbox
+    role = f"{project}-review-codex-2"
+    plain = f"{project}-codex-3"
+    for seat in (role, plain):
+        data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
+        assert await claim(client, actors["holder"], data) == seat
+        assert await release(client, actors["holder"], data) == seat
+    pins = (await home_report(client, actors["admin"]))["pinned_role_homes"]
+    assert {"seat": role, "project": project} in pins
+    assert all(row["seat"] != plain for row in pins)
+
+
+@pytest.mark.asyncio
+async def test_role_pin_requires_existing_pin_and_family_prefix(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    prefix = f"{project}-review"
+    seat = f"{prefix}-task-codex-2"
+    url = f"/admin/inbox-authz/seat-homes/{seat}"
+    admin = actors["admin"]
+    unpinned = await client.put(url, headers=admin, params={"project": project})
+    assert unpinned.status_code == 409
+    assert unpinned.json()["detail"]["code"] == "seat_home_not_mutable"
+    data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
+    assert await claim(client, actors["holder"], data) == seat
+    assert (await client.put(url, headers=actors["holder"])).status_code == 403
+    invalid = await client.put(url, headers=admin, params={"project": prefix[:-1]})
+    assert invalid.status_code == 409
+    assert invalid.json()["detail"]["code"] == "seat_home_invalid_prefix"
+    renamed = f"{project}-renamed"
+    try:
+        await db_pool.execute("INSERT INTO project_aliases (old_name,new_name) VALUES ($1,$2)",
+                              prefix, renamed)
+        await project_alias.refresh(force=True)
+        assert (await client.put(url, headers=admin, params={"project": renamed})).status_code == 200
+        assert await seat_homes.stored_homes(db_pool, [seat]) == {seat: renamed}
+    finally:
+        await db_pool.execute("DELETE FROM project_aliases WHERE old_name = $1", prefix)
+        await project_alias.refresh(force=True)
+
+
+@pytest.mark.asyncio
+async def test_admin_moves_and_clears_role_pin(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    longer = f"{project}-review"
+    seat = f"{longer}-codex-2"
+    holder = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
+    peer = dict(claim_data(longer), preferred_seat=seat, assigned_by="launcher")
+    url = f"/admin/inbox-authz/seat-homes/{seat}"
+    admin = actors["admin"]
+    try:
+        assert await claim(client, actors["holder"], holder) == seat
+        assert (await client.put(url, headers=admin, params={"project": longer})).status_code == 200
+        denied = await client.post("/session/claim", headers=actors["holder"], json=holder)
+        assert denied.status_code == 409
+        assert "seat_home_mismatch" in denied.text
+        assert await release(client, actors["holder"], holder) == seat
+        assert await claim(client, actors["peer"], peer) == seat
+
+        assert (await client.put(url, headers=admin, params={"project": project})).status_code == 200
+        assert (await client.put(url, headers=admin)).status_code == 200
+        assert await seat_homes.stored_homes(db_pool, [seat]) == {}
+        assert await claim(client, actors["peer"], peer) == seat
+        changes = await db_pool.fetch(
+            "SELECT detail::jsonb->>'project' FROM audit_log WHERE action = 'seat_home_changed' "
+            "AND detail::jsonb->>'seat' = $1 AND detail::jsonb->>'by' = $2 ORDER BY created_at",
+            seat, f"{project}-admin",
+        )
+        assert [row[0] for row in changes] == [longer, project, None]
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", longer)
