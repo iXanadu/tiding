@@ -857,7 +857,8 @@ async def seat_claim(
         if not seat_homes.PROVIDER_TOKEN.fullmatch(provider or ""):
             authz.refuse("provider-not-single-token", preferred)
         project = project_alias.canonical(project)
-    provider = (provider or "claude").strip().lower()
+    provider = (provider or "").strip().lower() or "unknown"
+    lane_provider = seat_homes.lane_provider(provider)
 
     # Deliberate role-sharing stays shared. ``admin`` is one identity worn by
     # maintenance sessions on several boxes on purpose; allocating them apart
@@ -1026,7 +1027,7 @@ async def seat_claim(
                             continue
                         held_rows.append(row)
                 if held_rows:
-                        base = f"{project}-{provider}"
+                        base = f"{project}-{lane_provider}"
                         # A runtime-taken seat outranks any allocated row this session
                         # still holds (ID-2): _seat_ordinal sorts non-base names LAST, so
                         # without this a renamed session's next claim would find its old
@@ -1337,7 +1338,7 @@ async def seat_claim(
         # bury the real signal. Losing a distinctive name loses identity;
         # losing the base loses nothing but a number.
         parked_reason = None
-        base = f"{project}-{provider}"
+        base = f"{project}-{lane_provider}"
         distinct_preferred = preferred if preferred != base else None
         # Step 9 (audit amendment): ANY known root — registered on the claim
         # census OR merely observed via seat rows — is reserved. Registered-
@@ -1351,7 +1352,7 @@ async def seat_claim(
         # because the generator is bounded (MAX_SEAT_ORDINAL+1) and the
         # lookup is a single indexed `key = ANY(...)`.
         candidates = ([assigned_seat] if assigned_seat
-                      else list(seat_candidates(project, provider, preferred)))
+                      else list(seat_candidates(project, lane_provider, preferred)))
         breathing = await _breathing_at(conn, candidates, project,
                                         exclude_nonce=session_nonce)
         for seat in candidates:
@@ -1621,8 +1622,9 @@ async def death_certify(
     if authz and authz.checking:
         declared_project = project
         project = project_alias.canonical(project)
-        if lane == f"{declared_project}-{provider}":
-            lane = f"{project}-{provider}"
+        lane_provider = seat_homes.lane_provider(provider)
+        if lane == f"{declared_project}-{lane_provider}":
+            lane = f"{project}-{lane_provider}"
     idem = session_key or f"{seat}|{died_at.isoformat()}"
     key = f"{DEATH_SCOPE}/{idem}"
     meta = {
@@ -1830,7 +1832,8 @@ async def _apply_lane_inheritance(conn, seat: str, project: str,
     """
     if not host:
         return  # no host → no reader identity to materialize under
-    lane = f"{project}-{provider}"
+    lane_provider = seat_homes.lane_provider(provider)
+    lane = f"{project}-{lane_provider}"
     cur = await conn.fetchrow(
         """
         SELECT metadata FROM memories
@@ -1863,9 +1866,10 @@ async def _apply_lane_inheritance(conn, seat: str, project: str,
             """
             SELECT key FROM memories
             WHERE namespace = $1 AND scope = $2 AND user_id = $3
-              AND project = $4 AND metadata->>'provider' = $5 AND key <> $6
+              AND project = $4 AND metadata->>'provider' = ANY($5::text[]) AND key <> $6
             """,
-            SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, provider,
+            SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project,
+            ["claude", "unknown"] if lane_provider == "claude" else [provider],
             f"seat/{seat}",
         )
         for p in peers:

@@ -221,7 +221,8 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             continue
         channels = set(family)
         if seat["provider"]:
-            channels.update(f"{member}-{seat['provider']}" for member in family)
+            lane = seat_homes.lane_provider(seat["provider"])
+            channels.update(f"{member}-{lane}" for member in family)
         channels = {channel for channel in channels
                     if channel not in reserved and not seat_homes.home_refusal(channel, project, homes)}
         shared.update(channels)

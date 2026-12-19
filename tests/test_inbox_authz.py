@@ -438,11 +438,14 @@ async def test_long_poll_refreshes_after_seat_release(secured_inbox, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_recorded_claim_holds_seat_lane_project_and_machine(secured_inbox, db_pool):
+@pytest.mark.parametrize("provider,lane", [("codex", "codex"), ("unknown", "claude")])
+async def test_recorded_claim_holds_seat_lane_project_and_machine(
+    secured_inbox, db_pool, provider, lane,
+):
     client, project, actors = secured_inbox
-    data = claim_data(project)
+    data = dict(claim_data(project), provider=provider)
     seat = await claim(client, actors["holder"], data)
-    addresses = [seat, f"{project}-codex", project, f"machine:{data['host']}"]
+    addresses = [seat, f"{project}-{lane}", project, f"machine:{data['host']}"]
     for address in addresses:
         message = await send(client, actors["reader"], address)
         listed = await inbox(client, actors["holder"], [address], reader_identity=seat)

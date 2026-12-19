@@ -1,5 +1,7 @@
 """Tests for model resolution — including that an unknown model stays unknown."""
 
+import pytest
+
 import engram_mcp.model as model
 from engram_mcp.model import (
     SOURCE_DECLARED,
@@ -28,10 +30,11 @@ def _transcript(tmp_path, monkeypatch, lines, sid="sess-1", pdir="/Users/x/proje
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", pdir)
 
 
-def test_reads_model_from_this_sessions_transcript(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["claude", "unknown"])
+def test_reads_model_from_this_sessions_transcript(tmp_path, monkeypatch, provider):
     _clear_env(monkeypatch)
     _transcript(tmp_path, monkeypatch, ['{"model":"claude-opus-5"}'])
-    assert resolve_model("claude") == ("claude-opus-5", SOURCE_TRANSCRIPT)
+    assert resolve_model(provider) == ("claude-opus-5", SOURCE_TRANSCRIPT)
 
 
 def test_last_stamp_wins_when_the_model_changed_mid_session(tmp_path, monkeypatch):

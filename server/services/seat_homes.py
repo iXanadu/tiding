@@ -19,6 +19,11 @@ _alias_revision = 0
 _transition_lock = asyncio.Lock()
 
 
+def lane_provider(provider: str) -> str:
+    """Undeclared sessions keep the historical Claude mailbox and seat sequence."""
+    return "claude" if provider == "unknown" else provider
+
+
 def spelled_project(seat: str) -> str | None:
     stem, _, suffix = seat.rpartition("-")
     if _ORDINAL.fullmatch(suffix) and suffix.lstrip("0") not in ("", "1"):

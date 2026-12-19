@@ -46,26 +46,19 @@ wrong.
   bridge environment. It defaults to empty. Keep `memory_api_url` pointed at
   the primary and use the optional variable for the trusted standby.
   [Configure read fallback](../standby.md).
-- The provider's own config carries exactly **one non-secret line**:
+- Set `ENGRAM_PROVIDER` in the bridge environment so the roster identifies
+  the harness. An unset or blank value reports `unknown`. Use `ENGRAM_IDENTITY`
+  to select a credential file independently. Two agents using the same harness
+  can select different identities.
 
-  | Provider | Where | Line |
-  |---|---|---|
-  | Grok | `~/.grok/config.toml` engram env block | `ENGRAM_IDENTITY = "grok"` |
-  | Codex | `~/.codex/config.toml` `[mcp_servers.engram.env]` | `ENGRAM_IDENTITY = "codex"` |
-  | Claude Code | *(nothing needed)* | legacy-file fallback covers it |
+  | Harness | Bridge environment | Provider | Example identity |
+  |---|---|---|---|
+  | Grok | `~/.grok/config.toml` | `grok` | `grok` |
+  | Codex | `~/.codex/config.toml` | `codex` | `codex` |
+  | Claude Code | `~/.claude.json` | `claude` | `claude` |
 
-  Claude Code deliberately carries **zero** engram lines in `~/.claude.json`:
-  that file is rewritten by its harness, so we depend on it for nothing. The
-  bridge's fallback (below) resolves Claude to the legacy identity file, which
-  is (or symlinks to) `identities/claude`.
-
-- **Identity names are identities, not providers.** `claude`, `grok`, `codex`
-  today; a second same-provider agent on one box (e.g. an app-specific
-  session) is just another file + selector.
-- Pair the selector with `ENGRAM_PROVIDER` in the same env block. The provider
-  is a separate axis (it is what the roster uses to tell agents apart); a
-  selector without it leaves the session reporting the back-compat default
-  `claude`, which is the decorative-`providers_seen` defect over again.
+  Claude Code installations using the legacy identity file may omit
+  `ENGRAM_IDENTITY`. Keep `ENGRAM_PROVIDER` set even in that case.
 
 ## Resolution order (bridge `config.py`, also inherited by `engram-inbox-wait`)
 
@@ -99,8 +92,8 @@ WRITE Y only"). Fixed alongside this standard:
   shown once → straight into `identities/<name>`, `chmod 600`.
 - **The watcher** (`engram-inbox-wait`) resolves identically; a non-default
   identity's watcher just sets `ENGRAM_IDENTITY=<name>` in its launch env.
-- **Never in a repo, never in provider config:** tokens. The only engram line a
-  provider config may carry is the selector (plus, transitionally, a URL).
+- **Never in a repo, never in provider config:** tokens. Keep only the
+  selector, provider name and any transitional URL in the bridge environment block.
 
 ## Migration (per box)
 
@@ -108,7 +101,7 @@ WRITE Y only"). Fixed alongside this standard:
    sessions pick it up — no server restart required for the bridge part).
 2. For each provider with inline creds: create `identities/<name>` (token +
    any per-identity prefs), then strip the provider's env block down to the
-   selector. **Remove any `memory_namespace` / `memory_read_namespaces` lines
+   selector and provider name. **Remove any `memory_namespace` / `memory_read_namespaces` lines
    everywhere.**
 3. Convert the legacy `identity` file into `identities/claude` + fallback
    (keep the legacy path working — existing sessions and watchers read it).

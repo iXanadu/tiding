@@ -54,7 +54,8 @@ scripts/wire-provider.sh grok --kind grok --token engram_xxx
 
 The shared plumbing (the bridge package in its venv) is installed once by
 `scripts/install.sh`; every provider on the box reuses it. Per provider, the
-whole wiring is: **one identity file + one selector line + one paste** —
+bridge needs an identity file and an environment block with the selector
+and provider name. For details,
 see [design/provider-credentials.md](design/provider-credentials.md) for the
 resolution rules.
 
@@ -95,6 +96,7 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/js
 #    when none or several remain.
 #      memory_api_url   = http://localhost:8920
 #      memory_api_token = <grok's token>
+#      ENGRAM_PROVIDER = grok
 #      ENGRAM_INBOX_IDENTITY = <project>-grok        # if sharing a folder
 
 # 3. Verify identity end-to-end
@@ -208,9 +210,9 @@ tail first.
 
 Set `ENGRAM_PROVIDER=<claude|grok|…>` alongside the seat. The bridge is one
 provider-neutral module that every harness spawns, so it cannot tell from the
-inside who launched it — unset means the roster reports `claude` (the
-historical default), and two providers become indistinguishable exactly when
-you most need to tell them apart.
+inside who launched it. An unset or blank value appears as `unknown` on the
+roster. These sessions keep the historical Claude seat sequence and mail
+lane so hand-started sessions continue to receive mail.
 
 Set `ENGRAM_SESSION_KEY` to a value that is **stable across a respawn and never
 pid-derived** (a launcher's own session name is ideal). The seat is keyed to it,
@@ -226,8 +228,7 @@ pair.
 > block wins over the parent environment** — so a seat pinned there silently
 > defeats every per-launch override, with no error and no banner. Grok already
 > pins `ENGRAM_IDENTITY` (the *credential selector*) there, which is correct
-> and must stay; seats must not join it. Claude Code has no such
-> block. Verified by controlled probe 2026-07-23: Grok inherits the full parent
+> and must stay; seats must not join it. Verified by controlled probe 2026-07-23: Grok inherits the full parent
 > environment and merges the config block **on top**.
 >
 > **Cursor is stricter, and the rule inverts there — see the Cursor section

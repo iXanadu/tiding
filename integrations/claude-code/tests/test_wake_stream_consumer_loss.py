@@ -126,10 +126,11 @@ def test_dying_gasp_legacy_mode_says_do_not_rearm(capsys, monkeypatch):
     assert "Do NOT re-arm" in obj["action"]
 
 
-def test_bridge_banner_only_when_uncovered_and_only_for_claude(monkeypatch):
+@pytest.mark.parametrize("provider", ["claude", "unknown"])
+def test_bridge_banner_for_uncovered_manual_reader(monkeypatch, provider):
     from engram_mcp import server as srv
     monkeypatch.setitem(srv._WATCHER_SUP, "fifo", "/tmp/x.fifo")
-    monkeypatch.setattr(srv, "resolve_provider", lambda: "claude")
+    monkeypatch.setattr(srv, "resolve_provider", lambda: provider)
     for st in (None, "covered"):
         monkeypatch.setitem(srv._WATCH_STATE, "state", st)
         assert srv._wake_stream_banner() == ""

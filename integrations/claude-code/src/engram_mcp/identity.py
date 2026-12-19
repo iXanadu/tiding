@@ -939,24 +939,14 @@ def resolve_provider() -> str:
     cannot tell from the inside who launched it. The provider is therefore
     injected at launch, exactly like the seat (``ENGRAM_INBOX_IDENTITY``) and
     channel membership (``ENGRAM_CHANNELS``).
-
-    Defaults to ``claude`` when unset. That default is deliberate
-    back-compatibility, NOT a guess: this value was a hardcoded ``"claude"``
-    literal in the presence heartbeat until 2026-07-23, so every session that
-    predates launcher support keeps reporting exactly what it reported before.
-    An unset value means "nobody told us", and the honest rendering of that is
-    the historical default rather than a second unknown state for readers to
-    interpret.
-
-    Why it matters: the roster and the seat-collision detail both surface
-    provider, and ``providers_seen`` exists specifically so a reader can tell
-    two colliding sessions apart. While this was hardcoded, that field could
-    only ever say ``["claude"]`` — including on a genuine Claude+Grok
-    collision, the exact case it was built to disambiguate. A live reader was
-    misled by it (projalpha-app, 2026-07-23) and reported the constant to the
-    owner as fact. A field that cannot vary is worse than a missing one.
     """
-    return (os.environ.get("ENGRAM_PROVIDER") or "").strip().lower() or "claude"
+    return os.environ.get("ENGRAM_PROVIDER", "").strip().lower() or "unknown"
+
+
+def lane_provider() -> str:
+    """Hand-started Claude sessions still receive mail on their original lane."""
+    provider = resolve_provider()
+    return "claude" if provider == "unknown" else provider
 
 
 def compute_identity(
@@ -1017,7 +1007,7 @@ def compute_identity(
     # the failure this step exists to end.
     lane = ""
     if project not in ADMIN_EXEMPT_LANE_PROJECTS:
-        candidate = f"{project}-{resolve_provider()}"
+        candidate = f"{project}-{lane_provider()}"
         if candidate != project and _is_valid_seat(candidate):
             lane = candidate
     # GROUP-1: folder-declared TEAM addresses (`groups =` in .engram.cfg).
@@ -1107,7 +1097,7 @@ def sender_lane(project_dir: str | None) -> str:
     project = derive_project_name(identity_anchor_dir() or project_dir)
     if project in ADMIN_EXEMPT_LANE_PROJECTS:
         return ""
-    lane = f"{project}-{resolve_provider()}"
+    lane = f"{project}-{lane_provider()}"
     return lane if lane != project and _is_valid_seat(lane) else ""
 
 
