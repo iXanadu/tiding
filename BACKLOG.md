@@ -653,6 +653,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   blocked names, 20 held live). Options and counts: project memory
   analysis/authz-enforce-ready-1; the choice is with the launcher's PM and
   the owner.
+  (e) The launcher's hub still runs as the legacy shared principal and reads
+  a new seat's inbox during launch; enforce refuses that read (2026-12-19,
+  1 seen after the launcher's provider-identity release). The hub path is
+  being traced on the launcher side; it needs an admin-capable principal.
   Design proposal: proposal/authz-enforce-ready-1; ruling:
   decision/authz-enforce-ready-1-ruling-2026-12-09 (role defect building as
   AUTHZ-ROLE-HOLD-1; the rest waits for enforce prep, no client changes).
