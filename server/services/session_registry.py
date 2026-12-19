@@ -861,7 +861,7 @@ async def seat_claim(
     checking = bool(authz and authz.checking)
     if checking:
         if not seat_homes.PROVIDER_TOKEN.fullmatch(provider or ""):
-            authz.refuse("provider-not-single-token", preferred)
+            authz.refuse("provider-not-single-token", preferred, site="claim.provider")
         project = project_alias.canonical(project)
     provider = (provider or "").strip().lower() or "unknown"
     lane_provider = seat_homes.lane_provider(provider)
@@ -999,11 +999,14 @@ async def seat_claim(
                 old = row["key"].removeprefix("seat/")
                 if checking and assigned_seat:
                     reason = await _claim_home_refusal(conn, old, project)
-                    if reason and authz.refuse(reason, old, partial=True):
+                    if reason and authz.refuse(reason, old, site="claim.leftover_home", partial=True):
                         continue
                     claimant = _md(row).get("claimant_principal")
                     if not authz.admin and claimant is not None and claimant != authz.name:
-                        if authz.refuse("seat_claimant_required", old, partial=True):
+                        if authz.refuse(
+                            "seat_claimant_required", old,
+                            site="claim.finish_grant", partial=True,
+                        ):
                             continue
                 # ID-2 / R8: a name with undelivered mail ages out in place.
                 if await _address_holds_mail(conn, old):
@@ -1033,7 +1036,7 @@ async def seat_claim(
                             continue
                         name = row["key"].removeprefix("seat/")
                         reason = await _claim_home_refusal(conn, name, project, projects)
-                        if reason and authz.refuse(reason, name, partial=True):
+                        if reason and authz.refuse(reason, name, site="claim.held_home", partial=True):
                             continue
                         held_rows.append(row)
                 if held_rows:
@@ -1068,7 +1071,7 @@ async def seat_claim(
                         caller = authz.name if checking else None
                         owns_held = bool(caller and (claimant == caller or legacy_attested))
                         if authz and authz.checking and not authz.admin and not owns_held:
-                            authz.refuse("seat_claimant_required", held_seat)
+                            authz.refuse("seat_claimant_required", held_seat, site="claim.continuity")
                         held_mail_block = checking and bool(held_md.get("inherited_mail_blocked"))
                         if checking:
                             history = await _seat_mail_history(conn, held_seat, project)
@@ -1195,10 +1198,14 @@ async def seat_claim(
                                 if authz and authz.checking:
                                     reason = await _claim_home_refusal(conn, preferred, project, projects)
                                     if reason:
-                                        blocked = authz.refuse(reason, preferred, partial=True)
+                                        blocked = authz.refuse(
+                                            reason, preferred,
+                                            site="claim.rename_home", partial=True,
+                                        )
                                     if await _inheritance_would_be_refused(conn, preferred, project, authz):
                                         refuse_inheritance = authz.refuse(
-                                            "seat_claimant_required", preferred, partial=True,
+                                            "seat_claimant_required", preferred,
+                                            site="claim.rename_inheritance", partial=True,
                                         )
                                         blocked |= refuse_inheritance
                                         report_mail_block = not refuse_inheritance
@@ -1226,7 +1233,10 @@ async def seat_claim(
                                     if other is not None and _md(other).get("session_key") == session_key:
                                         if (authz and authz.checking and not authz.admin
                                                 and _md(other).get("claimant_principal") != caller):
-                                            authz.refuse("seat_claimant_required", preferred)
+                                            authz.refuse(
+                                                "seat_claimant_required", preferred,
+                                                site="claim.rename_claimant",
+                                            )
                                         await conn.execute(
                                             """
                                             UPDATE memories
@@ -1306,8 +1316,10 @@ async def seat_claim(
                                     continue
                                 if (authz and authz.checking and not authz.admin
                                         and _md(row).get("claimant_principal") != caller):
-                                    if authz.refuse("seat_claimant_required", row["key"].removeprefix("seat/"),
-                                                    partial=True):
+                                    if authz.refuse(
+                                        "seat_claimant_required", row["key"].removeprefix("seat/"),
+                                        site="claim.duplicate", partial=True,
+                                    ):
                                         continue
                                 if _md(row).get("session_nonce") != session_nonce:
                                     continue  # not provably mine — never free another's seat
@@ -1385,7 +1397,7 @@ async def seat_claim(
             async with seat_attempt(conn, authz, [seat, *previous_names]) as keep:
                 if checking:
                     reason = await _claim_home_refusal(conn, seat, project, projects)
-                    if reason and authz.refuse(reason, seat, partial=True):
+                    if reason and authz.refuse(reason, seat, site="claim.candidate_home", partial=True):
                         if seat == distinct_preferred:
                             parked_reason = f"{reason}: the requested name belongs elsewhere"
                         continue
@@ -1500,7 +1512,10 @@ async def seat_claim(
                     if await _inheritance_would_be_refused(
                         conn, seat, project, authz, bare_has_mail=holds_mail,
                     ):
-                        if authz.refuse("seat_claimant_required", seat, partial=True):
+                        if authz.refuse(
+                            "seat_claimant_required", seat,
+                            site="claim.inheritance", partial=True,
+                        ):
                             parked_reason = "seat_claimant_required: that name holds mail from an unverified claimant"
                             continue
                         report_mail_block = True
@@ -1661,7 +1676,7 @@ async def death_certify(
             try:
                 check_namespace_access(authz.principal, SEAT_NAMESPACE, "write", force=True)
             except HTTPException:
-                authz.refuse("seat_write_required", seat)
+                authz.refuse("seat_write_required", seat, site="death.write")
             occupant_query = """
                 SELECT key, metadata FROM memories
                 WHERE namespace = $1 AND scope = $2 AND user_id = $3
@@ -1685,14 +1700,17 @@ async def death_certify(
             current_meta = _md(current) if current else {}
             if not authz.admin and (not authz.name or
                                     current_meta.get("claimant_principal") != authz.name):
-                authz.refuse("seat_claimant_required", seat)
+                authz.refuse("seat_claimant_required", seat, site="death.claimant")
             if current and (
                 (seat and current["key"] != f"seat/{seat}")
                 or (current_meta.get("session_nonce") and
                  current_meta["session_nonce"] != meta["session_nonce"])
                 or (session_key and current_meta.get("session_key") != session_key)
             ):
-                authz.refuse("seat_occupant_mismatch", current["key"].removeprefix("seat/"))
+                authz.refuse(
+                    "seat_occupant_mismatch", current["key"].removeprefix("seat/"),
+                    site="death.occupant",
+                )
         async with (nullcontext() if checking else conn.transaction()):
             row = await conn.fetchrow(
                 """
@@ -2054,7 +2072,10 @@ async def seat_release(session_key: str, project: str,
                 if not authz.admin and rows:
                     for row in await conn.fetch(lookup, *args):
                         if not authz.name or _md(row).get("claimant_principal") != authz.name:
-                            authz.refuse("seat_claimant_required", row["key"].removeprefix("seat/"))
+                            authz.refuse(
+                                "seat_claimant_required", row["key"].removeprefix("seat/"),
+                                site="release.claimant",
+                            )
             # A claim or heartbeat can land after the sweep lists candidates.
             # Fence the original row and check all activity at deletion time.
             guard = ""
@@ -2280,7 +2301,7 @@ async def seat_list(
             not authz.name or md.get("claimant_principal") != authz.name
         ):
             if authz.refuse("seat_credentials_private", r["key"].removeprefix("seat/"),
-                            partial=True, count_only=session_key is None):
+                            site="seats.credentials", partial=True, count_only=session_key is None):
                 if session_key:
                     continue
                 key = None
@@ -2621,7 +2642,10 @@ async def address_register(project: str | None = None,
         if authz and authz.checking and not authz.admin and (
             not authz.name or md.get("claimant_principal") != authz.name
         ):
-            if key and authz.refuse("seat_credentials_private", seat, partial=True, count_only=True):
+            if key and authz.refuse(
+                "seat_credentials_private", seat,
+                site="register.credentials", partial=True, count_only=True,
+            ):
                 visible_key = None
         out.append({
             "address": seat,

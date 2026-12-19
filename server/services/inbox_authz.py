@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 REPORT_LIMIT = 200
 _COUNTING_SINCE = datetime.now(timezone.utc).isoformat()
 _counts: Counter[tuple[str, str, str]] = Counter()
+_site_counts: Counter[tuple[str, str, str, bool]] = Counter()
 _recent: dict[tuple[str, str, str], deque[dict]] = defaultdict(lambda: deque(maxlen=REPORT_LIMIT))
 _report_lock = Lock()
 
@@ -42,7 +43,7 @@ class Decision:
         return bool((self.principal or {}).get("is_admin"))
 
     def refuse(self, reason: str, target_id: str | None = None, *,
-               partial: bool = False, count_only: bool = False) -> bool:
+               site: str = "unspecified", partial: bool = False, count_only: bool = False) -> bool:
         """Return whether to apply the restriction, raising for a full refusal."""
         if self.mode == "off":
             return False
@@ -54,22 +55,23 @@ class Decision:
         if not self.reported:
             self.reported = True
             count_key = (self.endpoint, reason, self.name or "")
-            if count_only:
-                with _report_lock:
-                    _counts[count_key] += 1
-                return False
-            record = ReportRecord(
+            record = None if count_only else ReportRecord(
                 at=datetime.now(timezone.utc).isoformat(),
                 principal=self.name,
                 endpoint=self.endpoint,
                 reason=reason,
                 target_id=target_id,
+                site=site,
+                partial=partial,
             )
             with _report_lock:
-                self._report_record = asdict(record)
-                _recent[count_key].append(self._report_record)
                 _counts[count_key] += 1
-            logger.warning("inbox_authz_would_refuse %s", record)
+                _site_counts[self.endpoint, reason, site, partial] += 1
+                if record is not None:
+                    self._report_record = asdict(record)
+                    _recent[count_key].append(self._report_record)
+            if record is not None:
+                logger.warning("inbox_authz_would_refuse %s", record)
         return False
 
     def record_seat_mail_block(self, seat: str) -> None:
@@ -86,6 +88,8 @@ class ReportRecord:
     endpoint: str
     reason: str
     target_id: str | None
+    site: str
+    partial: bool
 
 
 def decision(endpoint: str, principal: dict | None) -> Decision:
@@ -108,6 +112,11 @@ def report_snapshot() -> dict:
                 for (endpoint, reason), count in sorted(totals.items())
             ],
             "counts_by_principal": counts_by_principal,
+            "counts_by_site": [
+                {"endpoint": endpoint, "reason": reason, "site": site,
+                 "partial": partial, "count": count}
+                for (endpoint, reason, site, partial), count in sorted(_site_counts.items())
+            ],
             "recent": sorted(records, key=lambda record: record["at"], reverse=True),
             "recent_limit": REPORT_LIMIT,
         }
@@ -308,7 +317,7 @@ async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expa
         held = await held_addresses(conn, policy, expanded)
         refused = [a for a in dict.fromkeys(addresses) if a not in held]
         if refused:
-            policy.refuse("inbox_address_not_held", refused[0], partial=True)
+            policy.refuse("inbox_address_not_held", refused[0], site="inbox.read", partial=True)
         if policy.mode == "enforce":
             yield [a for a in dict.fromkeys(expanded) if a in held], refused, conn
             return

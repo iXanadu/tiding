@@ -40,6 +40,7 @@ async def mode_env(secured_inbox, monkeypatch, request):
     monkeypatch.setattr(settings, "inbox_authz_mode", mode)
     monkeypatch.setattr(inbox_authz, "_recent", defaultdict(inbox_authz._recent.default_factory))
     monkeypatch.setattr(inbox_authz, "_counts", Counter())
+    monkeypatch.setattr(inbox_authz, "_site_counts", Counter())
     client, project, actors = secured_inbox
     yield client, project, actors, mode
 
@@ -59,9 +60,14 @@ def _assert_report(snapshot, mode, endpoint):
     if mode == "off":
         assert snapshot["recent"] == []
         assert snapshot["counts"] == []
+        assert snapshot["counts_by_site"] == []
         return
     if endpoint == "/session/seats":
         assert snapshot["recent"] == []
+        assert snapshot["counts_by_site"] == [{
+            "endpoint": endpoint, "reason": "seat_credentials_private", "count": 1,
+            "site": "seats.credentials", "partial": True,
+        }]
         assert snapshot["counts"] == [{
             "endpoint": endpoint, "reason": "seat_credentials_private", "count": 1,
         }]
@@ -205,6 +211,7 @@ async def _run(finding, client, project, actors, db_pool):
         # Isolate the poll: wake send is a different endpoint.
         inbox_authz._recent.clear()
         inbox_authz._counts.clear()
+        inbox_authz._site_counts.clear()
         response = await client.post("/memory/wake/poll", headers=peer, json={
             "listen_set": [target], "timeout_seconds": 0,
         })
@@ -241,3 +248,27 @@ async def test_legacy_request_survives_mode(mode_env, finding, db_pool):
     assert response.status_code == 200, response.text
     _assert_report(await _report(client, actors["admin"]), mode, ENDPOINTS[finding])
     await followup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode_env", ["report"], indirect=True)
+async def test_claim_report_distinguishes_leftover_from_continuity(mode_env, caplog):
+    client, project, actors, _ = mode_env
+    data = claim_data(project)
+    await claim(client, actors["holder"], data)
+    assigned = dict(data, preferred_seat=f"{project}-codex-2", assigned_by="launcher")
+    await claim(client, actors["peer"], assigned)
+    await claim(client, actors["holder"], assigned)
+
+    report = await _report(client, actors["admin"])
+    expected = {"claim.finish_grant": True, "claim.continuity": False}
+    assert len(report["recent"]) == 2
+    assert {r["site"]: r["partial"] for r in report["recent"]} == expected
+    total = {"endpoint": "/session/claim", "reason": "seat_claimant_required", "count": 2}
+    assert report["counts"] == [total]
+    assert report["counts_by_site"] == [
+        dict(total, site=site, partial=partial, count=1)
+        for site, partial in sorted(expected.items())
+    ]
+    for site, partial in expected.items():
+        assert f"site='{site}', partial={partial}" in caplog.text
