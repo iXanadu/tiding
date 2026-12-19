@@ -326,3 +326,79 @@ async def test_assigned_home_uses_longest_project_prefix(secured_inbox, db_pool)
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = ANY($1)", [app, other])
         await db_pool.execute("DELETE FROM seat_claimants WHERE project = ANY($1)", [app, other])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "report", "off"])
+async def test_role_pin_survives_longer_project(secured_inbox, db_pool, monkeypatch, mode):
+    client, project, actors = secured_inbox
+    longer = f"{project}-review-pd1"
+    seat = f"{longer}-grok-2"
+    holder = dict(claim_data(project), preferred_seat=seat, provider="grok", assigned_by="launcher")
+    rival = dict(claim_data(longer), preferred_seat=seat, provider="grok", assigned_by="launcher")
+    try:
+        monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+        assert await claim(client, actors["holder"], holder) == seat
+        await claim(client, actors["peer"], dict(claim_data(longer), session_key="register"))
+        monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+        assert await claim(client, actors["holder"], holder) == seat
+        message = await send(client, actors["reader"], seat)
+        listed = await inbox(client, actors["holder"], [seat])
+        assert [item["id"] for item in listed["messages"]] == [message]
+        assert await release(client, actors["holder"], holder) == seat
+        denied = await client.post("/session/claim", headers=actors["peer"], json=rival)
+        assert denied.status_code == 409, denied.text
+        assert "seat_home_mismatch" in denied.text
+        assert (await inbox(client, actors["peer"], [seat]))["messages"] == []
+        assert await seat_homes.stored_homes(db_pool, [seat]) == {seat: project}
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", longer)
+
+
+@pytest.mark.asyncio
+async def test_legacy_role_pins_on_heartbeat(secured_inbox, db_pool, monkeypatch):
+    client, project, actors = secured_inbox
+    seat = f"{project}-review-task-codex-2"
+    data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
+    assert await claim(client, actors["holder"], data) == seat
+    await db_pool.execute("DELETE FROM seat_homes WHERE seat = $1", seat)
+    await seat_homes.prepare_mode(startup=True)
+    message = await send(client, actors["reader"], seat)
+    listed = await inbox(client, actors["holder"], [seat])
+    assert [item["id"] for item in listed["messages"]] == [message]
+    assert await seat_homes.stored_homes(db_pool, [seat]) == {}
+    assert await claim(client, actors["holder"], data) == seat
+    assert await seat_homes.stored_homes(db_pool, [seat]) == {seat: project}
+    assert await release(client, actors["holder"], data) == seat
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    other = f"{project}-review"
+    try:
+        rival = dict(claim_data(other), preferred_seat=seat, assigned_by="launcher")
+        assert await claim(client, actors["admin"], rival) == seat
+        report = await home_report(client, actors["admin"])
+        refusal = {"seat": seat, "project": other, "reason": "seat_home_mismatch"}
+        assert refusal in report["home_refused_seats"]
+        assert any(row["target_id"] == seat and row["reason"] == "seat_home_mismatch"
+                   for row in report["recent"])
+        assert await seat_homes.stored_homes(db_pool, [seat]) == {seat: project}
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", other)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", other)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["report", "off"])
+async def test_admin_grant_cannot_pin_foreign_role(secured_inbox, db_pool, monkeypatch, mode):
+    client, project, actors = secured_inbox
+    longer = f"{project}-app"
+    seat = f"{longer}-review-codex-2"
+    try:
+        await claim(client, actors["peer"], claim_data(longer))
+        monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+        data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
+        assert await claim(client, actors["admin"], data) == seat
+        assert await seat_homes.stored_homes(db_pool, [seat]) == {}
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", longer)

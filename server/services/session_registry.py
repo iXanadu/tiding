@@ -44,7 +44,7 @@ from fastapi import HTTPException
 from server.db import get_pool
 from server.dependencies import check_namespace_access
 from server.services import project_alias, seat_homes, watch_claim
-from server.services.inbox_authz import Decision, lock_names, principal_addresses, seat_attempt
+from server.services.inbox_authz import PRINCIPAL_ADDRESSES_SQL, Decision, lock_names, seat_attempt
 from server.services.memory_service import (
     ASK_INTENTS,
     DEATH_SCOPE,
@@ -634,11 +634,23 @@ async def _breathing_at(conn, seats: list[str], project: str,
 async def _claim_home_refusal(
     conn, seat: str, project: str, projects: set[str] | None = None,
 ) -> str | None:
-    if "@" in seat or seat.startswith("machine:") or await principal_addresses(conn, [seat]):
+    if "@" in seat or seat.startswith("machine:"):
+        return "seat_address_collision"
+    row = await conn.fetchrow(
+        f"""
+        SELECT candidate.reserved, h.seat, h.project
+        FROM (SELECT EXISTS (
+            SELECT 1 FROM ({PRINCIPAL_ADDRESSES_SQL}) names WHERE address = $2
+        ) AS reserved) candidate
+        LEFT JOIN seat_homes h ON h.namespace = $1 AND h.seat = $2
+        """,
+        SEAT_NAMESPACE, seat,
+    )
+    if row["reserved"]:
         return "seat_address_collision"
     if projects is None:
         projects = await seat_homes.known_projects(conn)
-    homes = {} if seat_homes.spelled_project(seat, projects) else await seat_homes.stored_homes(conn, [seat])
+    homes = {seat: row["project"]} if row["seat"] else {}
     return seat_homes.home_refusal(seat, project, homes, projects)
 
 
@@ -940,7 +952,7 @@ async def seat_claim(
         if checking or assigned_seat:
             await transaction.enter_async_context(conn.transaction())
             await lock_names(conn, "session", [json.dumps([project, session_key])])
-        projects = await seat_homes.known_projects(conn) if checking else set()
+        projects = await seat_homes.known_projects(conn) if checking else None
         exact_nonce = bool(authz and authz.mode == "enforce")
         # Root reservation is a hard gate even in report mode.
         root_projects = projects if exact_nonce else set()
@@ -1250,8 +1262,7 @@ async def seat_claim(
                                         )
                                         moved = True
                                 if moved:
-                                    if checking:
-                                        await seat_homes.record_grant(conn, preferred, project)
+                                    await seat_homes.record_grant(conn, preferred, project, projects)
                                     await finish_grant(preferred, [held])
                                     if report_mail_block:
                                         authz.record_seat_mail_block(preferred)
@@ -1337,8 +1348,7 @@ async def seat_claim(
                                     SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
                                     project, row["key"],
                                 )
-                            if checking:
-                                await seat_homes.record_grant(conn, seat, project)
+                            await seat_homes.record_grant(conn, seat, project, projects)
                             keep()
                             return {"seat": seat, "is_new": False,
                                     "reclaimed_from": None, "warning": warning,
@@ -1524,8 +1534,7 @@ async def seat_claim(
                         meta["inherited_mail_blocked"] = True
                 if row is None:
                     if await _try_insert(conn, seat, project, meta, checking=checking):
-                        if checking:
-                            await seat_homes.record_grant(conn, seat, project)
+                        await seat_homes.record_grant(conn, seat, project, projects)
                         await finish_grant(seat, previous)
                         # LANE-4: a newly allocated occupant may inherit the
                         # lane's read-cursor (succession) — see
@@ -1562,8 +1571,7 @@ async def seat_claim(
                                    else live_cutoff)
                 if await _try_takeover(conn, seat, project, meta,
                                        older_than=takeover_cutoff):
-                    if checking:
-                        await seat_homes.record_grant(conn, seat, project)
+                    await seat_homes.record_grant(conn, seat, project, projects)
                     await finish_grant(seat, previous)
                     await _apply_lane_inheritance(conn, seat, project, provider,
                                                   host, session_key)

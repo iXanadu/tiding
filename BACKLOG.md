@@ -743,13 +743,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
-- **SEAT-HOME-PIN-1** *(DEGRADING, found 2026-12-19 in SEAT-HOME-ROLE-1 review;
-  BLOCKS the enforce flip)* A seat's home is inferred from the projects known
-  at claim time, and any principal can make a new project known by claiming
-  in it. Under enforce, registering a longer project name can take over
-  role-seat names under it and make a live seat holding one deaf at its next
-  heartbeat. Pin the home at first grant, or limit which claims may add a
-  known project. Review: project memory review/seat-home-role-1-r1 (I1, N1).
+- **SEAT-HOME-OPS-1** *(DEGRADING, found 2026-12-19 in SEAT-HOME-PIN-1 review)*
+  Role-seat homes are now pinned at first grant, but the admin seat-homes
+  report does not list those pins, no admin path can move or clear one
+  (a mistaken first grant stays until someone edits the database), and
+  docs/messaging.md still describes the earlier rule. Review: project memory
+  review/seat-home-pin-1-r1 (I1, N1, N2).
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
