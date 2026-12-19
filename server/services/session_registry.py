@@ -992,7 +992,8 @@ async def seat_claim(
                     reason = await _claim_home_refusal(conn, old, project)
                     if reason and authz.refuse(reason, old, partial=True):
                         continue
-                    if not authz.admin and _md(row).get("claimant_principal") != authz.name:
+                    claimant = _md(row).get("claimant_principal")
+                    if not authz.admin and claimant is not None and claimant != authz.name:
                         if authz.refuse("seat_claimant_required", old, partial=True):
                             continue
                 # ID-2 / R8: a name with undelivered mail ages out in place.

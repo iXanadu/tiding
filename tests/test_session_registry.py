@@ -12,10 +12,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from server.services.inbox_authz import Decision
 from server.services.memory_service import INBOX_NAMESPACE
 from server.services.session_registry import (
     SEAT_GRACE_SECONDS,
     SEAT_LIVE_SECONDS,
+    seat_claim,
 )
 
 PROJ = "seattest"
@@ -1789,6 +1791,45 @@ async def test_assignment_overrides_other_continuity_row(client, db_pool, assign
                             assigned_by="launcher" if assigned else None)
     assert stranger.status_code == 200
     assert stranger.json()["seat"] == old
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, claimant, mail, keep", [
+    ("enforce", None, False, False),
+    ("enforce", "peer", False, True),
+    ("enforce", "caller", False, False),
+    ("enforce", None, True, True),
+    ("enforce", "peer", True, True),
+    ("enforce", "caller", True, True),
+    ("report", None, False, False),
+    ("report", "peer", False, False),
+])
+async def test_assigned_leftover_retirement(db_pool, caplog, mode, claimant, mail, keep):
+    await _clear(db_pool)
+    old = f"{PROJ}-claude-7"
+    other = f"{PROJ}-claude-8"
+    prior = Decision("/session/claim", {"name": claimant}, "enforce") if claimant else None
+    await seat_claim("same", PROJ, "claude", session_nonce="before",
+                     preferred_seat=old, authz=prior)
+    await seat_claim("different", PROJ, "claude", preferred_seat=other)
+    if mail:
+        await _mail(db_pool, old, "inbox/leftover")
+
+    caller = Decision("/session/claim", {"name": "caller"}, mode)
+    result = await seat_claim("same", PROJ, "claude", session_nonce="after",
+                              authz=caller, **ASSIGNMENT)
+    assert result["seat"] == ASSIGNMENT["preferred_seat"]
+    rows = await db_pool.fetch(
+        "SELECT key, metadata->>'session_key' FROM memories WHERE scope='seat' AND project=$1",
+        PROJ,
+    )
+    expected = {f"seat/{other}": "different", f"seat/{result['seat']}": "same"}
+    if keep:
+        expected[f"seat/{old}"] = "same"
+    assert dict(rows) == expected
+    if mode == "report":
+        assert ("seat_claimant_required" in caplog.text) == (claimant == "peer")
+    await _clear(db_pool)
 
 
 @pytest.mark.asyncio
