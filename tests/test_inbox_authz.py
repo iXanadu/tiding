@@ -836,3 +836,80 @@ async def test_watch_wait_checks_write_access_and_rechecks_credentials(secured_i
         assert await watch_status(seat) == last
     finally:
         await watch_release(seat, nonce)
+
+
+@pytest.mark.asyncio
+async def test_parked_seats_predict_assigned_claims(secured_inbox, db_pool, monkeypatch):
+    client, project, actors = secured_inbox
+    holder, peer = f"{project}-holder", f"{project}-peer"
+    marked, unknown, other, own, blocked, clear = names = [
+        f"{project}-codex-{i}" for i in range(2, 8)
+    ]
+    await db_pool.executemany(
+        """INSERT INTO seat_claimants (namespace, project, seat, claimant, mail_blocked)
+           VALUES ($1, $2, $3, $4, $5)""",
+        [(settings.primary_namespace, project, seat, claimant, flag)
+         for seat, claimant, flag in [(unknown, None, False), (other, peer, False),
+                                      (own, holder, False), (blocked, holder, True),
+                                      (clear, peer, False)]],
+    )
+    for target in (marked, marked + "@host", unknown, other + "@host", own, blocked):
+        await send(client, actors["reader"], target)
+
+    async def listing(**options):
+        response = await client.post("/session/seats", headers=actors["reader"],
+                                     json={"project": project, **options})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    original = await listing()
+    assert "parked" not in original
+    assert await listing(include_parked=False) == original
+    expected = {marked: None, unknown: None, other: peer, own: holder, blocked: holder}
+    for mode in ("report", "enforce"):
+        monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+        result = await listing(include_parked=True)
+        assert result == dict(original, parked=[
+            {"seat": seat, "claimant": claimant} for seat, claimant in expected.items()
+        ])
+
+    for seat in names:
+        data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher",
+                    session_key=seat + "-key", session_nonce=seat + "-nonce")
+        response = await client.post("/session/claim", headers=actors["holder"], json=data)
+        if any(row["seat"] == seat and row["claimant"] != holder for row in result["parked"]):
+            assert response.status_code == 409, response.text
+            assert "seat_claimant_required" in response.json()["detail"]
+        else:
+            assert response.status_code == 200, response.text
+            assert response.json()["seat"] == seat
+
+
+@pytest.mark.asyncio
+async def test_parked_family_includes_custom_names_and_only_open_mail(
+    secured_inbox, db_pool, monkeypatch,
+):
+    from server.services import project_alias
+
+    client, project, actors = secured_inbox
+    monkeypatch.setattr(settings, "lane_reservation_enabled", True)
+    alias = project + "old"
+    custom, legacy = project + "custom", alias + "-codex-2"
+    await db_pool.execute(
+        "INSERT INTO seat_claimants (namespace, project, seat, claimant) VALUES ($1,$2,$3,$4)",
+        settings.primary_namespace, project, custom, project + "-holder",
+    )
+    for target in (custom, legacy, project + "other-codex-1", project + "-codex"):
+        await send(client, actors["reader"], target)
+    for action in ("archive", "resolve"):
+        message = await send(client, actors["reader"], project + "-" + action)
+        response = await client.post(f"/memory/inbox/{message}/{action}", headers=actors["admin"],
+                                     json={"reader_identity": project + "-admin"})
+        assert response.status_code == 200, response.text
+    monkeypatch.setattr(project_alias, "_aliases", {alias: project})
+    response = await client.post("/session/seats", headers=actors["reader"],
+                                 json={"project": alias, "include_parked": True})
+    assert response.json()["parked"] == [
+        {"seat": custom, "claimant": project + "-holder"},
+        {"seat": legacy, "claimant": None},
+    ]

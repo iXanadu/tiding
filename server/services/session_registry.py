@@ -401,7 +401,14 @@ def _join_warnings(*warnings: str | None) -> str | None:
     return "; ".join(warning for warning in warnings if warning) or None
 
 
-async def _address_holds_mail(conn, seat: str, *, qualified=False) -> bool:
+_OPEN_MAIL = """
+    namespace = $1 AND scope = $2
+    AND COALESCE((metadata->>'archived')::bool, false) = false
+    AND COALESCE(metadata->>'status', $4) = $4
+"""
+
+
+async def _address_holds_mail(conn, seat: str) -> bool:
     """Would a NEW holder of this address see mail that was not meant for it?
 
     The hard guard on handing an address to a stranger. Mail for a session that
@@ -423,17 +430,8 @@ async def _address_holds_mail(conn, seat: str, *, qualified=False) -> bool:
     ``open`` (resolved/superseded mail has drained from the default view). That
     is exactly this query, and it is the set the guard has to protect.
     """
-    address = "user_id = $3"
-    if qualified:
-        address = "(user_id = $3 OR starts_with(user_id, $3 || '@'))"
     row = await conn.fetchrow(
-        f"""
-        SELECT 1 FROM memories
-        WHERE namespace = $1 AND scope = $2 AND {address}
-          AND COALESCE((metadata->>'archived')::bool, false) = false
-          AND COALESCE(metadata->>'status', $4) = $4
-        LIMIT 1
-        """,
+        f"SELECT 1 FROM memories WHERE {_OPEN_MAIL} AND user_id = $3 LIMIT 1",
         INBOX_NAMESPACE, INBOX_SCOPE, seat, INBOX_OPEN,
     )
     return row is not None
@@ -678,12 +676,64 @@ async def _seat_mail_history(conn, seat: str, project: str):
     return None
 
 
+async def _inheritance_claimants(
+    conn, family: list[str], seat: str | None = None, *, bare_has_mail=False,
+) -> dict[str, str | None]:
+    """Map open-mail names to the only non-admin who can inherit each.
+
+    A report-mode block preserves the prior claimant for their return.
+    Conflicting family histories cannot establish a single claimant.
+    """
+    rows = await conn.fetch(
+        f"""
+        WITH mail AS (
+            SELECT $3::text AS seat
+            WHERE $3::text IS NOT NULL AND ($6 OR EXISTS (
+                SELECT FROM memories WHERE {_OPEN_MAIL}
+                  AND (user_id = $3 OR starts_with(user_id, $3 || '@'))
+            ))
+            UNION ALL
+            SELECT DISTINCT split_part(user_id, '@', 1)
+            FROM memories WHERE $3::text IS NULL AND {_OPEN_MAIL}
+        )
+        SELECT m.seat, CASE WHEN count(*) = 1 THEN min(h.claimant) END AS claimant
+        FROM mail m
+        LEFT JOIN seat_claimants h ON h.namespace = $1 AND h.seat = m.seat
+                                  AND h.project = ANY($5::text[])
+        WHERE $3::text IS NOT NULL OR h.seat IS NOT NULL OR EXISTS (
+            SELECT FROM unnest($5::text[]) AS member
+            WHERE starts_with(m.seat, member || '-')
+        )
+        GROUP BY m.seat
+        """,
+        INBOX_NAMESPACE, INBOX_SCOPE, seat, INBOX_OPEN, family, bare_has_mail,
+    )
+    return {row["seat"]: row["claimant"] for row in rows}
+
+
+async def parked_seats(project: str | None) -> list[dict]:
+    if not project or not project.strip():
+        return []
+    project = project.strip().lower()
+    family = project_alias.family(project)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        claimants = await _inheritance_claimants(conn, family)
+    return [
+        {"seat": seat, "claimant": claimants[seat]}
+        for seat in sorted(claimants)
+        if seat not in family and not any(is_reserved_lane(seat, member) for member in family)
+    ]
+
+
 async def _inheritance_would_be_refused(conn, seat: str, project: str, authz: Decision,
                                         *, bare_has_mail=False) -> bool:
-    if authz.admin or not (bare_has_mail or await _address_holds_mail(conn, seat, qualified=True)):
+    if authz.admin:
         return False
-    history = await _seat_mail_history(conn, seat, project)
-    return not authz.name or history is None or history["claimant"] != authz.name
+    claimants = await _inheritance_claimants(
+        conn, project_alias.family(project), seat, bare_has_mail=bare_has_mail,
+    )
+    return seat in claimants and (not authz.name or claimants[seat] != authz.name)
 
 
 async def _try_insert(conn, seat: str, project: str, meta: dict, *, checking=False) -> bool:

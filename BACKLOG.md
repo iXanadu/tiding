@@ -663,19 +663,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
   enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
 
-- **ENFORCE-MARKED-ASSIGN-1** *(BLOCKING the enforce switch, found
-  2026-12-19 3:02 PM in the first enforce launches; enforce rolled back to
-  report at 3:03)* The launcher assigns each new seat the lowest ordinal
-  free among its OWN live sessions, so it keeps choosing names that are
-  marked (mail-blocked: they still hold earlier sessions' open mail).
-  Under enforce, engram refuses an assigned marked name (claim.inheritance →
-  409), so every new launch came up with no seat. In report mode the same
-  names were granted but deaf on their seat name. Fix proposed to the
-  launcher's PM: engram exposes the marked names per project (non-admin)
-  and the launcher counts them as taken. Alternatives: a distinct 409 reason
-  with retry, or clearing the marks.
-  · Status: OPEN · Root: launcher allocator × claim inheritance · Found: enforce switch
-
 - **ADMIN-ROLE-ALL-1** *(DEGRADING, owner question 2026-12-19)* The bare
   admin address cannot be given to anyone: a role holds exactly one
   principal, and the role-name guard refuses `admin` because it is also a

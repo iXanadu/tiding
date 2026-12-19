@@ -35,6 +35,7 @@ from server.services.session_registry import (
     address_register,
     death_certify,
     is_reserved_lane,
+    parked_seats,
     project_registry,
     seat_claim,
     seat_list,
@@ -250,6 +251,10 @@ async def list_projects(request: Request):
 async def list_seats(req: SeatListRequest, request: Request):
     """Who holds which address. The registry's read side.
 
+    With a project and ``include_parked``, launchers can skip names whose
+    open mail would be refused to anyone except the listed claimant.
+    A null claimant means no non-admin can inherit the mail.
+
     Pass ``session_key`` for a launcher's direct lookup — "what address did the
     session I spawned actually get?" — so a launcher reads the granted seat
     instead of reconstructing it and silently missing when an ordinal was
@@ -261,11 +266,12 @@ async def list_seats(req: SeatListRequest, request: Request):
     try:
         policy = decision("/session/seats", get_current_principal(request))
         seats = await seat_list(req.project, req.session_key, policy)
+        parked = await parked_seats(req.project) if req.include_parked else None
     except Exception:
         logger.exception("seat_list failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
     return SeatListResponse(
-        status="ok", refusal_code=policy.restriction, seats=[SeatEntry(**s) for s in seats],
+        status="ok", refusal_code=policy.restriction, parked=parked, seats=[SeatEntry(**s) for s in seats],
     )
 
 
