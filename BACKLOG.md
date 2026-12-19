@@ -660,6 +660,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   Design proposal: proposal/authz-enforce-ready-1; ruling:
   decision/authz-enforce-ready-1-ruling-2026-12-09 (role defect building as
   AUTHZ-ROLE-HOLD-1; the rest waits for enforce prep, no client changes).
+  2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
+  enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
+
+- **ADMIN-ROLE-ALL-1** *(DEGRADING, owner question 2026-12-19)* The bare
+  admin address cannot be given to anyone: a role holds exactly one
+  principal, and the role-name guard refuses `admin` because it is also a
+  project name. So under enforce no admin-workspace session hears bare
+  `admin` (their reads come back partial); admin@<host> is unaffected.
+  The owner asked why it would be one provider only. Wanted: bare `admin`
+  reaches every admin-workspace session, whatever the provider (a
+  multi-holder role, or a rule keyed on the admin workspace).
+  · Status: OPEN · Root: address_roles design · Found: enforce prep
 
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
