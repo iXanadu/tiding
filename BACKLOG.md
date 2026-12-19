@@ -743,6 +743,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
+- **TEST-FLAKE-BACKUP-1** *(DEGRADING, found 2026-12-19 on merged tip 310b4d2)*
+  tests/test_backup_manifest.py (3 cases incl. test_count_failure_keeps_dump_
+  without_manifest[truncated_copy]) failed once in a full server run while
+  another project's suites loaded the box; the file passes alone (10/10) and
+  the full rerun passed. Likely timing-sensitive: find the wait it depends on.
+
 - **SEAT-HOME-OPS-1** *(DEGRADING, found 2026-12-19 in SEAT-HOME-PIN-1 review)*
   Role-seat homes are now pinned at first grant, but the admin seat-homes
   report does not list those pins, no admin path can move or clear one
