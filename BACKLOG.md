@@ -751,13 +751,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   heartbeat. Pin the home at first grant, or limit which claims may add a
   known project. Review: project memory review/seat-home-role-1-r1 (I1, N1).
 
-- **SEAT-CONT-NULL-1** *(DEGRADING, found 2026-12-19 in SEAT-ASSIGN-3 review;
-  before the enforce flip)* Under enforce, the duplicate-row cleanup for an
-  unassigned same-session claim still treats a row with no recorded claimant
-  as foreign and keeps it (the assigned path now retires it). Same narrow
-  rule wanted: retire only the session's own NULL-claimant rows, keep the
-  mail rule. Review: project memory review/seat-assign-3e-r1.
-
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
   box's role with the launcher's team (it has no backup). Do not sweep it
