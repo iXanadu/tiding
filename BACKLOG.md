@@ -750,14 +750,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   Production runs report mode, so today it only logs. Analysis: project
   memory analysis/seat-assign-3-enforce.
 
-- **SEAT-ASSIGN-3** *(DEGRADING, review residual 2026-12-18; the deadlock
-  half shipped the same day)* In enforce mode, an assigned claim does not
-  retire a leftover seat recorded under a different (or no) claimant; the
-  grant succeeds and the leftover row stays. Prod runs report mode. Needs a
-  threat model before any build: the claimant check is what stops one
-  principal from deleting another's seat row. Take it up with the enforce
-  flip. Evidence: verdict 2426.
-  · Status: OPEN · Root: seat claim · Found: SEAT-ASSIGN-2 r2 review
+- **SEAT-CONT-NULL-1** *(DEGRADING, found 2026-12-19 in SEAT-ASSIGN-3 review;
+  before the enforce flip)* Under enforce, the duplicate-row cleanup for an
+  unassigned same-session claim still treats a row with no recorded claimant
+  as foreign and keeps it (the assigned path now retires it). Same narrow
+  rule wanted: retire only the session's own NULL-claimant rows, keep the
+  mail rule. Review: project memory review/seat-assign-3e-r1.
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
