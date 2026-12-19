@@ -743,6 +743,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
+- **SEAT-HOME-ROLE-1** *(DEGRADING, found 2026-12-19, building; blocks the
+  enforce flip)* Under enforce, a launched seat named
+  `<project>-<role-task>-<provider>-<n>` is refused on its own claim and its
+  inbox reads empty: the seat-home rule reads the role part as the project.
+  Production runs report mode, so today it only logs. Analysis: project
+  memory analysis/seat-assign-3-enforce.
+
 - **SEAT-ASSIGN-3** *(DEGRADING, review residual 2026-12-18; the deadlock
   half shipped the same day)* In enforce mode, an assigned claim does not
   retire a leftover seat recorded under a different (or no) claimant; the
