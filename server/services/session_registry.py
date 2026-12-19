@@ -769,9 +769,10 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
           host: str | None, superseded: list[str] | None = None,
           runtime: bool = False, preferred: str | None = None,
           claimant: str | None = None, inherited_mail_blocked: bool = False,
-          assigned_by: str | None = None) -> dict:
+          assigned_by: str | None = None, granted_at: str | None = None) -> dict:
     return {
         "kind": "seat",
+        **({"granted_at": granted_at} if granted_at else {}),
         **({"assigned_by": assigned_by} if assigned_by else {}),
         **({"claimant_principal": claimant} if claimant else {}),
         **({"inherited_mail_blocked": True} if inherited_mail_blocked else {}),
@@ -1293,6 +1294,10 @@ async def seat_claim(
                                 json.dumps(
                                     _meta(session_key, session_nonce, provider, host,
                                           superseded,
+                                          # Refresh updates claimed_at for the death certificate
+                                          # checks, but must not move the watcher's mail boundary.
+                                          granted_at=(held_md.get("granted_at") or held_md.get("claimed_at"))
+                                          if session_nonce and held_nonce == session_nonce else None,
                                           # A registered runtime seat stays runtime across
                                           # ordinary refreshes — including from a restarted
                                           # bridge that no longer knows it took one (the

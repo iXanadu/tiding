@@ -1126,3 +1126,56 @@ async def test_reader_loss_closes_renewing_wait(monkeypatch):
         SimpleNamespace(inbox_wait=wait), ["seat"], "seat@host", None, 300,
         poll_interval=45, claim_state=state, project_dir=None, watched=None), 3)
     assert closed.is_set()
+
+
+@pytest.mark.parametrize("mode", ["fresh", "stolen", "legacy"])
+@respx.mock(base_url="http://localhost:8920")
+async def test_seat_mail_between_grant_and_attach(respx_mock, monkeypatch, tmp_path, capsys, mode):
+    seat = "proj-codex-2"
+    reader = seat + "@host"
+    monkeypatch.setenv("ENGRAM_SEAT_NONCE", "same-process")
+    monkeypatch.setattr(iw, "compute_identity", lambda _: (reader, [seat, reader, "proj"]))
+    monkeypatch.setattr(iw, "derive_project_name", lambda _: "proj")
+    monkeypatch.setattr(iw, "_FIFO_PATH", str(tmp_path / "session.fifo"))
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: False)
+    grant = {"verdict": "granted", "seat_granted_at": "2026-06-14T00:00:00+00:00"}
+    if mode == "legacy":
+        del grant["seat_granted_at"]
+    if mode == "stolen":
+        grant.update(stolen=True, catch_up_after="2026-06-13T00:00:00Z")
+    respx_mock.post("/session/watch/claim").respond(200, json=grant)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    backlog = [_msg(1, to=seat, created_at="2026-06-13T23:59:59Z"),
+               _msg(2, to=reader),
+               _msg(3, to=seat, created_at="2026-06-14T00:00:00.001Z"),
+               _msg(4, to=reader, created_at="2026-06-14T00:00:01Z")]
+    if mode == "stolen":
+        backlog.append(_msg(6, to="proj"))
+    live = _msg(5, to=seat, created_at="2026-06-14T00:00:02Z")
+    during_restart = _msg(7, to=reader, created_at=live["created_at"])
+    respx_mock.post("/memory/inbox").mock(side_effect=[
+        httpx.Response(200, json={"status": "ok", "messages": batch})
+        for batch in (backlog, backlog + [live, during_restart])])
+    headers = {"X-Watch-Status": "renewed"}
+    end = httpx.Response(200, headers=headers, json={"status_code": 401, "detail": "revoked"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=[
+        httpx.Response(200, headers=headers, json={
+            "status": "ok", "watch_status": "renewed", "messages": backlog + [live]}),
+        end, end])
+    args = _Args(address="", follow=True, claim=True)
+    assert await _run(args) == iw.EXIT_AUTH_FAILED
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    expected = {"legacy": ["inbox/5"],
+                "fresh": ["inbox/3", "inbox/4", "inbox/5"],
+                "stolen": ["inbox/3", "inbox/4", "inbox/6", "inbox/5"]}
+    mail = [e for e in events if "id" in e]
+    assert [e["id"] for e in mail] == expected[mode]
+    assert all(e.keys() == mail[-1].keys() for e in mail)
+    if mode != "legacy":
+        respx_mock.post("/session/watch/claim").respond(
+            200, json={"verdict": "granted", "seat_granted_at": grant["seat_granted_at"]})
+        assert await _run(args) == iw.EXIT_AUTH_FAILED
+        restart = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [e["id"] for e in restart if "id" in e] == ["inbox/7"]
