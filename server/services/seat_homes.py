@@ -24,10 +24,32 @@ def lane_provider(provider: str) -> str:
     return "claude" if provider == "unknown" else provider
 
 
-def spelled_project(seat: str) -> str | None:
+async def known_projects(conn) -> set[str]:
+    rows = await conn.fetch(
+        """
+        SELECT project FROM memories
+        WHERE namespace = $1 AND scope IN ('project-root', 'seat')
+        UNION SELECT project FROM seat_homes WHERE namespace = $1
+        UNION SELECT old_name FROM project_aliases
+        UNION SELECT new_name FROM project_aliases
+        """,
+        settings.primary_namespace,
+    )
+    return {row["project"] for row in rows if row["project"]}
+
+
+def spelled_project(seat: str, projects: set[str] | None = None) -> str | None:
     stem, _, suffix = seat.rpartition("-")
     if _ORDINAL.fullmatch(suffix) and suffix.lstrip("0") not in ("", "1"):
         stem, _, suffix = stem.rpartition("-")
+        # Only numbered seats can carry a launcher role. Unknown stems
+        # retain their full spelling so they cannot become first-grant roles.
+        if projects and suffix in LANE_PROVIDERS:
+            prefix = stem
+            while prefix:
+                if prefix in projects:
+                    return prefix
+                prefix = prefix.rpartition("-")[0]
     return stem if stem and suffix in LANE_PROVIDERS else None
 
 
@@ -42,10 +64,12 @@ async def stored_homes(conn, names) -> dict[str, str | None]:
     return {row["seat"]: row["project"] for row in rows}
 
 
-def home_refusal(name: str, project: str, homes: dict[str, str | None]) -> str | None:
+def home_refusal(
+    name: str, project: str, homes: dict[str, str | None], projects: set[str],
+) -> str | None:
     if name in homes and homes[name] is None:
         return "seat_home_contested"
-    home = spelled_project(name) or homes.get(name)
+    home = spelled_project(name, projects) or homes.get(name)
     if home is not None and project_alias.canonical(home) != project_alias.canonical(project):
         return "seat_home_mismatch"
     return None
@@ -233,12 +257,13 @@ async def report() -> dict:
             settings.primary_namespace,
         )
         reserved = await principal_addresses(conn, [row["seat"] for row in registrations])
-    projects = {row["seat"]: row["project"] for row in homes}
+        projects = await known_projects(conn)
+    stored = {row["seat"]: row["project"] for row in homes}
     return {
         "home_refused_seats": [
             {**dict(row), "reason": reason}
             for row in registrations if row["seat"] not in reserved
-            if (reason := home_refusal(row["seat"], row["project"], projects))
+            if (reason := home_refusal(row["seat"], row["project"], stored, projects))
         ],
         "seat_homes": [dict(row) for row in homes],
         "contested_seats": [row["seat"] for row in homes if row["project"] is None],

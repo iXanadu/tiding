@@ -195,7 +195,9 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             if seat["host"]:
                 words.add(seat["host"].lower())
     reserved = await principal_addresses(conn, list(words))
-    role_names = {name for name in words if name not in reserved and not seat_homes.spelled_project(name)}
+    projects = await seat_homes.known_projects(conn)
+    role_names = {name for name in words if name not in reserved
+                  and not seat_homes.spelled_project(name, projects)}
     homes = await seat_homes.stored_homes(conn, role_names)
 
     exact_seats = {}
@@ -204,7 +206,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     for seat in seats:
         name = seat["seat"]
         project = seat["project"]
-        if name in reserved or seat_homes.home_refusal(name, project, homes):
+        if name in reserved or seat_homes.home_refusal(name, project, homes, projects):
             continue
         exact_seats.setdefault(name, []).append(seat)
         if seat["claimant"] != policy.name:
@@ -212,7 +214,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         host = (seat["host"] or "").lower()
         family = families[project]
         if host in reserved or any(
-            member in reserved or seat_homes.home_refusal(member, project, {})
+            member in reserved or seat_homes.home_refusal(member, project, {}, projects)
             for member in family
         ):
             exact_only.add((name, project))
@@ -224,7 +226,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
             lane = seat_homes.lane_provider(seat["provider"])
             channels.update(f"{member}-{lane}" for member in family)
         channels = {channel for channel in channels
-                    if channel not in reserved and not seat_homes.home_refusal(channel, project, homes)}
+                    if channel not in reserved and not seat_homes.home_refusal(channel, project, homes, projects)}
         shared.update(channels)
         if host:
             shared.update(f"{channel}@{host}" for channel in channels)
