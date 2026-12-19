@@ -292,6 +292,7 @@ async def report() -> dict:
             if (reason := home_refusal(row["seat"], row["project"], stored, projects))
         ],
         "seat_homes": [dict(row) for row in homes if not spelled_project(row["seat"])],
+        "pinned_role_homes": [dict(row) for row in homes if spelled_project(row["seat"])],
         "contested_seats": [row["seat"] for row in homes if row["project"] is None],
         "seat_merge_snapshots": [
             {"seat": row["seat"], **{key: json.loads(row[key]) if row[key] else None
@@ -310,12 +311,19 @@ async def change_home(seat: str, project: str | None, actor: dict) -> None:
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
         await lock_names(conn, "seat", [seat])
-        if ("@" in seat or seat.startswith("machine:") or
-                await principal_addresses(conn, [seat]) or spelled_project(seat)):
+        if "@" in seat or seat.startswith("machine:") or await principal_addresses(conn, [seat]):
             raise HTTPException(409, detail={"code": "seat_home_not_mutable"})
         namespace = settings.primary_namespace
+        stem = spelled_project(seat)
+        homes = await stored_homes(conn, [seat]) if stem or project is None else {}
+        if stem:
+            if seat not in homes:
+                raise HTTPException(409, detail={"code": "seat_home_not_mutable"})
+            if project is not None:
+                family = project_alias.family(project)
+                if not any(stem == name or stem.startswith(name + "-") for name in family):
+                    raise HTTPException(409, detail={"code": "seat_home_invalid_prefix"})
         if project is None:
-            homes = await stored_homes(conn, [seat])
             if seat in homes and homes[seat] is None:
                 raise HTTPException(409, detail={"code": "seat_home_contested"})
             await conn.execute("DELETE FROM seat_homes WHERE namespace = $1 AND seat = $2",

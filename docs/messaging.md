@@ -553,11 +553,15 @@ Its sender can still act on the messages they sent, and admins retain access.
 
 A seat ending in `-claude`, `-grok`, `-codex`, `-cursor`, or `-gpt`, with
 an optional ordinal of 2 or higher, belongs to the project spelled by the
-rest of its name. Project aliases share that home. Other flat seat names
-receive a stored role home on their first grant in report or enforce. A role
-home survives release and death. On entry into report or enforce, role names
-without a home are backfilled from seat records and retained history. Names
-with records in multiple project families become contested. Enforce allocates
+rest of its name. Project aliases share that home. For numbered role seats
+such as `app-review-codex-2`, the longest known project prefix wins until
+the first matching role grant pins the home, even in off mode. A later
+project with a longer prefix cannot displace the pin.
+
+Other flat seat names receive a stored home on their first grant in report
+or enforce. On entry into either mode, these names are backfilled from seat
+records and retained history. Names with records in multiple project families
+become contested. Stored homes survive release and death. Enforce allocates
 another seat for a contested or foreign home.
 
 On entry into report or enforce, duplicate records within a project family
@@ -567,12 +571,14 @@ Claims, releases, and death certificates then use the canonical project.
 A project named after another family's ordinal or lane gives its occupants
 access through their exact seats only.
 
-In report or enforce, the admin report includes `seat_homes`,
+In report or enforce, the admin report lists numbered role pins in
+`pinned_role_homes` and other stored homes in `seat_homes`. It also includes
 `contested_seats`, `seat_merge_snapshots`, and `home_refused_seats`.
-An admin can set a role home with
-`PUT /admin/inbox-authz/seat-homes/{seat}?project={project}` or clear an
-uncontested role home by omitting the project. Changes enter the audit log.
-Off mode leaves stored homes untouched.
+An admin can set a flat role home or move an existing pin with
+`PUT /admin/inbox-authz/seat-homes/{seat}?project={project}`. The new project
+or one of its aliases must match the start of the pinned name on a hyphen
+boundary. Omit the project to clear an uncontested home. Clearing a pin
+restores longest-prefix inference. Changes enter the audit log.
 
 Provider names used on new claims must be single tokens of lowercase letters
 and digits in enforce mode. Report records other provider names and accepts
