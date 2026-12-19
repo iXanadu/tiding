@@ -647,6 +647,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   own machine address without a seat claim. Each needs a held address (an
   alias, or a rule for role and machine addresses) before enforce. Measured
   counts are in project memory (report/authz-1-report-mode-first-90min).
+  (d) Launched seats granted in report mode onto names that still held
+  earlier sessions' open mail carry a durable mailbox block; under enforce
+  they get no mail to their seat name, new mail included (2026-12-19: 32
+  blocked names, 20 held live). Options and counts: project memory
+  analysis/authz-enforce-ready-1; the choice is with the launcher's PM and
+  the owner.
   Design proposal: proposal/authz-enforce-ready-1; ruling:
   decision/authz-enforce-ready-1-ruling-2026-12-09 (role defect building as
   AUTHZ-ROLE-HOLD-1; the rest waits for enforce prep, no client changes).
