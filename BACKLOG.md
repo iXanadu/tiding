@@ -743,12 +743,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
-- **SEAT-HOME-ROLE-1** *(DEGRADING, found 2026-12-19, building; blocks the
-  enforce flip)* Under enforce, a launched seat named
-  `<project>-<role-task>-<provider>-<n>` is refused on its own claim and its
-  inbox reads empty: the seat-home rule reads the role part as the project.
-  Production runs report mode, so today it only logs. Analysis: project
-  memory analysis/seat-assign-3-enforce.
+- **SEAT-HOME-PIN-1** *(DEGRADING, found 2026-12-19 in SEAT-HOME-ROLE-1 review;
+  BLOCKS the enforce flip)* A seat's home is inferred from the projects known
+  at claim time, and any principal can make a new project known by claiming
+  in it. Under enforce, registering a longer project name can take over
+  role-seat names under it and make a live seat holding one deaf at its next
+  heartbeat. Pin the home at first grant, or limit which claims may add a
+  known project. Review: project memory review/seat-home-role-1-r1 (I1, N1).
 
 - **SEAT-CONT-NULL-1** *(DEGRADING, found 2026-12-19 in SEAT-ASSIGN-3 review;
   before the enforce flip)* Under enforce, the duplicate-row cleanup for an
