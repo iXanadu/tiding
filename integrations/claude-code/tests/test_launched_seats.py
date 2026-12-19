@@ -551,3 +551,30 @@ async def test_hand_started_explicit_seat_supersedes_foreign_env(launch, registr
     registry.assert_awaited_once()
     assert not identity.ASSIGNMENT_REFUSAL
     assert_seat("auditor")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, "unknown"), ("  ", "unknown"), (" ClAuDe ", "claude"),
+    (" GROK ", "grok"), ("Codex ", "codex"), (" Cursor", "cursor"),
+])
+async def test_provider_on_heartbeat_and_status(launch, registry, monkeypatch, raw, expected):
+    lane = "proj-" + ("claude" if expected == "unknown" else expected)
+    directory = launch(provider=raw, assigned=lane)
+    registry.return_value = {"seat": lane + "-2"}
+    presence = AsyncMock(return_value={})
+    monkeypatch.setattr(srv._client, "presence_update", presence)
+    monkeypatch.setattr(srv, "_last_heartbeat", 0)
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=""))
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+
+    await srv._heartbeat(str(directory))
+    assert registry.await_args.kwargs["provider"] == expected
+    assert registry.await_args.kwargs["preferred_seat"] is None
+    assert presence.await_args.kwargs["provider"] == expected
+    assert srv._EXIT_NOTICE["lane"] == lane
+    status = await srv.memory_status()
+    hints = [line for line in status.splitlines() if "ENGRAM_PROVIDER" in line]
+    if expected == "unknown":
+        assert len(hints) == 1 and "unset" in hints[0] and "ENGRAM_PROVIDER=" in hints[0]
+    else:
+        assert not hints

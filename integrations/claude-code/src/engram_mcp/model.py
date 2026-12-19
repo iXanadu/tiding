@@ -20,9 +20,7 @@ TWO RULES SHAPE THIS MODULE.
    which — a reader then cannot tell "ran an unknown model" from "we didn't look".
    That exact half-fed field was found on a peer's wire the same night. So every
    answer carries a SOURCE, and an unknown model is reported as unknown rather
-   than defaulted. ``resolve_provider`` may fall back to a historical default
-   because a wrong provider is merely imprecise; a wrong MODEL would be a false
-   provenance claim, so there is no default here.
+   than defaulted.
 """
 
 from __future__ import annotations
@@ -153,7 +151,7 @@ def resolve_model(provider: str | None = None) -> tuple[str | None, str]:
 
         provider = resolve_provider()
 
-    if provider == "claude":
+    if provider in ("claude", "unknown"):
         path = _claude_transcript()
         if path is not None:
             found = _tail_model(path)

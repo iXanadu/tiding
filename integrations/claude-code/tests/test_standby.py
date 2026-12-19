@@ -36,6 +36,7 @@ async def call_tool(tool_name, **arguments):
 
 @pytest.fixture
 async def bridge(monkeypatch, respx_mock):
+    monkeypatch.setenv("ENGRAM_PROVIDER", "claude")
     monkeypatch.setattr(client_module, "asyncio", SimpleNamespace(sleep=AsyncMock()))
     monkeypatch.setattr(server.settings, "memory_api_token", "test-token")
     monkeypatch.setattr(server, "_last_heartbeat", 0.0)

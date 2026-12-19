@@ -2097,6 +2097,8 @@ async def presence_update(
     """
     identity = identity.lower()
     project = project.lower()
+    if not provider or not provider.strip():
+        provider = "unknown"
     key = f"presence/{identity}"
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
@@ -2250,7 +2252,7 @@ async def presence_update(
         # explicitly because it currently works by construction, and the next
         # person to "fix" this by carrying the whole prior dict forward would
         # silently resurrect every farewell the session had already disproved.
-        value = f"{identity} [{provider or 'unknown'}] {state} on {project}"
+        value = f"{identity} [{provider}] {state} on {project}"
         # Heartbeat timestamp rides last_used_at (no updated_at column).
         updated = await conn.execute(
             """

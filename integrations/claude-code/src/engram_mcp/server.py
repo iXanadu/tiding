@@ -882,7 +882,7 @@ async def _refresh_seat_registration(
         # base name is the lowest candidate either way. Continuity is
         # untouched — a session's held row is found by session_key before
         # allocation ever looks at preferences.
-        implicit_lane = f"{project}-{resolve_provider()}"
+        implicit_lane = f"{project}-{session_identity.lane_provider()}"
         send_preferred = preferred
         if preferred == implicit_lane and not runtime:
             send_preferred = None
@@ -1430,8 +1430,9 @@ def _wake_readers_missing() -> bool:
 
 def _wake_stream_banner() -> str:
     """⛔ when this session's wake stream is NOT covered — it will not be
-    woken by mail until a reader is attached. Claude-only: the attach command
-    never returns, so it is safe ONLY under a background stream tool
+    woken by mail until a reader is attached. Hand-started Claude may lack a
+    provider declaration. The attach command never returns, so it is safe
+    ONLY under a background stream tool
     (Monitor). A harness without one (grok/cursor/codex) must not be told to
     run it — its launcher owns the reader (the FIFO path is derived from the
     session key the launcher injected) — and would hang a foreground shell
@@ -1443,7 +1444,7 @@ def _wake_stream_banner() -> str:
     if st not in ("covered", "expired", "unheld"):
         _SHOWN_ONCE.discard("banner:wake")   # next uncovered episode is full again
         return ""
-    if resolve_provider() != "claude" or (st == "covered" and _wake_by_launcher()):
+    if resolve_provider() not in ("claude", "unknown") or (st == "covered" and _wake_by_launcher()):
         return ""
     attach = _watcher_attach_command()
     if not attach:
@@ -2409,6 +2410,9 @@ def _standby_status(health: dict, identity: dict | None, identity_error: Excepti
 async def memory_status() -> str:
     """Check the health of the memory service and show connection status."""
     warning = _client.standby_warning
+    if not os.environ.get("ENGRAM_PROVIDER", "").strip():
+        hint = "Provider unset (unknown). Set ENGRAM_PROVIDER=<provider> in the bridge environment."
+        warning = f"{warning}\n{hint}" if warning else hint
     launcher_line = ""
     if session_identity.ASSIGNMENT_REFUSAL:
         launcher_line = session_identity.ASSIGNMENT_REFUSAL

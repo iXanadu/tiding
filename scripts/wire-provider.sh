@@ -9,7 +9,7 @@
 #      - accepts a raw token via --token.
 #   2. Verifies the token end-to-end against the server (/whoami).
 #   3. Prints the EXACT registration snippet for the provider's config —
-#      the only line a provider config should carry is the selector.
+#      the selector and harness name belong in the bridge environment.
 #
 # It deliberately does NOT edit provider config files (~/.claude.json,
 # ~/.grok/config.toml, …) — those belong to their harnesses; you paste the
@@ -90,14 +90,12 @@ echo "── Paste into the provider's config ───────────�
 case "$KIND" in
   claude)
     cat <<EOF
-# ~/.claude.json → mcpServers (env block stays EMPTY if this box's default
-# identity IS '$NAME' via the legacy ~/.config/engram/identity symlink;
-# otherwise add the selector):
+# ~/.claude.json → mcpServers
 "claude-memory": {
   "type": "stdio",
   "command": "<pyenv>/versions/cc-memory-3.12/bin/python",
   "args": ["-m", "engram_mcp.server"],
-  "env": { "ENGRAM_IDENTITY": "$NAME" }
+  "env": { "ENGRAM_IDENTITY": "$NAME", "ENGRAM_PROVIDER": "claude" }
 }
 EOF
     ;;
@@ -111,6 +109,7 @@ enabled = true
 
 [mcp_servers.engram.env]
 ENGRAM_IDENTITY = "$NAME"
+ENGRAM_PROVIDER = "grok"
 EOF
     ;;
   http|*)
@@ -125,5 +124,4 @@ EOF
     ;;
 esac
 echo "──────────────────────────────────────────────────────────────────────"
-echo "Rules: the selector is the ONLY engram line a provider config carries."
 echo "Never set memory_namespace / memory_read_namespaces — the token decides."

@@ -1344,7 +1344,7 @@ class SeatClaimRequest(BaseModel):
     # the bridge from its harness parent process.
     session_key: str = Field(max_length=MAX_ADDR)
     project: str = Field(max_length=MAX_ADDR)
-    provider: str = Field(default="claude", max_length=MAX_ADDR)
+    provider: str = Field(default="unknown", max_length=MAX_ADDR)
     # Per-PROCESS nonce. With session_key it forms IDENTITY: a known key
     # arriving with a different nonce while the holder is still live means two
     # processes share one key, not that one restarted.

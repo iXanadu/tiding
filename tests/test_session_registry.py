@@ -1651,7 +1651,8 @@ async def test_lane_as_seat_rejected_only_under_reservation(
 
 
 @pytest.mark.asyncio
-async def test_successor_inherits_cursor_on_empty_lane(client, db_pool):
+@pytest.mark.parametrize("provider", ["claude", "unknown"])
+async def test_successor_inherits_cursor_on_empty_lane(client, db_pool, provider):
     """Succession: predecessor certified dead, lane empty → the new
     occupant's read-state materializes the cursor (existing read semantics,
     recorded on the cursor row for forensics)."""
@@ -1662,27 +1663,31 @@ async def test_successor_inherits_cursor_on_empty_lane(client, db_pool):
     # predecessor's seat row released (clean stop)
     await client.post("/session/release", json={
         "session_key": "old-1", "project": PROJ})
-    r = await _claim(client, "new-1", host="hosta")
+    r = await _claim(client, "new-1", host="hosta", provider=provider,
+                     preferred_seat=f"{PROJ}-successor")
     seat = r.json()["seat"]
     rb = await _read_by(db_pool, "inbox/p3")
     assert f"{seat}@hosta" in rb, "successor inherited the lane cursor"
 
 
 @pytest.mark.asyncio
-async def test_live_colleague_blocks_inheritance(client, db_pool):
+@pytest.mark.parametrize("provider", ["claude", "unknown"])
+async def test_live_colleague_blocks_inheritance(client, db_pool, provider):
     """Problem-1 rule: a live colleague on the lane means the new reader
     starts with EMPTY personal acks — inheriting would steal unread mail
     from a living session."""
     await _clear_lane4(db_pool)
     await _mail(db_pool, PROJ, "inbox/p4",
-                read_by=[f"{PROJ}-claude@hosta"])
+                read_by=[f"{PROJ}-claude-9@hosta"])
     # colleague occupies the lane with fresh presence
-    c = await _claim(client, "alive-1", host="hosta")
+    c = await _claim(client, "alive-1", host="hosta", provider=provider,
+                     preferred_seat=f"{PROJ}-colleague")
     alive_seat = c.json()["seat"]
-    await client.post("/memory/presence", json={
-        "identity": alive_seat, "project": PROJ})
+    beat = await client.post("/memory/presence", json={
+        "identity": alive_seat, "project": PROJ, "state": "running", "provider": provider})
+    assert beat.status_code == 200
     await _cert(client, session_key="old-2", seat=f"{PROJ}-claude-9")
-    r = await _claim(client, "new-2", host="hosta")
+    r = await _claim(client, "new-2", host="hosta", preferred_seat=f"{PROJ}-successor")
     seat = r.json()["seat"]
     rb = await _read_by(db_pool, "inbox/p4")
     assert f"{seat}@hosta" not in rb, "live colleague must block inheritance"
@@ -1844,3 +1849,42 @@ async def test_assigned_reconnect_visible_in_roster_and_register(client, db_pool
     for response in (roster, register):
         assert response.json()["entries"][0]["assigned_by"] == "launcher"
     await _clear(db_pool)
+
+
+@pytest.mark.asyncio
+async def test_provider_metadata_and_delivery(client, db_pool):
+    await _clear(db_pool)
+    original = f"{PROJ}-claude"
+    seat = f"{original}-2"
+    for address, fields in [(original, {"provider": "claude"}), (seat, {})]:
+        claim = await client.post("/session/claim", json={
+            "session_key": address, "project": PROJ, **fields})
+        assert claim.status_code == 200
+        assert claim.json()["seat"] == address
+        beat = await client.post("/memory/presence", json={
+            "identity": address, "project": PROJ, "state": "running",
+            "session_nonce": address, **fields})
+        assert beat.status_code == 200
+
+    reader = {"listen_set": [seat], "reader_identity": f"{seat}@host"}
+    sent = await client.post("/memory/send", json={
+        "to": seat, "from_": "peer", "subject": "probe", "body": "hello"})
+    assert sent.status_code == 200
+    wake = await client.post("/memory/wake", json={
+        "to": seat, "from_": "peer", "ref": "huddle/probe"})
+    assert wake.status_code == 200
+    poll = await client.post("/memory/wake/poll", json={**reader, "timeout_seconds": 0})
+    assert poll.json()["wakes"][0]["ref"] == "huddle/probe"
+    inbox = await client.post("/memory/inbox", json=reader)
+    assert inbox.json()["messages"][0]["body"] == "hello"
+
+    roster = await client.post("/memory/roster", json={"project": PROJ})
+    register = await client.get("/session/addresses", params={"project": PROJ})
+    await db_pool.execute("DELETE FROM memories WHERE scope='wake' AND user_id=$1", seat)
+    await _clear(db_pool)
+    entries = {e["identity"]: e for e in roster.json()["entries"]}
+    assert {name: e["provider"] for name, e in entries.items()} == {
+        original: "claude", seat: "unknown"}
+    assert entries[seat]["providers_seen"] == ["unknown"]
+    assert {e["address"]: e["provider"] for e in register.json()["entries"]} == {
+        original: "claude", seat: "unknown"}

@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -227,4 +229,14 @@ async def test_seat_header_follows_session_on_tools_and_watcher(mock_api, client
 
     assert [call.request.headers.get("X-Engram-Seat") for call in mock_api.calls] == [
         None, "worker-1", "worker-2", "worker-3",
+    ]
+
+
+async def test_omitted_provider_on_client_requests(mock_api, client):
+    claim = mock_api.post("/session/claim").respond(json={"seat": "example-claude"})
+    beat = mock_api.post("/memory/presence").respond(json={"status": "ok"})
+    await client.session_claim(session_key="session", project="example")
+    await client.presence_update(identity="example-claude", project="example")
+    assert [json.loads(route.calls.last.request.content)["provider"] for route in (claim, beat)] == [
+        "unknown", "unknown",
     ]
