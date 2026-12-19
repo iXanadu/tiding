@@ -626,6 +626,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **STANDBY-PROBE-1** *(DEGRADING, found 2026-12-19)* Nothing alerts when the
+  read-only standby's SEARCH fails; only its /health is watched, and /health
+  stayed ok through a past multi-day crash loop. Wanted: a periodic
+  authenticated read (search + get) against the standby that alerts on
+  non-200, plus the unit's restart count. Detail: project memory
+  backlog/standby-probe-1.
+- **STANDBY-REROLL-1** *(DEGRADING, found 2026-12-19)* The standby trails the
+  primary by many commits; reads work today because every schema change since
+  is additive. Add a "re-roll the standby?" step to the deploy checklist for
+  any schema change, and re-roll it to the primary's SHA at the next
+  operator window.
+
 - **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
   blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
   legitimate readers that enforce would make deaf: (a) admin-workspace
