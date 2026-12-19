@@ -1314,14 +1314,16 @@ async def seat_claim(
                             for row in ordered:
                                 if row["key"] == held["key"]:
                                     continue
-                                if (authz and authz.checking and not authz.admin
-                                        and _md(row).get("claimant_principal") != caller):
+                                duplicate = _md(row)
+                                claimant = duplicate.get("claimant_principal")
+                                if (checking and not authz.admin
+                                        and claimant is not None and claimant != caller):
                                     if authz.refuse(
                                         "seat_claimant_required", row["key"].removeprefix("seat/"),
                                         site="claim.duplicate", partial=True,
                                     ):
                                         continue
-                                if _md(row).get("session_nonce") != session_nonce:
+                                if duplicate.get("session_nonce") != session_nonce:
                                     continue  # not provably mine — never free another's seat
                                 dupe = row["key"].removeprefix("seat/")
                                 if await _address_holds_mail(conn, dupe):
