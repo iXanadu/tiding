@@ -765,7 +765,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   tests/test_backup_manifest.py (3 cases incl. test_count_failure_keeps_dump_
   without_manifest[truncated_copy]) failed once in a full server run while
   another project's suites loaded the box; the file passes alone (10/10) and
-  the full rerun passed. Likely timing-sensitive: find the wait it depends on.
+  the full rerun passed. Recurred 2026-12-19 08:24 ET in a full run on an idle
+  box (no booking, load ~3), so it is test-order dependent, not load: find the
+  state an earlier test leaves behind (env, PATH, DB, cwd).
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
