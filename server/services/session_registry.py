@@ -634,7 +634,7 @@ def _breathing_seats(rows, now, exclude_nonce: str | None = None) -> set[str]:
 
 
 async def inbox_autoresolve_dead_seats(batch_size: int = 1000) -> int:
-    """Resolve old mail only where mail itself is blocking reuse of a seat."""
+    """Resolve old seat-to-seat mail only where it blocks reuse of the recipient."""
     from server.config import settings
 
     if batch_size <= 0:
@@ -643,19 +643,32 @@ async def inbox_autoresolve_dead_seats(batch_size: int = 1000) -> int:
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
         mail = await conn.fetch(
             f"""
-            WITH old AS (
-                SELECT id, split_part(user_id, '@', 1) AS seat, created_at
+            WITH reserved AS ({PRINCIPAL_ADDRESSES_SQL}), old AS (
+                SELECT id, created_at, split_part(user_id, '@', 1) AS seat,
+                       split_part(lower(trim(metadata->>'from')), '@', 1) AS sender
                 FROM memories WHERE {_OPEN_MAIL}
                   AND created_at <= now() - make_interval(hours => $3)
+                  AND NOT EXISTS (
+                      SELECT FROM reserved WHERE address = lower(trim(metadata->>'from'))
+                  )
+                  AND metadata->>'relayed_from' IS NULL
+                  AND COALESCE(metadata->>'intent', '') NOT IN ('escalate', 'authority-directive')
+            ), addresses AS (
+                SELECT seat FROM old UNION SELECT sender FROM old
+            ), eligible AS (
+                SELECT seat, seat IN (
+                    SELECT seat FROM seat_claimants WHERE namespace = $1
+                ) AS claimed
+                FROM addresses a
+                WHERE seat <> '' AND NOT starts_with(seat, 'machine:')
+                  AND NOT (seat = ANY($5::text[]))
+                  AND NOT EXISTS (SELECT FROM address_roles WHERE role = a.seat)
+                  AND NOT EXISTS (SELECT FROM reserved WHERE address = a.seat)
             )
-            SELECT id, seat, seat IN (
-                SELECT seat FROM seat_claimants WHERE namespace = $1
-            ) AS claimed
+            SELECT old.*, r.claimed, s.claimed AS sender_claimed
             FROM old
-            WHERE NOT starts_with(seat, 'machine:')
-              AND NOT (seat = ANY($5::text[]))
-              AND NOT EXISTS (SELECT FROM address_roles WHERE role = old.seat)
-              AND NOT EXISTS (SELECT FROM ({PRINCIPAL_ADDRESSES_SQL}) p WHERE p.address = old.seat)
+            JOIN eligible r ON r.seat = old.seat
+            JOIN eligible s ON s.seat = old.sender
             ORDER BY created_at, id
             """,
             INBOX_NAMESPACE, INBOX_SCOPE, INBOX_STALE_AFTER_HOURS, INBOX_OPEN,
@@ -664,11 +677,15 @@ async def inbox_autoresolve_dead_seats(batch_size: int = 1000) -> int:
         if not mail:
             return 0
         roots = await seat_homes.known_projects(conn)
-        candidates = set()
-        for seat, claimed in {(r["seat"], r["claimed"]) for r in mail}:
+        addresses = {(r["seat"], r["claimed"]) for r in mail}
+        addresses.update((r["sender"], r["sender_claimed"]) for r in mail)
+        agents = set()
+        for seat, claimed in addresses:
             node = _parse_tree_node(seat, roots)
             if (node and node[0] == "incarnation") or (not node and claimed):
-                candidates.add(seat)
+                agents.add(seat)
+        mail = [r for r in mail if r["sender"] in agents]
+        candidates = {r["seat"] for r in mail if r["seat"] in agents}
         if not candidates:
             return 0
 
