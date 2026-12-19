@@ -1117,6 +1117,45 @@ async def test_a_session_owning_two_rows_gets_one_stable_address(client, db_pool
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode, claimant, nonce, mail, keep", [
+    ("enforce", None, "N", False, False),
+    ("enforce", "peer", "N", False, True),
+    ("enforce", "caller", "N", False, False),
+    ("enforce", None, "N", True, True),
+    ("enforce", "peer", "N", True, True),
+    ("enforce", "caller", "N", True, True),
+    ("enforce", None, "other", False, True),
+    ("report", None, "N", False, False),
+    ("report", "peer", "N", False, False),
+    ("off", "peer", "N", False, False),
+])
+async def test_duplicate_retirement(db_pool, caplog, mode, claimant, nonce, mail, keep):
+    await _clear(db_pool)
+    owner = Decision("/session/claim", {"name": "caller"}, "enforce")
+    held = await seat_claim("same", PROJ, "claude", session_nonce="N", authz=owner)
+    prior = Decision("/session/claim", {"name": claimant}, "enforce") if claimant else None
+    dupe = (await seat_claim("second", PROJ, "claude", session_nonce=nonce, authz=prior))["seat"]
+    await db_pool.execute(
+        "UPDATE memories SET metadata = metadata || $1::jsonb "
+        "WHERE scope='seat' AND project=$2 AND key=$3",
+        json.dumps({"session_key": "same"}), PROJ, f"seat/{dupe}",
+    )
+    if mail:
+        await _mail(db_pool, dupe, "inbox/duplicate")
+
+    caller = Decision("/session/claim", {"name": "caller"}, mode)
+    result = await seat_claim("same", PROJ, "claude", session_nonce="N", authz=caller)
+    assert result["seat"] == held["seat"]
+    assert await db_pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM memories WHERE scope='seat' AND project=$1 AND key=$2)",
+        PROJ, f"seat/{dupe}",
+    ) == keep
+    if mode == "report":
+        assert ("seat_claimant_required" in caplog.text) == (claimant == "peer")
+    await _clear(db_pool)
+
+
+@pytest.mark.asyncio
 async def test_collapsing_duplicates_never_frees_a_seat_holding_mail(client, db_pool):
     """R8 outranks tidiness, in the new collapse path too.
 
