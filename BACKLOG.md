@@ -753,6 +753,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
+- **ASSIST-WAIT-DOC-1** *(DEGRADING, found 2026-12-19 from a hosted assistant's
+  watcher gaps)* docs/assistants.md does not say how a client calling
+  POST /memory/inbox/wait must size its own HTTP timeout. One hosted assistant
+  requested a 90 s wait, closed early (edge logged 499) and then stalled for
+  about an hour. Document: client timeout longer than timeout_seconds, whole
+  request under the edge's 100 s limit (e.g. wait 60, client 75), re-arm with
+  backoff, presence beat on its own timer.
+
 - **TEST-FLAKE-BACKUP-1** *(DEGRADING, found 2026-12-19 on merged tip 310b4d2)*
   tests/test_backup_manifest.py (3 cases incl. test_count_failure_keeps_dump_
   without_manifest[truncated_copy]) failed once in a full server run while
