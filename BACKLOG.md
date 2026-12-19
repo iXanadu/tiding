@@ -626,14 +626,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **WAKE-FIFO-SWEEP-1** *(DEGRADING, found 2026-12-19, building)* Each
-  bridge session leaves a wake FIFO and log behind forever; one box holds
-  thousands. Sweep pairs that are old AND held by no process, never a live
-  but quiet session's. Order: project memory order/wake-fifo-sweep-1.
-- **PROVIDER-DEFAULT-1** *(DEGRADING, found 2026-12-19, building)* A seat
-  whose launcher set no provider is recorded and shown as one specific
-  provider. Store and show it as unknown; behaviour unchanged. Order: project
-  memory order/provider-default-1.
 - **STANDBY-PROBE-1** *(DEGRADING, found 2026-12-19)* Nothing alerts when the
   read-only standby's SEARCH fails; only its /health is watched, and /health
   stayed ok through a past multi-day crash loop. Wanted: a periodic
