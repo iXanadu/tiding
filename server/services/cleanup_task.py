@@ -94,9 +94,11 @@ async def inbox_autoresolve_loop() -> None:
                     logger.info(
                         f"Inbox auto-resolve drained {resolved} read+stale messages"
                     )
+                drained = await session_registry.inbox_autoresolve_dead_seats()
+                logger.info("Inbox dead-seat sweep resolved=%d", drained)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Error during inbox stale auto-resolve")
+                logger.exception("Error during inbox auto-resolve")
     except asyncio.CancelledError:
         logger.info("Inbox stale auto-resolve task cancelled")

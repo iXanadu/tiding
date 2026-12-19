@@ -679,14 +679,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (building) and DEAD-MAIL-AUTOCLOSE-1.
   · Status: IN-PROGRESS · Root: launcher allocator × claim inheritance · Found: enforce switch
 
-- **DEAD-MAIL-AUTOCLOSE-1** *(DEGRADING, owner ruling 2026-12-19)* Unread
-  mail on a seat name whose session is gone stays open forever: the stale
-  auto-resolve only drains READ mail. Such names stay parked, so ordinals
-  climb (one project used 57 in three days). Wanted: resolve, restorably and
-  attributed to the system, open mail on a seat name 72 h after its session
-  is confirmed dead (death certificate or released row), never while a live
-  holder exists. A one-off manual pass closed 1,534 messages on 2026-12-19.
-  · Status: OPEN · Root: inbox lifecycle · Found: enforce switch
+- **TEST-ISOLATION-2** *(DEGRADING, 2026-12-19)* Two server tests fail only
+  in the full suite or in a sandbox and pass alone: test_standby's unix-socket
+  connect (PermissionError in sandboxed runs) and
+  test_truncation_hint_names_the_writer_for_project_rows (empty result in the
+  full run). Both reproduce on unchanged base; probably test-order state.
+  · Status: OPEN · Root: tests · Found: builder suites
 
 - **ADMIN-ROLE-ALL-1** *(DEGRADING, owner question 2026-12-19)* The bare
   admin address cannot be given to anyone: a role holds exactly one
