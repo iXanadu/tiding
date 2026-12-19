@@ -673,8 +673,20 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   names were granted but deaf on their seat name. Fix proposed to the
   launcher's PM: engram exposes the marked names per project (non-admin)
   and the launcher counts them as taken. Alternatives: a distinct 409 reason
-  with retry, or clearing the marks.
-  · Status: OPEN · Root: launcher allocator × claim inheritance · Found: enforce switch
+  with retry, or clearing the marks. Owner ruled 2026-12-19: clean up dead
+  mail first, then option 2 (lowest ordinal that is free AND clean; the
+  launcher skips parked names). Engram half: the include_parked read
+  (building) and DEAD-MAIL-AUTOCLOSE-1.
+  · Status: IN-PROGRESS · Root: launcher allocator × claim inheritance · Found: enforce switch
+
+- **DEAD-MAIL-AUTOCLOSE-1** *(DEGRADING, owner ruling 2026-12-19)* Unread
+  mail on a seat name whose session is gone stays open forever: the stale
+  auto-resolve only drains READ mail. Such names stay parked, so ordinals
+  climb (one project used 57 in three days). Wanted: resolve, restorably and
+  attributed to the system, open mail on a seat name 72 h after its session
+  is confirmed dead (death certificate or released row), never while a live
+  holder exists. A one-off manual pass closed 1,534 messages on 2026-12-19.
+  · Status: OPEN · Root: inbox lifecycle · Found: enforce switch
 
 - **ADMIN-ROLE-ALL-1** *(DEGRADING, owner question 2026-12-19)* The bare
   admin address cannot be given to anyone: a role holds exactly one
