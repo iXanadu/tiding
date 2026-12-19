@@ -136,17 +136,18 @@ async def report_mail_blocked_seats() -> list[dict]:
     return [dict(row) for row in rows]
 
 
+PRINCIPAL_ADDRESSES_SQL = """
+SELECT name AS address, name FROM principals
+UNION ALL
+SELECT lower(a.alias) AS address, p.name FROM principal_aliases a
+JOIN principals p ON p.id = a.principal_id
+"""
+
+
 async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]:
     """Find reserved principal names and aliases, including inactive principals."""
     rows = await conn.fetch(
-        """
-        SELECT name AS address, name FROM principals
-        WHERE name = ANY($1::text[])
-        UNION ALL
-        SELECT lower(a.alias) AS address, p.name FROM principal_aliases a
-        JOIN principals p ON p.id = a.principal_id
-        WHERE lower(a.alias) = ANY($1::text[])
-        """,
+        f"SELECT * FROM ({PRINCIPAL_ADDRESSES_SQL}) names WHERE address = ANY($1::text[])",
         addresses,
     )
     reserved = {}
@@ -205,9 +206,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
                 words.add(seat["host"].lower())
     reserved = await principal_addresses(conn, list(words))
     projects = await seat_homes.known_projects(conn)
-    role_names = {name for name in words if name not in reserved
-                  and not seat_homes.spelled_project(name, projects)}
-    homes = await seat_homes.stored_homes(conn, role_names)
+    homes = await seat_homes.stored_homes(conn, words - reserved.keys())
 
     exact_seats = {}
     shared = set()

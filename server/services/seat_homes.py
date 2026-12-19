@@ -24,17 +24,17 @@ def lane_provider(provider: str) -> str:
     return "claude" if provider == "unknown" else provider
 
 
+_KNOWN_PROJECTS_SQL = """
+SELECT project FROM memories
+WHERE namespace = $1 AND scope IN ('project-root', 'seat')
+UNION SELECT project FROM seat_homes WHERE namespace = $1
+UNION SELECT old_name FROM project_aliases
+UNION SELECT new_name FROM project_aliases
+"""
+
+
 async def known_projects(conn) -> set[str]:
-    rows = await conn.fetch(
-        """
-        SELECT project FROM memories
-        WHERE namespace = $1 AND scope IN ('project-root', 'seat')
-        UNION SELECT project FROM seat_homes WHERE namespace = $1
-        UNION SELECT old_name FROM project_aliases
-        UNION SELECT new_name FROM project_aliases
-        """,
-        settings.primary_namespace,
-    )
+    rows = await conn.fetch(_KNOWN_PROJECTS_SQL, settings.primary_namespace)
     return {row["project"] for row in rows if row["project"]}
 
 
@@ -69,22 +69,48 @@ def home_refusal(
 ) -> str | None:
     if name in homes and homes[name] is None:
         return "seat_home_contested"
-    home = spelled_project(name, projects) or homes.get(name)
+    home = homes.get(name) or spelled_project(name, projects)
     if home is not None and project_alias.canonical(home) != project_alias.canonical(project):
         return "seat_home_mismatch"
     return None
 
 
-async def record_grant(conn, seat: str, project: str) -> None:
-    if spelled_project(seat) or "@" in seat or seat.startswith("machine:"):
-        return
-    from server.services.inbox_authz import principal_addresses
+async def record_grant(conn, seat: str, project: str, projects: set[str] | None) -> None:
+    from server.services.inbox_authz import PRINCIPAL_ADDRESSES_SQL
 
-    if await principal_addresses(conn, [seat]):
+    if "@" in seat or seat.startswith("machine:"):
+        return
+    stem = spelled_project(seat)
+    if stem:
+        family = project_alias.family(project)
+        if (not _ORDINAL.fullmatch(seat.rpartition("-")[2]) or stem in family
+                or not any(stem.startswith(member + "-") for member in family)):
+            return
+        if projects is None:
+            # Off mode has no claim snapshot. Check the longest prefix in
+            # the insert so a permissive grant cannot pin a foreign name.
+            await conn.execute(
+                f"""
+                INSERT INTO seat_homes (namespace, seat, project)
+                SELECT $1, $2, $3
+                WHERE NOT EXISTS (SELECT 1 FROM ({PRINCIPAL_ADDRESSES_SQL}) names WHERE address = $2)
+                  AND (SELECT project FROM ({_KNOWN_PROJECTS_SQL}) known
+                       WHERE starts_with($4, project || '-') OR project = $4
+                       ORDER BY length(project) DESC LIMIT 1) = ANY($5::text[])
+                ON CONFLICT DO NOTHING
+                """,
+                settings.primary_namespace, seat, project, stem, family,
+            )
+            return
+        if spelled_project(seat, projects) not in family:
+            return
+    elif projects is None:
         return
     await conn.execute(
-        """
-        INSERT INTO seat_homes (namespace, seat, project) VALUES ($1, $2, $3)
+        f"""
+        INSERT INTO seat_homes (namespace, seat, project)
+        SELECT $1, $2, $3
+        WHERE NOT EXISTS (SELECT 1 FROM ({PRINCIPAL_ADDRESSES_SQL}) names WHERE address = $2)
         ON CONFLICT DO NOTHING
         """,
         settings.primary_namespace, seat, project,
@@ -265,7 +291,7 @@ async def report() -> dict:
             for row in registrations if row["seat"] not in reserved
             if (reason := home_refusal(row["seat"], row["project"], stored, projects))
         ],
-        "seat_homes": [dict(row) for row in homes],
+        "seat_homes": [dict(row) for row in homes if not spelled_project(row["seat"])],
         "contested_seats": [row["seat"] for row in homes if row["project"] is None],
         "seat_merge_snapshots": [
             {"seat": row["seat"], **{key: json.loads(row[key]) if row[key] else None
