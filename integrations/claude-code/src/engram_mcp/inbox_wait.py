@@ -579,7 +579,8 @@ def _sweep_wake_dir(fd: int, directory: str, own: str) -> None:
 
     def snapshot(key: str) -> dict[str, os.stat_result]:
         result = {}
-        for suffix, check in ((".fifo", stat.S_ISFIFO), (".log", stat.S_ISREG)):
+        for suffix, check in ((".fifo", stat.S_ISFIFO), (".log", stat.S_ISREG),
+                              (".fifo.seat-wakes", stat.S_ISREG)):
             name = key + suffix
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -1496,6 +1497,10 @@ FAREWELL_ON_SIGNAL_WINDOW = 8.0
 FAREWELL_ON_SIGNAL_POLL = 0.5
 
 
+def _seat_wake_opener(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+
+
 class _WatchClaimState:
     """The watcher's side of one-seat-one-watch (docs/design/watch-claim.md v2).
 
@@ -1530,6 +1535,41 @@ class _WatchClaimState:
         self.fetched_through: str | None = None
         self.reported_through: str | None = None
         self.catch_up_after: str | None = None   # P4, set on a stolen grant
+        self.seat_granted_at: _dt.datetime | None = None
+
+    def restore_seat_wakes(self, seen: set) -> None:
+        # Release deletes the watch row and its fetched_through. Even on a
+        # steal that watermark covers every address and can lag a FIFO write.
+        # The session FIFO survives respawns. Keep only grant and message IDs.
+        if not _FIFO_PATH or not self.seat_granted_at:
+            return
+        try:
+            with open(_FIFO_PATH + ".seat-wakes", encoding="utf-8",
+                      errors="replace", opener=_seat_wake_opener) as f:
+                for line in f:
+                    try:
+                        grant, mid = json.loads(line)
+                        if grant == self.seat_granted_at.isoformat():
+                            seen.add(mid)
+                    except (ValueError, TypeError):
+                        continue
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"inbox-wait: cannot restore seat wakes ({exc})", file=sys.stderr)
+
+    def record_delivery(self, msg: dict, reader: str) -> None:
+        created = msg.get("created_at")
+        if created and (not self.fetched_through or created > self.fetched_through):
+            self.fetched_through = created
+        if (_FIFO_PATH and self.seat_granted_at
+                and (msg.get("to") or "").lower() in _own_addresses(reader)):
+            try:
+                with open(_FIFO_PATH + ".seat-wakes", "a", encoding="utf-8",
+                          opener=_seat_wake_opener) as f:
+                    print(json.dumps([self.seat_granted_at.isoformat(), msg["id"]]), file=f)
+            except OSError as exc:
+                print(f"inbox-wait: cannot save seat wake ({exc})", file=sys.stderr)
 
     async def release(self, client) -> bool:
         """Give the watch back on the way out (best-effort, nonce-guarded —
@@ -1595,6 +1635,7 @@ class _WatchClaimState:
                 # Mail after it may never have been emitted by anyone — the
                 # successor's first poll must EMIT that gap, not seed it.
                 self.catch_up_after = r.get("catch_up_after")
+                self.seat_granted_at = _parse_ts(r.get("seat_granted_at"))
                 return None
             if v == "partial-refused":
                 print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
@@ -1824,9 +1865,8 @@ async def _run(args) -> int:
     gone_seen = 0  # consecutive polls that positively observed the exit
 
     try:
-        # Default: only wake on mail that arrives AFTER the watcher starts — a
-        # startup watcher shouldn't immediately fire on the backlog the session
-        # already saw at /startup. --include-existing opts into the backlog too.
+        # A supervised seat starts receiving DMs at grant, even if its FIFO
+        # reader attaches later. Other mail keeps the arm-time boundary.
         #
         # LANE-3 exception (subsumes MSG-7's queued-directives line — one
         # arm-time surface, never two): pre-arm backlog on IMMORTAL addresses
@@ -1839,6 +1879,8 @@ async def _run(args) -> int:
         seen: set = set()
         if not args.include_existing:
             try:
+                if claim_state and args.follow:
+                    claim_state.restore_seat_wakes(seen)
                 backlog = await _poll(client, listen_set, reader_identity, seen)
                 occupant = reader_to_address(reader_identity or "")
                 anchor_project = derive_project_name(args.project_dir or None)
@@ -1849,24 +1891,31 @@ async def _run(args) -> int:
                 # during the expiry window landed in the successor's seed
                 # set and woke nobody, ever. Gap mail must never depend on a
                 # side path reaching back.
-                cua = getattr(claim_state, "catch_up_after", None) if claim_state else None
-                if cua:
-                    gap = [m for m in backlog
-                           if (m.get("created_at") or "") > cua]
-                    for m in gap:
+                cua = claim_state.catch_up_after if claim_state else None
+                grant = claim_state.seat_granted_at if claim_state and args.follow else None
+                own = _own_addresses(reader_identity) if grant and occupant != anchor_project else set()
+                remaining = []
+                gap_count = 0
+                for m in backlog:
+                    created = m.get("created_at") or ""
+                    # A displaced watch can predate this occupant. Its P4
+                    # cursor must never reopen the prior holder's seat DMs.
+                    if (m.get("to") or "").lower() in own:
+                        sent = _parse_ts(created)
+                        wake = (sent is not None and sent > grant
+                                and (m.get("intent") or "").strip().lower() != _AUTHORITY_INTENT)
+                    else:
+                        wake = bool(cua and created > cua)
+                        gap_count += wake
+                    if wake:
                         _emit(m)
-                        if claim_state is not None and m.get("created_at"):
-                            ft = claim_state.fetched_through
-                            if ft is None or m["created_at"] > ft:
-                                claim_state.fetched_through = m["created_at"]
-                    if gap:
-                        print(f"inbox-wait: P4 catch-up emitted {len(gap)} "
-                              f"gap message(s) newer than {cua}",
-                              file=sys.stderr, flush=True)
-                    backlog = [m for m in backlog
-                               if (m.get("created_at") or "") <= cua]
-                digest_hits = _emit_backlog_digest(
-                    backlog, occupant, anchor_project)
+                        claim_state.record_delivery(m, reader_identity)
+                    else:
+                        remaining.append(m)
+                if gap_count:
+                    print(f"inbox-wait: P4 catch-up emitted {gap_count} "
+                          f"gap message(s) newer than {cua}", file=sys.stderr, flush=True)
+                digest_hits = _emit_backlog_digest(remaining, occupant, anchor_project)
                 # Step 6: the subtree estate, own try — informational, never
                 # a wake, and a register hiccup must not cost the digest or
                 # the arm (an old server without ADDR-REG 404s here).
@@ -2044,10 +2093,8 @@ async def _run(args) -> int:
                 since = nxt
             for m in fresh:
                 _emit(m)
-                if claim_state is not None and m.get("created_at"):
-                    ft = claim_state.fetched_through
-                    if ft is None or m["created_at"] > ft:
-                        claim_state.fetched_through = m["created_at"]
+                if claim_state is not None:
+                    claim_state.record_delivery(m, reader_identity)
             if (args.follow and not used_fallback
                     and (wait_result or {}).get("status") == "ok"
                     and not fresh and not wakes):

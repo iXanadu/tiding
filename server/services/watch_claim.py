@@ -212,6 +212,19 @@ async def watch_claim(
     pool = await get_pool()
     async with pool.acquire() as conn:
         key = await _coalesce_shared_claim_key(conn, seat, key)
+        grant = {}
+        if seat_nonce:
+            granted_at = await conn.fetchval(
+                """
+                SELECT COALESCE(metadata->>'granted_at', metadata->>'claimed_at')
+                FROM memories
+                WHERE namespace=$1 AND scope='seat' AND user_id='global'
+                  AND key=$2 AND metadata->>'session_nonce'=$3
+                """,
+                WATCH_NAMESPACE, f"seat/{seat}", seat_nonce,
+            )
+            if granted_at:
+                grant["seat_granted_at"] = granted_at
         # Try the free-slot insert first; the 5-tuple unique key settles
         # same-instant races (one INSERT wins, the loser falls through).
         inserted = await conn.fetchval(
@@ -226,7 +239,7 @@ async def watch_claim(
         )
         if inserted:
             return {"verdict": "granted", "seat": seat, "key": key,
-                    "expiry_seconds": WATCH_EXPIRY_SECONDS}
+                    "expiry_seconds": WATCH_EXPIRY_SECONDS, **grant}
 
         # Occupied. Steal iff expired OR delivery-dead — ONE CAS statement,
         # so a concurrent steal and a stalled holder's late beat cannot both
@@ -295,6 +308,7 @@ async def watch_claim(
         if stole:
             return {
                 "verdict": "granted", "seat": seat, "key": key, "stolen": True,
+                **grant,
                 # Why the incumbent lost, for the log line: the register
                 # says the claimant is the occupant and the incumbent was
                 # not (claim-follows-seat), vs. it simply went silent/mute.

@@ -565,3 +565,34 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
     assert await watch_status(seat) == last
     await _age_watch(db_pool, seat, WATCH_EXPIRY_SECONDS + 1)
     assert (await watch_status(seat))["state"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_watch_grant_tracks_seat_incarnation(db_pool):
+    from server.services.session_registry import seat_claim, seat_release
+
+    project = f"grant{uuid.uuid4().hex[:8]}"
+    args = dict(session_key=project, project=project, provider="codex", host="h")
+    first, second = mint_nonce(), mint_nonce()
+    seat = (await seat_claim(**args, session_nonce=first))["seat"]
+
+    watcher = mint_nonce()
+
+    async def claim(nonce):
+        return await watch_claim(seat, watcher, "bridge", "/tmp/p", _ls(seat),
+                                 seat_nonce=nonce)
+
+    try:
+        stranger = await claim(second)
+        assert "seat_granted_at" not in stranger
+        grant = await claim(first)
+        assert grant["stolen"]
+        start = grant["seat_granted_at"]
+        await seat_claim(**args, session_nonce=first)
+        await watch_release(seat, watcher)
+        assert (await claim(first))["seat_granted_at"] == start
+        assert (await seat_claim(**args, session_nonce=second))["seat"] == seat
+        assert (await claim(second))["seat_granted_at"] > start
+    finally:
+        await watch_release(seat, watcher)
+        await seat_release(session_key=project, project=project)
