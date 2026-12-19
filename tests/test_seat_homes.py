@@ -276,3 +276,53 @@ async def test_active_project_relabel_keeps_the_same_seat_record(secured_inbox, 
         await db_pool.execute("DELETE FROM memories WHERE project = $1", old)
         await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", old)
         await project_alias.refresh(force=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "report", "off"])
+async def test_assigned_role_heartbeat_and_delivery(secured_inbox, monkeypatch, caplog, mode):
+    client, project, actors = secured_inbox
+    monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+    seat = f"{project}-review-pd1-grok-2"
+    data = dict(claim_data(project), preferred_seat=seat, provider="grok", assigned_by="launcher")
+    assert await claim(client, actors["holder"], data) == seat
+    message = await send(client, actors["reader"], seat)
+    assert await claim(client, actors["holder"], data) == seat
+    listed = await inbox(client, actors["holder"], [seat])
+    assert [item["id"] for item in listed["messages"]] == [message]
+    assert "seat_home_mismatch" not in caplog.text
+    if mode != "off":
+        report = await home_report(client, actors["admin"])
+        for field in ("home_refused_seats", "seat_homes"):
+            assert all(row["seat"] != seat for row in report[field])
+
+
+@pytest.mark.asyncio
+async def test_assigned_home_uses_longest_project_prefix(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    app = f"{project}-app"
+    other = f"other-{project}"
+
+    def assigned(owner, name):
+        return dict(claim_data(owner), preferred_seat=name, assigned_by="launcher",
+                    provider=name.split("-")[-2], session_key=name)
+
+    try:
+        for owner, suffix in [(project, "codex-3"), (app, "codex-2"), (other, "claude-2")]:
+            seat = f"{owner}-{suffix}"
+            data = assigned(owner, seat)
+            assert await claim(client, actors["holder"], data) == seat
+            assert await release(client, actors["holder"], data) == seat
+
+        role = f"{app}-review-grok-2"
+        for owner, name in [(project, f"{app}-codex-2"), (project, role),
+                            (project, f"{other}-review-pd1-grok-2"), (other, f"{project}-grok-3"),
+                            (project, f"{project}x-review-grok-2")]:
+            response = await client.post("/session/claim", headers=actors["peer"],
+                                         json=assigned(owner, name))
+            assert response.status_code == 409, response.text
+            assert "seat_home_mismatch" in response.text
+        assert await claim(client, actors["holder"], assigned(app, role)) == role
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = ANY($1)", [app, other])
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = ANY($1)", [app, other])

@@ -631,17 +631,23 @@ async def _breathing_at(conn, seats: list[str], project: str,
     return out
 
 
-async def _claim_home_refusal(conn, seat: str, project: str) -> str | None:
+async def _claim_home_refusal(
+    conn, seat: str, project: str, projects: set[str] | None = None,
+) -> str | None:
     if "@" in seat or seat.startswith("machine:") or await principal_addresses(conn, [seat]):
         return "seat_address_collision"
-    homes = {} if seat_homes.spelled_project(seat) else await seat_homes.stored_homes(conn, [seat])
-    return seat_homes.home_refusal(seat, project, homes)
+    if projects is None:
+        projects = await seat_homes.known_projects(conn)
+    homes = {} if seat_homes.spelled_project(seat, projects) else await seat_homes.stored_homes(conn, [seat])
+    return seat_homes.home_refusal(seat, project, homes, projects)
 
 
-def _known_root_blocks(seat: str, project: str, roots: set[str], checking: bool) -> bool:
+def _known_root_blocks(
+    seat: str, project: str, roots: set[str], checking: bool, projects: set[str],
+) -> bool:
     if seat not in roots:
         return False
-    spelled = seat_homes.spelled_project(seat) if checking else None
+    spelled = seat_homes.spelled_project(seat, projects) if checking else None
     return spelled is None or project_alias.canonical(spelled) != project
 
 
@@ -934,7 +940,10 @@ async def seat_claim(
         if checking or assigned_seat:
             await transaction.enter_async_context(conn.transaction())
             await lock_names(conn, "session", [json.dumps([project, session_key])])
+        projects = await seat_homes.known_projects(conn) if checking else set()
         exact_nonce = bool(authz and authz.mode == "enforce")
+        # Root reservation is a hard gate even in report mode.
+        root_projects = projects if exact_nonce else set()
         # 1. Continuity: do I already hold a seat in this project?
         #
         # session_key means CONTINUITY, (key, nonce) means IDENTITY. A claim
@@ -1022,7 +1031,7 @@ async def seat_claim(
                         if assigned_seat and row["key"] != target:
                             continue
                         name = row["key"].removeprefix("seat/")
-                        reason = await _claim_home_refusal(conn, name, project)
+                        reason = await _claim_home_refusal(conn, name, project, projects)
                         if reason and authz.refuse(reason, name, partial=True):
                             continue
                         held_rows.append(row)
@@ -1152,6 +1161,7 @@ async def seat_claim(
                                         or is_reserved_root(preferred, project)
                                         or _known_root_blocks(
                                             preferred, project, await _fetch_known_roots(conn), checking,
+                                            root_projects,
                                         )):
                                     # Prefixes are shipped strings (WIRE-1: deployed
                                     # readers may match them) — lanes keep the exact
@@ -1182,7 +1192,7 @@ async def seat_claim(
                                 blocked = False
                                 report_mail_block = False
                                 if authz and authz.checking:
-                                    reason = await _claim_home_refusal(conn, preferred, project)
+                                    reason = await _claim_home_refusal(conn, preferred, project, projects)
                                     if reason:
                                         blocked = authz.refuse(reason, preferred, partial=True)
                                     if await _inheritance_would_be_refused(conn, preferred, project, authz):
@@ -1365,7 +1375,7 @@ async def seat_claim(
             # lane, so first occupants allocate from `<base>-2` upward.
             if (is_reserved_lane(seat, project)
                     or is_reserved_root(seat, project)
-                    or _known_root_blocks(seat, project, known_roots, checking)):
+                    or _known_root_blocks(seat, project, known_roots, checking, root_projects)):
                 if seat == distinct_preferred:
                     parked_reason = _PARKED_REASON_TEXT["reserved-root"] \
                         if not is_reserved_lane(seat, project) \
@@ -1373,7 +1383,7 @@ async def seat_claim(
                 continue
             async with seat_attempt(conn, authz, [seat, *previous_names]) as keep:
                 if checking:
-                    reason = await _claim_home_refusal(conn, seat, project)
+                    reason = await _claim_home_refusal(conn, seat, project, projects)
                     if reason and authz.refuse(reason, seat, partial=True):
                         if seat == distinct_preferred:
                             parked_reason = f"{reason}: the requested name belongs elsewhere"
