@@ -663,6 +663,22 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
   enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
 
+- **ENFORCE-ADMIN-DEAF-1** *(BLOCKING the enforce switch, found
+  2026-12-19 6:09 PM, 12 minutes into the second enforce window; rolled back
+  to report at 6:14)* Admin-workspace sessions take no seat, so
+  held_addresses gives them nothing but machine:<host> (a side effect of
+  other same-principal seats on that host). Mail to admin@<host>, admin@fleet
+  and bare admin is silently filtered out of their reads: the refusal is
+  partial, so there is no 4xx and request_log shows nothing.
+  The busiest admin address gets about 120 messages a day. Wanted: an admin-workspace
+  session holds admin, admin@<its host> and admin@fleet, proven by
+  something the client cannot forge (its own principal key, not the shared
+  provider key plus a project header). Also needed: a way to see partial
+  refusals under enforce (today they are logged only in report mode).
+  Before the next switch, check every partial would_refuse target in the
+  report log, not only 4xx.
+  · Status: OPEN · Root: held_addresses × seatless admin · Found: enforce window 2
+
 - **ENFORCE-MARKED-ASSIGN-1** *(BLOCKING the enforce switch, found
   2026-12-19 3:02 PM in the first enforce launches; enforce rolled back to
   report at 3:03)* The launcher assigns each new seat the lowest ordinal
@@ -690,7 +706,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   admin address cannot be given to anyone: a role holds exactly one
   principal, and the role-name guard refuses `admin` because it is also a
   project name. So under enforce no admin-workspace session hears bare
-  `admin` (their reads come back partial); admin@<host> is unaffected.
+  `admin` (their reads come back partial). admin@<host> is affected too:
+  see ENFORCE-ADMIN-DEAF-1.
   The owner asked why it would be one provider only. Wanted: bare `admin`
   reaches every admin-workspace session, whatever the provider (a
   multi-holder role, or a rule keyed on the admin workspace).
