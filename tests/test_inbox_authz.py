@@ -925,7 +925,7 @@ async def test_dead_seat_sweep_unparks_assigned_claim(secured_inbox, db_pool, mo
     client, project, actors = secured_inbox
     seat = project + "-codex-2"
     data = dict(claim_data(project), preferred_seat=seat, assigned_by="launcher")
-    await send(client, actors["reader"], seat + "@host")
+    await send(client, actors["reader"], seat + "@host", from_=project + "-claude-3")
     await db_pool.execute("UPDATE memories SET created_at = now() - interval '72 hours' "
                           "WHERE scope = 'inbox' AND user_id = $1", seat + "@host")
 
@@ -997,7 +997,7 @@ async def test_dead_seat_sweep_boundaries(secured_inbox, db_pool, monkeypatch):
             """INSERT INTO memories (namespace, scope, user_id, project, key, value,
                                      metadata, created_at)
                VALUES ($1,'inbox',$2,$3,$4,'',$5,now() - make_interval(hours => $6))""",
-            [(ns, name, project, str(i), json.dumps(md), age)
+            [(ns, name, project, str(i), json.dumps({"from": live, **md}), age)
              for i, (name, md, age) in enumerate(rows)],
         )
         assert await registry.inbox_autoresolve_dead_seats(batch_size=2) == 2
@@ -1009,11 +1009,63 @@ async def test_dead_seat_sweep_boundaries(secured_inbox, db_pool, monkeypatch):
         assert len(result) == len(rows)
         for row, (target, original, age) in zip(result, rows):
             md = json.loads(row["metadata"])
+            assert md.pop("from") == live
             assert row["user_id"] == target
             if target in expected and not original and age == 96:
                 assert md.pop("resolved_at")
                 assert md == {"status": "resolved", "resolved_by": "system:dead-seat-sweep"}
             else:
                 assert md == original, target
+    finally:
+        await db_pool.execute("DELETE FROM address_roles WHERE role=$1", role)
+
+
+@pytest.mark.asyncio
+async def test_dead_seat_sweep_requires_agent_sender(secured_inbox, db_pool, monkeypatch):
+    from server.services.session_registry import inbox_autoresolve_dead_seats
+
+    _, project, _ = secured_inbox
+    ns = settings.primary_namespace
+    await seat_claim(**claim_data(project))
+    target = project + "-codex-2"
+    sender = project + "-claude-3@host"
+    owner, role, custom = [project + suffix for suffix in ("-owner", "-role", "-custom")]
+    monkeypatch.setattr(settings, "owner_principal_name", owner)
+    principal = project + "-peer"
+    alias = project + "-codex-4"
+    await principal_service.add_alias(principal, alias.upper(), "test")
+    qualified = project + "-claude-3@other"
+    await principal_service.add_alias(principal, qualified.upper(), "test")
+    reserved = [owner, "admin", principal, alias, role, "machine:host", project, project + "-codex"]
+    await db_pool.executemany(
+        "INSERT INTO seat_claimants (namespace, project, seat) VALUES ($1,$2,$3)",
+        [(ns, project, name) for name in [*reserved, custom]],
+    )
+    protected = [{"from": name} for name in [
+        *reserved, "admin@host", qualified, project + "-unknown",
+    ]]
+    protected.extend([
+        {}, {"from": sender, "relayed_from": owner},
+        {"from": sender, "intent": "escalate"},
+        {"from": sender, "intent": "authority-directive"},
+    ])
+    eligible = [{"from": sender, "relayed_from": None}, {"from": custom}]
+    await db_pool.execute("INSERT INTO address_roles (role, holder) VALUES ($1,$2)", role, sender)
+    try:
+        await db_pool.executemany(
+            """INSERT INTO memories (namespace, scope, user_id, project, key, value,
+                                     metadata, created_at)
+               VALUES ($1,'inbox',$2,$3,$4,'',$5,now() - interval '72 hours')""",
+            [(ns, target, project, str(i), json.dumps(md))
+             for i, md in enumerate(protected + eligible)],
+        )
+        count = await inbox_autoresolve_dead_seats()
+        rows = await db_pool.fetch(
+            "SELECT metadata FROM memories WHERE scope='inbox' AND user_id=$1 ORDER BY id", target,
+        )
+        assert [json.loads(row["metadata"]).get("status") for row in rows] == (
+            [None] * len(protected) + ["resolved"] * len(eligible)
+        )
+        assert count == len(eligible)
     finally:
         await db_pool.execute("DELETE FROM address_roles WHERE role=$1", role)
