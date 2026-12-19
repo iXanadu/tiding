@@ -1198,6 +1198,8 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
     log_path = os.path.join(_wake_state_dir(), f"{safe}.log")
     _WATCHER_SUP["fifo"] = fifo
     _WATCHER_SUP["log"] = log_path
+    from engram_mcp.inbox_wait import start_wake_file_sweep
+    start_wake_file_sweep(fifo)
 
     backoff = 5.0
     displaced_failures = 0

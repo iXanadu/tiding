@@ -526,15 +526,131 @@ def _parse_lsof_F(blob: str, path: str) -> list[FifoHolder]:
     return holders
 
 
+def _run_lsof(args: list[str]):
+    import subprocess
+
+    return subprocess.run(["lsof", "-nP", *args], capture_output=True,
+                          text=True, timeout=8)
+
+
+def _wake_process_snapshot() -> tuple[str, set[int]]:
+    import subprocess
+
+    # macOS lsof can omit the device for a FIFO. An inode collision across
+    # volumes merely retains an extra file. Include every command, not just
+    # the known readers considered by the orphan-reader sweep.
+    files = _run_lsof(["-F", "i"])
+    commands = subprocess.run(["ps", "-axww", "-o", "command="],
+                              capture_output=True, text=True, timeout=8)
+    for result in (files, commands):
+        if result.returncode or result.stderr or not result.stdout.strip():
+            raise OSError(f"{result.args[0]} inspection incomplete")
+    inodes = {int(line[1:]) for line in files.stdout.splitlines()
+              if line.startswith("i") and line[1:].isdigit()}
+    if not inodes:
+        raise OSError("lsof returned no inodes")
+    return commands.stdout, inodes
+
+
+def _wake_sweep_error(exc: Exception) -> None:
+    print(f"inbox-wait: wake file sweep: {exc!r}", file=sys.stderr, flush=True)
+
+
+def _sweep_wake_dir(fd: int, directory: str, own: str) -> None:
+    import fcntl
+    import stat
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    now = time.time()
+    marker = ".wake-file-sweep"
+    try:
+        last = os.stat(marker, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
+    else:
+        if not stat.S_ISREG(last.st_mode) or last.st_nlink != 1 or now - last.st_mtime < 86400:
+            return
+        os.utime(marker, dir_fd=fd, follow_symlinks=False)
+
+    entries = set(os.listdir(fd))
+
+    def snapshot(key: str) -> dict[str, os.stat_result]:
+        result = {}
+        for suffix, check in ((".fifo", stat.S_ISFIFO), (".log", stat.S_ISREG)):
+            name = key + suffix
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if name in entries:
+                    raise
+                continue
+            if not check(info.st_mode) or info.st_mtime >= now - 7 * 86400:
+                return {}
+            result[name] = info
+        return result
+
+    keys = {key for key, ext in map(os.path.splitext, entries)
+            if ext in (".fifo", ".log") and key != own}
+    candidates = {}
+    for key in keys:
+        try:
+            if files := snapshot(key):
+                candidates[key] = files
+        except OSError as exc:
+            _wake_sweep_error(exc)
+    if not candidates:
+        return
+
+    commands, inodes = _wake_process_snapshot()
+    roots = {directory, os.path.realpath(directory)}
+    commands = "\n".join(line for line in commands.splitlines()
+                         if any(root in line for root in roots))
+    for key, files in candidates.items():
+        if any(info.st_ino in inodes for info in files.values()):
+            continue
+        if any(os.path.join(root, key + ext) in commands
+               for root in roots for ext in (".fifo", ".log")):
+            continue
+        try:
+            if snapshot(key) != files:
+                raise OSError(f"wake files changed during sweep: {key}")
+            for name in reversed(files):
+                os.unlink(name, dir_fd=fd)
+        except OSError as exc:
+            _wake_sweep_error(exc)
+
+
+def sweep_wake_files(fifo: str) -> None:
+    directory, name = os.path.split(fifo)
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _sweep_wake_dir(fd, directory, name.removesuffix(".fifo"))
+        finally:
+            os.close(fd)
+    except Exception as exc:
+        _wake_sweep_error(exc)
+
+
+def start_wake_file_sweep(fifo: str):
+    import threading
+
+    try:
+        worker = threading.Thread(target=sweep_wake_files, args=(fifo,), daemon=True)
+        worker.start()
+        return worker
+    except Exception as exc:
+        _wake_sweep_error(exc)
+
+
 def _list_fifo_holders_lsof(path: str) -> list[FifoHolder] | None:
     """WAKE-ORPHAN-1 F1: on macOS, `lsof -- <fifo>` returns nothing even
     while a cat is reading it. Listing this uid's open files and matching
     NAME (realpath) does see the FIFO (`lsof -p <cat>` shows `3r FIFO`)."""
-    import shutil
     import subprocess
-    lsof = shutil.which("lsof")
-    if not lsof:
-        return None
     try:
         # Do not pass the FIFO path: macOS lsof-by-path is empty for FIFOs
         # (F1). Do not dump every file this uid has open (seconds, and it
@@ -542,13 +658,11 @@ def _list_fifo_holders_lsof(path: str) -> list[FifoHolder] | None:
         # FIFO: cat (the orphan), the builtin-read shells, and Python
         # (this watcher / tests). Multiple -c are OR; -a ANDs that set
         # with -u.
-        cmd = [lsof, "-nP", "-a", "-u", str(os.getuid())]
+        cmd = ["-a", "-u", str(os.getuid())]
         for name in ("cat", "bash", "zsh", "sh", "python", "python3", "Python"):
             cmd.extend(["-c", name])
         cmd.extend(["-F", "pcufanR"])
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=8,
-        )
+        proc = _run_lsof(cmd)
     except (OSError, subprocess.TimeoutExpired):
         return None
     # lsof exits 1 when nobody matches — empty table, not unavailable.
