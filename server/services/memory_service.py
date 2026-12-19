@@ -575,7 +575,7 @@ async def memory_get(
                          or user_id in await held_addresses(conn, authz, [user_id]))
             )
             if not allowed:
-                authz.refuse("inbox_party_required", key)
+                authz.refuse("inbox_party_required", key, site="inbox.get")
         if row:
             if not settings.standby_mode:
                 await conn.execute(
@@ -1444,7 +1444,7 @@ async def inbox_send(
                 INBOX_NAMESPACE, INBOX_SCOPE, supersedes,
             )
             if not sender or not authz.name or sender["principal"] != authz.name:
-                authz.refuse("inbox_sender_required", supersedes)
+                authz.refuse("inbox_sender_required", supersedes, site="inbox.supersede")
         await conn.execute(
             """
             INSERT INTO memories
@@ -2436,7 +2436,7 @@ async def presence_farewell(identity: str, project: str,
                 smd = json.loads(smd)
             owner = (smd or {}).get("claimant_principal")
             if not authz.name or owner != authz.name:
-                authz.refuse("seat_claimant_required", identity)
+                authz.refuse("seat_claimant_required", identity, site="farewell.claimant")
         presence = await conn.fetchrow(
             """
             SELECT metadata FROM memories
@@ -3335,13 +3335,13 @@ async def _change_inbox(message_id: str, action: str, label: str | None,
         )
         if not row:
             if authz and authz.checking:
-                authz.refuse("inbox_party_required", message_id)
+                authz.refuse("inbox_party_required", message_id, site="inbox.missing")
             return False
         holder = False
         if authz and authz.checking:
             holder = row["user_id"] in await held_addresses(conn, authz, [row["user_id"]])
             if not holder and (not authz.name or row["sender"] != authz.name):
-                authz.refuse("inbox_party_required", message_id)
+                authz.refuse("inbox_party_required", message_id, site="inbox.party")
         await _inbox_action(conn, row, action, label, authz, holder)
     return True
 
@@ -3391,8 +3391,8 @@ async def inbox_resolve_thread(
             held = await held_addresses(conn, authz, listen_set)
             if selected - held:
                 if not held:
-                    authz.refuse("inbox_address_not_held", thread_id)
-                if authz.refuse("inbox_address_not_held", thread_id, partial=True):
+                    authz.refuse("inbox_address_not_held", thread_id, site="thread.unheld")
+                if authz.refuse("inbox_address_not_held", thread_id, site="thread.filter", partial=True):
                     selected = held
         rows = await conn.fetch(
             """

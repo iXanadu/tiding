@@ -182,7 +182,7 @@ def _check_protocol_write(scope: str, key: str, policy: Decision) -> None:
     if policy.checking and (scope or "").lower() in (
         _RESERVED_SCOPES | {"death", "lane_cursor"}
     ):
-        policy.refuse("protocol_scope_requires_endpoint", key)
+        policy.refuse("protocol_scope_requires_endpoint", key, site="protocol.write")
 
 router = APIRouter(prefix="/memory", tags=["memory"], route_class=TokenCheckedRoute)
 
@@ -1608,7 +1608,7 @@ async def send_wake(req: WakeRequest, request: Request):
             try:
                 corrected = _correct_recipients(raw_targets)
             except ValueError:
-                policy.refuse("wake_recipient_not_sendable")
+                policy.refuse("wake_recipient_not_sendable", site="wake.invalid")
             else:
                 await project_alias.refresh()
                 canonical = [(project_alias.canonical_address(a), original)
@@ -1617,7 +1617,7 @@ async def send_wake(req: WakeRequest, request: Request):
                 if _relay_settings.require_qualified_admin:
                     prohibited.extend(a for a, _ in canonical if is_unqualified_admin(a))
                 if prohibited:
-                    policy.refuse("wake_recipient_not_sendable", prohibited[0])
+                    policy.refuse("wake_recipient_not_sendable", prohibited[0], site="wake.prohibited")
                 if policy.mode == "enforce":
                     targets = list(dict.fromkeys(a for a, _ in canonical))
         ids = await wake_send(to=targets, ref=req.ref, note=req.note,
