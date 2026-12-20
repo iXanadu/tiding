@@ -663,6 +663,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
   enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
 
+- **BRIDGE-SEND-ERROR-DETAIL-1** *(DEGRADING, found 2026-12-20 in the
+  owner's huddle)* memory_send and memory_reply do not catch HTTP errors, so a
+  server refusal reaches the agent as a bare "Error executing tool". The
+  server's 422 explanation is lost, e.g. "NOT SENT: a room post must @-name
+  who it is for". Two agents failed to post into an owner huddle and could not
+  tell why. Wanted: both tools return the server's detail text (one line,
+  defanged, capped, as _server_error_text already does for resolve).
+  · Status: OPEN · Root: bridge send/reply error path · Found: owner huddle
+
 - **ENFORCE-ADMIN-DEAF-1** *(BLOCKING the enforce switch, found
   2026-12-19 6:09 PM, 12 minutes into the second enforce window; rolled back
   to report at 6:14)* Admin-workspace sessions take no seat, so
