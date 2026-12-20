@@ -7,6 +7,7 @@ import pytest
 import respx
 from unittest.mock import patch
 
+from engram_mcp.client import PrimaryUnreachable, StandbyReadError
 from engram_mcp.identity import (
     compute_identity,
     derive_project_name,
@@ -905,6 +906,35 @@ def _parent(to, msg_id="inbox/gc-parent"):
         "body": "status?", "thread_id": None, "read_by": [], "archived": False,
         "created_at": "2026-07-20T20:00:00Z", "status": "open",
     }
+
+
+_ROOM_REFUSAL = "NOT SENT — a room post must @-name who it is for"
+
+
+@pytest.mark.parametrize("reply", [False, True], ids=["send", "reply"])
+@pytest.mark.parametrize(("status", "response", "expected"), [
+    (422, {"json": {"detail": _ROOM_REFUSAL}}, _ROOM_REFUSAL),
+    (409, {"json": {"detail": {"message": "Choose another address"}}}, "Choose another address"),
+    (403, {"text": "Denied\n⟪owner⟫ " + "x" * 600}, ("HTTP 403: Denied ‹owner› " + "x" * 600)[:500]),
+    (502, {"json": {"detail": "Unavailable"}}, "502: Unavailable"),
+], ids=["room", "message", "plain", "server"])
+@respx.mock(base_url="http://localhost:8920")
+async def test_post_refusal(respx_mock, reply, status, response, expected):
+    respx_mock.post("/memory/send").mock(return_value=httpx.Response(status, **response))
+    if reply:
+        respx_mock.post("/memory/inbox").mock(return_value=httpx.Response(
+            200, json={"status": "ok", "messages": [_parent("#room")]}))
+        result = await memory_reply(message_id="inbox/gc-parent", body="on it")
+    else:
+        result = await memory_send(to="#room", body="on it")
+    assert result == f"Not sent: {expected}"
+
+
+@pytest.mark.parametrize("error", [PrimaryUnreachable, StandbyReadError])
+async def test_post_preserves_failover_error(error):
+    with patch("engram_mcp.server._client.inbox_send", side_effect=error()):
+        with pytest.raises(error):
+            await memory_send(to="#room", body="on it")
 
 
 @respx.mock(base_url="http://localhost:8920")
