@@ -663,6 +663,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
   enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
 
+- **REPLY-RESOLVED-PARENT-1** *(DEGRADING, found 2026-12-20)* memory_reply
+  looks for its parent only among unresolved mail (the newest 200), so you
+  cannot reply to a resolved message, e.g. a huddle kickoff resolved before
+  replying, and the error ("not found in this session's listen_set") misleads.
+  Wanted: the parent lookup includes resolved mail, or the error says it is
+  resolved and how to reply. · Status: OPEN · Root: bridge memory_reply parent
+  lookup · Found: owner huddle
+
 - **ENFORCE-ADMIN-DEAF-1** *(BLOCKING the enforce switch, found
   2026-12-19 6:09 PM, 12 minutes into the second enforce window; rolled back
   to report at 6:14)* Admin-workspace sessions take no seat, so
