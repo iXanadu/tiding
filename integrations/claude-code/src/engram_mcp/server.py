@@ -2971,13 +2971,14 @@ def _refusal_text(response: httpx.Response) -> str:
 
 
 async def _send_step(request: Awaitable[dict]) -> dict | str:
+    # Only an HTTP answer proves the server did not store the message; a
+    # timeout may have been delivered, so it still raises rather than
+    # inviting a duplicate resend.
     try:
         return await request
-    except (PrimaryUnreachable, StandbyReadError):
-        raise
-    except Exception as exc:
+    except httpx.HTTPStatusError as exc:
         error: Exception | str = exc
-        if isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error:
+        if exc.response.is_client_error:
             error = _refusal_text(exc.response)
         return f"Not sent: {_server_error_text(error)}"
 
