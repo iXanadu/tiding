@@ -4,10 +4,48 @@ Covers _resolve_identity_file: the ENGRAM_IDENTITY selector, the loud error
 on a dangling selector, the legacy-file fallback, and the bare-defaults case.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 import engram_mcp.config as config
 from engram_mcp.config import IdentitySelectorError, _resolve_identity_file
+
+
+def test_admin_workspace_inbox_uses_selected_token_without_a_seat(tmp_path):
+    identities = tmp_path / ".config" / "engram" / "identities"
+    identities.mkdir(parents=True)
+    (identities / "admin").write_text("memory_api_token=admin-test-token\n")
+    project = tmp_path / "projects" / "workspace"
+    project.mkdir(parents=True)
+    (project / ".engram.cfg").write_text("project = admin\n")
+    script = """
+import asyncio
+import json
+from unittest.mock import patch
+
+import respx
+from engram_mcp import server
+
+with respx.mock() as mock, patch.object(server, "_heartbeat"), \\
+        patch("engram_mcp.identity.hostname", return_value="hosta"):
+    route = mock.post("/memory/inbox").respond(200, json={"status": "ok"})
+    asyncio.run(server.memory_inbox())
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer admin-test-token"
+    body = json.loads(request.content)
+    assert body["reader_identity"] == "admin@hosta"
+    assert body["listen_set"] == ["admin", "admin@fleet", "machine:hosta", "admin@hosta"]
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=project, check=True, timeout=15, env={
+        "HOME": str(tmp_path),
+        "PATH": os.defpath,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "ENGRAM_IDENTITY": "admin",
+    })
 
 
 @pytest.fixture

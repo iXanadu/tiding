@@ -363,6 +363,47 @@ async def inbox(client, headers, addresses, path="/memory/inbox", **fields):
 
 
 @pytest.mark.asyncio
+async def test_seatless_admin_mail_requires_its_own_principal(secured_inbox, db_pool):
+    client, project, actors = secured_inbox
+    namespace = settings.primary_namespace
+    headers = {}
+    incoming = set()
+    addresses = ["admin", "admin@hosta", "admin@fleet"]
+    listen = [*addresses, "machine:hosta"]
+    try:
+        for name in ("admin", "claude-code"):
+            created = await client.post("/admin/principals", headers=actors["admin"], json={
+                "name": name, "type": "agent", "is_admin": False,
+                "read_namespaces": [namespace], "write_namespaces": [namespace],
+            })
+            assert created.status_code == 200, created.text
+            data = created.json()
+            headers[name] = {"Authorization": f"Bearer {data['raw_token']}"}
+            assert data["principal"]["is_admin"] is False
+
+        for address in addresses:
+            incoming.add(await send(client, actors["peer"], address))
+        result = await inbox(client, headers["admin"], listen, reader_identity="admin@hosta")
+        assert incoming <= {m["id"] for m in result["messages"]}
+        assert not set(addresses).intersection(result["refused_addresses"])
+
+        denied = await inbox(client, headers["claude-code"], listen, reader_identity="admin@hosta")
+        assert set(addresses) <= set(denied["refused_addresses"])
+        assert not incoming.intersection(m["id"] for m in denied["messages"])
+
+        peer = f"{project}-peer"
+        sent = await send(client, headers["admin"], peer, from_="admin@hosta")
+        received = await inbox(client, actors["peer"], [peer])
+        message = next(m for m in received["messages"] if m["id"] == sent)
+        assert message["from_"] == "admin@hosta"
+        assert message["from_principal"] == "admin"
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE scope = 'inbox' AND key = ANY($1)",
+                              list(incoming))
+        await db_pool.execute("DELETE FROM principals WHERE name = ANY($1)", list(headers))
+
+
+@pytest.mark.asyncio
 async def test_inbox_and_related_reads_filter_unheld_addresses(secured_inbox):
     client, project, actors = secured_inbox
     own, other = f"{project}-holder", f"{project}-peer"
