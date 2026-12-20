@@ -7,6 +7,7 @@ import sys
 import subprocess
 import time
 import uuid
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2955,6 +2956,32 @@ async def memory_roster(
     return _append_guidance(head, result)
 
 
+def _refusal_text(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict):
+        detail = detail.get("message")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    text = response.text.strip()
+    return f"HTTP {response.status_code}" + (f": {text}" if text else "")
+
+
+async def _send_step(request: Awaitable[dict]) -> dict | str:
+    try:
+        return await request
+    except (PrimaryUnreachable, StandbyReadError):
+        raise
+    except Exception as exc:
+        error: Exception | str = exc
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error:
+            error = _refusal_text(exc.response)
+        return f"Not sent: {_server_error_text(error)}"
+
+
 @mcp.tool()
 async def memory_send(
     to: str,
@@ -3010,7 +3037,7 @@ async def memory_send(
     body, subject, leak_warning = _strip_leaked_markup(body, subject)
     reader_identity, listen_set = compute_identity(project_dir or None)
     await _heartbeat(project_dir or None)
-    result = await _client.inbox_send(
+    result = await _send_step(_client.inbox_send(
         to=targets,
         body=body,
         subject=subject,
@@ -3021,7 +3048,9 @@ async def memory_send(
         supersedes=supersedes.strip() or None,
         listen_set=listen_set,
         from_lane=sender_lane(project_dir or None),
-    )
+    ))
+    if isinstance(result, str):
+        return result
     corrected_from = result.get("corrected_from")
     ids = result.get("ids")
     if ids:
@@ -3103,7 +3132,7 @@ def _batch_error(ids: dict[str, bool]) -> str | None:
     return None
 
 
-def _server_error_text(exc: Exception) -> str:
+def _server_error_text(exc: Exception | str) -> str:
     """Server error text reaches the caller's context: one line, defanged, capped."""
     return _defang(" ".join(str(exc).splitlines()))[:500]
 
@@ -3205,13 +3234,15 @@ async def memory_reply(
         project_dir: Your working directory path (required for identity)
     """
     reader_identity, listen_set = compute_identity(project_dir or None)
-    parent_list = await _client.inbox_list(
+    parent_list = await _send_step(_client.inbox_list(
         listen_set=listen_set,
         reader_identity=reader_identity,
         unread_only=False,
         limit=200,
         project_dir=project_dir or None,
-    )
+    ))
+    if isinstance(parent_list, str):
+        return parent_list
     parent = None
     for m in parent_list.get("messages", []):
         if m["id"] == message_id:
@@ -3320,7 +3351,7 @@ async def memory_reply(
                 "action", "proceed", "escalate", "authority-directive")):
         effective_intent = "action"
 
-    send_result = await _client.inbox_send(
+    send_result = await _send_step(_client.inbox_send(
         to=reply_to,
         body=body,
         subject=subject or f"re: {parent.get('subject', '')}",
@@ -3340,7 +3371,9 @@ async def memory_reply(
         # reachability.
         listen_set=listen_set,
         from_lane=sender_lane(project_dir or None),
-    )
+    ))
+    if isinstance(send_result, str):
+        return send_result
     await _client.inbox_ack(
         message_id=message_id,
         reader_identity=reader_identity,
