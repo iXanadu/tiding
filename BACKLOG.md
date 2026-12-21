@@ -638,62 +638,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   any schema change, and re-roll it to the primary's SHA at the next
   operator window.
 
-- **AUTHZ-ENFORCE-READY-1** *(DEGRADING, found 2026-12-09 in report mode;
-  blocks switching INBOX-LIFECYCLE-AUTHZ-1 to enforce)* Report mode shows
-  legitimate readers that enforce would make deaf: (a) admin-workspace
-  sessions reading the shared bare admin role address (they hold no seat by
-  design); (b) hosted assistants reading their own nickname or bot addresses
-  that are not aliases of their principal; (c) a hosted assistant reading its
-  own machine address without a seat claim. Each needs a held address (an
-  alias, or a rule for role and machine addresses) before enforce. Measured
-  counts are in project memory (report/authz-1-report-mode-first-90min).
-  (d) Launched seats granted in report mode onto names that still held
-  earlier sessions' open mail carry a durable mailbox block; under enforce
-  they get no mail to their seat name, new mail included (2026-12-19: 32
-  blocked names, 20 held live). Options and counts: project memory
-  analysis/authz-enforce-ready-1; the choice is with the launcher's PM and
-  the owner.
-  (e) The launcher's hub still runs as the legacy shared principal and reads
-  a new seat's inbox during launch; enforce refuses that read (2026-12-19,
-  1 seen after the launcher's provider-identity release). The hub path is
-  being traced on the launcher side; it needs an admin-capable principal.
-  Design proposal: proposal/authz-enforce-ready-1; ruling:
-  decision/authz-enforce-ready-1-ruling-2026-12-09 (role defect building as
-  AUTHZ-ROLE-HOLD-1; the rest waits for enforce prep, no client changes).
-  2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
-  enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
-
-- **ENFORCE-ADMIN-DEAF-1** *(BLOCKING the enforce switch, found
-  2026-12-19 6:09 PM, 12 minutes into the second enforce window; rolled back
-  to report at 6:14)* Admin-workspace sessions take no seat, so
-  held_addresses gives them nothing but machine:<host> (a side effect of
-  other same-principal seats on that host). Mail to admin@<host>, admin@fleet
-  and bare admin is silently filtered out of their reads: the refusal is
-  partial, so there is no 4xx and request_log shows nothing.
-  The busiest admin address gets about 120 messages a day. Wanted: an admin-workspace
-  session holds admin, admin@<its host> and admin@fleet, proven by
-  something the client cannot forge (its own principal key, not the shared
-  provider key plus a project header). Also needed: a way to see partial
-  refusals under enforce (today they are logged only in report mode).
-  Before the next switch, check every partial would_refuse target in the
-  report log, not only 4xx.
-  · Status: OPEN · Root: held_addresses × seatless admin · Found: enforce window 2
-
-- **ENFORCE-MARKED-ASSIGN-1** *(BLOCKING the enforce switch, found
-  2026-12-19 3:02 PM in the first enforce launches; enforce rolled back to
-  report at 3:03)* The launcher assigns each new seat the lowest ordinal
-  free among its OWN live sessions, so it keeps choosing names that are
-  marked (mail-blocked: they still hold earlier sessions' open mail).
-  Under enforce, engram refuses an assigned marked name (claim.inheritance →
-  409), so every new launch came up with no seat. In report mode the same
-  names were granted but deaf on their seat name. Fix proposed to the
-  launcher's PM: engram exposes the marked names per project (non-admin)
-  and the launcher counts them as taken. Alternatives: a distinct 409 reason
-  with retry, or clearing the marks. Owner ruled 2026-12-19: clean up dead
-  mail first, then option 2 (lowest ordinal that is free AND clean; the
-  launcher skips parked names). Engram half: the include_parked read
-  (building) and DEAD-MAIL-AUTOCLOSE-1.
-  · Status: IN-PROGRESS · Root: launcher allocator × claim inheritance · Found: enforce switch
+- **ADMIN-KEY-LAPTOP-1** *(DEGRADING, 2026-12-21; enforce is on)* One
+  admin workspace still calls with the shared provider key, because it is on
+  a laptop that cannot be reached over ssh. Under enforce its reads of
+  admin@<its host> and bare admin are trimmed (about 2 messages a week; they
+  wait, nothing is lost). Fix: restart that session in the same seat so it
+  pulls its own admin key.
+  · Status: OPEN · Root: per-box admin key rollout · Found: enforce window 3
 
 - **TEST-ISOLATION-2** *(DEGRADING, 2026-12-19)* Two server tests fail only
   in the full suite or in a sandbox and pass alone: test_standby's unix-socket
@@ -701,17 +652,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   test_truncation_hint_names_the_writer_for_project_rows (empty result in the
   full run). Both reproduce on unchanged base; probably test-order state.
   · Status: OPEN · Root: tests · Found: builder suites
-
-- **ADMIN-ROLE-ALL-1** *(DEGRADING, owner question 2026-12-19)* The bare
-  admin address cannot be given to anyone: a role holds exactly one
-  principal, and the role-name guard refuses `admin` because it is also a
-  project name. So under enforce no admin-workspace session hears bare
-  `admin` (their reads come back partial). admin@<host> is affected too:
-  see ENFORCE-ADMIN-DEAF-1.
-  The owner asked why it would be one provider only. Wanted: bare `admin`
-  reaches every admin-workspace session, whatever the provider (a
-  multi-holder role, or a rule keyed on the admin workspace).
-  · Status: OPEN · Root: address_roles design · Found: enforce prep
 
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
