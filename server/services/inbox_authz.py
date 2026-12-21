@@ -1,11 +1,12 @@
-"""Authorization decisions and report-mode telemetry for inbox and seats."""
+"""Authorization decisions and refusal telemetry for inbox and seats."""
 
 import logging
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from threading import Lock
+from time import monotonic
 
 from fastapi import HTTPException
 
@@ -14,10 +15,12 @@ from server.services import project_alias, seat_homes
 
 logger = logging.getLogger(__name__)
 REPORT_LIMIT = 200
+_PARTIAL_WARNING_INTERVAL = 600
 _COUNTING_SINCE = datetime.now(timezone.utc).isoformat()
 _counts: Counter[tuple[str, str, str]] = Counter()
 _site_counts: Counter[tuple[str, str, str, bool]] = Counter()
 _recent: dict[tuple[str, str, str], deque[dict]] = defaultdict(lambda: deque(maxlen=REPORT_LIMIT))
+_partial_warning_deadlines: OrderedDict[tuple[str | None, str | None, str], float] = OrderedDict()
 _report_lock = Lock()
 
 
@@ -51,11 +54,23 @@ class Decision:
             if not partial:
                 raise HTTPException(403, detail={"code": reason})
             self.restriction = self.restriction or reason
+            self._record_refusal(reason, target_id, site=site, partial=True)
             return True
         if not self.reported:
             self.reported = True
-            count_key = (self.endpoint, reason, self.name or "")
-            record = None if count_only else ReportRecord(
+            self._record_refusal(reason, target_id, site=site, partial=partial, count_only=count_only)
+        return False
+
+    def _record_refusal(self, reason: str, target_id: str | None, *,
+                        site: str, partial: bool, count_only: bool = False) -> None:
+        enforcing = self.mode == "enforce"
+        count_key = (self.endpoint, reason, self.name or "")
+        with _report_lock:
+            _counts[count_key] += 1
+            _site_counts[self.endpoint, reason, site, partial] += 1
+            if count_only or (enforcing and not _partial_warning_due((self.name, target_id, reason))):
+                return
+            record = ReportRecord(
                 at=datetime.now(timezone.utc).isoformat(),
                 principal=self.name,
                 endpoint=self.endpoint,
@@ -64,15 +79,14 @@ class Decision:
                 site=site,
                 partial=partial,
             )
-            with _report_lock:
-                _counts[count_key] += 1
-                _site_counts[self.endpoint, reason, site, partial] += 1
-                if record is not None:
-                    self._report_record = asdict(record)
-                    _recent[count_key].append(self._report_record)
-            if record is not None:
-                logger.warning("inbox_authz_would_refuse %s", record)
-        return False
+            payload = asdict(record)
+            _recent[count_key].append(payload)
+            if not enforcing:
+                self._report_record = payload
+        if enforcing:
+            logger.warning("inbox_authz_refused_partial %s", record)
+        else:
+            logger.warning("inbox_authz_would_refuse %s", record)
 
     def record_seat_mail_block(self, seat: str) -> None:
         """Annotate the one would-refuse record after the marked claim succeeds."""
@@ -90,6 +104,16 @@ class ReportRecord:
     target_id: str | None
     site: str
     partial: bool
+
+
+def _partial_warning_due(key: tuple[str | None, str | None, str]) -> bool:
+    now = monotonic()
+    while _partial_warning_deadlines and next(iter(_partial_warning_deadlines.values())) <= now:
+        _partial_warning_deadlines.popitem(last=False)
+    if key in _partial_warning_deadlines:
+        return False
+    _partial_warning_deadlines[key] = now + _PARTIAL_WARNING_INTERVAL
+    return True
 
 
 def decision(endpoint: str, principal: dict | None) -> Decision:

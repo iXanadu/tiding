@@ -1,4 +1,4 @@
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime, timezone
 
 import pytest
@@ -8,17 +8,20 @@ from server.services import inbox_authz
 
 
 @pytest.mark.parametrize("mode", ["enforce", "report", "off"])
-def test_inbox_authz_mode_decision(mode, monkeypatch):
+def test_inbox_authz_mode_decision(mode, monkeypatch, caplog):
     records = defaultdict(deque)
     counts = Counter()
     monkeypatch.setattr(inbox_authz, "_recent", records)
     monkeypatch.setattr(inbox_authz, "_counts", counts)
     policy = inbox_authz.Decision("/test", {"name": "sample"}, mode)
     if mode == "enforce":
+        before = inbox_authz.report_snapshot()
         with pytest.raises(HTTPException) as refusal:
             policy.refuse("sample_reason", "sample-id")
         assert refusal.value.status_code == 403
         assert refusal.value.detail == {"code": "sample_reason"}
+        assert inbox_authz.report_snapshot() == before
+        assert not any(entry.name == inbox_authz.__name__ for entry in caplog.records)
     else:
         assert policy.refuse("sample_reason", "sample-id") is False
         assert policy.refuse("other_reason", "sample-id") is False
@@ -65,3 +68,50 @@ def test_report_exposes_stable_counting_since_and_logs_once(monkeypatch, caplog)
     logged = [entry.getMessage() for entry in caplog.records if entry.name == inbox_authz.__name__]
     assert len(logged) == 1
     assert all(value in logged[0] for value in ("sample", "/test", "sample_reason", "sample-id"))
+
+
+def test_enforce_partial_throttles_warnings_but_counts_every_refusal(monkeypatch, caplog):
+    for name in ("_counts", "_site_counts"):
+        monkeypatch.setattr(inbox_authz, name, Counter())
+    monkeypatch.setattr(inbox_authz, "_recent", defaultdict(deque))
+    now = 1000
+    monkeypatch.setattr(inbox_authz, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(inbox_authz, "_partial_warning_deadlines", OrderedDict(), raising=False)
+
+    reader = inbox_authz.Decision("/read", {"name": "sample"}, "enforce")
+    waiter = inbox_authz.Decision("/wait", {"name": "sample"}, "enforce")
+    peer = inbox_authz.Decision("/read", {"name": "peer"}, "enforce")
+
+    def warned():
+        return [entry.args[0] for entry in caplog.records if entry.name == inbox_authz.__name__]
+
+    assert reader.refuse("unheld", "address", site="read", partial=True)
+    assert reader.refuse("unheld", "address", site="read", partial=True)
+    assert waiter.refuse("unheld", "address", site="wait", partial=True)
+    assert reader.refuse("unheld", "other-address", site="read", partial=True)
+    assert reader.refuse("other-reason", "address", site="read", partial=True)
+    assert peer.refuse("unheld", "address", site="read", partial=True)
+    assert [(r.principal, r.target_id, r.reason) for r in warned()] == [
+        ("sample", "address", "unheld"),
+        ("sample", "other-address", "unheld"),
+        ("sample", "address", "other-reason"),
+        ("peer", "address", "unheld"),
+    ]
+
+    now += 599
+    assert reader.refuse("unheld", "address", site="read", partial=True)
+    assert len(warned()) == 4
+    now += 1
+    assert waiter.refuse("unheld", "address", site="wait", partial=True)
+    assert len(warned()) == 5
+    assert warned()[-1].endpoint == "/wait"
+
+    snapshot = inbox_authz.report_snapshot()
+    assert snapshot["counts"] == [
+        {"endpoint": "/read", "reason": "other-reason", "count": 1},
+        {"endpoint": "/read", "reason": "unheld", "count": 5},
+        {"endpoint": "/wait", "reason": "unheld", "count": 2},
+    ]
+    assert snapshot["counts_by_site"] == [
+        dict(count, site=count["endpoint"][1:], partial=True) for count in snapshot["counts"]
+    ]

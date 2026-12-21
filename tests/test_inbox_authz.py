@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -10,7 +11,7 @@ import pytest
 import pytest_asyncio
 
 from server.config import settings
-from server.services import principal_service
+from server.services import inbox_authz, principal_service
 from server.services.session_registry import seat_claim
 
 
@@ -404,7 +405,7 @@ async def test_seatless_admin_mail_requires_its_own_principal(secured_inbox, db_
 
 
 @pytest.mark.asyncio
-async def test_inbox_and_related_reads_filter_unheld_addresses(secured_inbox):
+async def test_inbox_and_related_reads_filter_unheld_addresses(secured_inbox, caplog):
     client, project, actors = secured_inbox
     own, other = f"{project}-holder", f"{project}-peer"
     first = await send(client, actors["reader"], own)
@@ -413,6 +414,17 @@ async def test_inbox_and_related_reads_filter_unheld_addresses(secured_inbox):
     assert [m["id"] for m in result["messages"]] == [first]
     assert result["refused_addresses"] == [other]
     assert result["refusal_code"] == "inbox_address_not_held"
+    warning, = [entry for entry in caplog.records if entry.name == inbox_authz.__name__]
+    assert warning.levelno == logging.WARNING
+    report = await client.get("/admin/inbox-authz/report", headers=actors["admin"])
+    assert report.status_code == 200, report.text
+    record, = [row for row in report.json()["recent"] if row["principal"] == own]
+    assert record == {
+        "at": record["at"], "principal": own, "endpoint": "/memory/inbox",
+        "reason": "inbox_address_not_held", "target_id": other,
+        "site": "inbox.read", "partial": True,
+    }
+    assert warning.getMessage() == f"inbox_authz_refused_partial {inbox_authz.ReportRecord(**record)}"
     summary = await inbox(client, actors["holder"], [own, other],
                           "/memory/inbox/unread-summary", reader_identity=own)
     assert summary["total"] == 1
@@ -770,8 +782,6 @@ async def test_inbox_authz_report_is_admin_only_and_mode_is_public(secured_inbox
 async def test_report_flood_does_not_evict_other_principals_or_endpoints(
     secured_inbox, monkeypatch, caplog,
 ):
-    from server.services import inbox_authz
-
     client, project, actors = secured_inbox
     monkeypatch.setattr(settings, "inbox_authz_mode", "report")
     monkeypatch.setattr(inbox_authz, "_counts", Counter())
