@@ -214,7 +214,8 @@ async def test_truncation_hint_names_the_writer_for_project_rows(client):
     partition — so a hint without user_id points at nothing for any row the
     caller did not write, advertising a retrieval that then fails.
     """
-    long_value = "\n".join(f"line {i}" for i in range(40))
+    query = "telescope calibration checklist"
+    long_value = "\n".join(f"{query} step {i}" for i in range(40))
     try:
         resp = await client.post("/memory/set", json={
             "namespace": "fleet", "key": "hint-test-key", "value": long_value,
@@ -223,7 +224,7 @@ async def test_truncation_hint_names_the_writer_for_project_rows(client):
         assert resp.status_code == 200
 
         resp = await client.post("/memory/search", json={
-            "namespaces": ["fleet"], "query": "line", "scope": "project",
+            "namespaces": ["fleet"], "query": query, "scope": "project",
             "user_id": "*", "project": "hinttest", "limit": 5, "snippet_lines": 3,
         })
         assert resp.status_code == 200

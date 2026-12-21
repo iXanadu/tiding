@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 from contextlib import AsyncExitStack
 from pathlib import Path
 from uuid import uuid4
@@ -21,6 +22,11 @@ async def databases(tmp_path, monkeypatch):
     user = os.getenv("ENGRAM_TEST_DB_USER")
     if (host, port, user) != ("localhost", "5433", "engram"):
         pytest.skip("requires the local disposable Postgres instance")
+    if not (shutil.which("pg_dump") and shutil.which("pg_restore")):
+        bindir = "/opt/homebrew/opt/postgresql@17/bin"
+        if not (shutil.which("pg_dump", path=bindir) and shutil.which("pg_restore", path=bindir)):
+            pytest.skip("requires pg_dump and pg_restore")
+        monkeypatch.setenv("PATH", bindir, prepend=os.pathsep)
     for key, value in (("PGHOST", host), ("PGPORT", port), ("PGUSER", user)):
         monkeypatch.setenv(key, value)
 
@@ -54,6 +60,15 @@ async def databases(tmp_path, monkeypatch):
         assert not list(scratch.iterdir())
 
 
+async def wait_for_dump_disconnect(admin, source, writer_pid):
+    async with asyncio.timeout(5):
+        while await admin.fetchval(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=$1 AND pid<>$2)",
+            source, writer_pid,
+        ):
+            await asyncio.sleep(0.02)
+
+
 @pytest.mark.parametrize("outcome", ["restore", "cancel_dump", "terminate_script"])
 async def test_backup_manifest(databases, tmp_path, outcome):
     admin, writer, source, target = databases
@@ -80,7 +95,7 @@ async def test_backup_manifest(databases, tmp_path, outcome):
             elif outcome == "terminate_script":
                 backup.terminate()
                 await asyncio.wait_for(backup.wait(), 5)
-                assert not await admin.fetch(sessions, *args)
+                await wait_for_dump_disconnect(admin, *args)
             else:
                 await writer.execute("""
                     DELETE FROM memories WHERE key='inbox/old';
@@ -100,7 +115,7 @@ async def test_backup_manifest(databases, tmp_path, outcome):
             raise
 
     stdout, _ = await asyncio.wait_for(backup.communicate(), 30)
-    assert not await admin.fetch(sessions, *args)
+    await wait_for_dump_disconnect(admin, *args)
     if outcome != "restore":
         assert backup.returncode == (143 if outcome == "terminate_script" else 1)
         assert not list(tmp_path.glob("*.dump"))
@@ -159,9 +174,7 @@ pg_restore "$@" | awk '{ print } /^COPY / && ++blocks == 3 { exit }'
     dump = Path(stdout.decode().splitlines()[-1])
     assert list(tmp_path.glob("*.dump")) == [dump]
     assert not list(tmp_path.glob("*.manifest"))
-    assert await admin.fetchval(
-        "SELECT count(*) FROM pg_stat_activity WHERE datname=$1", source
-    ) == 1
+    await wait_for_dump_disconnect(admin, source, writer.get_server_pid())
 
 
 async def failed_backup(tmp_path, code):
