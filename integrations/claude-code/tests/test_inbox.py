@@ -908,6 +908,41 @@ def _parent(to, msg_id="inbox/gc-parent"):
     }
 
 
+@pytest.mark.parametrize("status", ["open", "resolved"])
+async def test_reply_preserves_huddle_and_only_acks_parent(mock_api, status):
+    parent = _parent("team")
+    parent.update(status=status, thread_id="inbox/root",
+                  participants=["owner1", "team", "peer"])
+
+    def inbox(request):
+        query = json.loads(request.content)
+        assert parent["to"] in query["listen_set"]
+        visible = status == "open" or query.get("include_resolved") is True
+        return httpx.Response(200, json={"messages": [parent] if visible else []})
+
+    mock_api.post("/memory/inbox").mock(side_effect=inbox)
+    send = mock_api.post("/memory/send").respond(200, json={"id": "inbox/reply"})
+    ack = f"/memory/inbox/{parent['id']}/ack"
+    mock_api.post(ack).respond(200, json={"status": "ok"})
+    with patch("engram_mcp.server.compute_identity", return_value=("team@box", ["team"])):
+        result = await memory_reply(message_id=parent["id"], body="on it")
+
+    assert "sent inbox/reply" in result
+    assert [call.request.url.path for call in mock_api.calls] == [
+        "/memory/inbox", "/memory/send", ack,
+    ]
+    payload = json.loads(send.calls.last.request.content)
+    assert payload["to"] == ["owner1", "peer"]
+    assert payload["thread_id"] == parent["thread_id"]
+    assert payload["in_reply_to"] == parent["id"]
+
+
+async def test_reply_missing_parent(mock_api):
+    mock_api.post("/memory/inbox").respond(200, json={"messages": []})
+    result = await memory_reply(message_id="inbox/missing", body="on it")
+    assert result == "Cannot reply: parent message inbox/missing not found in this session's listen_set."
+
+
 _ROOM_REFUSAL = "NOT SENT — a room post must @-name who it is for"
 
 

@@ -3239,6 +3239,7 @@ async def memory_reply(
         listen_set=listen_set,
         reader_identity=reader_identity,
         unread_only=False,
+        include_resolved=True,
         limit=200,
         project_dir=project_dir or None,
     ))
