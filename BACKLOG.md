@@ -617,13 +617,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   authenticated read (search + get) against the standby that alerts on
   non-200, plus the unit's restart count. Detail: project memory
   backlog/standby-probe-1.
-- **STANDBY-REROLL-1** *(DEGRADING, found 2026-12-19)* The standby trails the
-  primary by many commits; reads work today because every schema change since
-  is additive. Add a "re-roll the standby?" step to the deploy checklist for
-  any schema change, and re-roll it to the primary's SHA at the next
-  operator window. The next re-roll also ships the standby refusal log
-  (each 503 names its cause), which STANDBY-PROBE-1 needs to diagnose the
-  2026-12-18 search failure.
+- **STANDBY-REROLL-1** *(DEGRADING, found 2026-12-19; re-rolled to
+  67b87bd on 2026-12-21)* Left: add a "re-roll the standby?" step to the
+  deploy checklist for any schema change, so the standby cannot silently trail
+  the primary again.
 
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
