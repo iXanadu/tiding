@@ -47,6 +47,7 @@ def test_exit_notice_posts_certificate_for_granted_seat(captured, monkeypatch):
     assert payload["host"] == "hosta"
     assert payload["cause"] == "session-exit"
     assert payload["graceful"] is True
+    assert payload["session_nonce"] == srv._SESSION_NONCE
     assert payload["died_at"].endswith("+00:00") or payload["died_at"].endswith("Z")
 
 

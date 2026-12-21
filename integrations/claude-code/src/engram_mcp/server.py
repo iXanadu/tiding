@@ -1344,6 +1344,7 @@ def _exit_notice() -> None:
     payload = {
         "session_key": _EXIT_NOTICE["session_key"],
         "seat": _EXIT_NOTICE["seat"],
+        "session_nonce": _SESSION_NONCE,
         "lane": _EXIT_NOTICE.get("lane"),
         "project": _EXIT_NOTICE.get("project"),
         "provider": _EXIT_NOTICE.get("provider"),
