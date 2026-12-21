@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -255,8 +256,20 @@ def marked(response, stamp):
     return payload
 
 
+def standby_records(caplog):
+    return [record for record in caplog.records if record.name == standby.__name__]
+
+
+def assert_refusal_warning(caplog, code, route, cause):
+    (record,) = standby_records(caplog)
+    assert record.levelno == logging.WARNING
+    prefix = f"standby_refusal code={code} route={route} cause={cause} elapsed_ms="
+    assert re.fullmatch(re.escape(prefix) + r"\d+", record.getMessage())
+    return record
+
+
 async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
-    databases, configure_standby, record_pool_sql, monkeypatch,
+    databases, configure_standby, record_pool_sql, monkeypatch, caplog,
 ):
     configure, stamp, _, _ = configure_standby
     name = await databases.create("live")
@@ -376,6 +389,7 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
                 response = await client.request(method, path)
                 assert response.status_code == 403 and marked(response, expected_stamp)["code"] == "standby-read-only"
             assert len(queries) == count_at_allowlist
+            assert not standby_records(caplog)
 
         assert await control.fetch("SELECT id, last_used_at FROM memories ORDER BY id") == before
         assert await control.fetchval("SELECT count(*) FROM request_log") == 0
@@ -563,7 +577,7 @@ async def test_standby_lifespan_loads_embeddings_offline(
 
 
 async def test_standby_handler_timeout_returns_unavailable(
-    databases, configure_standby, monkeypatch,
+    databases, configure_standby, monkeypatch, caplog,
 ):
     configure, stamp, _, _ = configure_standby
     name = await databases.create("live")
@@ -572,18 +586,21 @@ async def test_standby_handler_timeout_returns_unavailable(
     expected_stamp = stamp()
 
     async def stuck(_query):
-        await asyncio.Event().wait()
+        await asyncio.sleep(1)
 
-    monkeypatch.setattr(standby, "REQUEST_TIMEOUT_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(standby, "REQUEST_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(memory_service, "embed", stuck)
     async with running_app() as client:
         async with asyncio.timeout(3):
             response = await client.post(
-                "/memory/search", headers=READER, json={**READ_BODY, "query": "stuck"},
+                "/memory/search", params={"q": "private URL query"},
+                headers=READER, json={**READ_BODY, "query": "private search text"},
             )
         assert response.status_code == 503
         assert marked(response, expected_stamp)["code"] == "standby-unavailable"
         assert (await client.get("/whoami", headers=READER)).status_code == 200
+        record = assert_refusal_warning(caplog, "standby-unavailable", "POST /memory/search", "deadline")
+        assert int(record.getMessage().rsplit("=", 1)[1]) >= 90
 
 
 async def test_standby_cancelled_search_keeps_model_serialized(monkeypatch):
@@ -614,8 +631,12 @@ async def test_standby_cancelled_search_keeps_model_serialized(monkeypatch):
         await second
 
 
-async def test_standby_unexpected_read_failure_returns_unavailable(
-    databases, configure_standby, monkeypatch,
+@pytest.mark.parametrize(("error", "cause"), [
+    (RuntimeError, "handler-error:RuntimeError"),
+    (TimeoutError, "db-error:TimeoutError"),
+])
+async def test_standby_read_failure_returns_unavailable(
+    error, cause, databases, configure_standby, monkeypatch, caplog,
 ):
     configure, stamp, _, _ = configure_standby
     name = await databases.create("live")
@@ -624,7 +645,7 @@ async def test_standby_unexpected_read_failure_returns_unavailable(
     expected_stamp = stamp()
 
     async def broken_model():
-        raise RuntimeError("synthetic health failure")
+        raise error("synthetic health failure")
 
     monkeypatch.setattr(health, "check_embeddings", broken_model)
     async with running_app() as client:
@@ -634,6 +655,12 @@ async def test_standby_unexpected_read_failure_returns_unavailable(
         assert payload["code"] == "standby-unavailable"
         assert payload["extensions"].keys() == {"vector", "pg_trgm"}
         assert "synthetic" not in response.text
+        record = assert_refusal_warning(caplog, "standby-unavailable", "GET /health", cause)
+        if error is RuntimeError:
+            assert record.exc_info[0] is RuntimeError
+            assert str(record.exc_info[1]) == "synthetic health failure"
+        else:
+            assert not record.exc_info
 
 
 async def test_standby_lifespan_connects_through_unix_socket(
@@ -769,7 +796,7 @@ async def test_standby_reports_extension_version_skew(
 
 
 async def test_standby_freshness_warns_then_refuses_and_recovers(
-    databases, configure_standby,
+    databases, configure_standby, caplog,
 ):
     configure, stamp, stamp_path, marker = configure_standby
     name = await databases.create("live")
@@ -789,24 +816,35 @@ async def test_standby_freshness_warns_then_refuses_and_recovers(
         marker.touch()
         stamp_path.write_text("broken")
         for method, path in (("GET", "/health"), ("GET", "/whoami"), ("POST", "/memory/set")):
+            caplog.clear()
             response = await client.request(method, path, headers=READER)
             assert response.status_code == 503
             assert marked(response, soft)["code"] == "standby-restoring"
+            if method == "GET":
+                assert_refusal_warning(caplog, "standby-restoring", f"{method} {path}", "marked-restoring")
+            else:
+                assert not standby_records(caplog)
 
         marker.unlink()
         for method, path in (("POST", "/memory/set"), ("GET", "/health"), ("GET", "/whoami")):
+            caplog.clear()
             response = await client.request(method, path, headers=READER)
             assert response.status_code == 503
             assert marked(response, None)["code"] == "standby-stale"
+            if method == "GET":
+                assert_refusal_warning(caplog, "standby-stale", f"{method} {path}", "stamp-stale")
 
         hard = stamp(timedelta(days=8))
         health_response = await client.get("/health")
         assert health_response.status_code == 200
         assert marked(health_response, hard)["status"] == "degraded"
         for method, path in (("GET", "/health"), ("GET", "/whoami"), ("POST", "/memory/set")):
+            caplog.clear()
             response = await client.request(method, path, headers=READER)
             assert response.status_code == 503
             assert marked(response, hard)["code"] == "standby-stale"
+            if method == "GET":
+                assert_refusal_warning(caplog, "standby-stale", f"{method} {path}", "hard-stale")
 
         fresh = stamp()
         response = await client.get("/whoami", headers=READER)
@@ -814,6 +852,34 @@ async def test_standby_freshness_warns_then_refuses_and_recovers(
         stamp_path.unlink()
         response = await client.get("/health")
         assert response.status_code == 503 and marked(response, None)["code"] == "standby-stale"
+
+
+@pytest.mark.parametrize(("cause", "code"), [
+    ("snapshot-changed", "standby-unavailable"),
+    ("marked-restoring", "standby-restoring"),
+])
+async def test_standby_refuses_when_restore_state_changes_during_read(
+    cause, code, databases, configure_standby, monkeypatch, caplog,
+):
+    configure, stamp, _, marker = configure_standby
+    name = await databases.create("live")
+    await databases.make_read_only(name)
+    configure(databases, name)
+    expected_stamp = stamp()
+
+    async def change_restore_state():
+        if cause == "snapshot-changed":
+            stamp()
+        else:
+            marker.touch()
+        return True
+
+    monkeypatch.setattr(health, "check_embeddings", change_restore_state)
+    async with running_app() as client:
+        response = await client.get("/health")
+        assert response.status_code == 503
+        assert marked(response, expected_stamp)["code"] == code
+        assert_refusal_warning(caplog, code, "GET /health", cause)
 
 
 async def test_standby_refuses_in_flight_read_and_recovers_after_database_rename(
@@ -883,7 +949,7 @@ async def test_standby_refuses_in_flight_read_and_recovers_after_database_rename
 
 
 async def test_standby_probes_write_privileges_again_on_reconnect(
-    databases, configure_standby,
+    databases, configure_standby, caplog,
 ):
     configure, stamp, _, _ = configure_standby
     name = await databases.create("live")
@@ -901,9 +967,14 @@ async def test_standby_probes_write_privileges_again_on_reconnect(
         await databases.terminate(name)
 
         for path in ("/health", "/whoami", "/namespaces"):
+            caplog.clear()
             response = await client.get(path, headers=READER)
             assert response.status_code == 503, (path, response.text)
             assert marked(response, expected_stamp)["code"] == "standby-unavailable"
+            if path != "/health":
+                assert_refusal_warning(
+                    caplog, "standby-unavailable", f"GET {path}", "reconnect:StandbyConfigurationError",
+                )
 
         await databases.make_read_only(name)
         response = await client.get("/whoami", headers=READER)
