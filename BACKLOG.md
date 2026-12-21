@@ -653,14 +653,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12)* `class:credential-lifecycle`
-  The 2026-12-09 per-box key rollout added named keys but never retired
-  the shared `default` key of the four agent principals. All four are
-  still active and were used today, so some clients still run on the
-  shared token. Find which clients use each default key, give each a
-  named key, then revoke the defaults. Detail: project memory
-  `backlog/KEY-DEFAULT-RETIRE-1`.
-  · Status: OPEN · Root: key rollout · Found: inbox drain
+- **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12; remeasured 2026-12-21)* `class:credential-lifecycle`
+  The codex, cursor and grok default keys are revoked. The claude-code
+  default key is still active, and its only remaining user is the admin
+  workspace in ADMIN-KEY-LAPTOP-1. After that session moves to its own key,
+  confirm 24 h with no default use, then revoke on the owner's yes. Detail:
+  project memory `backlog/KEY-DEFAULT-RETIRE-1`.
+  · Status: BLOCKED on ADMIN-KEY-LAPTOP-1 · Root: key rollout · Found: inbox drain
 
 - **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
   KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
