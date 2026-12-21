@@ -220,21 +220,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Set aside — messaging / huddles / addressing (owner reopens by name)
 
-- **SEAT-RESURRECT-1** *(reported by a peer PM 2026-10-31)* `class:stale-binding`
-  A fresh team launch whose launcher assigned seats `<p>-claude-2/-3` was
-  seated by the bridge at startup as `<p>-claude-9/-5`, the PREVIOUS day's
-  wrapped seats (handoffs written). First room posts went out under the old
-  names; gates were routed to the wrong seats for ~5 min, and the old rows
-  looking "fresh" reinforced it. Expected: a launcher-assigned seat wins over
-  any seat resolved from prior state, or a wrapped seat is never reused. Same
-  family as CODEX-SEAT-DIVERGE-1. Still delivers → DEGRADING.
-  · Status: OPEN · Found: peer inbox report
-
-  · 2026-11-11 peer repro: the seat file under the session key is read
-  BEFORE the launcher-injected identity, with no incarnation or age check;
-  delete the file and the injected identity wins. Seen again 2026-11-15 on
-  this project's own PM launch (injected `-2`, seated as the old `-6`).
-
 - **RESTART-DEAF-1** *(reported by two peers 2026-11-07; DEGRADING — mail
   queues, the wake is lost)* `class:stale-binding` A session restarted on
   the SAME session key goes deaf. The old watcher outlives its bridge by
