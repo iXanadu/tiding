@@ -5,12 +5,15 @@ swept; fresh deep chatter survives; a dead incarnation's chatter is spent
 whatever its age.
 """
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import partial
 
 import pytest
 
+from server.services import session_registry as registry
 from server.services.memory_service import PRESENCE_NAMESPACE
 from server.services.session_registry import (
     DEEP_CHATTER_EPOCH_SECONDS,
@@ -52,10 +55,7 @@ async def _mail(client, to, intent=None, aged=False, db_pool=None):
     return mid
 
 
-@pytest.mark.asyncio
-async def test_sweep_matrix(client, db_pool):
-    await _clear(db_pool)
-    await _register_root(client)
+async def _seed_dead_incarnation(db_pool):
     dead = f"{P}-claude-3"
     # died_at MUST be derived from the same clock as the seat row's age, and
     # must fall AFTER it. address_register voids a death that the seat outlived
@@ -86,6 +86,14 @@ async def test_sweep_matrix(client, db_pool):
                         "cause": "stop", "graceful": True,
                         "certified_by": "t"}))
 
+    return dead
+
+
+@pytest.mark.asyncio
+async def test_sweep_matrix(client, db_pool):
+    await _clear(db_pool)
+    await _register_root(client)
+    dead = await _seed_dead_incarnation(db_pool)
     dead_chatter = await _mail(client, dead)                     # fresh but dead node
     old_chatter = await _mail(client, f"{P}-grok-2", aged=True,
                               db_pool=db_pool)                   # aged deep
@@ -120,3 +128,59 @@ async def test_sweep_matrix(client, db_pool):
         "the surviving ask climbs off the dead incarnation"
     )
     await _clear(db_pool)
+
+
+async def test_manual_passes_overlap_in_process_janitor(client, db_pool, monkeypatch):
+    await _clear(db_pool)
+    await _register_root(client)
+    dead = await _seed_dead_incarnation(db_pool)
+    ask = await _mail(client, dead, intent="action")
+    chatter = await _mail(client, dead)
+
+    register = registry.address_register
+    barrier = asyncio.Barrier(2)
+    background_finished = asyncio.Event()
+
+    async def synchronized_register(project):
+        entries = await register(project)
+        await barrier.wait()
+        if asyncio.current_task() is not background_task:
+            await background_finished.wait()
+        return entries
+
+    async def run_background(pass_):
+        try:
+            return await pass_()
+        finally:
+            background_finished.set()
+
+    monkeypatch.setattr(registry, "address_register", synchronized_register)
+    try:
+        for operation, pass_, row_id, result_key in (
+            ("climb", registry.climb_pass, ask, "climbed"),
+            ("sweep", partial(registry.sweep_pass, principal="system:inbox-janitor"),
+             chatter, "swept"),
+        ):
+            background_finished.clear()
+            background_task = asyncio.create_task(run_background(pass_))
+            background, manual = await asyncio.wait_for(asyncio.gather(
+                background_task, client.post(f"/admin/inbox/{operation}"),
+            ), timeout=5)
+            assert manual.status_code == 200, manual.text
+            affected = background[result_key] + manual.json()[result_key]
+            assert sum(row["id"] == row_id for row in affected) == 1
+
+        moved = await db_pool.fetchrow(
+            "SELECT user_id, metadata->>'climbed_from' AS origin FROM memories WHERE key = $1",
+            ask,
+        )
+        assert tuple(moved) == (f"{P}-claude", dead)
+        resolved = await db_pool.fetchrow(
+            """SELECT metadata->>'status', metadata->>'resolved_by_principal'
+               FROM memories WHERE key = $1""", chatter,
+        )
+        assert tuple(resolved) == (
+            "resolved", "system:inbox-janitor",
+        )
+    finally:
+        await _clear(db_pool)

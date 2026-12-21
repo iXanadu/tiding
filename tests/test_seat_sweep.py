@@ -58,7 +58,10 @@ async def test_seat_sweep_runs_hourly_and_recovers(monkeypatch, caplog):
     monkeypatch.setattr(main.seat_homes, "prepare_mode", AsyncMock())
     monkeypatch.setattr(main.project_alias, "refresh", AsyncMock())
     monkeypatch.setattr(main.address_roles, "refresh", AsyncMock())
-    for flag in ("cleanup_enabled", "inbox_autoresolve_enabled", "request_log_enabled"):
+    for flag in (
+        "cleanup_enabled", "inbox_autoresolve_enabled", "inbox_janitor_enabled",
+        "request_log_enabled",
+    ):
         monkeypatch.setattr(main.settings, flag, False)
     sweep = AsyncMock(side_effect=[RuntimeError("sweep failed"), 0])
     monkeypatch.setattr(registry, "sweep_idle_seats", sweep, raising=False)

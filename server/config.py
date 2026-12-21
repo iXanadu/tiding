@@ -182,6 +182,9 @@ class Settings(BaseSettings):
     inbox_autoresolve_interval_hours: int = 6
     inbox_autoresolve_after_hours: int = 72
 
+    inbox_janitor_enabled: bool = True
+    inbox_janitor_interval_seconds: PositiveInt = 3600
+
     # LANE-1 (docs/design/immortal-addresses.md): reserve lane strings —
     # `<project>-<provider>` — so the seat allocator never mints an occupant
     # seat equal to a lane (the immortal mailbox). DEFAULT OFF: the ratified

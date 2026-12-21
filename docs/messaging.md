@@ -659,11 +659,11 @@ ask sitting unhandled at a dead address must not die with it:
   reversibly as `system:epoch-sweep`. Asks are never swept; roots are never
   swept.
 
-Both are admin-gated and idempotent; a scheduled **janitor** (a dedicated
-non-owner admin principal — never the owner's token in a cron job) runs the
-pair hourly. Net effect: an abandoned seat's unanswered question surfaces
-where somebody live is listening, and its small talk stops haunting fresh
-sessions.
+The server runs both passes hourly by default, starting about five minutes
+after startup. Scheduled sweeps record `system:inbox-janitor` as the resolving
+principal. The admin endpoints remain available for manual runs.
+Set `ENGRAM_INBOX_JANITOR_ENABLED=false` to disable scheduled runs or use
+`ENGRAM_INBOX_JANITOR_INTERVAL_SECONDS` to change the interval.
 
 ## Presence: who is actually there
 

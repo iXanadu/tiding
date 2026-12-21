@@ -21,6 +21,19 @@ async def seat_sweep_loop() -> None:
         await asyncio.sleep(3600)
 
 
+async def inbox_janitor_loop() -> None:
+    await asyncio.sleep(300)
+    while True:
+        try:
+            climbed = await session_registry.climb_pass()
+            swept = await session_registry.sweep_pass(principal="system:inbox-janitor")
+            logger.info("Inbox janitor climbed=%d swept=%d",
+                        len(climbed["climbed"]), len(swept["swept"]))
+        except Exception:
+            logger.exception("Error during inbox janitor pass")
+        await asyncio.sleep(settings.inbox_janitor_interval_seconds)
+
+
 async def expiration_cleanup_loop() -> None:
     interval_seconds = settings.cleanup_interval_hours * 3600
     logger.info(
