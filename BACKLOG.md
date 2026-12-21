@@ -632,6 +632,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   authenticated read (search + get) against the standby that alerts on
   non-200, plus the unit's restart count. Detail: project memory
   backlog/standby-probe-1.
+- **STANDBY-REFUSAL-LOG-1** *(DEGRADING, 2026-12-21)* A standby search
+  returned 503 standby-unavailable during the 2026-12-18 primary outage, and
+  the standby logged nothing but the access line, so the cause cannot be
+  named (a restore swap and an unexpected exception are ruled out, which
+  leaves the 8 s deadline or a database error). Wanted: every standby
+  refusal logs its code, cause and elapsed time. Ships with the next
+  STANDBY-REROLL-1. · Status: IN-PROGRESS · Root: server/standby.py dispatch · Found: STANDBY-PROBE-1
+
 - **STANDBY-REROLL-1** *(DEGRADING, found 2026-12-19)* The standby trails the
   primary by many commits; reads work today because every schema change since
   is additive. Add a "re-roll the standby?" step to the deploy checklist for
