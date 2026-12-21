@@ -632,6 +632,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
+- **JANITOR-INPROC-1** *(DEGRADING, 2026-12-21; owner approved narrowing)*
+  An hourly host job calls the inbox climb and sweep admin endpoints with a
+  dedicated full-admin principal, the only non-owner admin credential, which
+  has been reused for unrelated admin work. Move both passes into the
+  server's own background loop, retire the job, then (on the owner's yes)
+  delete that principal. · Status: IN-PROGRESS · Root: scripts/inbox-janitor.sh · Found: safe/secure plan review
+
 - **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12; remeasured 2026-12-21)* `class:credential-lifecycle`
   The codex, cursor and grok default keys are revoked. The claude-code
   default key is still active; its last user (a laptop admin workspace)
