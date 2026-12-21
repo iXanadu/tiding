@@ -663,14 +663,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   2026-12-19 owner: (b) the chat bot's address is NOT aliased (refused at
   enforce, reversible); (a) is moved to ADMIN-ROLE-ALL-1.
 
-- **ENFORCE-PARTIAL-VISIBLE-1** *(DEGRADING, 2026-12-20; enforce is on)*
-  Under enforce a partial refusal (a read trimmed to the addresses the caller
-  holds) returns 200 and writes no log line and no request_log row, so a deaf
-  reader is invisible to the operator. Only report mode logged it. Wanted:
-  enforce logs each partial refusal, rate-limited per principal and address,
-  and counts it in the same counters report mode feeds.
-  · Status: IN-PROGRESS · Root: inbox_authz.refuse enforce branch · Found: enforce windows 2 and 3
-
 - **ENFORCE-ADMIN-DEAF-1** *(BLOCKING the enforce switch, found
   2026-12-19 6:09 PM, 12 minutes into the second enforce window; rolled back
   to report at 6:14)* Admin-workspace sessions take no seat, so
