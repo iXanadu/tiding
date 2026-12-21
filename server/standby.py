@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -383,10 +384,21 @@ class StandbyMiddleware:
         await response(scope, receive, send)
 
     async def dispatch(self, standby, route, health, bearer, scope, receive):
+        entered_at = time.monotonic()
+
+        def refuse(code: str, cause: str, *, exc_info: bool = False) -> JSONResponse:
+            if route in READ_ROUTES:
+                logger.warning(
+                    "standby_refusal code=%s route=%s %s cause=%s elapsed_ms=%d",
+                    code, *route, cause, int((time.monotonic() - entered_at) * 1000),
+                    exc_info=exc_info,
+                )
+            return standby.refusal(code, health)
+
         if standby.marked():
             if standby.snapshot:
                 standby.invalidate(standby.snapshot)
-            return standby.refusal("standby-restoring", health)
+            return refuse("standby-restoring", "marked-restoring")
         if route not in READ_ROUTES:
             return standby.refusal(standby.disabled_route_code(bearer))
 
@@ -395,14 +407,13 @@ class StandbyMiddleware:
                 snapshot = await standby.ready()
         except StampError:
             code = "standby-restoring" if standby.marked() else "standby-stale"
-            return standby.refusal(code, health)
+            return refuse(code, "stamp-stale")
         except DATABASE_FAILURES as exc:
-            logger.warning("Standby reconnect refused: %s", exc)
             code = "standby-restoring" if standby.marked() else "standby-unavailable"
-            return standby.refusal(code, health)
+            return refuse(code, f"reconnect:{type(exc).__name__}")
 
         if bearer and standby.past_age(settings.standby_stale_hard_seconds):
-            return standby.refusal("standby-stale", health)
+            return refuse("standby-stale", "hard-stale")
 
         start = None
         body = bytearray()
@@ -422,23 +433,25 @@ class StandbyMiddleware:
             data = json.loads(body)
             if start is None or not isinstance(data, dict):
                 raise ValueError("Standby routes must return a JSON object")
-        except DATABASE_FAILURES:
-            if not deadline.expired():
+        except DATABASE_FAILURES as exc:
+            if deadline.expired():
+                cause = "deadline"
+            else:
                 standby.invalidate(snapshot)
+                cause = f"db-error:{type(exc).__name__}"
             code = "standby-restoring" if standby.marked() else "standby-unavailable"
-            return standby.refusal(code, health)
-        except Exception:
-            logger.exception("Standby read failed")
-            return standby.refusal("standby-unavailable", health)
+            return refuse(code, cause)
+        except Exception as exc:
+            return refuse("standby-unavailable", f"handler-error:{type(exc).__name__}", exc_info=True)
 
         if standby.marked():
             standby.invalidate(snapshot)
-            return standby.refusal("standby-restoring", health)
+            return refuse("standby-restoring", "marked-restoring")
         if standby.snapshot is not snapshot or not standby.matches_disk(snapshot.stamp):
             standby.invalidate(snapshot)
-            return standby.refusal("standby-unavailable", health)
+            return refuse("standby-unavailable", "snapshot-changed")
         if bearer and standby.past_age(settings.standby_stale_hard_seconds):
-            return standby.refusal("standby-stale", health)
+            return refuse("standby-stale", "hard-stale")
 
         data.update(standby.metadata())
         if route == ("POST", "/memory/search"):
