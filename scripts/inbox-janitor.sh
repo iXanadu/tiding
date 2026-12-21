@@ -1,16 +1,6 @@
 #!/usr/bin/env bash
-# Inbox janitor — invokes the two admin maintenance passes (build-plan
-# Steps 13/14): climb (unhandled asks rise toward the living) and sweep
-# (deep chatter expires with its epoch). Both are idempotent and serve
-# skip ledgers; running them hourly is safe by construction.
-#
-# Auth: the dedicated `janitor` ADMIN principal (JANITOR-1, owner-approved
-# 2026-08-18), read at runtime from the operator's custody file — never
-# stored here (repo is written as if public). The owner bearer no longer
-# rides the cron.
-#
-# Install (cron, hourly):
-#   17 * * * * /opt/srv/engram/scripts/inbox-janitor.sh >> "$HOME/Library/Logs/engram-janitor.log" 2>&1
+# Deprecated: the server runs inbox climb and sweep hourly by default.
+# This legacy script calls the manual admin endpoints using a janitor token.
 set -euo pipefail
 
 KEYS="${ENGRAM_KEYS_FILE:-$HOME/.config/engram.keys}"

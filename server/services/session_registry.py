@@ -3058,8 +3058,8 @@ async def climb_pass() -> dict:
     """Step 13: unHANDLED asks rise to the nearest living ancestor (O5's
     one exception to depth-is-ephemeral).
 
-    Explicit, idempotent, admin-gated — invoked by the sweep cron, never
-    lazy-on-read (climb WRITES). Per pass, per row: at most ONE level up,
+    Run by the scheduled janitor and on demand by admins. Per pass, per
+    row: at most ONE level up,
     recorded in metadata so history survives. The row keeps its id, so
     threads and in_reply_to answers keep working at the new address, and
     the Step-12 discriminator keeps judging the climbed row.
@@ -3087,7 +3087,7 @@ async def climb_pass() -> dict:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT key, value, user_id, metadata, created_at FROM memories
+            SELECT id, key, value, user_id, metadata, created_at FROM memories
             WHERE namespace = $1 AND scope = $2
               AND COALESCE((metadata->>'archived')::bool, false) = false
               AND COALESCE(metadata->>'status', $3) = $3
@@ -3101,30 +3101,31 @@ async def climb_pass() -> dict:
         messages = [_row_to_inbox_message(dict(r)) for r in rows]
         await _mark_handled(conn, messages)
         roots = await _fetch_known_roots(conn)
-        register = {e["address"]: e for e in await address_register(None)}
-        # Project-level freshness: any register entry under the root that a
-        # live session is beating (the ancestor-active half of Lock 2).
-        def project_fresh(root: str) -> bool:
-            for a, e in register.items():
-                node = _parse_tree_node(a, roots)
-                if node and node[1] == root and e["allocation"].get(
-                        "reason") in ("live-holder", "presence-fresh"):
-                    return True
-            return False
+    register = {e["address"]: e for e in await address_register(None)}
+    # Project-level freshness: any register entry under the root that a
+    # live session is beating (the ancestor-active half of Lock 2).
+    def project_fresh(root: str) -> bool:
+        for a, e in register.items():
+            node = _parse_tree_node(a, roots)
+            if node and node[1] == root and e["allocation"].get(
+                    "reason") in ("live-holder", "presence-fresh"):
+                return True
+        return False
 
-        def lane_subtree_quiet_since(lane: str, root: str) -> float | None:
-            """Newest activity age across the lane and its incarnations;
-            None when the subtree has no register entries at all."""
-            ages = []
-            for a, e in register.items():
-                node = _parse_tree_node(a, roots)
-                in_subtree = (a == lane) or (node is not None
-                                             and node[2] == lane)
-                if in_subtree and e.get("age_seconds") is not None:
-                    ages.append(e["age_seconds"])
-            return min(ages) if ages else None
+    def lane_subtree_quiet_since(lane: str, root: str) -> float | None:
+        """Newest activity age across the lane and its incarnations;
+        None when the subtree has no register entries at all."""
+        ages = []
+        for a, e in register.items():
+            node = _parse_tree_node(a, roots)
+            in_subtree = (a == lane) or (node is not None
+                                         and node[2] == lane)
+            if in_subtree and e.get("age_seconds") is not None:
+                ages.append(e["age_seconds"])
+        return min(ages) if ages else None
 
-        for m in messages:
+    async with pool.acquire() as conn:
+        for row, m in zip(rows, messages, strict=True):
             if m.handled is True:
                 skipped["handled"] += 1
                 continue
@@ -3173,7 +3174,8 @@ async def climb_pass() -> dict:
                     skipped["lane_active"] += 1
                     continue
                 reason = "lane-dormant-while-project-active"
-            await conn.execute(
+            # PostgreSQL rechecks the snapshot predicate after a competing update.
+            updated = await conn.fetchval(
                 """
                 UPDATE memories
                 SET user_id = $1,
@@ -3181,11 +3183,14 @@ async def climb_pass() -> dict:
                         'climbed_from', $2::text,
                         'climbed_at', $3::text,
                         'climb_reason', $4::text)
-                WHERE namespace = $5 AND scope = $6 AND key = $7
+                WHERE id = $5 AND user_id = $2
+                  AND metadata IS NOT DISTINCT FROM $6::jsonb
+                RETURNING id
                 """,
-                parent, m.to, now.isoformat(), reason,
-                INBOX_NAMESPACE, INBOX_SCOPE, m.id,
+                parent, m.to, now.isoformat(), reason, row["id"], row["metadata"],
             )
+            if updated is None:
+                continue
             climbed.append({"id": m.id, "from": m.to, "to": parent,
                             "reason": reason})
     return {"climbed": climbed, "skipped": skipped}
@@ -3219,7 +3224,7 @@ async def sweep_pass(principal: str | None = None) -> dict:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT key, user_id, created_at, metadata FROM memories
+            SELECT id, key, user_id, created_at, metadata FROM memories
             WHERE namespace = $1 AND scope = $2
               AND COALESCE((metadata->>'archived')::bool, false) = false
               AND COALESCE(metadata->>'status', $3) = $3
@@ -3230,7 +3235,8 @@ async def sweep_pass(principal: str | None = None) -> dict:
         if not rows:
             return {"swept": [], "skipped": skipped}
         roots = await _fetch_known_roots(conn)
-        register = {e["address"]: e for e in await address_register(None)}
+    register = {e["address"]: e for e in await address_register(None)}
+    async with pool.acquire() as conn:
         for r in rows:
             md = _md({"metadata": r["metadata"]})
             if (md.get("intent") or "").strip().lower() in ASK_INTENTS:
@@ -3258,7 +3264,7 @@ async def sweep_pass(principal: str | None = None) -> dict:
                 continue
             reason = ("incarnation-dead" if epoch_dead
                       else "older-than-epoch")
-            await conn.execute(
+            updated = await conn.fetchval(
                 """
                 UPDATE memories
                 SET metadata = COALESCE(metadata, '{}'::jsonb)
@@ -3266,12 +3272,16 @@ async def sweep_pass(principal: str | None = None) -> dict:
                         'status', $1::text,
                         'resolved_at', $2::text,
                         'resolved_by', 'system:epoch-sweep',
-                        'resolved_by_principal', $7::text,
+                        'resolved_by_principal', $4::text,
                         'sweep_reason', $3::text)
-                WHERE namespace = $4 AND scope = $5 AND key = $6
+                WHERE id = $5 AND user_id = $6
+                  AND metadata IS NOT DISTINCT FROM $7::jsonb
+                RETURNING id
                 """,
-                INBOX_RESOLVED, now.isoformat(), reason,
-                INBOX_NAMESPACE, INBOX_SCOPE, r["key"], principal,
+                INBOX_RESOLVED, now.isoformat(), reason, principal,
+                r["id"], to, r["metadata"],
             )
+            if updated is None:
+                continue
             swept.append({"id": r["key"], "to": to, "reason": reason})
     return {"swept": swept, "skipped": skipped}

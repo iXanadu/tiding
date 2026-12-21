@@ -457,7 +457,7 @@ Built on top of the memory table. Enables Claude Code sessions (or any agent) to
 - `POST /memory/wake/poll` — Fetch fresh wakes without consuming them
 - `POST /memory/presence` — Heartbeat: a session self-reports its liveness state (also the safety-net seat-collision check)
 - `POST /memory/roster` — Who's listening where: identities, providers, liveness
-- `POST /admin/inbox/climb` / `POST /admin/inbox/sweep` — Admin janitor pair: unhandled asks at dead/dormant addresses climb the address tree toward a live listener; deep intent-less chatter drains (reversibly) after 72h. Asks are never swept
+- `POST /admin/inbox/climb` / `POST /admin/inbox/sweep` — Manual admin runs of the server’s hourly janitor passes: unhandled asks at dead/dormant addresses climb the address tree toward a live listener; deep intent-less chatter drains (reversibly) after 72h. Asks are never swept
 
 **Session registry (seats).** So N sessions in one project folder get N distinct addresses with no human step, a session *claims* an address instead of computing one — the server hands out one nobody else holds.
 
