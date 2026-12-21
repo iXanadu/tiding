@@ -638,14 +638,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   any schema change, and re-roll it to the primary's SHA at the next
   operator window.
 
-- **ADMIN-KEY-LAPTOP-1** *(DEGRADING, 2026-12-21; enforce is on)* One
-  admin workspace still calls with the shared provider key, because it is on
-  a laptop that cannot be reached over ssh. Under enforce its reads of
-  admin@<its host> and bare admin are trimmed (about 2 messages a week; they
-  wait, nothing is lost). Fix: restart that session in the same seat so it
-  pulls its own admin key.
-  · Status: OPEN · Root: per-box admin key rollout · Found: enforce window 3
-
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project
@@ -655,11 +647,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 - **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12; remeasured 2026-12-21)* `class:credential-lifecycle`
   The codex, cursor and grok default keys are revoked. The claude-code
-  default key is still active, and its only remaining user is the admin
-  workspace in ADMIN-KEY-LAPTOP-1. After that session moves to its own key,
-  confirm 24 h with no default use, then revoke on the owner's yes. Detail:
+  default key is still active; its last user (a laptop admin workspace)
+  moved to its own key on 2026-12-21 10:24 ET. Confirm 24 h with no
+  default use, then revoke on the owner's yes. Detail:
   project memory `backlog/KEY-DEFAULT-RETIRE-1`.
-  · Status: BLOCKED on ADMIN-KEY-LAPTOP-1 · Root: key rollout · Found: inbox drain
+  · Status: OPEN (watch until 2026-12-22 10:30 ET) · Root: key rollout · Found: inbox drain
 
 - **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
   KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
