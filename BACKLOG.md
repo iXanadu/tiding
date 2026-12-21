@@ -646,13 +646,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   pulls its own admin key.
   · Status: OPEN · Root: per-box admin key rollout · Found: enforce window 3
 
-- **TEST-ISOLATION-2** *(DEGRADING, 2026-12-19)* Two server tests fail only
-  in the full suite or in a sandbox and pass alone: test_standby's unix-socket
-  connect (PermissionError in sandboxed runs) and
-  test_truncation_hint_names_the_writer_for_project_rows (empty result in the
-  full run). Both reproduce on unchanged base; probably test-order state.
-  · Status: OPEN · Root: tests · Found: builder suites
-
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project
@@ -752,14 +745,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   about an hour. Document: client timeout longer than timeout_seconds, whole
   request under the edge's 100 s limit (e.g. wait 60, client 75), re-arm with
   backoff, presence beat on its own timer.
-
-- **TEST-FLAKE-BACKUP-1** *(DEGRADING, found 2026-12-19 on merged tip 310b4d2)*
-  tests/test_backup_manifest.py (3 cases incl. test_count_failure_keeps_dump_
-  without_manifest[truncated_copy]) failed once in a full server run while
-  another project's suites loaded the box; the file passes alone (10/10) and
-  the full rerun passed. Recurred 2026-12-19 08:24 ET in a full run on an idle
-  box (no booking, load ~3), so it is test-order dependent, not load: find the
-  state an earlier test leaves behind (env, PATH, DB, cwd).
 
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that

@@ -643,15 +643,22 @@ async def test_standby_lifespan_connects_through_unix_socket(
     directories = [Path("/tmp"), Path("/var/run/postgresql")]
     if databases.options["host"].startswith("/"):
         directories.insert(0, Path(databases.options["host"]))
-    socket = next((path for path in directories if (path / f".s.PGSQL.{port}").is_socket()), None)
-    if socket is None:
+    candidates = (directory / f".s.PGSQL.{port}" for directory in directories)
+    socket_path = next((path for path in candidates if path.is_socket()), None)
+    if socket_path is None:
         pytest.skip("test PostgreSQL has no local filesystem socket")
+    try:
+        _, probe = await asyncio.open_unix_connection(socket_path)
+    except PermissionError as exc:
+        pytest.skip(f"test PostgreSQL Unix socket {socket_path} cannot be opened: {exc.strerror}")
+    probe.close()
+    await probe.wait_closed()
 
     configure, stamp, _, _ = configure_standby
     name = await databases.create("live")
     await databases.make_read_only(name)
     configure(databases, name)
-    monkeypatch.setattr(settings, "db_host", str(socket))
+    monkeypatch.setattr(settings, "db_host", str(socket_path.parent))
     expected_stamp = stamp()
     async with running_app() as client:
         response = await client.get("/whoami", headers=READER)
