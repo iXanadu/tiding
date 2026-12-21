@@ -54,7 +54,7 @@ class Decision:
             if not partial:
                 raise HTTPException(403, detail={"code": reason})
             self.restriction = self.restriction or reason
-            self._record_refusal(reason, target_id, site=site, partial=True)
+            self._record_refusal(reason, target_id, site=site, partial=True, count_only=count_only)
             return True
         if not self.reported:
             self.reported = True

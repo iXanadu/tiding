@@ -115,3 +115,19 @@ def test_enforce_partial_throttles_warnings_but_counts_every_refusal(monkeypatch
     assert snapshot["counts_by_site"] == [
         dict(count, site=count["endpoint"][1:], partial=True) for count in snapshot["counts"]
     ]
+
+
+def test_enforce_count_only_refusal_counts_without_a_warning(monkeypatch, caplog):
+    for name in ("_counts", "_site_counts"):
+        monkeypatch.setattr(inbox_authz, name, Counter())
+    monkeypatch.setattr(inbox_authz, "_recent", defaultdict(deque))
+    monkeypatch.setattr(inbox_authz, "_partial_warning_deadlines", OrderedDict(), raising=False)
+
+    decision = inbox_authz.Decision("/session/addresses", {"name": "sample"}, "enforce")
+    assert decision.refuse("seat_credentials_private", "other-seat",
+                           site="register.credentials", partial=True, count_only=True)
+
+    assert not [entry for entry in caplog.records if entry.name == inbox_authz.__name__]
+    assert inbox_authz.report_snapshot()["counts"] == [
+        {"endpoint": "/session/addresses", "reason": "seat_credentials_private", "count": 1},
+    ]
