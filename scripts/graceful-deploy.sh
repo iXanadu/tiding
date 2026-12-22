@@ -143,14 +143,14 @@ if [[ $DRY -eq 1 ]]; then
 fi
 
 # --- 3. Graceful stop ---------------------------------------------------------
-PID="$(sudo launchctl print "system/${LABEL}" 2>/dev/null | awk -F'= ' '/^[[:space:]]*pid =/{print $2; exit}')"
+PID="$(launchctl print "system/${LABEL}" 2>/dev/null | awk -F'= ' '/^[[:space:]]*pid =/{print $2; exit}')"
 [[ -z "${PID:-}" ]] && die "could not find a running pid for ${LABEL}"
 say ""
 say "── restart ──"
 say "  SIGTERM → pid $PID (uvicorn drains in-flight requests, then exits)"
 
 START=$(date +%s)
-sudo kill -TERM "$PID" 2>/dev/null || die "could not signal $PID"
+kill -TERM "$PID" 2>/dev/null || die "could not signal $PID"
 
 # Wait for the old process to actually go. If it will not drain, say so rather
 # than escalating silently — an unexplained hang is worth a human's attention

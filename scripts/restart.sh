@@ -9,12 +9,27 @@ set -e
 LABEL="com.engram"
 
 if [[ "$(uname)" == "Darwin" ]]; then
-    if ! sudo launchctl list "$LABEL" &>/dev/null; then
+    # launchctl print reads the system domain without root. When the daemon
+    # runs as this user, SIGTERM needs no root either and KeepAlive brings it
+    # back, so a routine restart works on a host without passwordless sudo.
+    PID="$(launchctl print "system/${LABEL}" 2>/dev/null | awk -F'= ' '/^[[:space:]]*pid =/{print $2; exit}')"
+    if [[ -z "${PID:-}" ]]; then
         echo "Service not running. Use ./scripts/start.sh to start."
         exit 1
     fi
-
-    sudo launchctl kickstart -k "system/${LABEL}"
+    if [[ "$(ps -o uid= -p "$PID" | tr -d ' ')" == "$(id -u)" ]]; then
+        kill -TERM "$PID"
+        for _ in $(seq 1 30); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$PID" 2>/dev/null; then
+            echo "pid $PID still alive 30s after SIGTERM; not escalating. Investigate."
+            exit 1
+        fi
+    else
+        sudo launchctl kickstart -k "system/${LABEL}"
+    fi
     echo "Service restarted"
 
 elif [[ "$(uname)" == "Linux" ]]; then
