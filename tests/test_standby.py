@@ -712,7 +712,7 @@ async def test_standby_pool_resets_session_state_and_keeps_transactions_read_onl
         async with pool.acquire() as connection:
             assert connection.get_server_pid() == pid
             assert await connection.fetchval("SELECT current_setting('default_transaction_read_only')") == "on"
-            assert await connection.fetchval("SELECT current_setting('statement_timeout')") == "3s"
+            assert await connection.fetchval("SELECT current_setting('statement_timeout')") == "5s"
 
 
 async def test_standby_accepts_stock_extension_execute_grants(

@@ -295,11 +295,11 @@ class Standby:
 
             current = await asyncpg.create_pool(
                 dsn=settings.dsn, min_size=1, max_size=10,
-                timeout=2, command_timeout=3, init=init, reset=_reset_connection,
+                timeout=2, command_timeout=5, init=init, reset=_reset_connection,
                 server_settings={
                     "default_transaction_read_only": "on",
                     "search_path": "public",
-                    "statement_timeout": "3000",
+                    "statement_timeout": "5000",
                 },
             )
             try:
