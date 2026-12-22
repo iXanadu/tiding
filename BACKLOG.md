@@ -629,13 +629,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12; remeasured 2026-12-21)* `class:credential-lifecycle`
+- **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12; remeasured 2026-12-22)* `class:credential-lifecycle`
   The codex, cursor and grok default keys are revoked. The claude-code
-  default key is still active; its last user (a laptop admin workspace)
-  moved to its own key on 2026-12-21 10:24 ET. Confirm 24 h with no
-  default use, then revoke on the owner's yes. Detail:
-  project memory `backlog/KEY-DEFAULT-RETIRE-1`.
-  · Status: OPEN (watch until 2026-12-22 10:30 ET) · Root: key rollout · Found: inbox drain
+  default key has had no callers since 2026-12-22 15:12Z: its last user, a
+  desktop chat client, moved to its own identity, and the laptop's default
+  identity file now carries that box's named key. Watch 24 h at zero, trace
+  the occasional caller without a machine header, then revoke on the
+  owner's yes. Detail: project memory `backlog/KEY-DEFAULT-RETIRE-1`.
+  · Status: OPEN (watch until 2026-12-23 10:16 ET; owner hold) · Root: key rollout · Found: inbox drain
 
 - **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
   KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
