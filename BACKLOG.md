@@ -636,7 +636,24 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   identity file now carries that box's named key. Watch 24 h at zero, trace
   the occasional caller without a machine header, then revoke on the
   owner's yes. Detail: project memory `backlog/KEY-DEFAULT-RETIRE-1`.
+  Traced 2026-12-22: the callers without a machine header were bridge exit
+  notices (POST /session/death), which never send that header
+  (BRIDGE-EXIT-MACHINE-1); the last ones were at the desktop client's
+  identity move.
   · Status: OPEN (watch until 2026-12-23 10:16 ET; owner hold) · Root: key rollout · Found: inbox drain
+
+- **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
+  exit notice (`POST /session/death`) sends only the seat header, not the
+  machine header the other bridge calls send, so the request log cannot
+  say which box a goodbye came from. Fix: send the same identity headers.
+  · Status: OPEN · Root: bridge exit hook · Found: request log
+
+- **CHAT-CLAIM-NOISE-1** *(DEGRADING, found 2026-12-22)* A read-only
+  desktop chat principal tries to claim a seat about 300 times a day and
+  is refused each time (403). Harmless, but it is log noise and wasted
+  calls. Fix: its bridge runs with the watcher and seat claim off, or the
+  bridge stops retrying a claim the server has refused as forbidden.
+  · Status: OPEN · Root: client config / bridge retry · Found: request log
 
 - **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
   KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
@@ -776,24 +793,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   shared secret fleet-wide.
   · Status: OPEN (needs owner decision) · Root: fleet credential provisioning
   · Found: peer incident report, then full live-fleet presence census
-
-- **INBOX-READ-SCOPE-1** *(DEGRADING, security, found 2026-10-14)* An
-  access-scoping gap in the inbox read path. Detail in project memory
-  (`vuln/INBOX-READ-SCOPE-1`) until it ships.
-  · Status: IN-PROGRESS since 2026-11-23, built under the
-  INBOX-LIFECYCLE-AUTHZ-1 order.
-
-- **INBOX-LIFECYCLE-AUTHZ-1** *(DEGRADING, security, found 2026-11-20;
-  reported by a peer, confirmed by reading the code)* An access-scoping gap
-  in the inbox lifecycle path; the documented rule and the enforced rule
-  differ. Detail in project memory (`vuln/INBOX-LIFECYCLE-AUTHZ-1`) until
-  it ships. Design it together with SEAT-EXHAUST-1.
-  · Status: SHIPPED IN REPORT MODE 2026-12-09 (code default off; production
-  sets report and counts would-refuse cases without refusing). Remaining:
-  read the admin report, then switch production to enforce. Enforce waits
-  on the launcher naming seats by project rather than by folder, and on the
-  owner being told first. Per-session proof of seat ownership is separate
-  (TOKEN-BIND-1).
 
 - **TOKEN-BIND-1** *(DEGRADING, security, found 2026-11-23 by the same
   review)* `class:two-validations-disagree` A token identifies a principal
