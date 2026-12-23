@@ -18,6 +18,7 @@ from server.config import settings
 from server.db import use_standby_pool
 from server.embeddings import close_client, init_client
 from server.services import address_roles, project_alias
+from server.services.display_names import validate_display_aliases
 from server.token_format import SESSION_TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -310,6 +311,7 @@ class Standby:
                 with use_standby_pool(current):
                     await project_alias.refresh(force=True)
                     await address_roles.refresh(force=True)
+                    await validate_display_aliases()
                 if self.marked() or not self.matches_disk(stamp):
                     raise StandbyConfigurationError("Standby dump changed during reconnect")
             except BaseException:

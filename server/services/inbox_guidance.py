@@ -104,6 +104,8 @@ def inbox_list_guidance(
     counts: dict | None = None,
 ) -> str:
     digest = _digest_line(counts)
+    reader_identity = display_address(reader_identity)
+    listen_set = [display_address(address) for address in listen_set]
     if msg_count == 0:
         open_n = (counts or {}).get("open", 0) or 0
         drained = counts and ((counts.get("resolved", 0) or 0) + (counts.get("superseded", 0) or 0))

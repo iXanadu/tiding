@@ -4,13 +4,14 @@ import pytest
 import pytest_asyncio
 
 from server.config import settings
-from server.services import address_roles
+from server.services import address_roles, display_names
 from server.services.memory_service import INBOX_NAMESPACE, presence_update
 from server.services.principal_service import create_principal
 
 
 @pytest_asyncio.fixture
 async def mailboxes(db_pool, monkeypatch):
+    monkeypatch.setattr(display_names, "_validated", ("", {}))
     monkeypatch.setattr(settings, "require_auth", True)
     monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
     prefix = f"team-{uuid4().hex[:8]}"
@@ -53,6 +54,7 @@ async def test_sender_display_on_mail_and_room_wakes(client, db_pool, mailboxes,
     assert "from_principal" not in (await post(client, "get", headers["reader"], **get))["memory"]
 
     monkeypatch.setattr(settings, "display_aliases", f" {bot.upper()} = {lead.upper()} , ")
+    await display_names.validate_display_aliases()
     listing = await post(client, "inbox", headers["reader"], **mailbox)
     waited = await post(client, "inbox/wait", headers["reader"], **mailbox,
                         since="2000-01-01T00:00:00Z", timeout_seconds=1)
@@ -80,6 +82,7 @@ async def test_team_roster_and_receipt_keep_existing_routes(client, db_pool, mai
     names, headers = mailboxes
     bot, lead, research, reader = (names[label] for label in ("bot", "lead", "research", "reader"))
     monkeypatch.setattr(settings, "display_aliases", f"{bot}={lead}")
+    await display_names.validate_display_aliases()
     watcher = await client.get("/whoami", headers=headers["bot"])
     assert watcher.json()["inbox_address"] == watcher.json()["display_name"] == lead
     assert watcher.json()["name"] == watcher.json()["listen_set"][0] == bot
@@ -93,7 +96,7 @@ async def test_team_roster_and_receipt_keep_existing_routes(client, db_pool, mai
 
     direct = await post(client, "inbox", headers["bot"],
                         listen_set=[bot, f"{bot}@example-host", lead], reader_identity=bot)
-    assert {message["to"] for message in direct["messages"]} == {bot, f"{bot}@example-host", lead}
+    assert {message["to"] for message in direct["messages"]} == {lead, f"{lead}@example-host"}
     await presence_update(identity=bot, project=bot, state="running")
     # A second role keeps its own directory address and displays the same holder.
     other_role = f"{lead}-backup"
@@ -121,3 +124,74 @@ async def test_team_roster_and_receipt_keep_existing_routes(client, db_pool, mai
     finally:
         await db_pool.execute("DELETE FROM address_roles WHERE role = $1", other_role)
         await db_pool.execute("DELETE FROM address_role_history WHERE role = $1", other_role)
+
+
+async def test_self_mail_responses_show_only_display_names(client, db_pool, mailboxes, monkeypatch):
+    names, headers = mailboxes
+    bot, lead = names["bot"], names["lead"]
+    stored_seat, shown_seat = f"{bot}-2@example-host", f"{lead}-2@example-host"
+    monkeypatch.setattr(settings, "display_aliases", f"{bot}={lead}")
+    await display_names.validate_display_aliases()
+    mailbox = {"listen_set": [bot], "reader_identity": f"{bot}-3@example-host"}
+    empty = await post(client, "inbox", headers["bot"], **mailbox)
+    assert f"You are listening as '{lead}-3@example-host' on: ['{lead}'" in empty["guidance"]
+
+    sent = await post(client, "send", headers["bot"], to=bot, from_=stored_seat,
+                      from_lane=bot, body="Self mail")
+    wake = await post(client, "wake", headers["bot"], to=bot,
+                      ref="huddle/example", from_=stored_seat)
+    await db_pool.execute(
+        "UPDATE memories SET metadata = metadata || jsonb_build_object("
+        "'from_seat', $2::text, 'from_project', $3::text, 'from_child_key_id', 'example-key') "
+        "WHERE key = ANY($1::text[])", [sent["id"], *wake["ids"]], stored_seat, bot,
+    )
+    listing = await post(client, "inbox", headers["bot"], **mailbox)
+    waited = await post(client, "inbox/wait", headers["bot"], **mailbox,
+                        since="2000-01-01T00:00:00Z", timeout_seconds=1)
+    fetched = await post(client, "get", headers["bot"], scope="inbox",
+                         namespace=INBOX_NAMESPACE, user_id=bot, key=sent["id"])
+    polled = await post(client, "wake/poll", headers["bot"], **mailbox)
+
+    def check_fields(value, path=()):
+        if isinstance(value, dict):
+            for field, child in value.items():
+                if field not in {"reply_address", "listen_set"}:
+                    check_fields(child, (*path, field))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                check_fields(child, (*path, index))
+        elif isinstance(value, str):
+            assert bot not in value, path
+
+    for response in (listing, waited, fetched, polled):
+        check_fields(response)
+    for mail in (listing["messages"][0], waited["messages"][0]):
+        assert mail["from_lane"] == mail["from_project"] == mail["to"] == lead
+        assert mail["from_seat"] == mail["from_"] == shown_seat
+        assert mail["reply_address"] == stored_seat
+    for event in (waited["wakes"][0], polled["wakes"][0]):
+        assert event["to"] == event["from_project"] == lead
+        assert event["from_seat"] == shown_seat
+    assert fetched["memory"]["user_id"] == lead
+    assert fetched["memory"]["from_seat"] == shown_seat
+    whoami = (await client.get("/whoami", headers=headers["bot"])).json()
+    assert whoami["listen_set"][0] == bot
+
+
+@pytest.mark.parametrize("collision", ["principal", "foreign role", "own role"])
+async def test_startup_display_alias_collision_guard(client, db_pool, mailboxes, monkeypatch,
+                                                     caplog, collision):
+    names, headers = mailboxes
+    bot, lead, research = (names[label] for label in ("bot", "lead", "research"))
+    stored = research if collision == "foreign role" else bot
+    shown = research if collision == "principal" else lead
+    monkeypatch.setattr(settings, "display_aliases", f"{stored}={shown}")
+    await display_names.validate_display_aliases()
+
+    expected = shown if collision == "own role" else stored
+    label = "research" if collision == "foreign role" else "bot"
+    for _ in range(2):
+        response = await client.get("/whoami", headers=headers[label])
+        assert response.json()["inbox_address"] == expected
+    warnings = [record for record in caplog.records if record.name == display_names.__name__]
+    assert len(warnings) == (0 if collision == "own role" else 1)

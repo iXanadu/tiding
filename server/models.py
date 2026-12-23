@@ -197,7 +197,8 @@ class SenderBinding(BaseModel):
         return data
 
     def display_sender(self, data: dict) -> dict:
-        for field in ("from_", "from_principal", "relayed_from"):
+        for field in ("from_", "from_principal", "relayed_from", "from_seat",
+                      "from_project", "from_lane", "to"):
             if field in data:
                 data[field] = display_address(data[field])
         return data
@@ -215,6 +216,9 @@ class MemoryItem(SenderBinding):
         data = super().serialize_sender_binding(handler)
         if self.scope == "inbox":
             self.display_sender(data)
+            for field in ("user_id", "project"):
+                if field in data:
+                    data[field] = display_address(data[field])
         if data.get("from_") is None:
             data.pop("from_", None)
         return data
