@@ -213,6 +213,7 @@ class Settings(BaseSettings):
     # leaked bot token exposes the owner's mail, never the store. Empty =
     # no relay principals (and nothing changes). Requires owner_principal_name.
     owner_relay_principals: str = ""
+    service_sender_principals: str = ""
     inbox_authz_mode: Literal["off", "report", "enforce"] = "off"
 
     # ADMIN-ADDR-1: refuse mail addressed to the BARE shared role `admin` and

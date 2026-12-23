@@ -642,6 +642,30 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   identity move.
   · Status: OPEN (watch until 2026-12-23 10:16 ET; owner hold) · Root: key rollout · Found: inbox drain
 
+- **HUB-ENGRAM-PRINCIPAL-1** *(DEGRADING, found 2026-12-22)* The launcher
+  hub's memory tools and collaborator run on an ordinary agent principal's
+  key, so hub traffic looks like an agent's and shares its reach. Fix: a
+  dedicated hub principal with its own key; the launcher switches by config
+  and restart. Notices already have their own fenced principal
+  (`ENGRAM_SERVICE_SENDER_PRINCIPALS`).
+  · Status: OPEN · Root: credential provisioning · Found: launcher census
+
+- **HUB-OWNER-TOKEN-1** *(DEGRADING, found 2026-12-22)* The launcher hub
+  does the owner's mail work (owner inbox, drains, room letters, seat
+  cleanup) with the owner's own key. That is by design, but the hub holds
+  the owner's full reach to do it. Needs a design: which of those calls
+  need owner standing, and a narrower credential for the rest.
+  · Status: OPEN · Root: launcher design · Found: launcher census
+
+- **SVC-SENDER-EXEMPT-LOOKUP-1** *(DEGRADING, review note 2026-12-22)*
+  With `ENGRAM_SERVICE_SENDER_PRINCIPALS` set, a bearer token on an
+  auth-exempt path (dashboard, static files, signal GET) is looked up so a
+  listed service sender is fenced there too. For unlisted callers that adds
+  a database read and a last-used update, and a lookup error fails the
+  request. Fix: look up only when cheap to rule out, or swallow lookup
+  errors on exempt paths.
+  · Status: OPEN · Root: service-sender fence · Found: source review
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot
@@ -654,15 +678,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   calls. Fix: its bridge runs with the watcher and seat claim off, or the
   bridge stops retrying a claim the server has refused as forbidden.
   · Status: OPEN · Root: client config / bridge retry · Found: request log
-
-- **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
-  KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
-  service's alert sender authenticates as an agent principal (it borrowed
-  that agent's shared key), so its sends carry the agent's identity and
-  full write reach. Interim: a named key on the same principal. Lasting
-  fix: a dedicated send-only service principal for unattended senders,
-  with its own grants. Needs a decision on the principal shape.
-  · Status: OPEN · Root: credential provisioning · Found: request log
 
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
