@@ -805,18 +805,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 
 
-- **FLEET-OWNER-TOKEN-1** *(fleet census 2026-09-19; operator decision and
-  secret provisioning required.)* `class:partial-provisioning`
-  **The local service box has the owner credential, while every active remote
-  spoke lacks it.** Owner messaging and guarded seat release are dark there;
-  one dependent service retries the permanent configuration failure once per
-  second, flooding logs. Decide whether spokes should hold this authority. If
-  yes, mint/distribute per-spoke credentials and verify both features; if no,
-  disable the dependent loops rather than retrying forever. Do not copy one
-  shared secret fleet-wide.
-  · Status: OPEN (needs owner decision) · Root: fleet credential provisioning
-  · Found: peer incident report, then full live-fleet presence census
-
 - **TOKEN-BIND-1** *(DEGRADING, security, found 2026-11-23 by the same
   review)* `class:two-validations-disagree` A token identifies a principal
   and its namespace grants, nothing narrower: not a project, not a seat,
@@ -1131,10 +1119,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   essay, addressing essay) is still long on its first showing — trim it in
   `server/services/inbox_guidance.py` when a prod bounce is already
   scheduled; not worth a bounce on its own.
-
-- **OPS-BAK-1** `principals_bak_20260820` (12 rows) sits in prod as the
-  pre-AUDIT-2-migration safety net. Owner says the word → drop it. Do not
-  let it become permanent clutter.
 
 ## Needs-decision
 
