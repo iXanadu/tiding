@@ -111,6 +111,7 @@ class DisposableDatabases:
                 REVOKE EXECUTE ON FUNCTION notify_inbox_changed() FROM CURRENT_USER;
                 REVOKE EXECUTE ON FUNCTION audit_session_key_deactivation() FROM CURRENT_USER;
                 REVOKE EXECUTE ON FUNCTION revoke_displaced_session_key() FROM CURRENT_USER;
+                REVOKE EXECUTE ON FUNCTION preserve_sender_binding() FROM CURRENT_USER;
             """)
         finally:
             await conn.close()
