@@ -22,10 +22,11 @@ async def directory_data(db_pool, monkeypatch):
     older = now - timedelta(days=31)
     names = [PREFIX + name for name in NAMES]
     try:
+        _, hosted_token = await create_principal(names[0], type="agent", read_namespaces=[INBOX_NAMESPACE])
         async with db_pool.acquire() as conn:
             await conn.executemany(
                 "INSERT INTO principals (name, type, is_admin, active) VALUES ($1, 'agent', $2, $3)",
-                [(PREFIX + name, name == "admin", name != "inactive") for name in NAMES],
+                [(PREFIX + name, name == "admin", name != "inactive") for name in NAMES[1:]],
             )
             await conn.execute(
                 "INSERT INTO address_roles (role, holder) VALUES ($1, $2)", ROLE, names[0],
@@ -52,7 +53,7 @@ async def directory_data(db_pool, monkeypatch):
         polled = await lookup_signal(raw_signal)
         await issue_signal(PREFIX + "revoked", PREFIX + "revoked", None)
         await revoke_signal(PREFIX + "revoked")
-        yield newest, polled["last_polled_at"]
+        yield newest, polled["last_polled_at"], hosted_token
     finally:
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM mail_signal WHERE address LIKE $1", PREFIX + "%")
@@ -63,8 +64,10 @@ async def directory_data(db_pool, monkeypatch):
             await conn.execute("DELETE FROM principals WHERE name LIKE $1", PREFIX + "%")
 
 
-async def test_roster_directory_lists_roles_and_eligible_mailboxes(client, directory_data):
-    newest, polled = directory_data
+@pytest.mark.parametrize("mode", ["off", "report"])
+async def test_roster_directory_lists_roles_and_eligible_mailboxes(client, directory_data, monkeypatch, mode):
+    newest, polled, _ = directory_data
+    monkeypatch.setattr(settings, "inbox_authz_mode", mode)
     response = await client.post("/memory/roster", json={})
     assert response.status_code == 200
     directory = {row["address"]: row for row in response.json()["directory"]
@@ -91,16 +94,26 @@ async def test_roster_directory_requires_inbox_namespace_read(client, directory_
     assert response.json()["directory"] == []
 
 
-async def test_roster_directory_respects_address_access_in_enforce_mode(client, directory_data, monkeypatch):
-    _, token = await create_principal(PREFIX + "reader", type="agent", read_namespaces=[INBOX_NAMESPACE])
+@pytest.mark.parametrize("holds_mailbox", [False, True], ids=["ordinary-caller", "holder"])
+async def test_roster_directory_respects_address_access_in_enforce_mode(
+    client, directory_data, monkeypatch, holds_mailbox,
+):
+    newest, _, token = directory_data
+    if not holds_mailbox:
+        _, token = await create_principal(PREFIX + "reader", type="agent", read_namespaces=[INBOX_NAMESPACE])
     monkeypatch.setattr(settings, "require_auth", True)
     monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
     response = await client.post("/memory/roster", json={}, headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
     directory = {row["address"]: row for row in response.json()["directory"]
                  if row["address"].startswith(PREFIX)}
+    hosted = PREFIX + "hosted"
+    signal = PREFIX + "signal"
+    last_mail = newest.isoformat().replace("+00:00", "Z") if holds_mailbox else None
     assert directory == {
-        ROLE: {"address": ROLE, "kind": "role", "holder": PREFIX + "hosted", "last_mail_at": None},
+        ROLE: {"address": ROLE, "kind": "role", "holder": hosted, "last_mail_at": last_mail},
+        hosted: {"address": hosted, "kind": "mailbox", "holder": hosted, "last_mail_at": last_mail},
+        signal: {"address": signal, "kind": "mailbox", "holder": signal, "last_mail_at": None},
     }
 
 
