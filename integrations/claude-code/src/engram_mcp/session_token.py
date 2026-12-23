@@ -9,6 +9,7 @@ import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from engram_mcp.identity import (
     _read_proc_at, discover_seat_file, process_is_gone,
@@ -72,14 +73,6 @@ def write_session_token(session_key: str, token: str) -> None:
         raise ValueError("Invalid session token")
     stem = _stem(session_key)
     with _directory(create=True, locked=True) as fd:
-        try:
-            marker = os.open(stem + ".bound", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=fd)
-        except FileExistsError:
-            pass
-        else:
-            os.close(marker)
-
         name = stem + ".token"
         try:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -96,7 +89,21 @@ def write_session_token(session_key: str, token: str) -> None:
                 handle.write(token.encode("ascii"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            marker = os.open(stem + ".bound",
+                             os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             0o600, dir_fd=fd)
+            try:
+                info = os.fstat(marker)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    raise PermissionError("Unsafe session token marker")
+                published = time.time_ns()
+                os.utime(tmp, ns=(published, published), dir_fd=fd)
+                # Establish the fail-closed marker before making the key visible.
+                os.utime(marker, ns=(published, published))
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                os.close(marker)
         finally:
             _unlink(fd, tmp)
 
@@ -111,31 +118,60 @@ def remove_session_token(session_key: str, token: str) -> None:
         pass
 
 
+class _FileSnapshot(NamedTuple):
+    device: int
+    inode: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def _snapshot(fd, name):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _FileSnapshot(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def sweep_session_tokens(*, keep: str) -> None:
     keep = _stem(keep)
-    cutoff = time.time() - _STALE_SECONDS
-    with _directory(locked=True) as fd:
+    cutoff = time.time_ns() - _STALE_SECONDS * 1_000_000_000
+    with _directory() as fd:
+        stems = set()
         for name in os.listdir(fd):
-            if ".token-tmp-" in name:
-                if os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime < cutoff:
-                    _unlink(fd, name)
+            if re.search(r"\.token-tmp-[a-f0-9]{16}$", name):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    snapshot = _snapshot(fd, name)
+                    if snapshot and snapshot.mtime_ns < cutoff:
+                        _unlink(fd, name)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 continue
             stem, ext = os.path.splitext(name)
-            if ext not in {".bound", ".token"}:
+            if ext in {".bound", ".token"} and stem != keep:
+                stems.add(stem)
+
+        for stem in stems:
+            token_name, marker_name = stem + ".token", stem + ".bound"
+            token = _snapshot(fd, token_name)
+            marker = _snapshot(fd, marker_name)
+            if not (token or marker) or any(
+                entry and entry.mtime_ns >= cutoff for entry in (token, marker)
+            ):
                 continue
-            if stem == keep:
+            if token and marker and token.mtime_ns > marker.mtime_ns:
                 continue
             process = _read_proc_at(str(Path(seats_dir()) / (stem + ".proc")))
-            if process:
-                stale = process_is_gone(*process)
-            else:
-                try:
-                    stale = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime < cutoff
-                except FileNotFoundError:
-                    continue
-            if stale:
-                _unlink(fd, stem + ".token")
-                _unlink(fd, name)
+            if process and not process_is_gone(*process):
+                continue
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                if token == _snapshot(fd, token_name) and marker == _snapshot(fd, marker_name):
+                    _unlink(fd, token_name)
+                    _unlink(fd, marker_name)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def watcher_token_source(configured: str):

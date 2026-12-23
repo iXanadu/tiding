@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import time
 
 import httpx
 import pytest
@@ -9,6 +10,7 @@ from engram_mcp import identity, inbox_wait, server, session_token
 from engram_mcp.client import MemoryClient
 
 CHILD = "engram_session." + "A" * 43
+SUCCESSOR = "engram_session." + "B" * 42 + "A"
 MACHINE = "fixture-machine-key"
 
 
@@ -36,6 +38,9 @@ def test_token_sidecar_is_private_from_creation_and_published_atomically(sidecar
         assert synced
         assert not (sidecar_dir / dst).exists()
         assert stat.S_IMODE(os.stat(src, dir_fd=fds["src_dir_fd"]).st_mode) == 0o600
+        marker = (sidecar_dir / dst).with_suffix(".bound").stat()
+        assert stat.S_IMODE(marker.st_mode) == 0o600
+        assert marker.st_mtime_ns == os.stat(src, dir_fd=fds["src_dir_fd"]).st_mtime_ns
         real_replace(src, dst, **fds)
 
     monkeypatch.setattr(session_token.os, "fsync", fsync)
@@ -56,6 +61,13 @@ def test_token_sidecar_refuses_file_and_directory_symlinks(sidecar_dir, tmp_path
         session_token.write_session_token("fixture-session", CHILD)
     with pytest.raises(OSError):
         session_token.watcher_token_source(MACHINE)()
+    assert target.read_text() == MACHINE
+
+    (sidecar_dir / "fixture-session.token").unlink()
+    (sidecar_dir / "fixture-session.bound").symlink_to(target)
+    with pytest.raises(OSError):
+        session_token.write_session_token("fixture-session", CHILD)
+    assert not (sidecar_dir / "fixture-session.token").exists()
     assert target.read_text() == MACHINE
 
     real_dir = sidecar_dir.rename(tmp_path / "other-seats")
@@ -96,17 +108,83 @@ async def test_bound_watcher_uses_child_and_fails_closed_on_missing_or_invalid_s
         await client.close()
 
 
-def test_token_sweep_removes_dead_sidecars_and_keeps_live_sessions(sidecar_dir, monkeypatch):
+def _age_sidecars(directory, stem, *, token_days, marker_days):
+    now = time.time_ns()
+    for suffix, days in (("token", token_days), ("bound", marker_days)):
+        timestamp = now - days * 86400 * 1_000_000_000
+        os.utime(directory / f"{stem}.{suffix}", ns=(timestamp, timestamp))
+
+
+@pytest.mark.parametrize("has_dead_process", [False, True], ids=["no-process", "dead-process"])
+def test_token_sweep_removes_stale_pairs_and_keeps_live_and_current(
+    sidecar_dir, monkeypatch, has_dead_process,
+):
     for name in ("dead", "live", "current"):
         session_token.write_session_token(name, CHILD)
-    (sidecar_dir / "dead.proc").write_text("100 old")
+        _age_sidecars(sidecar_dir, name, token_days=8, marker_days=8)
+    if has_dead_process:
+        (sidecar_dir / "dead.proc").write_text("100 old")
     (sidecar_dir / "live.proc").write_text("101 new")
     monkeypatch.setattr(session_token, "process_is_gone", lambda pid, start: (pid, start) == (100, "old"))
     session_token.sweep_session_tokens(keep="current")
-    assert not (sidecar_dir / "dead.token").exists()
-    assert not (sidecar_dir / "dead.bound").exists()
-    assert (sidecar_dir / "live.token").exists()
-    assert (sidecar_dir / "current.token").exists()
+    for suffix in ("token", "bound"):
+        assert not (sidecar_dir / f"dead.{suffix}").exists()
+        assert (sidecar_dir / f"live.{suffix}").exists()
+        assert (sidecar_dir / f"current.{suffix}").exists()
+
+
+def test_successor_publish_refreshes_marker_and_survives_sweep(sidecar_dir):
+    session_token.write_session_token("reused", CHILD)
+    _age_sidecars(sidecar_dir, "reused", token_days=8, marker_days=8)
+    session_token.remove_session_token("reused", CHILD)
+    marker = sidecar_dir / "reused.bound"
+    old_stamp = marker.stat().st_mtime_ns
+
+    session_token.write_session_token("reused", SUCCESSOR)
+    session_token.remove_session_token("reused", CHILD)
+    session_token.sweep_session_tokens(keep="other")
+
+    token = sidecar_dir / "reused.token"
+    assert token.read_text() == SUCCESSOR
+    assert marker.stat().st_mtime_ns == token.stat().st_mtime_ns > old_stamp
+
+
+@pytest.mark.parametrize(
+    ("token_days", "marker_days", "has_dead_process"),
+    [(0, 8, False), (0, 8, True), (8, 9, False), (8, 0, False), (0, 0, True)],
+    ids=["fresh-successor", "fresh-successor-dead-process", "newer-stale-token",
+         "fresh-marker", "fresh-pair-dead-process"],
+)
+def test_token_sweep_keeps_fresh_or_newer_sidecars(
+    sidecar_dir, monkeypatch, token_days, marker_days, has_dead_process,
+):
+    session_token.write_session_token("reused", CHILD)
+    _age_sidecars(sidecar_dir, "reused", token_days=token_days, marker_days=marker_days)
+    if has_dead_process:
+        (sidecar_dir / "reused.proc").write_text("100 old")
+        monkeypatch.setattr(session_token, "process_is_gone", lambda *_: True)
+
+    session_token.sweep_session_tokens(keep="other")
+
+    assert (sidecar_dir / "reused.token").read_text() == CHILD
+    assert (sidecar_dir / "reused.bound").exists()
+
+
+def test_token_sweep_rechecks_pair_after_concurrent_publish(sidecar_dir, monkeypatch):
+    session_token.write_session_token("reused", CHILD)
+    _age_sidecars(sidecar_dir, "reused", token_days=8, marker_days=8)
+    (sidecar_dir / "reused.proc").write_text("100 old")
+
+    def publish_successor(pid, start):
+        assert (pid, start) == (100, "old")
+        session_token.write_session_token("reused", SUCCESSOR)
+        return True
+
+    monkeypatch.setattr(session_token, "process_is_gone", publish_successor)
+    session_token.sweep_session_tokens(keep="other")
+
+    assert (sidecar_dir / "reused.token").read_text() == SUCCESSOR
+    assert (sidecar_dir / "reused.bound").exists()
 
 
 @pytest.mark.asyncio
