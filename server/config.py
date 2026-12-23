@@ -238,6 +238,11 @@ class Settings(BaseSettings):
     service_sender_principals: str = ""
     inbox_authz_mode: Literal["off", "report", "enforce"] = "off"
 
+    @property
+    def service_sender_names(self) -> set[str]:
+        return {name.strip().lower() for name in self.service_sender_principals.split(",")
+                if name.strip()}
+
     # ADMIN-ADDR-1: refuse mail addressed to the BARE shared role `admin` and
     # require a machine axis — `admin@<host>` for one box, `admin@fleet` for a
     # deliberate fleet-wide announcement.

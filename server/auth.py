@@ -217,9 +217,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         )
 
     def _fence_service_sender(self, request: Request, principal: dict) -> JSONResponse | None:
-        names = {name.strip().lower() for name in settings.service_sender_principals.split(",")
-                 if name.strip()}
-        if principal["name"].strip().lower() not in names:
+        if principal["name"].strip().lower() not in settings.service_sender_names:
             return None
         if (request.method, request.url.path) in _SERVICE_SENDER_EXACT:
             return None

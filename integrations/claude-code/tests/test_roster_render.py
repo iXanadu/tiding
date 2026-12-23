@@ -280,3 +280,30 @@ async def test_shared_role_with_no_host_is_left_alone(monkeypatch):
     ])
     assert "admin@" not in out
     assert "admin" in out
+
+
+@pytest.mark.asyncio
+async def test_directory_renders_even_without_presence(monkeypatch):
+    async def _noop_heartbeat(project_dir):
+        return None
+
+    async def _fake_roster(**kw):
+        return {
+            "status": "ok",
+            "entries": [],
+            "directory": [
+                {"address": "coordinator", "kind": "role", "holder": "assistant",
+                 "last_mail_at": "2026-08-21T16:00:00Z"},
+                {"address": "assistant", "kind": "mailbox", "holder": "assistant",
+                 "last_mail_at": None},
+            ],
+        }
+
+    monkeypatch.setattr(srv, "_heartbeat", _noop_heartbeat)
+    monkeypatch.setattr(srv._client, "roster", _fake_roster)
+    out = await srv.memory_roster(project_dir="/tmp/x")
+    assert out.splitlines()[-3:] == [
+        "Also reachable",
+        "  coordinator (role of assistant) last mail 2026-08-21T16:00:00Z",
+        "  assistant (mailbox) last mail never",
+    ]

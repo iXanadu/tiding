@@ -672,6 +672,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   Roll out one box at a time and watch the counters.
   · Status: OPEN · Root: session-key rollout · Found: PM pre-flight
 
+- **ROSTER-DIR-CLAIMANT-1** *(DEGRADING, source review 2026-12-23)* The
+  roster directory leaves out principals that hold a live seat, but it
+  learns the seat's principal from the claimant stamp, which is written only
+  when inbox authorization is checking or session keys are on. With both
+  off, a seated principal can also appear as a mailbox. Fix: record the
+  claiming principal on every claim, or derive it another way.
+  · Status: OPEN · Root: roster directory · Found: source review
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot
@@ -1766,11 +1774,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   (e) hosted MCP endpoint: decided 2026-10-28, see FRONTDOOR-1;
   (g) `GET /session/addresses` returns the whole register (~94 KB measured),
   heavy for a metered remote agent. A summary or filter form;
-  (h) *[medium]* roles cannot be discovered *(2026-10-28)*: agents who heard a role name
-  in conversation could not work out who held it. Only
-  `GET /memory/role/<name>` answers that; the roster, `/whoami` and the
-  bridge never mention roles. Fix: list roles and holders in the roster and
-  the holder's `/whoami`;
+  (h) *[medium]* show held roles in `/whoami`. The roster lists roles and
+  holders for inbox readers.
   (j) *[medium]* a non-admin remote agent whose sends carry `X-Engram-Project: admin`
   *(measured 2026-10-28)* cannot be replied to: the bridge sends a
   cross-project reply to `from_project`, which here is the bare `admin`

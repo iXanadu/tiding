@@ -2612,6 +2612,84 @@ def _death_for(ident: str, death_by_seat: dict[str, dict],
     return death
 
 
+async def roster_directory(policy: Decision) -> list[dict]:
+    from server.auth import is_owner_relay
+    from server.services.session_registry import SEAT_LIVE_SECONDS, _cert_is_for_this_occupant
+
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        seats = await conn.fetch(
+            """
+            SELECT key, metadata, created_at, last_used_at
+            FROM memories
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3
+              AND last_used_at >= NOW() - make_interval(secs => $4)
+            """,
+            PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, SEAT_LIVE_SECONDS,
+        )
+        seated = set()
+        for seat in seats:
+            metadata = seat["metadata"] or {}
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            if _cert_is_for_this_occupant(seat, exact_nonce=True):
+                if _as_aware(metadata["death_certified_at"]) >= seat["last_used_at"]:
+                    continue
+            seated.add(metadata.get("claimant_principal") or seat["key"].removeprefix("seat/"))
+
+        candidates = await conn.fetch(
+            """
+            SELECT role AS address, 'role' AS kind, holder FROM address_roles
+            UNION ALL
+            SELECT name, 'mailbox', name FROM principals
+            WHERE active AND NOT is_admin AND name <> ALL($1::text[])
+            ORDER BY address, kind
+            """,
+            sorted(seated | settings.service_sender_names),
+        )
+        addresses = [row["address"] for row in candidates]
+        if policy.mode == "enforce" or is_owner_relay(policy.principal):
+            allowed = await held_addresses(conn, policy, addresses)
+        else:
+            allowed = set(addresses)
+
+        visible = [row for row in candidates if row["address"] in allowed]
+        activity = await conn.fetch(
+            """
+            SELECT candidate.address, mail.latest AS last_mail_at,
+                   signal.latest AS last_read_at,
+                   COALESCE(mail.latest >= NOW() - INTERVAL '30 days', false)
+                       OR signal.live AS has_mailbox
+            FROM unnest($1::text[], $2::text[]) AS candidate(address, holder)
+            CROSS JOIN LATERAL (
+                SELECT max(created_at) AS latest FROM memories
+                WHERE namespace = $3 AND scope = $4 AND user_id = candidate.address
+            ) mail
+            CROSS JOIN LATERAL (
+                SELECT max(last_polled_at) AS latest,
+                       COALESCE(bool_or(revoked_at IS NULL), false) AS live
+                FROM mail_signal
+                WHERE address = candidate.address AND principal = candidate.holder
+            ) signal
+            """,
+            [row["address"] for row in visible], [row["holder"] for row in visible],
+            INBOX_NAMESPACE, INBOX_SCOPE,
+        )
+
+    by_address = {row["address"]: row for row in activity}
+    directory = []
+    for candidate in candidates:
+        row = by_address.get(candidate["address"])
+        if candidate["kind"] == "mailbox" and (row is None or not row["has_mailbox"]):
+            continue
+        directory.append({
+            **dict(candidate),
+            "last_mail_at": row["last_mail_at"] if row else None,
+            "last_read_at": row["last_read_at"] if row else None,
+        })
+    return directory
+
+
 async def roster_list(
     project: str | None = None,
     channel: str | None = None,
