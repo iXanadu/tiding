@@ -108,6 +108,7 @@ async def test_session_key_schema_idempotent_existing_machine(harness, db_pool):
 async def test_disabled_machine_claim_keeps_legacy_response_and_newest_nonce(harness, monkeypatch, db_pool):
     monkeypatch.setattr(settings, "session_keys", "off")
     principal, machine = await harness.create_principal("parent")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
     assert_refused(await harness.post("credentials", machine), 403, "session_keys_disabled")
     first = await harness.claim(machine)
     second = await harness.claim(machine, session_nonce="epoch-two")
@@ -123,6 +124,82 @@ async def test_disabled_machine_claim_keeps_legacy_response_and_newest_nonce(har
     assert await db_pool.fetchval(
         "SELECT count(*) FROM principal_keys WHERE principal_id = $1 AND kind = 'session'", principal["id"],
     ) == 0
+
+
+async def test_scope_selects_machine_keys_and_excludes_legacy_claims_and_counters(
+    harness, client, db_pool, monkeypatch,
+):
+    principal, machine = await harness.create_principal("parent")
+    _, legacy = await ps.issue_key(principal, "legacy", None)
+    _, admin = await harness.create_principal("admin", is_admin=True)
+    name = principal["name"]
+    monkeypatch.setattr(settings, "session_keys_scope", f" , {name.upper()}/DEFAULT , ")
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    grant = await harness.claim(machine)
+    assert grant.status_code == 200, grant.text
+    child = grant.json()["raw_token"]
+    assert (await harness.who(child)).json()["bound_seat"] == grant.json()["seat"]
+    assert_refused(await harness.claim(machine), 409, "session_key_occupancy_held")
+
+    assert_refused(await harness.post("credentials", legacy, session_key="legacy"), 403, "session_keys_disabled")
+    legacy_seats = []
+    for _ in range(3):
+        response = await harness.claim(legacy, session_key="legacy", session_nonce=None)
+        assert response.status_code == 200, response.text
+        assert "raw_token" not in response.json()
+        legacy_seats.append(response.json()["seat"])
+    assert len(set(legacy_seats)) == 1
+    assert len(await harness.audit("mint")) == 1
+
+    target = harness.project + "-recipient"
+    try:
+        for token in (legacy, machine):
+            await _mail(client, "send", token, {"to": target, "body": "scope check"})
+        report = await client.get("/admin/inbox-authz/report", headers=bearer(admin))
+        assert report.status_code == 200, report.text
+        assert report.json()["session_keys"] == {"enabled": True, "scope": [f"{name}/default"]}
+        counts = [row for row in report.json()["counts_by_principal"]
+                  if row["principal"] == name and row["reason"].startswith("session_")]
+        assert counts == [{"endpoint": "/memory/send", "reason": "session_credential_missing",
+                           "principal": name, "count": 1}]
+        health = await client.get("/health")
+        assert health.status_code == 200 and name not in health.text
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE user_id = $1 AND scope = 'inbox'", target)
+
+    monkeypatch.setattr(settings, "session_keys_scope", name)
+    issued = await harness.post("credentials", legacy, session_key="legacy")
+    assert issued.status_code == 200, issued.text
+    pending = issued.json()["raw_token"]
+    assert (await harness.row(pending))["parent_key_id"] == (await harness.row(legacy))["id"]
+    assert (await harness.who(pending)).status_code == 200
+
+
+async def test_removed_parent_scope_blocks_warm_children_and_preserves_deactivation(harness, monkeypatch):
+    principal, machine = await harness.create_principal("parent")
+    _, other = await ps.issue_key(principal, "other", None)
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    grant = (await harness.claim(machine)).json()
+    child = grant["raw_token"]
+    pending = (await harness.post("credentials", machine, session_key="pending")).json()["raw_token"]
+    credential = (await ps.get_principal_by_token(child))["_credential"]
+    assert (await harness.who(pending)).status_code == 200
+
+    monkeypatch.setattr(settings, "session_keys_scope", f"{principal['name']}/other")
+    assert (await harness.who(child)).status_code == 401
+    assert (await harness.who(pending)).status_code == 401
+    assert not await ps.is_principal_credential_active(credential)
+    assert (await harness.who(machine)).status_code == 200
+    monkeypatch.setattr(settings, "session_keys_per_principal", 1)
+    issued = await harness.post("credentials", other, session_key="other")
+    assert issued.status_code == 200, issued.text
+    released = await harness.post("release", machine, session_nonce="epoch-one", seat=grant["seat"])
+    assert released.status_code == 200 and released.json()["released"]
+    assert not (await harness.row(child))["active"]
+
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    assert (await harness.who(child)).status_code == 401
+    assert (await harness.who(pending)).status_code == 200
 
 
 async def test_both_mint_paths_and_whoami_shapes(harness):
@@ -405,7 +482,7 @@ async def test_concurrent_distinct_keys_respect_default_quota_before_bcrypt(harn
             _, contender = await ps.issue_key(p, f"parent-{index}", None)
             parents.append(await harness.row(contender))
     if boundary == "rolling_minute":
-        for index in range(9):
+        for index in range(29):
             assert (await harness.post("credentials", machine, session_key=f"seed-{index}")).status_code == 200
     else:
         counts = [99] if boundary == "parent_limit" else [100, 100, 100, 100, 98, 1]

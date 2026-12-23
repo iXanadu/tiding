@@ -661,20 +661,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   path.
   · Status: OPEN · Root: write validation / auth logging · Found: test pass
 
-- **SESSION-KEYS-ON-GATE-1** *(BLOCKING for turning session keys on;
-  measured 2026-12-23)* With `ENGRAM_SESSION_KEYS=on`, a machine-key claim
-  mints a child key, and a later machine-key claim for the same live
-  session is refused once that child exists. A bridge older than the
-  session-key bridge never switches to its child, so its next routine
-  re-claim would be refused: turning the setting on fleet-wide before
-  every bridge and launcher is updated would break seat claims. The mint
-  rate cap (10 per minute per machine key) is also below the measured peak
-  claim rate on one machine key (14 per minute). Before turning it on:
-  sweep every bridge to the session-key build, have launchers mint and
-  inject, and make the setting opt-in per principal (or per machine key)
-  so it can roll out one box at a time; revisit the rate cap.
-  · Status: OPEN · Root: session-key rollout design · Found: PM pre-flight
-
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot

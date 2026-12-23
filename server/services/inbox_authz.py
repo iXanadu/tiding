@@ -91,7 +91,7 @@ class Decision:
 
     @property
     def session_report_enabled(self) -> bool:
-        return settings.session_keys == "on" and self.checking
+        return self.checking and settings.session_keys_enabled_for(self.principal)
 
     @property
     def session_caller(self) -> bool:
@@ -149,6 +149,10 @@ def report_snapshot() -> dict:
                                         "principal": principal or None, "count": count})
         records = (record.copy() for bucket in _recent.values() for record in bucket)
         return {
+            "session_keys": {
+                "enabled": settings.session_keys == "on",
+                "scope": sorted(settings.session_key_selectors) if settings.session_keys == "on" else [],
+            },
             "counting_since": _COUNTING_SINCE,
             "counts": [
                 {"endpoint": endpoint, "reason": reason, "count": count}
