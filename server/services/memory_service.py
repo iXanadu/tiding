@@ -20,7 +20,7 @@ from server.db import get_pool
 from server.embeddings import embed
 from server.models import InboxMessage, MemoryItem, SenderBinding
 from server.services.display_names import display_address
-from server.services.inbox_authz import Decision, held_addresses, lock_names
+from server.services.inbox_authz import PRINCIPAL_RENAME_ALIASES_SQL, Decision, held_addresses, lock_names
 
 # NS-1: inbox/presence rows live in the primary (provider-agnostic) namespace.
 INBOX_NAMESPACE = settings.primary_namespace
@@ -1782,7 +1782,13 @@ async def inbox_list_page(
     sender_clause = ""
     scope_args = ()
     if scoped_reader is not None or sent_to:
-        sender_clause = "AND (addr = ANY($10::text[]) OR metadata->>'from_principal' = $9::text)"
+        former_sender = ""
+        if sent_to and scoped_reader and not (authz and authz.session_caller):
+            former_sender = f"""OR metadata->>'from_principal' IN (
+                SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names WHERE name = $9::text
+            )"""
+        sender_clause = f"""AND (addr = ANY($10::text[]) OR metadata->>'from_principal' = $9::text
+                                 {former_sender})"""
         scope_args = (scoped_reader, listen_set)
     # Keep the cursor a range bound even in a cached generic plan.
     after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""

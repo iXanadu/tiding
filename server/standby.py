@@ -62,7 +62,10 @@ SCHEMA_COLUMNS = {
     "address_roles": "role holder assigned_by assigned_at:timestamptz",
     "address_role_history": "id:bigint role holder assigned_by assigned_at:timestamptz ended_at:timestamptz",
 }
-READ_TABLES = ["memories", "principals", "principal_keys", "project_aliases", "address_roles", "request_log"]
+READ_TABLES = [
+    "memories", "principals", "principal_keys", "principal_aliases",
+    "project_aliases", "address_roles", "request_log",
+]
 REQUIRED_INDEXES = {
     "idx_memories_embedding_hnsw",
     "idx_memories_search_text_trgm",

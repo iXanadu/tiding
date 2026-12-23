@@ -617,6 +617,15 @@ class SweepResponse(BaseModel):
 
 # --- Principal models ---
 
+def _normalize_principal_name(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("name must not be empty")
+    name = value.strip().lower()
+    if not _PRINCIPAL_NAME_RE.fullmatch(name):
+        raise ValueError("name must use only a-z, 0-9, dot, underscore or hyphen")
+    return name
+
+
 class PrincipalCreate(BaseModel):
     name: str
     type: str
@@ -626,15 +635,7 @@ class PrincipalCreate(BaseModel):
     read_namespaces: list[str] | None = None
     write_namespaces: list[str] | None = None
 
-    @field_validator("name", mode="before")
-    @classmethod
-    def normalize_name(cls, v):
-        if not isinstance(v, str) or not v.strip():
-            raise ValueError("name must not be empty")
-        name = v.strip().lower()
-        if not _PRINCIPAL_NAME_RE.fullmatch(name):
-            raise ValueError("name must use only a-z, 0-9, dot, underscore or hyphen")
-        return name
+    _normalize_name = field_validator("name", mode="before")(_normalize_principal_name)
 
     @field_validator("type", mode="before")
     @classmethod
@@ -642,6 +643,14 @@ class PrincipalCreate(BaseModel):
         if v not in ("human", "agent"):
             raise ValueError("type must be 'human' or 'agent'")
         return v
+
+
+class PrincipalRename(BaseModel):
+    new_name: str
+    dry_run: bool
+    keep_alias: bool = True
+
+    _normalize_name = field_validator("new_name", mode="before")(_normalize_principal_name)
 
 
 class PrincipalUpdate(BaseModel):

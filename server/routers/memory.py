@@ -125,7 +125,9 @@ from server.services.memory_service import (
     roster_list,
 )
 
-from server.services.inbox_authz import Decision, decision, inbox_read_scope, session_report
+from server.services.inbox_authz import (
+    Decision, decision, expand_principal_listen_set, inbox_read_scope, session_report,
+)
 from server.auth import invalid_token_detail, is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
 from server.write_validation import TokenCheckedRoute, reject_raw_token
@@ -1829,7 +1831,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
     if nonce:
         check_namespace_access(policy.principal, INBOX_NAMESPACE, "write")
     refresh_at = started if policy.checking or credential is not None or nonce else float("inf")
-    allowed, refused = listen_set, []
+    allowed, refused = expand_principal_listen_set(policy.principal, listen_set), []
 
     async def refresh(now):
         nonlocal refresh_at, allowed, refused
@@ -2136,5 +2138,5 @@ async def mail_signal_poll(key: str):
     row = await mail_signal.lookup_signal(key)
     if row is None:
         raise _SIGNAL_NOT_FOUND
-    state = await mail_signal.signal_state(row["address"])
+    state = await mail_signal.signal_state(row["address"], principal=row["principal"])
     return JSONResponse(content=state, headers={"Cache-Control": "no-store"})

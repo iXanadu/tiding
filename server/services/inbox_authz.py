@@ -203,6 +203,33 @@ async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]
     return reserved
 
 
+PRINCIPAL_RENAME_ALIASES_SQL = f"""
+SELECT p.name, a.alias
+FROM principals p JOIN principal_aliases a ON a.principal_id = p.id
+WHERE a.source = 'rename'
+  AND NOT EXISTS (
+      SELECT 1 FROM principals other WHERE other.name = a.alias AND other.id <> p.id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM principal_aliases other
+      WHERE lower(other.alias) = a.alias AND other.principal_id <> p.id
+  )
+  AND NOT EXISTS (SELECT 1 FROM address_roles WHERE role = a.alias AND holder <> p.name)
+"""
+
+
+def expand_principal_listen_set(principal: dict | None, addresses: list[str]) -> list[str]:
+    aliases = (principal or {}).get("rename_aliases")
+    if not aliases:
+        return addresses
+    qualified = [address.partition("@") for address in addresses]
+    extra = [
+        alias + sep + host for base, sep, host in qualified if base == principal["name"]
+        for alias in aliases
+    ]
+    return list(dict.fromkeys(addresses + extra))
+
+
 async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_only=False) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
@@ -389,14 +416,15 @@ async def session_report(policy: Decision, request, *, seat_proof=True,
 @asynccontextmanager
 async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expansion=False):
     """Bind each enforce-mode mailbox read to one authorization snapshot."""
+    renamed = expand_principal_listen_set(policy.principal, addresses)
     if not policy.checking or not addresses:
-        yield addresses, [], None
+        yield renamed, [], None
         return
     from server.db import get_pool
     from server.services.identity import admin_listen_expansion
     from server.services.project_alias import expand_listen_set
 
-    expanded = addresses + (admin_listen_expansion(addresses) if admin_expansion else [])
+    expanded = renamed + (admin_listen_expansion(addresses) if admin_expansion else [])
     expanded += await expand_listen_set(expanded)
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
@@ -407,4 +435,4 @@ async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expa
         if policy.mode == "enforce":
             yield [a for a in dict.fromkeys(expanded) if a in held], refused, conn
             return
-    yield addresses, [], None
+    yield renamed, [], None

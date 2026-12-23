@@ -680,6 +680,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   claiming principal on every claim, or derive it another way.
   · Status: OPEN · Root: roster directory · Found: source review
 
+- **PRINCIPAL-RENAME-2** *(DEGRADING, checks 2026-12-23; do not use the
+  rename route again until fixed)* Three edge cases left by
+  PRINCIPAL-RENAME-1: a destination hostless seat held by another principal
+  is not refused; renaming onto a held role and then away leaves the role on
+  the second spelling, so retiring the alias does not stop that mail; and
+  the owner (or an internal caller) can still create a principal or move an
+  alias onto a spelling a protected principal holds as an alias.
+  · Status: OPEN · Root: principal rename · Found: test pass and review
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot
