@@ -517,6 +517,81 @@ BEGIN
     END IF;
 END $$;
 
+ALTER TABLE principal_keys
+    ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'machine' CHECK (kind IN ('machine', 'session')),
+    ADD COLUMN IF NOT EXISTS parent_key_id UUID REFERENCES principal_keys(id),
+    ADD COLUMN IF NOT EXISTS bound_project TEXT,
+    ADD COLUMN IF NOT EXISTS bound_session_key TEXT,
+    ADD COLUMN IF NOT EXISTS bound_seat TEXT,
+    ADD COLUMN IF NOT EXISTS bound_nonce TEXT,
+    ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS pending_expires_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_active_child
+    ON principal_keys (parent_key_id, bound_session_key) WHERE kind = 'session' AND active;
+CREATE INDEX IF NOT EXISTS idx_principal_keys_children
+    ON principal_keys (principal_id) WHERE kind = 'session' AND active;
+CREATE INDEX IF NOT EXISTS idx_principal_keys_bound_slot
+    ON principal_keys (bound_project, bound_session_key)
+    WHERE kind = 'session' AND active AND claimed_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_principal_keys_session_prune
+    ON principal_keys (deactivated_at) WHERE kind = 'session' AND NOT active;
+CREATE INDEX IF NOT EXISTS idx_audit_log_session_mint
+    ON audit_log ((detail::jsonb->>'parent_key_id'), created_at)
+    WHERE action = 'session_key.mint';
+
+CREATE OR REPLACE FUNCTION audit_session_key_deactivation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.deactivated_at := clock_timestamp();
+    INSERT INTO audit_log (action, principal_id, target_principal_id, detail, created_at)
+    SELECT 'session_key.deactivate', actor.id, p.id, jsonb_build_object(
+        'target', p.name, 'parent_key_name', parent.name, 'child_key_name', OLD.name,
+        'actor', COALESCE(actor.name, NULLIF(current_setting('tiding.session_actor', true), ''), 'system'),
+        'reason', COALESCE(NULLIF(current_setting('tiding.session_reason', true), ''), 'deactivated')
+    )::text, NEW.deactivated_at
+    FROM principals p
+    JOIN principal_keys parent ON parent.id = OLD.parent_key_id
+    LEFT JOIN principals actor ON actor.name = current_setting('tiding.session_actor', true)
+    WHERE p.id = OLD.principal_id;
+    RETURN NEW;
+END $$;
+REVOKE EXECUTE ON FUNCTION audit_session_key_deactivation() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER audit_session_key_deactivation
+    BEFORE UPDATE OF active ON principal_keys FOR EACH ROW
+    WHEN (OLD.kind = 'session' AND OLD.active AND NOT NEW.active)
+    EXECUTE FUNCTION audit_session_key_deactivation();
+
+CREATE OR REPLACE FUNCTION revoke_displaced_session_key() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND
+       ROW(NEW.namespace, NEW.scope, NEW.user_id, NEW.project, NEW.key,
+           NEW.metadata->>'session_key', NEW.metadata->>'session_nonce',
+           NEW.metadata->>'session_credential_id')
+       IS NOT DISTINCT FROM
+       ROW(OLD.namespace, OLD.scope, OLD.user_id, OLD.project, OLD.key,
+           OLD.metadata->>'session_key', OLD.metadata->>'session_nonce',
+           OLD.metadata->>'session_credential_id') THEN
+        RETURN NULL;
+    END IF;
+    UPDATE principal_keys SET active = false
+    WHERE id = (OLD.metadata->>'session_credential_id')::uuid
+      AND kind = 'session' AND active
+      AND bound_project = OLD.project AND bound_seat = substr(OLD.key, 6)
+      AND bound_session_key = OLD.metadata->>'session_key'
+      AND bound_nonce = OLD.metadata->>'session_nonce';
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION revoke_displaced_session_key() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER revoke_displaced_session_key
+    AFTER UPDATE OF namespace, scope, user_id, project, key, metadata OR DELETE
+    ON memories FOR EACH ROW
+    WHEN (OLD.scope = 'seat' AND OLD.user_id = 'global'
+          AND OLD.metadata->>'session_credential_id' IS NOT NULL)
+    EXECUTE FUNCTION revoke_displaced_session_key();
+
 LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE;
 DO $$
 DECLARE

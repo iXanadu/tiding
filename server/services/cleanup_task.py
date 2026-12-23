@@ -2,7 +2,7 @@ import asyncio
 import logging
 
 from server.config import settings
-from server.services import session_registry
+from server.services import session_credentials, session_registry
 from server.services.admin_service import cleanup_expired
 from server.services.audit_service import audit
 from server.services.memory_service import inbox_autoresolve_stale
@@ -18,6 +18,10 @@ async def seat_sweep_loop() -> None:
             logger.info("Seat sweep released %d seats", released)
         except Exception:
             logger.exception("Error during seat sweep")
+        try:
+            await session_credentials.janitor()
+        except Exception:
+            logger.exception("Error during session credential cleanup")
         await asyncio.sleep(3600)
 
 

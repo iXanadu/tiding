@@ -641,9 +641,14 @@ class WhoamiResponse(PrincipalResponse):
     # REMOTE-AGENT-1(b): a caller with no seat (a bridge-less REST agent) is
     # addressed by its principal name. Say so, with what it should listen on,
     # instead of leaving it to convention. A bridge session's seat may differ.
-    inbox_address: str
+    inbox_address: str | None
     listen_set: list[str]
     key_name: str | None = None
+    key_kind: Literal["machine", "session"] = "machine"
+    parent_key_name: str | None = None
+    bound_project: str | None = None
+    bound_seat: str | None = None
+    bound_session_key: str | None = None
 
 
 class PrincipalListResponse(BaseModel):
@@ -1337,13 +1342,28 @@ class InboxAckResponse(BaseModel):
 # docs/design/session-registry.md.
 
 
-class SeatClaimRequest(BaseModel):
+class SessionCredentialRequest(BaseModel):
     # Stable per-session key. CONTINUITY, not identity: re-claiming with the
     # same key returns the same seat, so a bridge restart never moves a
     # session's address. Launcher-injected (ENGRAM_SESSION_KEY) or derived by
     # the bridge from its harness parent process.
     session_key: str = Field(max_length=MAX_ADDR)
     project: str = Field(max_length=MAX_ADDR)
+    @field_validator("session_key", "project", mode="before")
+    @classmethod
+    def claim_not_empty(cls, v):
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("must be a non-empty string")
+        return v.strip().lower()
+
+
+
+class SessionCredentialResponse(BaseModel):
+    key_name: str
+    raw_token: str
+
+
+class SeatClaimRequest(SessionCredentialRequest):
     provider: str = Field(default="unknown", max_length=MAX_ADDR)
     # Per-PROCESS nonce. With session_key it forms IDENTITY: a known key
     # arriving with a different nonce while the holder is still live means two
@@ -1372,16 +1392,9 @@ class SeatClaimRequest(BaseModel):
             raise ValueError("an assignment requires a numbered seat")
         return self
 
-    @field_validator("session_key", "project", mode="before")
-    @classmethod
-    def claim_not_empty(cls, v):
-        if not isinstance(v, str) or not v.strip():
-            raise ValueError("must be a non-empty string")
-        return v.strip().lower()
-
-
 class SeatClaimResponse(BaseModel):
     status: str
+    raw_token: str | None = None
     refusal_code: str | None = None
     seat: str
     is_new: bool = False
@@ -1402,6 +1415,7 @@ class SeatClaimResponse(BaseModel):
 class SeatReleaseRequest(BaseModel):
     session_key: str = Field(max_length=MAX_ADDR)
     project: str = Field(max_length=MAX_ADDR)
+    seat: str | None = Field(default=None, max_length=MAX_ADDR)
     # ALLOC-LIVENESS-1: how certain the CALLER is that this session is dead.
     # performed | observed | inferred. Only the caller knows — the store sees
     # an identical DELETE either way — and it decides whether the freed name
@@ -1512,10 +1526,17 @@ class DeathCertRequest(BaseModel):
     graceful: bool | None = None
 
     @field_validator("session_key", "seat", "lane", "project", "provider",
-                     "host", "session_nonce", mode="before")
+                     "host", mode="before")
     @classmethod
     def death_normalize(cls, v):
         return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("session_nonce", mode="before")
+    @classmethod
+    def normalize_death_nonce(cls, v):
+        if isinstance(v, str):
+            return v.strip() if settings.session_keys == "on" else v.strip().lower()
+        return v
 
     @field_validator("project", "provider", mode="before")
     @classmethod

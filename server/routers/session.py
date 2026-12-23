@@ -11,9 +11,10 @@ See docs/design/session-registry.md.
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from server.services.inbox_authz import decision
+from server.services import project_alias, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal
 from server.models import (
     AddressEntry,
@@ -23,6 +24,8 @@ from server.models import (
     ProjectRegistryEntry,
     ProjectRegistryResponse,
     SeatClaimRequest,
+    SessionCredentialRequest,
+    SessionCredentialResponse,
     SeatClaimResponse,
     SeatEntry,
     SeatListRequest,
@@ -48,8 +51,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/session", tags=["session"], route_class=TokenCheckedRoute)
 
 
-@router.post("/claim", response_model=SeatClaimResponse)
-async def claim_seat(req: SeatClaimRequest, request: Request):
+@router.post("/credentials", response_model=SessionCredentialResponse)
+async def issue_session_credential(req: SessionCredentialRequest, request: Request, response: Response):
+    result = await session_credentials.issue(
+        getattr(request.state, "principal_credential", None), get_current_principal(request),
+        SEAT_NAMESPACE, req.project, req.session_key,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.post("/claim", response_model=SeatClaimResponse, response_model_exclude_unset=True)
+async def claim_seat(req: SeatClaimRequest, request: Request, response: Response):
     """Allocate (or re-confirm) this session's unique inbox address.
 
     Idempotent on ``session_key`` — a bridge restart re-claims the same seat
@@ -70,7 +83,11 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
             assigned_by=req.assigned_by,
             runtime_seat=req.runtime_seat,
             authz=policy,
+            principal=principal,
+            credential=getattr(request.state, "principal_credential", None),
         )
+    except session_credentials.MintQuotaExceeded as exc:
+        raise await session_credentials.audit_quota(exc) from None
     except HTTPException:
         raise
     except ValueError as e:
@@ -97,7 +114,10 @@ async def claim_seat(req: SeatClaimRequest, request: Request):
         )
     if result.get("warning"):
         guidance = f"⛔ {result['warning']}\n\n{guidance}"
+    if "raw_token" in result:
+        response.headers["Cache-Control"] = "no-store"
     return SeatClaimResponse(
+        **({"raw_token": result["raw_token"]} if "raw_token" in result else {}),
         status="ok",
         refusal_code=policy.restriction,
         seat=seat,
@@ -118,6 +138,11 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    if principal and principal.get("key_kind") == "session" and (
+        req.session_key != principal["bound_session_key"]
+        or project_alias.canonical(req.project) != principal["bound_project"]
+    ):
+        raise session_credentials.refusal("session_key_child_ceiling")
     try:
         released = await seat_release(
             req.session_key,
@@ -125,6 +150,9 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
             req.evidence,
             session_nonce=req.session_nonce,
             authz=decision("/session/release", principal),
+            credential=getattr(request.state, "principal_credential", None),
+            actor=(principal or {}).get("name"),
+            granted_seat=req.seat.strip().lower() if req.seat is not None else None,
         )
     except HTTPException:
         raise
@@ -179,6 +207,12 @@ async def certify_death(req: DeathCertRequest, request: Request):
                    f"in the mailbox where the granted seat belongs. Send the "
                    f"granted occupant seat or empty.",
         )
+    if principal and principal.get("key_kind") == "session" and (
+        not principal["bound_seat"] or req.seat != principal["bound_seat"]
+        or (req.session_key and req.session_key != principal["bound_session_key"])
+        or project_alias.canonical(req.project) != principal["bound_project"]
+    ):
+        raise session_credentials.refusal("session_key_child_ceiling")
     try:
         result = await death_certify(
             session_key=req.session_key,
@@ -193,6 +227,7 @@ async def certify_death(req: DeathCertRequest, request: Request):
             graceful=req.graceful,
             certified_by=certifier,
             authz=decision("/session/death", principal),
+            credential=getattr(request.state, "principal_credential", None),
         )
     except HTTPException:
         raise

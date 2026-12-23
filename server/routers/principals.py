@@ -174,6 +174,7 @@ async def update_principal(
         read_namespaces=req.read_namespaces,
         write_namespaces=req.write_namespaces,
         active=req.active,
+        actor=_caller,
     )
     if not updated:
         raise HTTPException(status_code=404, detail=f"Principal '{name}' not found.")
@@ -204,7 +205,7 @@ async def deactivate_principal(
     _caller=Depends(admin_or_open),
 ):
     name = await _mutation_target(name, _caller)
-    result = await ps.deactivate_principal(name)
+    result = await ps.deactivate_principal(name, _caller)
     if not result:
         raise HTTPException(status_code=404, detail=f"Principal '{name}' not found or already inactive.")
     await audit(
@@ -217,7 +218,8 @@ async def deactivate_principal(
 
 async def _key_admin_or_open(request: Request, name: str):
     caller = get_current_principal(request)
-    if not settings.require_auth or not caller or caller.get("is_admin") or not caller.get("is_key_admin"):
+    if (not settings.require_auth or not caller or caller.get("is_admin")
+            or not caller.get("is_key_admin") or caller.get("key_kind") == "session"):
         return admin_or_open(request)
     await require_owner_for_protected_name(name, None)
     return caller

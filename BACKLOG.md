@@ -800,9 +800,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   not a session. Every check that should be per project or per seat is
   therefore per provider at best. The order above closes what principal
   level proof can close; what remains needs a credential bound to a
-  project or a session. Needs a design pass and an owner decision on how
-  launchers obtain such credentials. Detail in project memory
-  (`threat/inbox-lifecycle-2026-11-23`, section 3).
+  project or a session. Build 1 adds opt-in server issuance and seat
+  binding. Remaining work covers launcher and bridge adoption, sender
+  attribution, and enforcement.
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
   Cursor session has no engram tools and no wake stream: no FIFO exists for

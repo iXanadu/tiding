@@ -14,6 +14,7 @@ import bcrypt
 from server.config import settings
 from server.db import get_pool
 from server.services.audit_service import write_audit
+from server.services.session_credentials import set_revocation_actor, usable_child
 from server.token_format import PRINCIPAL_TOKEN_PREFIX, generate_raw_token
 
 
@@ -194,20 +195,33 @@ def reset_verified_cache() -> None:
 class PrincipalCredential:
     key_id: UUID
     token_hash: str = field(repr=False)
+    kind: str = "machine"
+
+
+async def credential_active_on(conn, credential: PrincipalCredential) -> bool:
+    return await conn.fetchval(
+        f"""
+        SELECT EXISTS (
+            SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+            WHERE k.id = $1 AND k.token_hash = $2 AND k.active AND p.active
+              AND (k.kind = 'machine' OR (
+                  $4::bool AND NOT p.is_admin AND {usable_child("$3")} AND EXISTS (
+                      SELECT 1 FROM principal_keys parent
+                      WHERE parent.id = k.parent_key_id AND parent.principal_id = p.id
+                        AND parent.kind = 'machine' AND parent.active
+                  )
+              ))
+        )
+        """,
+        credential.key_id, credential.token_hash, settings.primary_namespace,
+        not settings.standby_mode and settings.session_keys == "on",
+    )
 
 
 async def is_principal_credential_active(credential: PrincipalCredential) -> bool:
     pool = await get_pool()
     async with pool.acquire() as conn:
-        return await conn.fetchval(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
-                WHERE k.id = $1 AND k.token_hash = $2 AND k.active AND p.active
-            )
-            """,
-            credential.key_id, credential.token_hash,
-        )
+        return await credential_active_on(conn, credential)
 
 
 async def get_principal_by_token(raw_token: str) -> dict | None:
@@ -219,19 +233,20 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
             SELECT p.id, p.name, p.type, p.is_admin, p.is_key_admin, p.password_hash, p.read_namespaces,
                    p.write_namespaces, p.active, p.created_at, p.updated_at,
                    k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
-                   k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token
+                   k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token,
+                   k.kind AS key_kind, k.bound_project, k.bound_session_key, k.bound_seat,
+                   parent.name AS parent_key_name
             FROM (
                 WITH indexed AS (
-                    SELECT id, principal_id, name, token_hash, token_lookup, active
-                    FROM principal_keys WHERE token_lookup = $1
+                    SELECT * FROM principal_keys WHERE token_lookup = $1
                 )
                 SELECT * FROM indexed
                 UNION ALL
-                SELECT k.id, k.principal_id, k.name, k.token_hash, k.token_lookup, k.active
-                FROM principal_keys k
+                SELECT k.* FROM principal_keys k
                 WHERE NOT EXISTS (SELECT 1 FROM indexed)
                   AND k.token_lookup IS NULL AND k.active AND k.name = 'default'
             ) k JOIN principals p ON p.id = k.principal_id
+            LEFT JOIN principal_keys parent ON parent.id = k.parent_key_id
             WHERE k.token_lookup IS NOT NULL OR p.active
             """,
             lookup,
@@ -239,6 +254,8 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
         if not rows:
             return None
         row = rows[0]
+        if row["key_kind"] == "session" and (settings.standby_mode or settings.session_keys == "off"):
+            return None
         if row["key_lookup"] is None:
             row = await _verify_legacy_key(rows, raw_token)
         elif row["active"] and row["key_active"]:
@@ -249,6 +266,9 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
                 _remember_verified(lookup, stored_hash)
 
         if row is None or not row["active"] or not row["key_active"]:
+            return None
+        credential = PrincipalCredential(row["key_id"], row["key_hash"], row["key_kind"])
+        if row["key_kind"] == "session" and not await credential_active_on(conn, credential):
             return None
         if not settings.standby_mode:
             try:
@@ -285,7 +305,11 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
     return {
         **_principal_dict(row),
         "key_name": row["key_name"],
-        "_credential": PrincipalCredential(row["key_id"], row["key_hash"]),
+        "key_kind": row["key_kind"],
+        **({field: row[field] for field in
+            ("bound_project", "bound_session_key", "bound_seat", "parent_key_name")}
+           if row["key_kind"] == "session" else {}),
+        "_credential": credential,
     }
 
 
@@ -332,6 +356,7 @@ async def update_principal(
     write_namespaces: list[str] | None = None,
     active: bool | None = None,
     is_key_admin: bool | None = None,
+    actor: dict | None = None,
 ) -> dict | None:
     pool = await get_pool()
     sets: list[str] = []
@@ -397,17 +422,29 @@ async def update_principal(
                     f"Before promotion, have a full admin rotate or revoke these keys: {names}."
                 )
         row = await conn.fetchrow(sql, *params)
+        if row is not None and active is False:
+            await set_revocation_actor(conn, (actor or {}).get("name", "operator"), "principal_deactivated")
+            await conn.execute(
+                "UPDATE principal_keys SET active = false WHERE principal_id = $1 AND kind = 'session' AND active",
+                row["id"],
+            )
     return _principal_dict(row) if row else None
 
 
-async def deactivate_principal(name: str) -> bool:
+async def deactivate_principal(name: str, actor: dict | None = None) -> bool:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        result = await conn.execute(
+    async with pool.acquire() as conn, conn.transaction():
+        principal_id = await conn.fetchval(
             "UPDATE principals SET active = FALSE, updated_at = NOW() "
-            "WHERE name = $1 AND active = TRUE", name
+            "WHERE name = $1 AND active = TRUE RETURNING id", name,
         )
-    return result == "UPDATE 1"
+        if principal_id is not None:
+            await set_revocation_actor(conn, (actor or {}).get("name", "operator"), "principal_deactivated")
+            await conn.execute(
+                "UPDATE principal_keys SET active = false WHERE principal_id = $1 AND kind = 'session' AND active",
+                principal_id,
+            )
+    return principal_id is not None
 
 
 _KEY_METADATA = "name, created_at, last_used_at, active"
@@ -506,15 +543,18 @@ async def rotate_key(principal, name, actor) -> tuple[dict, str]:
         async with pool.acquire() as conn, conn.transaction():
             await _guard_key_target(conn, principal, actor)
             await _lock_key(conn, principal_id, name)
+            await conn.fetchval("SELECT id FROM principals WHERE id = $1 FOR NO KEY UPDATE", principal_id)
             key = await conn.fetchrow(
                 """
-                SELECT id, active FROM principal_keys WHERE principal_id = $1 AND name = $2
+                SELECT id, active, kind FROM principal_keys WHERE principal_id = $1 AND name = $2
                 ORDER BY active DESC LIMIT 1
                 """,
                 principal_id, name,
             )
             if (key is None and name != "default") or (key is not None and not key["active"]):
                 raise KeyNotFoundError("Active key not found.")
+            if key is not None and key["kind"] == "session":
+                raise KeyConflictError("Session credentials cannot be rotated. Mint a new session credential.")
             raw, hashed = await generate_token()
             if key is None:
                 row = await _insert_key(conn, principal_id, name, hashed, _token_lookup(raw), actor)
@@ -522,10 +562,16 @@ async def rotate_key(principal, name, actor) -> tuple[dict, str]:
                 row = await conn.fetchrow(
                     f"""
                     UPDATE principal_keys
-                    SET token_hash = $2, token_lookup = $3, last_used_at = NULL, issuer = $4
+                    SET token_hash = $2, token_lookup = $3, last_used_at = NULL, issuer = $4,
+                        rotated_at = clock_timestamp()
                     WHERE id = $1 RETURNING {_KEY_METADATA}
                     """,
                     key["id"], hashed, _token_lookup(raw), _issuer(actor),
+                )
+                await set_revocation_actor(conn, (actor or {}).get("name", "operator"), "parent_rotated")
+                await conn.execute(
+                    "UPDATE principal_keys SET active = false WHERE parent_key_id = $1 AND active",
+                    key["id"],
                 )
             if name == "default":
                 await conn.execute("UPDATE principals SET updated_at = NOW() WHERE id = $1", principal_id)
@@ -541,17 +587,25 @@ async def revoke_key(principal, name, actor) -> dict:
     async with pool.acquire() as conn, conn.transaction():
         await _guard_key_target(conn, principal, actor)
         await _lock_key(conn, principal["id"], name)
+        await conn.fetchval("SELECT id FROM principals WHERE id = $1 FOR NO KEY UPDATE", principal["id"])
+        await set_revocation_actor(conn, (actor or {}).get("name", "operator"), "key_revoked")
         row = await conn.fetchrow(
             f"""
             UPDATE principal_keys SET active = FALSE
-            WHERE principal_id = $1 AND name = $2 AND active RETURNING {_KEY_METADATA}
+            WHERE principal_id = $1 AND name = $2 AND active RETURNING id, kind, {_KEY_METADATA}
             """,
             principal["id"], name,
         )
         if row is None:
             raise KeyNotFoundError("Active key not found.")
-        await _audit_key(conn, "principal.key_revoke", principal, name, actor)
-    return dict(row)
+        if row["kind"] == "machine":
+            await set_revocation_actor(conn, (actor or {}).get("name", "operator"), "parent_revoked")
+            await conn.execute(
+                "UPDATE principal_keys SET active = false WHERE parent_key_id = $1 AND active",
+                row["id"],
+            )
+            await _audit_key(conn, "principal.key_revoke", principal, name, actor)
+    return {field: row[field] for field in _KEY_METADATA.split(", ")}
 
 
 # --- Alias operations ---

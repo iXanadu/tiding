@@ -22,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from server.config import settings
 from server.services.mail_signal import is_signal_path, redact_path
+from server.token_format import SESSION_TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,8 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         # Always allow exempt paths without auth (/static: the dashboard's
         # own vendored JS/CSS — public by nature, no data behind it)
         path = request.url.path
+        auth_header = request.headers.get("authorization", "")
+        token = auth_header[7:] if auth_header.startswith("Bearer ") else None
         if (
             path == "/health"
             or path.startswith("/dashboard")
@@ -73,12 +76,15 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             # bearer token.
             or (request.method == "GET" and is_signal_path(path))
         ):
+            if token and token.startswith(SESSION_TOKEN_PREFIX):
+                from server.services.principal_service import get_principal_by_token
+                principal = await get_principal_by_token(token)
+                if principal is None:
+                    return self._reject(request, invalid_token_detail())
+                return await self._accept_principal(request, call_next, principal)
             request.state.principal = None
             request.state.auth_source = "anonymous"
             return await call_next(request)
-
-        auth_header = request.headers.get("authorization", "")
-        token = auth_header[7:] if auth_header.startswith("Bearer ") else None
 
         if settings.require_auth:
             return await self._enforce(request, call_next, token)
@@ -121,7 +127,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return await self._accept_principal(request, call_next, principal)
 
         # Fall back to legacy ENGRAM_API_TOKEN comparison
-        if settings.api_token and token == settings.api_token:
+        if settings.api_token and token == settings.api_token and not token.startswith(SESSION_TOKEN_PREFIX):
             if settings.warn_unauthed:
                 self._warn_unauthed(request, "legacy API token (no principal)")
             request.state.principal = None
@@ -180,8 +186,14 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         a leaked bot token cost the owner's mail, not the fleet's memory."""
         if not is_owner_relay(principal):
             return None
+        route = (request.method, request.url.path.rstrip("/"))
         if _relay_route_allowed(request.method, request.url.path):
             return None
+        if route == ("POST", "/session/credentials") or (
+            settings.session_keys == "on" and route == ("POST", "/session/claim")
+        ):
+            code = "session_keys_disabled" if settings.session_keys == "off" else "session_key_privileged_principal"
+            return JSONResponse(status_code=403, content={"detail": {"code": code}})
         logger.warning("OWNER-RELAY refused: principal=%s %s %s",
                        principal.get("name"), request.method,
                        redact_path(request.url.path))

@@ -135,6 +135,44 @@ hard snapshot age limit also applies. If you revoke the reserved `default`
 key, issue a replacement under a new name. The shared `ENGRAM_API_TOKEN` in
 enrichment mode is a separate credential rotated through the environment.
 
+## Server-issued session credentials
+
+Session credentials are opt-in. With `ENGRAM_SESSION_KEYS=off` (the default),
+a machine key can claim a seat as usual and `POST /session/credentials`
+returns `session_keys_disabled`.
+
+With `ENGRAM_SESSION_KEYS=on`, a non-admin, non-relay machine key with
+write access to the seat namespace can post `{session_key, project}` to
+`/session/credentials`. The response includes a pending child
+`raw_token` once. The caller claims with that bearer and the same project
+and session key, supplying a nonempty `session_nonce` for that process.
+A machine key can also call `/session/claim` directly to mint and bind the
+child in one operation. The session uses the returned bearer to refresh its
+claim with the same nonce. A refresh keeps the granted seat.
+
+Both issuance paths can replace a pending child if the original response
+was lost. A bound child holds its occupancy until release, recognized
+death, or registry reclamation. A launcher using the exact parent key
+can close that occupancy with its granted seat and original nonce.
+Parent rotation or revocation also deactivates its children. `GET /whoami`
+reports whether the key is a machine key, a pending session key, or a
+session key bound to a seat.
+
+Defaults are 10 successful mints per rolling minute per parent, 100
+usable children per parent, and 500 per principal. The corresponding
+settings are `ENGRAM_SESSION_KEY_MINTS_PER_MINUTE`,
+`ENGRAM_SESSION_KEYS_PER_PARENT`, and `ENGRAM_SESSION_KEYS_PER_PRINCIPAL`.
+Pending keys expire after `ENGRAM_SESSION_KEY_PENDING_SECONDS` (600).
+Inactive child rows are pruned after `ENGRAM_SESSION_KEY_RETENTION_DAYS`
+(7). Audit events survive pruning.
+
+Upgrade the primary with session keys off. Restore a snapshot with the
+migrated schema to the upgraded standby. Turn session keys on only after
+the standby runs this build and serves machine credentials. Standby
+requests with a session credential return HTTP 401. Before downgrading a
+standby, turn the setting off, deactivate every child on the primary, and
+restore a snapshot reflecting the deactivations.
+
 ## A second session in the same folder (seats)
 
 **If you run one agent per folder, nothing here changes and nothing is

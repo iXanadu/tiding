@@ -41,9 +41,11 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
+from server.config import settings
 from server.db import get_pool
+from server.models import MAX_ADDR
 from server.dependencies import check_namespace_access
-from server.services import project_alias, seat_homes, watch_claim
+from server.services import project_alias, seat_homes, session_credentials, watch_claim
 from server.services.inbox_authz import PRINCIPAL_ADDRESSES_SQL, Decision, lock_names, seat_attempt
 from server.services.memory_service import (
     ASK_INTENTS,
@@ -1000,6 +1002,8 @@ async def seat_claim(
     runtime_seat: bool = False,
     authz: Decision | None = None,
     assigned_by: str | None = None,
+    principal: dict | None = None,
+    credential=None,
 ) -> dict:
     """Allocate (or re-confirm) this session's unique inbox address.
 
@@ -1037,11 +1041,27 @@ async def seat_claim(
         project = project_alias.canonical(project)
     provider = (provider or "").strip().lower() or "unknown"
     lane_provider = seat_homes.lane_provider(provider)
+    keys_enabled = settings.session_keys == "on"
+    binding = keys_enabled and credential is not None
+    if credential is not None and credential.kind == "session" and not keys_enabled:
+        raise session_credentials.refusal("session_keys_disabled")
+    if keys_enabled:
+        project = project_alias.canonical(project)
+    if binding:
+        session_nonce = (session_nonce or "").strip()
+        if not session_nonce or len(session_nonce) > MAX_ADDR:
+            raise session_credentials.refusal("session_key_nonce_required", 422)
+        if credential.kind == "session" and assigned_by:
+            raise session_credentials.refusal("session_key_child_ceiling")
+        if principal["is_admin"]:
+            raise session_credentials.refusal("session_key_privileged_principal")
 
     # Deliberate role-sharing stays shared. ``admin`` is one identity worn by
     # maintenance sessions on several boxes on purpose; allocating them apart
     # would "fix" something that is not broken.
     if preferred in SEAT_EXEMPT_IDENTITIES or project in SEAT_EXEMPT_IDENTITIES:
+        if binding:
+            raise session_credentials.refusal("session_key_unbindable_seat", 409)
         return {
             "seat": preferred or project,
             "is_new": False,
@@ -1109,9 +1129,22 @@ async def seat_claim(
             )
         except Exception:
             pass
-        if checking or assigned_seat:
+        if checking or assigned_seat or keys_enabled:
             await transaction.enter_async_context(conn.transaction())
+            if keys_enabled:
+                await session_credentials.lock_project(conn, project)
             await lock_names(conn, "session", [json.dumps([project, session_key])])
+        key = None
+        if binding:
+            key = await session_credentials.lock_principal(conn, credential, principal, SEAT_NAMESPACE)
+            await session_credentials.set_revocation_actor(conn, principal["name"], "displaced")
+            if key["kind"] == "session":
+                if (project, session_key) != (key["bound_project"], key["bound_session_key"]):
+                    raise session_credentials.refusal("session_key_binding_mismatch")
+                if key["claimed_at"] is not None:
+                    return await _refresh_bound_claim(
+                        conn, key, project, session_nonce, preferred, runtime_seat, authz,
+                    )
         projects = await seat_homes.known_projects(conn) if checking else None
         exact_nonce = bool(authz and authz.mode == "enforce")
         # Root reservation is a hard gate even in report mode.
@@ -1144,7 +1177,42 @@ async def seat_claim(
         #
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
-        held_rows = await _claim_rows(conn, project, session_key, checking=checking)
+        held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
+        if keys_enabled:
+            # A certified row can remain for allocator history. Its exact
+            # predecessor must already be revoked before granting a successor.
+            if await session_credentials.slot_has_claimed_child(conn, project, session_key):
+                raise session_credentials.refusal("session_key_occupancy_held", 409)
+            if binding:
+                live_cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
+                for row in held_rows:
+                    meta = _md(row)
+                    prior_nonce = meta.get("session_nonce")
+                    if _cert_is_for_this_occupant(row, exact_nonce=True):
+                        if meta.get("session_credential_id") and prior_nonce == session_nonce:
+                            raise session_credentials.refusal("session_key_occupancy_held", 409)
+                        continue
+                    if meta.get("session_credential_id") or (
+                        row["last_used_at"] > live_cutoff and (
+                            prior_nonce != session_nonce
+                            or meta.get("claimant_principal") not in (None, principal["name"])
+                            or (runtime_seat and preferred != row["key"].removeprefix("seat/"))
+                            or (assigned_seat and assigned_seat != row["key"].removeprefix("seat/"))
+                        )
+                    ):
+                        raise session_credentials.refusal("session_key_occupancy_held", 409)
+
+        async def finish_binding(result):
+            if key is None:
+                return result
+            child = key
+            if key["kind"] == "machine":
+                child, result["raw_token"] = await session_credentials.mint_pending(
+                    conn, key, principal, SEAT_NAMESPACE, project, session_key,
+                )
+            await session_credentials.bind(conn, child, principal, SEAT_NAMESPACE, result["seat"], session_nonce)
+            return result
+
         previous = []
         if assigned_seat:
             # Only the assigned name can reconnect. Keep the other names locked
@@ -1240,7 +1308,7 @@ async def seat_claim(
                             and held["last_used_at"] > live_cutoff
                             and not _cert_is_for_this_occupant(held, exact_nonce=exact_nonce)
                         )
-                        caller = authz.name if checking else None
+                        caller = principal["name"] if binding else (authz.name if checking else None)
                         owns_held = bool(caller and (claimant == caller or legacy_attested))
                         if authz and authz.checking and not authz.admin and not owns_held:
                             authz.refuse("seat_claimant_required", held_seat, site="claim.continuity")
@@ -1402,7 +1470,8 @@ async def seat_claim(
                                         SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
                                         project, f"seat/{preferred}",
                                     )
-                                    if other is not None and _md(other).get("session_key") == session_key:
+                                    if (other is not None and _md(other).get("session_key") == session_key
+                                            and not (keys_enabled and _md(other).get("session_credential_id"))):
                                         if (authz and authz.checking and not authz.admin
                                                 and _md(other).get("claimant_principal") != caller):
                                             authz.refuse(
@@ -1427,9 +1496,10 @@ async def seat_claim(
                                     if report_mail_block:
                                         authz.record_seat_mail_block(preferred)
                                     keep()
-                                    return {"seat": preferred, "is_new": False,
-                                            "reclaimed_from": None, "warning": None,
-                                            "renamed_from": seat}
+                                    return await finish_binding({
+                                        "seat": preferred, "is_new": False, "reclaimed_from": None,
+                                        "warning": None, "renamed_from": seat,
+                                    })
                                 # REFUSED — loudly, per the ID-2 ruling: an error the
                                 # session can act on, never a no-op. The caller reverts to
                                 # the granted seat so bridge, watcher and registry agree.
@@ -1514,9 +1584,10 @@ async def seat_claim(
                                 )
                             await seat_homes.record_grant(conn, seat, project, projects)
                             keep()
-                            return {"seat": seat, "is_new": False,
-                                    "reclaimed_from": None, "warning": warning,
-                                    "renamed_from": None}
+                            return await finish_binding({
+                                "seat": seat, "is_new": False, "reclaimed_from": None,
+                                "warning": warning, "renamed_from": None,
+                            })
 
         # 2-5. Allocate: first free candidate, then first reclaimable one.
         #
@@ -1583,7 +1654,7 @@ async def seat_claim(
                 meta = _meta(session_key, session_nonce, provider, host, displaced,
                              runtime=runtime_seat and seat == preferred,
                              preferred=distinct_preferred, assigned_by=assigned_by,
-                             claimant=authz.name if checking else None)
+                             claimant=principal["name"] if binding else (authz.name if checking else None))
 
                 # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
                 # DECISION made by allocation_decision — the same function the
@@ -1708,11 +1779,12 @@ async def seat_claim(
                         if report_mail_block:
                             authz.record_seat_mail_block(seat)
                         keep()
-                        return {"seat": seat, "is_new": True,
-                                "reclaimed_from": None,
-                                "warning": _with_park_warning(
-                                    _join_warnings(warning, inherited_warning), distinct_preferred, seat,
-                                    parked_reason)}
+                        return await finish_binding({
+                            "seat": seat, "is_new": True, "reclaimed_from": None,
+                            "warning": _with_park_warning(
+                                _join_warnings(warning, inherited_warning), distinct_preferred, seat,
+                                parked_reason),
+                        })
                     # Raced: a row appeared between decision and insert. It is
                     # by construction a fresh (live) holder — the old ladder
                     # re-read and parked it at the live rung; next candidate.
@@ -1742,7 +1814,7 @@ async def seat_claim(
                     if report_mail_block:
                         authz.record_seat_mail_block(seat)
                     keep()
-                    return {
+                    return await finish_binding({
                         "seat": seat,
                         "is_new": True,
                         "reclaimed_from": (
@@ -1753,7 +1825,7 @@ async def seat_claim(
                         ),
                         "warning": _with_park_warning(
                             _join_warnings(warning, inherited_warning), distinct_preferred, seat, parked_reason),
-                    }
+                    })
 
         if assigned_seat:
             if parked_reason:
@@ -1767,6 +1839,36 @@ async def seat_claim(
         f"session_key changes on every claim rather than that {MAX_SEAT_ORDINAL} "
         f"sessions are genuinely live."
     )
+
+
+async def _refresh_bound_claim(conn, key, project, nonce, preferred, runtime_seat, authz):
+    from server.auth import invalid_token_detail
+
+    seat = key["bound_seat"]
+    if key["bound_nonce"] != nonce:
+        raise session_credentials.refusal("session_key_binding_mismatch")
+    if runtime_seat and preferred and preferred != seat:
+        raise session_credentials.refusal("session_key_reseat_forbidden", 409)
+    if authz and authz.checking:
+        await lock_names(conn, "seat", [seat])
+        reason = await _claim_home_refusal(conn, seat, project)
+        if reason:
+            authz.refuse(reason, seat, site="claim.held_home")
+    updated = await conn.fetchval(
+        """
+        UPDATE memories SET last_used_at = clock_timestamp()
+        WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
+          AND key = $5 AND metadata->>'session_credential_id' = $6
+          AND metadata->>'session_nonce' = $7 AND metadata->>'session_key' = $8
+        RETURNING id
+        """,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, f"seat/{seat}", str(key["id"]),
+        nonce, key["bound_session_key"],
+    )
+    if updated is None:
+        raise HTTPException(401, detail=invalid_token_detail())
+    await _supersede_presence_exit(conn, seat, project, nonce)
+    return {"seat": seat, "is_new": False}
 
 
 # DEATH_SCOPE now lives in memory_service (the roster reads it too).
@@ -1786,6 +1888,7 @@ async def death_certify(
     certified_by: str | None,
     authz: Decision | None = None,
     session_nonce: str | None = None,
+    credential=None,
 ) -> dict:
     """LANE-4: record a spawner's death certificate and feed the lane cursor.
 
@@ -1825,6 +1928,9 @@ async def death_certify(
         lane_provider = seat_homes.lane_provider(provider)
         if lane == f"{declared_project}-{lane_provider}":
             lane = f"{project}-{lane_provider}"
+    keys_enabled = settings.session_keys == "on"
+    if keys_enabled:
+        project = project_alias.canonical(project)
     idem = session_key or f"{seat}|{died_at.isoformat()}"
     key = f"{DEATH_SCOPE}/{idem}"
     meta = {
@@ -1843,14 +1949,12 @@ async def death_certify(
     }
     pool = await get_pool()
     checking = bool(authz and authz.checking)
-    async with pool.acquire() as conn, (conn.transaction() if checking else nullcontext()):
+    async with pool.acquire() as conn, (conn.transaction() if checking or keys_enabled else nullcontext()):
+        if keys_enabled:
+            await session_credentials.lock_project(conn, project)
         if checking and session_key:
             await lock_names(conn, "session", [json.dumps([project, session_key])])
         if authz and authz.checking:
-            try:
-                check_namespace_access(authz.principal, SEAT_NAMESPACE, "write", force=True)
-            except HTTPException:
-                authz.refuse("seat_write_required", seat, site="death.write")
             occupant_query = """
                 SELECT key, metadata FROM memories
                 WHERE namespace = $1 AND scope = $2 AND user_id = $3
@@ -1871,21 +1975,53 @@ async def death_certify(
                 (r for r in candidates if _md(r).get("session_nonce") == meta["session_nonce"]),
                 candidates[0] if candidates else None,
             )
-            current_meta = _md(current) if current else {}
-            if not authz.admin and (not authz.name or
-                                    current_meta.get("claimant_principal") != authz.name):
-                authz.refuse("seat_claimant_required", seat, site="death.claimant")
-            if current and (
-                (seat and current["key"] != f"seat/{seat}")
-                or (current_meta.get("session_nonce") and
-                 current_meta["session_nonce"] != meta["session_nonce"])
-                or (session_key and current_meta.get("session_key") != session_key)
-            ):
-                authz.refuse(
-                    "seat_occupant_mismatch", current["key"].removeprefix("seat/"),
-                    site="death.occupant",
+        async with (nullcontext() if checking or keys_enabled else conn.transaction()):
+            bound = await conn.fetch(
+                """
+                SELECT key, metadata, created_at FROM memories
+                WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
+                  AND (key = $5 OR metadata->>'session_key' = NULLIF($6, ''))
+                  AND metadata->>'session_credential_id' IS NOT NULL
+                ORDER BY key FOR UPDATE
+                """,
+                SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, f"seat/{seat}", session_key,
+            )
+            if bound:
+                bound_row = next((r for r in bound if r["key"] == f"seat/{seat}"), None)
+                occupant = _md(bound_row) if bound_row else {}
+                cutoff = died_at if died_at.tzinfo else died_at.replace(tzinfo=timezone.utc)
+                if (bound_row is None or cutoff < bound_row["created_at"]
+                        or (session_key and session_key != occupant.get("session_key"))
+                        or not await session_credentials.may_close(
+                            conn, occupant, credential, meta["session_nonce"], SEAT_NAMESPACE,
+                        )):
+                    return {"created": False}
+                await session_credentials.set_revocation_actor(conn, certified_by or "operator", "death_certified")
+                await conn.execute(
+                    "UPDATE principal_keys SET active = false WHERE id = $1::text::uuid AND active",
+                    occupant["session_credential_id"],
                 )
-        async with (nullcontext() if checking else conn.transaction()):
+            elif credential is not None and credential.kind == "session":
+                return {"created": False}
+            if checking:
+                try:
+                    check_namespace_access(authz.principal, SEAT_NAMESPACE, "write", force=True)
+                except HTTPException:
+                    authz.refuse("seat_write_required", seat, site="death.write")
+                current_meta = _md(current) if current else {}
+                if not authz.admin and (not authz.name or
+                                        current_meta.get("claimant_principal") != authz.name):
+                    authz.refuse("seat_claimant_required", seat, site="death.claimant")
+                if current and (
+                    (seat and current["key"] != f"seat/{seat}")
+                    or (current_meta.get("session_nonce") and
+                     current_meta["session_nonce"] != meta["session_nonce"])
+                    or (session_key and current_meta.get("session_key") != session_key)
+                ):
+                    authz.refuse(
+                        "seat_occupant_mismatch", current["key"].removeprefix("seat/"),
+                        site="death.occupant",
+                    )
             row = await conn.fetchrow(
                 """
                 INSERT INTO memories
@@ -2148,7 +2284,8 @@ async def seat_release(session_key: str, project: str,
                        evidence: str | None = None,
                        session_nonce: str | None = None,
                        authz: Decision | None = None, *,
-                       sweep_id: int | None = None) -> str | None:
+                       sweep_id: int | None = None, credential=None,
+                       actor: str | None = None, granted_seat: str | None = None) -> str | None:
     """Release this session's seat. Returns the freed seat, or None.
 
     The clean path, always preferable to waiting out the grace period: an
@@ -2199,7 +2336,8 @@ async def seat_release(session_key: str, project: str,
     current holder at Stop time (that would authorise the stale caller).
     """
     project = (project or "").strip().lower()
-    if authz and authz.checking:
+    keys_enabled = settings.session_keys == "on"
+    if (authz and authz.checking) or (keys_enabled and sweep_id is None):
         project = project_alias.canonical(project)
     nonce = (session_nonce or "").strip() or None
     declared = (evidence or "").strip().lower() or None
@@ -2232,6 +2370,8 @@ async def seat_release(session_key: str, project: str,
         # successor claim+heartbeat land between them and then inherit
         # released_at (SEAT-RELEASE-FENCE-1 audit, 2026-09-09).
         async with conn.transaction():
+            if keys_enabled:
+                await session_credentials.lock_project(conn, project)
             if authz and authz.checking:
                 await lock_names(conn, "session", [json.dumps([project, session_key])])
                 lookup = """
@@ -2252,33 +2392,58 @@ async def seat_release(session_key: str, project: str,
                             )
             # A claim or heartbeat can land after the sweep lists candidates.
             # Fence the original row and check all activity at deletion time.
-            guard = ""
-            args = (SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, nonce)
+            args = (
+                SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, nonce,
+                actor or ("system:seat-sweep" if sweep_id is not None else "anonymous"),
+                "swept" if sweep_id is not None else "released",
+            )
             if sweep_id is not None:
                 guard = f"""
-                  AND s.id = $7 AND s.last_used_at < NOW() - $8::interval
+                  AND s.id = $9 AND s.last_used_at < NOW() - $10::interval
                   AND NOT EXISTS (
                       SELECT 1 FROM memories p
-                      WHERE p.namespace = s.namespace AND p.scope = $9
+                      WHERE p.namespace = s.namespace AND p.scope = $11
                         AND p.user_id = s.project
                         AND p.key = 'presence/' || substr(s.key, 6)
-                        AND p.last_used_at >= NOW() - $8::interval
+                        AND p.last_used_at >= NOW() - $10::interval
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM memories w
-                      WHERE w.namespace = s.namespace AND w.scope = $10
-                        AND w.user_id = $11
-                        AND {watch_claim.watch_key_clause("substr(s.key, 6)", 12)}
-                        AND w.last_used_at >= NOW() - $8::interval
+                      WHERE w.namespace = s.namespace AND w.scope = $12
+                        AND w.user_id = $13
+                        AND {watch_claim.watch_key_clause("substr(s.key, 6)", 14)}
+                        AND w.last_used_at >= NOW() - $10::interval
                   )
                 """
                 args += (
                     sweep_id, SEAT_IDLE_LIMIT, PRESENCE_SCOPE, WATCH_SCOPE, WATCH_USER_ID,
                     sorted(SEAT_EXEMPT_IDENTITIES),
                 )
+            else:
+                guard = """
+                  AND CASE
+                      WHEN s.metadata->>'session_credential_id' IS NULL THEN NOT $9::bool
+                      ELSE $6 IS NOT NULL AND ($11::text IS NULL OR s.key = 'seat/' || $11)
+                       AND $10::uuid::text = CASE WHEN $9 THEN s.metadata->>'session_credential_id'
+                                                   ELSE s.metadata->>'session_parent_key_id' END
+                       AND EXISTS (
+                           SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+                           WHERE k.id = $10 AND k.token_hash = $12 AND k.active AND p.active
+                       )
+                  END
+                """
+                args += (
+                    credential is not None and credential.kind == "session",
+                    credential.key_id if credential else None, granted_seat,
+                    credential.token_hash if credential else None,
+                )
             row = await conn.fetchrow(
                 """
-                DELETE FROM memories s
+                WITH revocation AS MATERIALIZED (
+                    SELECT set_config('tiding.session_actor', $7, true),
+                           set_config('tiding.session_reason', $8, true)
+                )
+                DELETE FROM memories s USING revocation
                 WHERE namespace = $1 AND scope = $2 AND user_id = $3
                   AND project = $4 AND metadata->>'session_key' = $5
                   AND ($6::text IS NULL OR metadata->>'session_nonce' = $6)
