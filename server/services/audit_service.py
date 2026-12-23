@@ -53,15 +53,15 @@ async def audit(
         logger.warning("audit write failed for action=%s", action, exc_info=True)
 
 
-async def write_audit(conn, action, principal, detail, target_principal_id):
+async def write_audit(conn, action, principal, detail, target_principal_id, *, wall_clock=False):
     record = dict(detail)
     if principal and principal.get("name"):
         record["by"] = principal["name"]
     await conn.execute(
         """
-        INSERT INTO audit_log (principal_id, action, target_principal_id, detail)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO audit_log (principal_id, action, target_principal_id, detail, created_at)
+        VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN clock_timestamp() ELSE now() END)
         """,
         (principal or {}).get("id"), action, target_principal_id,
-        json.dumps(record, separators=(",", ":"), default=str),
+        json.dumps(record, separators=(",", ":"), default=str), wall_clock,
     )

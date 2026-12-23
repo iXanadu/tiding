@@ -145,6 +145,12 @@ class Settings(BaseSettings):
 
     # Require principal-based auth (Phase 2 enforcement; reserved in Phase 1)
     require_auth: bool = False
+    session_keys: Literal["off", "on"] = "off"
+    session_key_mints_per_minute: PositiveInt = 10
+    session_keys_per_parent: PositiveInt = 100
+    session_keys_per_principal: PositiveInt = 500
+    session_key_pending_seconds: PositiveInt = 600
+    session_key_retention_days: PositiveInt = 7
 
     standby_mode: bool = False
     standby_stamp_path: Path | None = None

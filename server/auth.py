@@ -23,6 +23,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from server.config import settings
 from server.services.mail_signal import is_signal_path, redact_path
 from server.services.principal_service import get_principal_by_token
+from server.token_format import SESSION_TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,11 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             # bearer token.
             or (request.method == "GET" and is_signal_path(path))
         ):
+            if token and token.startswith(SESSION_TOKEN_PREFIX):
+                principal = await get_principal_by_token(token)
+                if principal is None:
+                    return self._reject(request, invalid_token_detail())
+                return await self._accept_principal(request, call_next, principal)
             if (token and settings.service_sender_principals
                     and (request.method, path) not in _SERVICE_SENDER_EXACT):
                 principal = await get_principal_by_token(token)
@@ -134,7 +140,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return await self._accept_principal(request, call_next, principal)
 
         # Fall back to legacy ENGRAM_API_TOKEN comparison
-        if settings.api_token and token == settings.api_token:
+        if settings.api_token and token == settings.api_token and not token.startswith(SESSION_TOKEN_PREFIX):
             if settings.warn_unauthed:
                 self._warn_unauthed(request, "legacy API token (no principal)")
             request.state.principal = None
@@ -194,8 +200,14 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         a leaked bot token cost the owner's mail, not the fleet's memory."""
         if not is_owner_relay(principal):
             return None
+        route = (request.method, request.url.path.rstrip("/"))
         if _relay_route_allowed(request.method, request.url.path):
             return None
+        if route == ("POST", "/session/credentials") or (
+            settings.session_keys == "on" and route == ("POST", "/session/claim")
+        ):
+            code = "session_keys_disabled" if settings.session_keys == "off" else "session_key_privileged_principal"
+            return JSONResponse(status_code=403, content={"detail": {"code": code}})
         logger.warning("OWNER-RELAY refused: principal=%s %s %s",
                        principal.get("name"), request.method,
                        redact_path(request.url.path))

@@ -20,12 +20,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["identity"])
 
 
-@router.get("/whoami", response_model=WhoamiResponse)
+@router.get("/whoami", response_model=WhoamiResponse, response_model_exclude_unset=True)
 async def whoami(principal: dict = Depends(require_principal)):
-    address = principal["name"].strip().lower()
-    listen_set = [address] + await expand_listen_set([address])
-    return WhoamiResponse(**principal, inbox_address=address,
-                          listen_set=listen_set)
+    identity = dict(principal)
+    if identity["key_kind"] == "session":
+        address = identity["bound_seat"]
+        if address is None:
+            identity.pop("parent_key_name", None)
+            identity.pop("bound_seat", None)
+    else:
+        address = identity["name"].strip().lower()
+    listen_set = [address] + await expand_listen_set([address]) if address else []
+    return WhoamiResponse(**identity, inbox_address=address, listen_set=listen_set)
 
 
 @router.get("/namespaces", response_model=NamespacesResponse)

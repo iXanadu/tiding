@@ -18,6 +18,7 @@ from server.config import settings
 from server.db import use_standby_pool
 from server.embeddings import close_client, init_client
 from server.services import address_roles, project_alias
+from server.token_format import SESSION_TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,10 @@ SCHEMA_COLUMNS = {
                   "read_namespaces:text[] write_namespaces:text[] active:boolean "
                   "created_at:timestamptz updated_at:timestamptz",
     "principal_keys": "issuer:jsonb id:uuid principal_id:uuid name token_hash token_lookup "
-                      "created_at:timestamptz last_used_at:timestamptz active:boolean",
+                      "created_at:timestamptz last_used_at:timestamptz active:boolean kind "
+                      "parent_key_id:uuid bound_project bound_session_key bound_seat bound_nonce "
+                      "claimed_at:timestamptz pending_expires_at:timestamptz deactivated_at:timestamptz "
+                      "rotated_at:timestamptz",
     "principal_aliases": "id:uuid principal_id:uuid alias source",
     "consent_grants": "id:uuid granter_id:uuid grantee_id:uuid granted_at:timestamptz "
                       "expires_at:timestamptz revoked_at:timestamptz",
@@ -379,8 +383,13 @@ class StandbyMiddleware:
         standby = request.app.state.standby
         route = (request.method, request.url.path)
         health = route == ("GET", "/health")
-        bearer = request.headers.get("authorization", "").startswith("Bearer ")
-        response = await self.dispatch(standby, route, health, bearer, scope, receive)
+        authorization = request.headers.get("authorization", "")
+        if authorization.startswith("Bearer " + SESSION_TOKEN_PREFIX):
+            response = JSONResponse({"detail": "Invalid or inactive token."}, status_code=401)
+        else:
+            response = await self.dispatch(
+                standby, route, health, authorization.startswith("Bearer "), scope, receive,
+            )
         await response(scope, receive, send)
 
     async def dispatch(self, standby, route, health, bearer, scope, receive):

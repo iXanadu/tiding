@@ -73,10 +73,13 @@ def admin_or_open(request: Request) -> dict | None:
       (its holder is the operator). Anonymous → 401; non-admin principal → 403.
       Closes the anonymous-admin hole from the 2026-07-21 audit.
     """
+    principal = get_current_principal(request)
+    if principal and principal.get("key_kind") == "session":
+        from server.services.session_credentials import refusal
+        raise refusal("session_key_child_ceiling")
     if settings.require_auth:
         return require_admin(request)
 
-    principal = get_current_principal(request)
     if _loopback_bind():
         return principal
 

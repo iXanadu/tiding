@@ -109,6 +109,8 @@ class DisposableDatabases:
                 REVOKE UPDATE, USAGE ON ALL SEQUENCES IN SCHEMA public FROM CURRENT_USER, PUBLIC;
                 REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM CURRENT_USER;
                 REVOKE EXECUTE ON FUNCTION notify_inbox_changed() FROM CURRENT_USER;
+                REVOKE EXECUTE ON FUNCTION audit_session_key_deactivation() FROM CURRENT_USER;
+                REVOKE EXECUTE ON FUNCTION revoke_displaced_session_key() FROM CURRENT_USER;
             """)
         finally:
             await conn.close()
@@ -979,3 +981,48 @@ async def test_standby_probes_write_privileges_again_on_reconnect(
         await databases.make_read_only(name)
         response = await client.get("/whoami", headers=READER)
         assert response.status_code == 200 and marked(response, expected_stamp)["name"] == "reader"
+
+
+async def test_standby_rejects_session_credentials_on_every_route_and_serves_machine(
+    databases, configure_standby,
+):
+    from server.token_format import SESSION_TOKEN_PREFIX, generate_raw_token
+
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("session_keys")
+    child = generate_raw_token(SESSION_TOKEN_PREFIX)
+    generic = "fixture-session-credential"
+    control = await databases.connect(name, control=True)
+    try:
+        for index, token in enumerate((child, generic)):
+            await control.execute(
+                """
+                INSERT INTO principal_keys
+                    (principal_id, name, token_hash, token_lookup, kind, parent_key_id,
+                     bound_project, bound_session_key, pending_expires_at)
+                SELECT principal_id, $1, $2, $3, 'session', id, 'fixture', $1, now() + interval '10 minutes'
+                FROM principal_keys WHERE token_lookup = $4
+                """,
+                f"s-fixture-{index}", bcrypt.hashpw(token.encode(), bcrypt.gensalt(rounds=4)).decode(),
+                hashlib.sha256(token.encode()).hexdigest(), hashlib.sha256(b"fixture-reader").hexdigest(),
+            )
+    finally:
+        await control.close()
+    configure(databases, name)
+    stamp()
+    await databases.make_read_only(name)
+    async with running_app() as client:
+        authenticated = {"Authorization": "Bearer " + child}
+        for method, path, body in (
+            ("GET", "/health", None),
+            ("GET", "/whoami", None),
+            ("POST", "/memory/get", {**READ_BODY, "key": "sample/key"}),
+            ("POST", "/session/claim", {}),
+        ):
+            response = await client.request(method, path, headers=authenticated, json=body)
+            assert response.status_code == 401, response.text
+        # Lookup explicitly inspects kind even for a row with an unmarked bearer.
+        response = await client.get("/whoami", headers={"Authorization": "Bearer " + generic})
+        assert response.status_code == 401, response.text
+        machine = await client.get("/whoami", headers=READER)
+        assert machine.status_code == 200 and machine.json()["key_kind"] == "machine"
