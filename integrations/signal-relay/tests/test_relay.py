@@ -117,6 +117,70 @@ def test_step_fires_and_records_on_success():
     assert wait == 0 and "called the webhook" in line
 
 
+def test_scheduled_retries_fire_at_each_delay_then_stop():
+    t = target(retry_schedule=(60, 90, 120), bearer="SECRETBEARER")
+    hook = Hook(200, 200, 500, 0)
+    state, _, _ = relay.step(t, {}, 1000, polls(reading("c1", 2)), hook)
+    for i, due in enumerate((1060, 1150, 1270), start=1):
+        state, _, _ = relay.step(t, state, due - 1, polls(reading("c1", 3)), hook)
+        assert hook.calls == i
+        state, wait, line = relay.step(t, state, due, polls(reading("c1", 3)), hook)
+        assert hook.calls == i + 1 and wait == 0
+        assert t.name in line and f"retry {i}/3" in line
+        assert t.webhook_url not in line and t.bearer not in line
+    relay.step(t, state, 99999, polls(reading("c1", 3)), hook)
+    assert hook.calls == 4
+
+
+def test_new_cursor_resets_retry_schedule_after_min_interval():
+    t = target(retry_schedule=(60, 120), min_interval=90)
+    hook = Hook()
+    state, _, _ = relay.step(t, {}, 1000, polls(reading("c1", 1)), hook)
+    state, _, line = relay.step(t, state, 1060, polls(reading("c1", 1)), hook)
+    assert "retry 1/2" in line
+    state, _, _ = relay.step(t, state, 1120, polls(reading("c2", 2)), hook)
+    assert hook.calls == 2
+    state, _, line = relay.step(t, state, 1150, polls(reading("c2", 2)), hook)
+    assert "new waking mail" in line
+    _, _, line = relay.step(t, state, 1210, polls(reading("c2", 2)), hook)
+    assert hook.calls == 4 and "retry 1/2" in line
+
+
+@pytest.mark.parametrize("remaining", [0, 2])
+def test_pending_drop_cancels_retries_even_if_pending_recovers(remaining):
+    t = target(retry_schedule=(60, 90))
+    hook = Hook()
+    state, _, _ = relay.step(t, {}, 1000, polls(reading("c1", 2)), hook)
+    state, _, _ = relay.step(t, state, 1060, polls(reading("c1", 3)), hook)
+    state, _, _ = relay.step(t, state, 1070, polls(reading("c1", remaining)), hook)
+    relay.step(t, state, 1150, polls(reading("c1", 3)), hook)
+    assert hook.calls == 2
+
+
+def test_restart_preserves_next_retry_and_its_due_time(tmp_path):
+    t = target(retry_schedule=(60, 120))
+    hook = Hook()
+    state, _, _ = relay.step(t, {}, 1000, polls(reading("c1", 1)), hook)
+    state, _, _ = relay.step(t, state, 1060, polls(reading("c1", 1)), hook)
+    relay.save_state(tmp_path, t.name, state)
+    state = relay.load_state(tmp_path, t.name)
+    state, _, _ = relay.step(t, state, 1179, polls(reading("c1", 1)), hook)
+    assert hook.calls == 2
+    state, _, line = relay.step(t, state, 1180, polls(reading("c1", 1)), hook)
+    assert hook.calls == 3 and "retry 2/2" in line
+    relay.save_state(tmp_path, t.name, state)
+    relay.step(t, relay.load_state(tmp_path, t.name), 99999, polls(reading("c1", 1)), hook)
+    assert hook.calls == 3
+
+
+def test_old_state_does_not_start_retries_for_already_called_cursor(tmp_path):
+    t = target(retry_schedule=(60,))
+    hook = Hook()
+    relay.save_state(tmp_path, t.name, {"fired_cursor": "c1", "last_fire_at": 1000})
+    relay.step(t, relay.load_state(tmp_path, t.name), 99999, polls(reading("c1", 1)), hook)
+    assert hook.calls == 0
+
+
 def test_failed_webhook_leaves_the_wake_owed():
     """A failed call must not be recorded as delivered, or the mail is lost."""
     hook = Hook(500)
@@ -275,6 +339,37 @@ def test_config_loads_with_defaults(tmp_path):
     assert config.poll_seconds == relay.DEFAULT_POLL_SECONDS
     assert t.min_interval == relay.DEFAULT_MIN_INTERVAL
     assert t.refire_after == 0 and t.bearer == ""
+    assert t.retry_schedule == ()
+
+
+def test_config_accepts_retry_schedule_with_refire_disabled(tmp_path):
+    cfg = write_config(tmp_path, one_target(
+        retry_schedule_seconds=[60, 90.5], refire_after_seconds=0))
+    assert relay.load_config(cfg).targets[0].retry_schedule == (60, 90.5)
+
+
+def test_config_refuses_both_retry_mechanisms(tmp_path):
+    cfg = write_config(tmp_path, one_target(
+        retry_schedule_seconds=[60], refire_after_seconds=900))
+    with pytest.raises(relay.ConfigError, match="retry_schedule_seconds and refire_after_seconds"):
+        relay.load_config(cfg)
+
+
+@pytest.mark.parametrize("schedule, reason", [
+    (None, "list"),
+    (60, "list"),
+    ([60] * 11, "at most 10"),
+    ([59], "at least 60"),
+    ([True], "number"),
+    (["60"], "number"),
+    ([float("inf")], "finite"),
+    ([float("nan")], "finite"),
+    ([10**310], "finite"),
+])
+def test_bad_retry_schedule_is_refused(tmp_path, schedule, reason):
+    cfg = write_config(tmp_path, one_target(retry_schedule_seconds=schedule))
+    with pytest.raises(relay.ConfigError, match=f"retry_schedule_seconds.*{reason}"):
+        relay.load_config(cfg)
 
 
 def test_config_readable_by_others_is_refused(tmp_path):
@@ -419,7 +514,7 @@ def test_values_that_would_fail_inside_the_http_library_are_refused_at_load(
 
 
 def test_refire_at_or_above_the_floor_is_accepted(tmp_path):
-    cfg = write_config(tmp_path, one_target(refire_after_seconds=900))
+    cfg = write_config(tmp_path, one_target(refire_after_seconds=900, retry_schedule_seconds=[]))
     assert relay.load_config(cfg).targets[0].refire_after == 900
 
 
