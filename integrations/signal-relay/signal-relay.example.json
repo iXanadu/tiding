@@ -7,6 +7,7 @@
       "webhook_url_file": "~/.config/tiding/myassistant.webhook-url",
       "webhook_bearer_file": "~/.config/tiding/myassistant.webhook-key",
       "min_interval_seconds": 60,
+      "retry_schedule_seconds": [900, 1800, 3600],
       "refire_after_seconds": 0
     }
   ]

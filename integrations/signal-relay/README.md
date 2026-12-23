@@ -35,16 +35,17 @@ adds no new way to fail.
 
 What it guarantees, and what it does not:
 
-- **One call per burst.** Successful calls to one target are spaced at
-  least `min_interval_seconds` apart (default 60). Mail that arrives inside
+- **One call per burst.** New waking mail waits at least
+  `min_interval_seconds` after the previous recorded call (default 60).
+  Mail that arrives inside
   the window rides on the call already made, because the run it started
-  reads the whole inbox. A call that gets no answer is retried no sooner
-  than that interval either; a call that is refused outright (4xx, 5xx)
-  is retried on the shorter backoff.
+  reads the whole inbox. An initial call that gets no answer is retried no
+  sooner than that interval. An initial call refused outright (4xx, 5xx)
+  is retried on the shorter backoff. Scheduled retries use their configured delays.
 - **No call when nothing is waiting.** If the assistant already read the
   mail, the cursor is remembered and no call is made.
 - **Never a call on `pending` alone.** Unread mail does not re-trigger a
-  call. The one exception is `refire_after_seconds`, off by default.
+  call unless a retry schedule or a re-call window is configured.
 - **At least once, not exactly once.** A call that succeeded but whose
   answer was lost is made again. So is a call after the newest waking
   message is archived or deleted, because the cursor then steps back to a
@@ -153,8 +154,15 @@ Per target:
 | `webhook_bearer` / `webhook_bearer_file` | none | Sent as `Authorization: Bearer …`. |
 | `headers` | `{}` | Extra request headers, for platforms that want their own. |
 | `payload` | the marker above | A fixed JSON object to send in its place. |
-| `min_interval_seconds` | `60` | Minimum spacing between calls to this target. |
+| `min_interval_seconds` | `60` | Minimum spacing for new waking calls to this target. |
+| `retry_schedule_seconds` | `[]` (off) | Up to 10 delays, each at least 60 seconds, for a finite series of re-calls. |
 | `refire_after_seconds` | `0` (off) | Call again if the same mail is still unread after this long. `0`, or at least 300 and at least `min_interval_seconds`. |
+
+After a successful wake, `retry_schedule_seconds: [900, 1800, 3600]` allows
+three more calls. Each delay runs from the previous call. Each retry attempt
+uses one entry, and the relay saves its progress across restarts. A changed
+cursor or a drop in pending mail since the last call ends the current schedule.
+Set `refire_after_seconds` to `0` or omit it when enabling a schedule.
 
 `refire_after_seconds` covers a wake that started nothing (the run failed
 before reading mail). It costs a run each time it fires, and it fires for as

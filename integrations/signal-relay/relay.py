@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal as _signal
 import stat
@@ -64,6 +65,8 @@ BACKOFF_CAP = 600.0
 DEAD_KEY_RETRY = 300.0
 # A re-call for mail that is still unread is a paid run; never allow a tight one.
 MIN_REFIRE_SECONDS = 300.0
+MIN_RETRY_SECONDS = 60.0
+MAX_RETRY_DELAYS = 10
 # A signal answer is under 200 bytes; anything larger is not a signal.
 MAX_BODY_BYTES = 65536
 
@@ -90,6 +93,7 @@ class Target:
     payload: dict | None = None
     min_interval: float = DEFAULT_MIN_INTERVAL
     refire_after: float = 0.0
+    retry_schedule: tuple[float, ...] = ()
 
 
 @dataclass
@@ -175,12 +179,21 @@ def check_url(url: str, what: str) -> None:
 
 
 def _number(entry: dict, key: str, default: float, minimum: float, where: str) -> float:
-    raw = entry.get(key, default)
+    return _validate_number(entry.get(key, default), key, minimum, where)
+
+
+def _validate_number(raw, key: str, minimum: float, where: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ConfigError(f"{where}: {key} must be a number")
     if raw < minimum:
         raise ConfigError(f"{where}: {key} must be at least {minimum:g}")
-    return float(raw)
+    try:
+        value = float(raw)
+    except OverflowError:
+        value = math.inf
+    if not math.isfinite(value):
+        raise ConfigError(f"{where}: {key} must be finite")
+    return value
 
 
 def load_config(path: Path) -> Config:
@@ -242,6 +255,19 @@ def load_config(path: Path) -> Config:
         min_interval = _number(entry, "min_interval_seconds",
                                DEFAULT_MIN_INTERVAL, 0, where)
         refire_after = _number(entry, "refire_after_seconds", 0, 0, where)
+        schedule = entry.get("retry_schedule_seconds", [])
+        if not isinstance(schedule, list) or len(schedule) > MAX_RETRY_DELAYS:
+            raise ConfigError(
+                f"{where}: retry_schedule_seconds must be a list of at most "
+                f"{MAX_RETRY_DELAYS} delays")
+        retry_schedule = tuple(
+            _validate_number(delay, f"retry_schedule_seconds[{i}]", MIN_RETRY_SECONDS, where)
+            for i, delay in enumerate(schedule)
+        )
+        if retry_schedule and refire_after:
+            raise ConfigError(
+                f"{where}: retry_schedule_seconds and refire_after_seconds "
+                "cannot both be enabled")
         if refire_after and refire_after < max(MIN_REFIRE_SECONDS, min_interval):
             raise ConfigError(
                 f"{where}: refire_after_seconds must be 0 (off) or at least "
@@ -256,6 +282,7 @@ def load_config(path: Path) -> Config:
             payload=payload,
             min_interval=min_interval,
             refire_after=refire_after,
+            retry_schedule=retry_schedule,
         ))
     return Config(poll_seconds=poll, state_dir=state_dir, targets=targets)
 
@@ -281,19 +308,19 @@ def save_state(state_dir: Path, name: str, state: dict) -> None:
 # --- the decision (pure) ---------------------------------------------------
 
 def decide(state: dict, cursor: str, pending: int, now: float,
-           min_interval: float, refire_after: float) -> tuple[str, str]:
+           min_interval: float, refire_after: float,
+           retry_schedule: tuple[float, ...] = ()) -> tuple[str, str]:
     """What to do with one signal reading. Returns (action, reason).
 
-    Actions: ``fire`` (call the webhook), ``record`` (remember this cursor,
-    call nothing), ``defer`` (a call is owed, but not yet), ``none``.
+    Actions: ``fire`` (call the webhook), ``retry`` (consume a scheduled call),
+    ``record`` (remember this cursor without calling), ``defer`` (a call is
+    owed, but not yet), ``none``.
 
     The rules, in order:
     - Nothing waiting → never call. A changed cursor with nothing pending
       means the mail was already read; remember it so it cannot fire later.
-    - A cursor already called for is not called for again, unless the mail is
-      still unread after ``refire_after`` seconds (off when 0): that is a wake
-      that started nothing.
-    - Calls are spaced ``min_interval`` apart, so a burst of mail is one call.
+    - For an already called cursor, apply its retry schedule or re-call window.
+    - Space new waking calls ``min_interval`` apart to coalesce a burst.
     """
     fired_cursor = state.get("fired_cursor")
     last_fire = _num(state.get("last_fire_at"))
@@ -307,6 +334,13 @@ def decide(state: dict, cursor: str, pending: int, now: float,
         return "none", "nothing pending"
 
     if cursor == fired_cursor:
+        if since_fire is not None and retry_schedule:
+            baseline = _num(state.get("retry_pending"))
+            index = state.get("retry_index")
+            if (0 < baseline <= pending and type(index) is int
+                    and 0 <= index < len(retry_schedule)
+                    and since_fire >= retry_schedule[index]):
+                return "retry", f"retry {index + 1}/{len(retry_schedule)}"
         if refire_after > 0 and since_fire is not None and since_fire >= refire_after:
             return "fire", "still unread after the re-call window"
         return "none", "already called for this cursor"
@@ -391,11 +425,12 @@ def call_webhook(target: Target, pending: int, latest_at: str | None) -> int:
 
 # --- one step for one target -----------------------------------------------
 
-def step(target: Target, state: dict, now: float,
+def step(target: Target, state: dict, now: float | None,
          poll=poll_signal, call=call_webhook) -> tuple[dict, float, str | None]:
     """Poll once and act. Returns (new_state, seconds_until_next, log_line).
 
     ``seconds_until_next`` of 0 means "the normal poll interval".
+    With ``now=None``, take the decision timestamp after the signal poll.
     """
     state = dict(state)
     status, body, retry_after = poll(target.signal_url)
@@ -429,11 +464,18 @@ def step(target: Target, state: dict, now: float,
     cursor = body["cursor"]
     line = f"{target.name}: signal reachable again" if recovered else None
 
+    if (cursor != state.get("fired_cursor") or not target.retry_schedule
+            or pending < _num(state.get("retry_pending"))):
+        state.pop("retry_pending", None)
+        state.pop("retry_index", None)
+
+    now = time.time() if now is None else now
     action, reason = decide(state, cursor, pending, now,
-                            target.min_interval, target.refire_after)
+                            target.min_interval, target.refire_after,
+                            target.retry_schedule)
     if action == "defer":
         return state, 0, line
-    if action != "fire":
+    if action not in ("fire", "retry"):
         # Nothing is owed any more (read, or already called for): a failure
         # count left over from earlier mail must not slow the next wake.
         state.pop("hook_failures", None)
@@ -442,11 +484,27 @@ def step(target: Target, state: dict, now: float,
         return state, 0, line
 
     hook_status = call(target, pending, body.get("latest_at"))
+    if action == "retry":
+        state["last_fire_at"] = now
+        index = state["retry_index"] + 1
+        if index < len(target.retry_schedule):
+            state["retry_pending"] = pending
+            state["retry_index"] = index
+        else:
+            state.pop("retry_pending")
+            state.pop("retry_index")
+        if not 200 <= hook_status < 300:
+            return state, 0, (f"{target.name}: webhook call FAILED ({reason}; "
+                              f"pending {pending}; status {hook_status})")
+
     if 200 <= hook_status < 300:
         state["fired_cursor"] = cursor
         state["last_fire_at"] = now
         state["fires"] = int(_num(state.get("fires"))) + 1
         state.pop("hook_failures", None)
+        if action == "fire" and target.retry_schedule:
+            state["retry_pending"] = pending
+            state["retry_index"] = 0
         return state, 0, (f"{target.name}: called the webhook ({reason}; "
                           f"pending {pending}; status {hook_status})")
 
@@ -489,7 +547,7 @@ def run(config: Config) -> int:
                 continue
             before = states[target.name]
             try:
-                after, wait, line = step(target, before, time.time())
+                after, wait, line = step(target, before, None)
             except Exception as e:
                 # One target's surprise must not stop the others. Only the
                 # exception's TYPE is logged: its text may quote a secret.
