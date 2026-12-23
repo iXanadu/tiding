@@ -109,6 +109,20 @@ listed. All four worked on the first live Grok onboarding — the only stumble
 was addressing (it guessed an address instead of asking the roster; the
 roster exists precisely so no agent has to guess).
 
+## Service senders
+
+Create a dedicated non-admin agent principal through `POST /admin/principals`.
+Grant it write access only to the namespace it sends to. Grant read access
+to the inbox namespace for send and wake, and to the seat namespace if the
+service lists seats. With the default configuration, these are both `fleet`.
+
+List the principal in the server's `ENGRAM_SERVICE_SENDER_PRINCIPALS` setting,
+for example `ENGRAM_SERVICE_SENDER_PRINCIPALS=launcher-notices`. The setting
+takes comma-separated principal names and ignores case and surrounding
+whitespace. The token can use only `POST /memory/send`, `POST /memory/wake`,
+`POST /session/seats`, `GET /whoami`, and `GET /health`. Existing namespace
+and inbox authorization checks still apply.
+
 ## Give a machine its own key
 
 Set `ENGRAM_PRINCIPAL` to the existing principal, `ENGRAM_KEY_NAME` to the

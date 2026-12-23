@@ -22,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from server.config import settings
 from server.services.mail_signal import is_signal_path, redact_path
+from server.services.principal_service import get_principal_by_token
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,14 @@ logger = logging.getLogger(__name__)
 _RELAY_EXACT = {("POST", "/memory/inbox"), ("POST", "/memory/send"),
                 ("POST", "/memory/roster"), ("GET", "/health")}
 _RELAY_INBOX_ACTIONS = ("/ack", "/resolve")
+
+_SERVICE_SENDER_EXACT = {
+    ("POST", "/memory/send"),
+    ("POST", "/memory/wake"),
+    ("POST", "/session/seats"),
+    ("GET", "/whoami"),
+    ("GET", "/health"),
+}
 
 
 def owner_relay_names() -> set[str]:
@@ -62,6 +71,8 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         # Always allow exempt paths without auth (/static: the dashboard's
         # own vendored JS/CSS — public by nature, no data behind it)
         path = request.url.path
+        auth_header = request.headers.get("authorization", "")
+        token = auth_header[7:] if auth_header.startswith("Bearer ") else None
         if (
             path == "/health"
             or path.startswith("/dashboard")
@@ -73,12 +84,16 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             # bearer token.
             or (request.method == "GET" and is_signal_path(path))
         ):
+            if (token and settings.service_sender_principals
+                    and (request.method, path) not in _SERVICE_SENDER_EXACT):
+                principal = await get_principal_by_token(token)
+                if principal:
+                    refused = self._fence_service_sender(request, principal)
+                    if refused is not None:
+                        return refused
             request.state.principal = None
             request.state.auth_source = "anonymous"
             return await call_next(request)
-
-        auth_header = request.headers.get("authorization", "")
-        token = auth_header[7:] if auth_header.startswith("Bearer ") else None
 
         if settings.require_auth:
             return await self._enforce(request, call_next, token)
@@ -91,7 +106,6 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return self._reject(request, "Authentication required. Provide a Bearer token.")
 
         # Try principal lookup
-        from server.services.principal_service import get_principal_by_token
         principal = await get_principal_by_token(token)
         if principal:
             return await self._accept_principal(request, call_next, principal)
@@ -115,7 +129,6 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Try principal lookup first
-        from server.services.principal_service import get_principal_by_token
         principal = await get_principal_by_token(token)
         if principal:
             return await self._accept_principal(request, call_next, principal)
@@ -136,7 +149,8 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         request.state.principal_key = principal["key_name"]
         request.state.auth_source = "principal"
         refused = (self._refuse_admin_on_public(request, principal)
-                   or self._fence_owner_relay(request, principal))
+                   or self._fence_owner_relay(request, principal)
+                   or self._fence_service_sender(request, principal))
         if refused is not None:
             return refused
         return await call_next(request)
@@ -189,6 +203,19 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             status_code=403,
             content={"detail": "This principal relays the owner's mail only: "
                                "inbox read/send/ack/resolve and the roster."},
+        )
+
+    def _fence_service_sender(self, request: Request, principal: dict) -> JSONResponse | None:
+        names = {name.strip().lower() for name in settings.service_sender_principals.split(",")
+                 if name.strip()}
+        if principal["name"].strip().lower() not in names:
+            return None
+        if (request.method, request.url.path) in _SERVICE_SENDER_EXACT:
+            return None
+        logger.warning("SERVICE-SENDER refused: principal=%s %s %s",
+                       principal["name"], request.method, redact_path(request.url.path))
+        return JSONResponse(
+            status_code=403, content={"detail": "Route forbidden by the service-sender rule."},
         )
 
     def _warn_unauthed(self, request: Request, reason: str) -> None:

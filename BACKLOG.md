@@ -655,15 +655,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   bridge stops retrying a claim the server has refused as forbidden.
   · Status: OPEN · Root: client config / bridge retry · Found: request log
 
-- **SVC-PRINCIPAL-1** *(DEGRADING, found 2026-12-16 during
-  KEY-DEFAULT-RETIRE-1)* `class:credential-lifecycle` A production
-  service's alert sender authenticates as an agent principal (it borrowed
-  that agent's shared key), so its sends carry the agent's identity and
-  full write reach. Interim: a named key on the same principal. Lasting
-  fix: a dedicated send-only service principal for unattended senders,
-  with its own grants. Needs a decision on the principal shape.
-  · Status: OPEN · Root: credential provisioning · Found: request log
-
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
   provider: all 63 ordinals (2..64) were parked by the mail guard, 62 of
