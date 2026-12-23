@@ -689,6 +689,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   alias onto a spelling a protected principal holds as an alias.
   · Status: OPEN · Root: principal rename · Found: test pass and review
 
+- **ALIAS-LISTEN-PERF-1** *(DEGRADING, review 2026-12-23)* Reading mail
+  under a former principal name works (ALIAS-LISTEN-1), but every
+  authenticated inbox call whose listen set names any address other than
+  the caller's own name now pays one extra indexed lookup of principal
+  aliases, even for principals that were never renamed. Fix: use the alias
+  list already loaded with the token and skip the lookup when it is empty.
+  · Status: OPEN · Root: inbox read scope · Found: source review
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot
