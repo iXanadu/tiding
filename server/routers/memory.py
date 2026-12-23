@@ -126,7 +126,7 @@ from server.services.memory_service import (
 )
 
 from server.services.inbox_authz import (
-    Decision, decision, expand_principal_listen_set, inbox_read_scope, session_report,
+    Decision, decision, inbox_read_scope, session_report,
 )
 from server.auth import invalid_token_detail, is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
@@ -1830,17 +1830,17 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
     nonce = req.watch_nonce if include_messages else None
     if nonce:
         check_namespace_access(policy.principal, INBOX_NAMESPACE, "write")
-    refresh_at = started if policy.checking or credential is not None or nonce else float("inf")
-    allowed, refused = expand_principal_listen_set(policy.principal, listen_set), []
+    refresh_at = (started if policy.checking or policy.name or credential is not None or nonce
+                  else float("inf"))
+    allowed, refused = listen_set, []
 
     async def refresh(now):
         nonlocal refresh_at, allowed, refused
         # Age starts before the lookup. Never keep a connection across a sleep.
         refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
         await _recheck_delivery(credential)
-        if policy.checking:
-            async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
-                allowed, refused, _ = scope
+        async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
+            allowed, refused, _ = scope
         if nonce:
             if await _watch_disconnected(request):
                 status = "disconnected"

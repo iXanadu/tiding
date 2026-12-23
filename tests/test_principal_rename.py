@@ -511,3 +511,53 @@ async def test_session_key_lists_rename_alias_mail(client, mailbox, monkeypatch)
     })
     assert response.status_code == 200, response.text
     assert {row["id"] for row in response.json()["messages"]} == {old_bare, old_qualified}
+
+
+@pytest.mark.parametrize("mode", ["off", "report", "enforce"])
+@pytest.mark.parametrize("path", ["inbox", "inbox/wait", "wake/poll"])
+async def test_old_listen_set_follows_principal_rename(client, mailbox, monkeypatch, mode, path):
+    box = mailbox
+    host = "@example-host"
+    await address_roles.assign(box.role, box.old)
+    renamed = await rename(client, box)
+    assert renamed.status_code == 200, renamed.text
+    monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+
+    async def post(endpoint, caller, **payload):
+        response = await client.post(f"/memory/{endpoint}", headers=box.headers[caller], json=payload)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    addresses = [box.new, box.new + host, box.role, box.new + "@other-host"]
+    if path == "wake/poll":
+        sent = await post("wake", "admin", to=addresses, from_=box.admin, ref="huddle/renamed")
+        field = "wakes"
+        expected = set(sent["ids"][:3])
+    else:
+        ids = [await send(client, box, "admin", address) for address in addresses]
+        field = "messages"
+        expected = set(ids[:3])
+
+    query = {"listen_set": [box.old, box.old + host]}
+    if path == "inbox":
+        query.update(unread_only=False, include_resolved=True, limit=200)
+    else:
+        query.update(since="2000-01-01T00:00:00Z", timeout_seconds=0)
+
+    foreign = await post(path, "peer", reader_identity=box.peer, **query)
+    assert foreign[field] == []
+    result = await post(path, "old", reader_identity=box.old + host, **query)
+    assert {item["id"] for item in result[field]} == expected
+
+    if path == "inbox":
+        parent = next(message for message in result[field] if message["id"] == ids[1])
+        fetched = await post("get", "old", namespace=INBOX_NAMESPACE, scope="inbox",
+                             user_id=parent["to"], key=parent["id"])
+        assert fetched["status"] == "ok"
+        reply = await post("send", "old", from_=box.old + host,
+                           to=parent.get("reply_address") or parent["from_"],
+                           body="reply after rename", in_reply_to=parent["id"])
+        received = await post("inbox", "admin", listen_set=[box.admin], reader_identity=box.admin)
+        delivered = next(message for message in received["messages"] if message["id"] == reply["id"])
+        assert delivered["in_reply_to"] == parent["id"]
+        assert delivered["thread_id"] == (parent["thread_id"] or parent["id"])

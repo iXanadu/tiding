@@ -416,11 +416,23 @@ async def session_report(policy: Decision, request, *, seat_proof=True,
 @asynccontextmanager
 async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expansion=False):
     """Bind each enforce-mode mailbox read to one authorization snapshot."""
+    from server.db import get_pool
+
     renamed = expand_principal_listen_set(policy.principal, addresses)
+    if policy.name and addresses:
+        parts = [address.partition("@") for address in addresses]
+        bases = {base for base, _, _ in parts} - {policy.name}
+        if bases:
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                owners = await principal_addresses(conn, sorted(bases))
+            renamed = list(dict.fromkeys(renamed + [
+                policy.name + sep + host for base, sep, host in parts
+                if owners.get(base) == {policy.name}
+            ]))
     if not policy.checking or not addresses:
         yield renamed, [], None
         return
-    from server.db import get_pool
     from server.services.identity import admin_listen_expansion
     from server.services.project_alias import expand_listen_set
 
