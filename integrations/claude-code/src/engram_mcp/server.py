@@ -2802,7 +2802,8 @@ async def memory_roster(
     if result.get("status") != "ok":
         return f"Roster error: {result}"
     entries = result.get("entries", [])
-    if not entries:
+    directory = result.get("directory") or []
+    if not entries and not directory:
         scope = channel or project or "any project"
         return (
             f"Roster empty for {scope} — no session has heartbeat. "
@@ -2980,6 +2981,13 @@ async def memory_roster(
             f"ENGRAM_INBOX_IDENTITY=<identity>-<role>; its bridge-spawned "
             f"watcher follows that env by itself."
         )
+    if directory:
+        reachable = []
+        for row in directory:
+            kind = f"role of {row['holder']}" if row["kind"] == "role" else "mailbox"
+            last_mail = row.get("last_mail_at") or "never"
+            reachable.append(f"  {row['address']} ({kind}) last mail {last_mail}")
+        head += "\n\nAlso reachable\n" + "\n".join(reachable)
     return _append_guidance(head, result)
 
 

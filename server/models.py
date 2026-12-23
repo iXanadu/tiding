@@ -1297,9 +1297,20 @@ class RosterRequest(BaseModel):
     include_expired: bool = False
 
 
+class RosterDirectoryEntry(BaseModel):
+    address: str
+    kind: Literal["role", "mailbox"]
+    holder: str
+    last_mail_at: datetime | None
+    last_read_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class RosterResponse(BaseModel):
     status: str
     entries: list[RosterEntry]
+    directory: list[RosterDirectoryEntry] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     guidance: str | None = None
 
 

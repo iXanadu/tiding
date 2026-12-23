@@ -120,6 +120,7 @@ from server.services.memory_service import (
     reply_seat_retarget,
     send_cost_facts,
     reply_thread_of,
+    roster_directory,
     roster_list,
 )
 
@@ -2018,7 +2019,15 @@ async def get_roster(req: RosterRequest, request: Request):
     Solves address discoverability: an agent asks the roster instead of
     guessing addresses, and can see whether a peer is actually staffed
     (state + is_stale) before messaging it."""
-    check_namespace_access(get_current_principal(request), INBOX_NAMESPACE, "read")
+    principal = get_current_principal(request)
+    filtered = bool(req.project or req.channel)
+    try:
+        check_namespace_access(principal, INBOX_NAMESPACE, "read", force=True)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        return RosterResponse(status="ok", entries=[], directory=None if filtered else [])
+
     try:
         entries = await roster_list(
             project=req.project,
@@ -2031,6 +2040,9 @@ async def get_roster(req: RosterRequest, request: Request):
         return RosterResponse(
             status="ok",
             entries=[RosterEntry(**e) for e in entries],
+            directory=None if filtered else await roster_directory(
+                decision("/memory/roster", principal),
+            ),
             guidance=(
                 f"{len(entries)} known on {scope_desc} ({live} fresh, "
                 f"{len(entries) - live} stale). Address an entry by its "
