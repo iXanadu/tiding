@@ -203,10 +203,9 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         route = (request.method, request.url.path.rstrip("/"))
         if _relay_route_allowed(request.method, request.url.path):
             return None
-        if route == ("POST", "/session/credentials") or (
-            settings.session_keys == "on" and route == ("POST", "/session/claim")
-        ):
-            code = "session_keys_disabled" if settings.session_keys == "off" else "session_key_privileged_principal"
+        keys_enabled = settings.session_keys_enabled_for(principal)
+        if route == ("POST", "/session/credentials") or (keys_enabled and route == ("POST", "/session/claim")):
+            code = "session_key_privileged_principal" if keys_enabled else "session_keys_disabled"
             return JSONResponse(status_code=403, content={"detail": {"code": code}})
         logger.warning("OWNER-RELAY refused: principal=%s %s %s",
                        principal.get("name"), request.method,

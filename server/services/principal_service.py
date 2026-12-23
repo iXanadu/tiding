@@ -199,23 +199,21 @@ class PrincipalCredential:
 
 
 async def credential_active_on(conn, credential: PrincipalCredential) -> bool:
-    return await conn.fetchval(
+    row = await conn.fetchrow(
         f"""
-        SELECT EXISTS (
-            SELECT 1 FROM principal_keys k JOIN principals p ON p.id = k.principal_id
-            WHERE k.id = $1 AND k.token_hash = $2 AND k.active AND p.active
-              AND (k.kind = 'machine' OR (
-                  $4::bool AND NOT p.is_admin AND {usable_child("$3")} AND EXISTS (
-                      SELECT 1 FROM principal_keys parent
-                      WHERE parent.id = k.parent_key_id AND parent.principal_id = p.id
-                        AND parent.kind = 'machine' AND parent.active
-                  )
-              ))
-        )
+        SELECT p.name, k.kind AS key_kind, parent.name AS parent_key_name
+        FROM principal_keys k JOIN principals p ON p.id = k.principal_id
+        LEFT JOIN principal_keys parent ON parent.id = k.parent_key_id
+          AND parent.principal_id = p.id AND parent.kind = 'machine' AND parent.active
+        WHERE k.id = $1 AND k.token_hash = $2 AND k.active AND p.active
+          AND (k.kind = 'machine' OR (
+              $4::bool AND NOT p.is_admin AND parent.id IS NOT NULL AND {usable_child("$3")}
+          ))
         """,
         credential.key_id, credential.token_hash, settings.primary_namespace,
         not settings.standby_mode and settings.session_keys == "on",
     )
+    return row is not None and (row["key_kind"] == "machine" or settings.session_keys_enabled_for(dict(row)))
 
 
 async def is_principal_credential_active(credential: PrincipalCredential) -> bool:
@@ -255,7 +253,9 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
         if not rows:
             return None
         row = rows[0]
-        if row["key_kind"] == "session" and (settings.standby_mode or settings.session_keys == "off"):
+        if row["key_kind"] == "session" and (
+            settings.standby_mode or not settings.session_keys_enabled_for(dict(row))
+        ):
             return None
         if row["key_lookup"] is None:
             row = await _verify_legacy_key(rows, raw_token)

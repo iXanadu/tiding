@@ -187,7 +187,7 @@ Parent rotation or revocation also deactivates its children. `GET /whoami`
 reports whether the key is a machine key, a pending session key, or a
 session key bound to a seat.
 
-Defaults are 10 successful mints per rolling minute per parent, 100
+Defaults are 30 successful mints per rolling minute per parent, 100
 usable children per parent, and 500 per principal. The corresponding
 settings are `ENGRAM_SESSION_KEY_MINTS_PER_MINUTE`,
 `ENGRAM_SESSION_KEYS_PER_PARENT`, and `ENGRAM_SESSION_KEYS_PER_PRINCIPAL`.
@@ -201,6 +201,21 @@ the standby runs this build and serves machine credentials. Standby
 requests with a session credential return HTTP 401. Before downgrading a
 standby, turn the setting off, deactivate every child on the primary, and
 restore a snapshot reflecting the deactivations.
+
+### Roll out one box at a time
+
+1. Update the bridges and launchers on the first box to support session keys.
+2. Turn on `ENGRAM_SESSION_KEYS` with that box's `principal/keyname` in
+   `ENGRAM_SESSION_KEYS_SCOPE`. The scope is a comma-separated list. A bare
+   `principal` includes all its keys, and an empty list includes every principal
+   while session keys are on.
+3. Check the configured scope and watch the session counters in
+   `GET /admin/inbox-authz/report` with inbox authorization reporting enabled.
+4. Repeat for the next box, keeping the preceding entries in the list.
+
+Removing a parent from scope blocks its children on their next request.
+To roll back the last entry, turn session keys off so the empty list does
+not enable every principal.
 
 ## A second session in the same folder (seats)
 

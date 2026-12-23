@@ -146,11 +146,27 @@ class Settings(BaseSettings):
     # Require principal-based auth (Phase 2 enforcement; reserved in Phase 1)
     require_auth: bool = False
     session_keys: Literal["off", "on"] = "off"
-    session_key_mints_per_minute: PositiveInt = 10
+    session_keys_scope: str = ""
+    session_key_mints_per_minute: PositiveInt = 30
     session_keys_per_parent: PositiveInt = 100
     session_keys_per_principal: PositiveInt = 500
     session_key_pending_seconds: PositiveInt = 600
     session_key_retention_days: PositiveInt = 7
+
+    @property
+    def session_key_selectors(self) -> set[str]:
+        return {entry.strip().lower() for entry in self.session_keys_scope.split(",") if entry.strip()}
+
+    def session_keys_enabled_for(self, principal: dict | None) -> bool:
+        if self.session_keys == "off":
+            return False
+        selectors = self.session_key_selectors
+        if not selectors:
+            return True
+        principal = principal or {}
+        name = principal.get("name")
+        key = principal.get("parent_key_name" if principal.get("key_kind") == "session" else "key_name")
+        return bool(name and key and (name in selectors or f"{name}/{key}" in selectors))
 
     standby_mode: bool = False
     standby_stamp_path: Path | None = None
