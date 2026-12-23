@@ -2653,10 +2653,9 @@ async def roster_directory(policy: Decision) -> list[dict]:
         else:
             allowed = set(addresses)
 
-        visible = [row for row in candidates if row["address"] in allowed]
         activity = await conn.fetch(
             """
-            SELECT candidate.address, mail.latest AS last_mail_at,
+            SELECT candidate.address, candidate.holder, mail.latest AS last_mail_at,
                    signal.latest AS last_read_at,
                    COALESCE(mail.latest >= NOW() - INTERVAL '30 days', false)
                        OR signal.live AS has_mailbox
@@ -2672,20 +2671,21 @@ async def roster_directory(policy: Decision) -> list[dict]:
                 WHERE address = candidate.address AND principal = candidate.holder
             ) signal
             """,
-            [row["address"] for row in visible], [row["holder"] for row in visible],
+            addresses, [row["holder"] for row in candidates],
             INBOX_NAMESPACE, INBOX_SCOPE,
         )
 
-    by_address = {row["address"]: row for row in activity}
+    by_candidate = {(row["address"], row["holder"]): row for row in activity}
     directory = []
     for candidate in candidates:
-        row = by_address.get(candidate["address"])
-        if candidate["kind"] == "mailbox" and (row is None or not row["has_mailbox"]):
+        address = candidate["address"]
+        row = by_candidate[address, candidate["holder"]]
+        if candidate["kind"] == "mailbox" and not row["has_mailbox"]:
             continue
         directory.append({
             **dict(candidate),
-            "last_mail_at": row["last_mail_at"] if row else None,
-            "last_read_at": row["last_read_at"] if row else None,
+            "last_mail_at": row["last_mail_at"] if address in allowed else None,
+            "last_read_at": row["last_read_at"] if address in allowed else None,
         })
     return directory
 
