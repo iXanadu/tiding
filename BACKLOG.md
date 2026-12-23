@@ -629,19 +629,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   manager". Wanted: a per-session sender that HTTP cannot override, on wake
   lines and on a get-by-id. Order after INBOX-LIFECYCLE-AUTHZ-1.
 
-- **KEY-DEFAULT-RETIRE-1** *(DEGRADING, 2026-12-12; remeasured 2026-12-22)* `class:credential-lifecycle`
-  The codex, cursor and grok default keys are revoked. The claude-code
-  default key has had no callers since 2026-12-22 15:12Z: its last user, a
-  desktop chat client, moved to its own identity, and the laptop's default
-  identity file now carries that box's named key. Watch 24 h at zero, trace
-  the occasional caller without a machine header, then revoke on the
-  owner's yes. Detail: project memory `backlog/KEY-DEFAULT-RETIRE-1`.
-  Traced 2026-12-22: the callers without a machine header were bridge exit
-  notices (POST /session/death), which never send that header
-  (BRIDGE-EXIT-MACHINE-1); the last ones were at the desktop client's
-  identity move.
-  · Status: OPEN (watch until 2026-12-23 10:16 ET; owner hold) · Root: key rollout · Found: inbox drain
-
 - **HUB-ENGRAM-PRINCIPAL-1** *(DEGRADING, found 2026-12-22)* The launcher
   hub's memory tools and collaborator run on an ordinary agent principal's
   key, so hub traffic looks like an agent's and shares its reach. Fix: a
