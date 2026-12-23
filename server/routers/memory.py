@@ -62,6 +62,7 @@ from server.models import (
     RosterResponse,
 )
 from server.services.audit_service import audit
+from server.services.display_names import display_address
 from server.services import mail_signal
 from server.services.principal_service import is_principal_credential_active
 from server.services.identity import (
@@ -958,8 +959,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
         _c = project_alias.canonical_address(_t)
         if _c != _t:
             rename_notes.append(
-                f"'{_t}' was renamed to '{_c}' — delivered there. Use "
-                f"'{_c}' from now on.")
+                f"'{display_address(_t)}' was renamed to '{display_address(_c)}' — delivered there. Use "
+                f"'{display_address(_c)}' from now on.")
             logger.info("PROJECT-ALIAS-HIT (send): %r -> %r", _t, _c)
         if all(_c != _x for _x, _ in _renamed):  # old + new both named: once
             _renamed.append((_c, _orig))
@@ -976,8 +977,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
             _seat = None
         if _seat:
             reply_retarget_note = (
-                f"Reply delivered to {_seat} (the sender's live seat), not "
-                f"its lane {corrected[0][0]} — a lane wakes every seat on it."
+                f"Reply delivered to {display_address(_seat)} (the sender's live seat), not "
+                f"its lane {display_address(corrected[0][0])} — a lane wakes every seat on it."
             )
             corrected = [(_seat, None)]
     # ADMIN-ADDR-1: the BARE shared role is refused at the door — it cannot
@@ -1197,23 +1198,28 @@ async def send_inbox(req: InboxSendRequest, request: Request):
             )
             ids.append(msg_id)
         first_to, first_corrected = corrected[0]
+        recipients = [target for target, _ in corrected]
+        shown_recipients = [display_address(target) for target in recipients]
+        shown_to = shown_recipients[0]
+        shown_sender = display_address(sender_label)
+        first_corrected = display_address(first_corrected)
         if len(corrected) == 1:
             guidance = send_guidance(
-                to=first_to,
+                to=shown_to,
                 reader_identity=sender_label,
                 listen_set=req.listen_set,
             )
             if first_corrected:
                 guidance = (
-                    f"⚠️  ADDRESS AUTO-CORRECTED: '{first_corrected}' → '{first_to}'\n"
+                    f"⚠️  ADDRESS AUTO-CORRECTED: '{first_corrected}' → '{shown_to}'\n"
                     f"    The ':' delimiter is reserved for 'machine:' and 'topic:' prefixes.\n"
-                    f"    Use '{first_to}' (any machine) or 'name@host' (specific machine).\n"
-                    f"    Your message was delivered to '{first_to}'.\n\n"
+                    f"    Use '{shown_to}' (any machine) or 'name@host' (specific machine).\n"
+                    f"    Your message was delivered to '{shown_to}'.\n\n"
                 ) + guidance
         else:
             guidance = (
                 f"Fan-out: delivered to {len(corrected)} recipients "
-                f"({', '.join(t for t, _ in corrected)}). Each got its own message id."
+                f"({', '.join(shown_recipients)}). Each got its own message id."
             )
         # Tell the sender NOW if a recipient that expects to be woken is not
         # there. The data has always been one query away at exactly this
@@ -1266,8 +1272,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                     warnings.append(
                         f"A message with thread_id {req.thread_id} reaches the "
                         f"room ONLY if it is addressed to the room owner "
-                        f"({_hud_owner}) — the relay ingests the owner's inbox "
-                        f"and fans out by thread. Addressed to {_to}, this "
+                        f"({display_address(_hud_owner)}) — the relay ingests the owner's inbox "
+                        f"and fans out by thread. Addressed to {display_address(_to)}, this "
                         "message will NOT enter the room. To speak in the room, "
                         "memory_reply to the huddle kickoff message."
                     )
@@ -1300,7 +1306,7 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                     project = death["project"]
                     if project and addr not in (project, death["lane"]):
                         warnings.append(
-                            f"{first_to}: holder is gone (certified exit). "
+                            f"{shown_to}: holder is gone (certified exit). "
                             f"Delivered and stored. Send to project lane '{project}' "
                             "to reach live seats."
                         )
@@ -1324,7 +1330,7 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                     # name it so the reader knows WHOSE silence this is.
                     listener = info.get("listener")
                     if listener and listener != addr:
-                        heartbeat = f"freshest listener {listener}: " + heartbeat
+                        heartbeat = f"freshest listener {display_address(listener)}: " + heartbeat
                     facts.append(heartbeat)
                     if info["watcher_alive"] is False:
                         facts.append("watcher silent")
@@ -1337,11 +1343,11 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 if death:
                     certificate = f"spawner CERTIFIED the session dead at {str(death['died_at'])[:19]}"
                     if death.get("certified_by"):
-                        certificate += f" (by {death['certified_by']})"
+                        certificate += f" (by {display_address(death['certified_by'])})"
                     facts.append(certificate)
                 if facts:
                     warnings.append(
-                        f"{addr}: {', '.join(facts)} — delivered and stored, but do not "
+                        f"{display_address(addr)}: {', '.join(facts)} — delivered and stored, but do not "
                         "expect a reply. Check memory_roster before dividing "
                         "work or handing off."
                     )
@@ -1350,7 +1356,7 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                     # and has not heartbeated yet. Mail is queued for them;
                     # do not describe the predecessor's exit as theirs.
                     warnings.append(
-                        f"{addr}: holder just changed; delivery pending"
+                        f"{display_address(addr)}: holder just changed; delivery pending"
                     )
         # Step 8 typo detection (ADDR-2 doctrine: warn, never reject) —
         # fires regardless of intent: a typo'd fyi is just as lost. A known
@@ -1366,6 +1372,12 @@ async def send_inbox(req: InboxSendRequest, request: Request):
             id=ids[0],
             ids=ids if len(ids) > 1 else None,
             corrected_from=first_corrected,
+            display_recipients=(
+                shown_recipients if shown_recipients != recipients
+                or any(display_address(target) != target for target in raw_targets)
+                else None
+            ),
+            display_sender=shown_sender if shown_sender != sender_label else None,
             guidance=guidance,
             recipient_warnings=warnings or None,
             cost_warnings=cost or None,
@@ -1478,7 +1490,7 @@ async def inbox_unread_summary(req: InboxUnreadSummaryRequest, request: Request)
             )
         senders = [
             InboxUnreadSender(
-                **{"from": r["from"], "unread": r["unread"], "latest": r["latest"]}
+                **{"from": display_address(r["from"]), "unread": r["unread"], "latest": r["latest"]}
             )
             for r in rows
         ]
@@ -2021,12 +2033,16 @@ async def get_roster(req: RosterRequest, request: Request):
     (state + is_stale) before messaging it."""
     principal = get_current_principal(request)
     filtered = bool(req.project or req.channel)
+    team_addresses = settings.team_addresses
     try:
         check_namespace_access(principal, INBOX_NAMESPACE, "read", force=True)
     except HTTPException as exc:
         if exc.status_code != 403:
             raise
-        return RosterResponse(status="ok", entries=[], directory=None if filtered else [])
+        return RosterResponse(
+            status="ok", team=[] if team_addresses else None, entries=[],
+            directory=None if filtered else [],
+        )
 
     try:
         entries = await roster_list(
@@ -2037,12 +2053,22 @@ async def get_roster(req: RosterRequest, request: Request):
         )
         live = sum(1 for e in entries if not e["is_stale"])
         scope_desc = req.channel or req.project or "all projects"
+        team, directory = [], []
+        if team_addresses or not filtered:
+            team, directory = await roster_directory(
+                decision("/memory/roster", principal), team_addresses,
+            )
+        for entry in entries:
+            for field in ("identity", "project", "assigned_by"):
+                entry[field] = display_address(entry.get(field))
+            death = entry.get("death") or {}
+            if death.get("certified_by"):
+                entry["death"] = {**death, "certified_by": display_address(death["certified_by"])}
         return RosterResponse(
             status="ok",
+            team=team if team_addresses else None,
             entries=[RosterEntry(**e) for e in entries],
-            directory=None if filtered else await roster_directory(
-                decision("/memory/roster", principal),
-            ),
+            directory=None if filtered else directory,
             guidance=(
                 f"{len(entries)} known on {scope_desc} ({live} fresh, "
                 f"{len(entries) - live} stale). Address an entry by its "

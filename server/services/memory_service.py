@@ -19,6 +19,7 @@ from server.config import settings
 from server.db import get_pool
 from server.embeddings import embed
 from server.models import InboxMessage, MemoryItem, SenderBinding
+from server.services.display_names import display_address
 from server.services.inbox_authz import Decision, held_addresses, lock_names
 
 # NS-1: inbox/presence rows live in the primary (provider-agnostic) namespace.
@@ -595,7 +596,10 @@ async def memory_get(
                 md = _inbox_metadata(metadata)
                 item["owner_message"] = inbox_owner_message(md)
                 if md.get("from_child_key_id"):
-                    item.update(_sender_fields(md), from_=md["from"])
+                    item.update(_sender_fields(md), from_=md.get("from"))
+                elif any(display_address(md.get(field)) != md.get(field)
+                         for field in ("from", "from_principal")):
+                    item.update(from_=md.get("from"), from_principal=md.get("from_principal"))
             # MEM-4: hand back the version so a caller that intends to
             # read-modify-write this value can pass it as if_match.
             item["version"] = compute_version(item.get("value"))
@@ -2612,7 +2616,7 @@ def _death_for(ident: str, death_by_seat: dict[str, dict],
     return death
 
 
-async def roster_directory(policy: Decision) -> list[dict]:
+async def roster_directory(policy: Decision, team_addresses: list[str]) -> tuple[list[dict], list[dict]]:
     from server.auth import is_owner_relay
     from server.services.session_registry import SEAT_LIVE_SECONDS, _cert_is_for_this_occupant
 
@@ -2643,9 +2647,14 @@ async def roster_directory(policy: Decision) -> list[dict]:
             UNION ALL
             SELECT name, 'mailbox', name FROM principals
             WHERE active AND NOT is_admin AND name <> ALL($1::text[])
+            UNION ALL
+            SELECT team.address, 'team',
+                   COALESCE(role.holder, split_part(team.address, '@', 1))
+            FROM unnest($2::text[]) AS team(address)
+            LEFT JOIN address_roles role ON role.role = split_part(team.address, '@', 1)
             ORDER BY address, kind
             """,
-            sorted(seated | settings.service_sender_names),
+            sorted(seated | settings.service_sender_names), team_addresses,
         )
         addresses = [row["address"] for row in candidates]
         if policy.mode == "enforce" or is_owner_relay(policy.principal):
@@ -2653,10 +2662,12 @@ async def roster_directory(policy: Decision) -> list[dict]:
         else:
             allowed = set(addresses)
 
-        visible = [row for row in candidates if row["address"] in allowed]
+        visible = dict.fromkeys(
+            (row["address"], row["holder"]) for row in candidates if row["address"] in allowed
+        )
         activity = await conn.fetch(
             """
-            SELECT candidate.address, mail.latest AS last_mail_at,
+            SELECT candidate.address, candidate.holder, mail.latest AS last_mail_at,
                    signal.latest AS last_read_at,
                    COALESCE(mail.latest >= NOW() - INTERVAL '30 days', false)
                        OR signal.live AS has_mailbox
@@ -2672,22 +2683,37 @@ async def roster_directory(policy: Decision) -> list[dict]:
                 WHERE address = candidate.address AND principal = candidate.holder
             ) signal
             """,
-            [row["address"] for row in visible], [row["holder"] for row in visible],
+            [address for address, _ in visible], [holder for _, holder in visible],
             INBOX_NAMESPACE, INBOX_SCOPE,
         )
 
-    by_address = {row["address"]: row for row in activity}
+    by_mailbox = {(row["address"], row["holder"]): row for row in activity}
+    team = {}
     directory = []
     for candidate in candidates:
-        row = by_address.get(candidate["address"])
+        row = by_mailbox.get((candidate["address"], candidate["holder"]))
         if candidate["kind"] == "mailbox" and (row is None or not row["has_mailbox"]):
             continue
-        directory.append({
-            **dict(candidate),
+        entry = {
+            "address": display_address(candidate["address"]),
+            "holder": display_address(candidate["holder"]),
             "last_mail_at": row["last_mail_at"] if row else None,
-            "last_read_at": row["last_read_at"] if row else None,
-        })
-    return directory
+        }
+        if candidate["kind"] == "team":
+            team[candidate["address"]] = entry
+        else:
+            directory.append({
+                **entry,
+                "kind": candidate["kind"],
+                "last_read_at": row["last_read_at"] if row else None,
+            })
+    shown_team = {entry["address"] for entry in team.values()}
+    team_holders = {entry["holder"] for entry in team.values()}
+    return [team[address] for address in team_addresses], [
+        entry for entry in directory
+        if entry["address"] not in shown_team
+        and (entry["kind"] != "mailbox" or entry["holder"] not in team_holders)
+    ]
 
 
 async def roster_list(
@@ -3165,11 +3191,11 @@ async def send_cost_facts(
                 woken.update(addr for addr, key in shared.items() if key in fresh)
             out.append(
                 f"Woke {len(woken)} agent{'s' if len(woken) != 1 else ''}"
-                + (f": {', '.join(sorted(woken))}." if 0 < len(woken) <= 8
+                + (f": {', '.join(sorted(map(display_address, woken)))}." if 0 < len(woken) <= 8
                    else ".")
             )
             for addr in sorted(shared.keys() - woken):
-                out.append(f"{addr} queued — no live watcher.")
+                out.append(f"{display_address(addr)} queued — no live watcher.")
         if not me:
             return out
         for addr in recips:
@@ -3195,7 +3221,7 @@ async def send_cost_facts(
             if acted < prev["created_at"]:
                 mins = int((now - prev["created_at"]).total_seconds() // 60)
                 out.append(
-                    f"{addr} has not acted since your previous message "
+                    f"{display_address(addr)} has not acted since your previous message "
                     f"({mins} min ago) — this one queues behind it. Sending "
                     "more will not reach it sooner."
                 )

@@ -307,3 +307,25 @@ async def test_directory_renders_even_without_presence(monkeypatch):
         "  coordinator (role of assistant) last mail 2026-08-21T16:00:00Z",
         "  assistant (mailbox) last mail never",
     ]
+
+
+@pytest.mark.asyncio
+async def test_roster_renders_team_first_in_server_order(monkeypatch):
+    async def heartbeat(project_dir):
+        pass
+
+    async def roster(**kwargs):
+        return {
+            "status": "ok",
+            "entries": [_entry("worker")],
+            "team": [
+                {"address": "researcher", "holder": "researcher", "last_mail_at": None},
+                {"address": "coordinator", "holder": "coordinator", "last_mail_at": "2026-01-01"},
+            ],
+        }
+
+    monkeypatch.setattr(srv._client, "roster", roster)
+    monkeypatch.setattr(srv, "_heartbeat", heartbeat)
+    rendered = await srv.memory_roster()
+    assert rendered.startswith("Team\n  researcher last mail never\n  coordinator last mail 2026-01-01\n")
+    assert rendered.index("coordinator") < rendered.index("Addresses on record")

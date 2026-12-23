@@ -210,7 +210,8 @@ def _ingest_wait_payload(result: dict, seen: set, reader_identity: str) -> tuple
         if not mid or mid in seen:
             continue
         seen.add(mid)
-        sender = (m.get("from") or m.get("from_") or "").strip().lower()
+        label = m.get("from") or m.get("from_")
+        sender = ((m.get("reply_address") or label) if label else "").strip().lower()
         if sender and sender in own:
             print(f"inbox-wait: skip self-echo {mid} (from {sender!r})",
                   file=sys.stderr, flush=True)
@@ -1383,7 +1384,8 @@ async def _poll(client, listen_set, reader_identity, seen: set) -> list:
         if not mid or mid in seen:
             continue
         seen.add(mid)
-        sender = (m.get("from") or m.get("from_") or "").strip().lower()
+        label = m.get("from") or m.get("from_")
+        sender = ((m.get("reply_address") or label) if label else "").strip().lower()
         if sender and sender in own:
             # our own outbound, echoed back — record as seen but never wake on it
             print(f"inbox-wait: skip self-echo {mid} (from {sender!r})", file=sys.stderr, flush=True)

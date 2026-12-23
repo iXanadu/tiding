@@ -1666,3 +1666,20 @@ async def test_group_reply_to_an_admin_convener_keeps_its_host(respx_mock):
     await _reply_as_engram(message_id="inbox/hud-parent", body="done")
     payload = json.loads(send.calls.last.request.read())
     assert payload["to"] == ["meidura", "admin@hostb"]
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_reply_uses_stored_route_and_echoes_display_address(respx_mock):
+    parent = _parent("engram")
+    parent.update(from_="coordinator@example-host", from_principal="coordinator",
+                  reply_address="operator-bot@example-host")
+    respx_mock.post("/memory/inbox").mock(return_value=httpx.Response(
+        200, json={"status": "ok", "messages": [parent]}))
+    send = respx_mock.post("/memory/send").mock(return_value=httpx.Response(
+        200, json={"status": "ok", "id": "inbox/answer", "display_recipients": ["coordinator"]}))
+    respx_mock.post(f"/memory/inbox/{parent['id']}/ack").mock(
+        return_value=httpx.Response(200, json={"status": "ok"}))
+    rendered = await memory_reply(message_id=parent["id"], body="Answer")
+    assert json.loads(send.calls.last.request.read())["to"] == "operator-bot"
+    assert "→ coordinator " in rendered
+    assert "operator-bot" not in rendered

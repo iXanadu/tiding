@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 
 from server.config import settings
+from server.services.display_names import display_address
 from server.db import get_pool
 from server.models import MAX_ADDR
 from server.dependencies import check_namespace_access
@@ -3176,7 +3177,7 @@ async def unknown_root_advisories(addrs: list[str]) -> list[str]:
         if any(bare == p or bare.startswith(p + "-") for p in projects):
             continue
         out.append(
-            f"{a}: no registered project roots this address, no session has "
+            f"{display_address(a)}: no registered project roots this address, no session has "
             f"ever held it, and nothing is listening there. Delivered and "
             f"stored — but if this is a typo, it will queue forever. Known "
             f"roots are served by GET /session/projects."
