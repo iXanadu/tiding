@@ -23,6 +23,9 @@ from engram_mcp.client import (
 )
 from engram_mcp.client import AUTH_REFUSAL_LIMIT, auth_health, auth_is_refused
 from engram_mcp.config import CONFIG_SOURCE, settings
+from engram_mcp.session_token import (
+    remove_session_token, sweep_session_tokens, valid_session_token, write_session_token,
+)
 from engram_mcp.identity import (
     ADMIN_ROLE,
     SHARED_ROLE_IDENTITIES,
@@ -795,6 +798,9 @@ def _mark_unseated(banner: str, log: str) -> None:
     _kill_watcher_child()
 
 
+_BOUND_WATCH_SESSION = False
+
+
 async def _claim_seat(project_dir: str | None) -> None:
     if _LAUNCHER_SEAT is None:
         await _refresh_seat_registration(project_dir)
@@ -835,7 +841,7 @@ async def _refresh_seat_registration(
     it: a session must never fail to start because the address service is down.
     """
     global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
-    global _SEAT_CLAIM_REPROBE_AT
+    global _SEAT_CLAIM_REPROBE_AT, _BOUND_WATCH_SESSION
     if session_identity.ASSIGNMENT_REFUSAL:
         return
     assignment = session_identity.ASSIGNMENT
@@ -899,6 +905,19 @@ async def _refresh_seat_registration(
             assigned_by=assignment[1] if assignment else None,
         )
         granted = (resp.get("seat") or "").strip().lower()
+        raw_token = resp.get("raw_token")
+        if raw_token:
+            _BOUND_WATCH_SESSION = True
+            if not valid_session_token(raw_token):
+                raise ValueError("Claim returned an invalid session credential")
+            _client.use_session_token(raw_token)
+            try:
+                write_session_token(session_key, raw_token)
+                session_identity._write_seat_file(granted)
+                sweep_session_tokens(keep=session_key)
+            except (OSError, ValueError):
+                print("Could not publish or sweep session token sidecars", file=sys.stderr)
+            _kill_watcher_child()
         if assignment and granted != preferred:
             detail = {"reason": "assignment_not_honored", "seat": preferred}
             if granted:
@@ -1220,6 +1239,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                 poll_override = os.environ.get("ENGRAM_WATCHER_POLL_INTERVAL")
                 if poll_override:
                     cmd += ["--poll-interval", poll_override]
+                bound = _BOUND_WATCH_SESSION
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL,  # wakes ride the FIFO, not stdout
@@ -1245,10 +1265,14 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                         **os.environ,
                         "ENGRAM_ASSIGNMENT_REFUSAL": session_identity.ASSIGNMENT_REFUSAL or "",
                         "ENGRAM_SEAT_NONCE": _SESSION_NONCE,
+                        "ENGRAM_WATCH_SESSION_KEY": key,
+                        "ENGRAM_WATCH_SESSION_BOUND": "1" if bound else "",
                         "ENGRAM_PRESENCE_PROJECT": _PRESENCE_PROJECT,
                     },
                 )
             _WATCHER_SUP["proc"] = proc
+            if not bound and _BOUND_WATCH_SESSION:
+                _kill_watcher_child()
             while proc.poll() is None:
                 _t.sleep(2.0)
             rc = proc.returncode
@@ -1339,7 +1363,8 @@ def _exit_notice() -> None:
     # live seat. No recorded pid (older stash) → skip, fail-safe.
     if _EXIT_NOTICE.get("pid") != os.getpid():
         return
-    if not settings.memory_api_token:
+    token = _client.api_token if _BOUND_WATCH_SESSION else settings.memory_api_token
+    if not token:
         return
     payload = {
         "session_key": _EXIT_NOTICE["session_key"],
@@ -1354,7 +1379,8 @@ def _exit_notice() -> None:
         "graceful": True,
     }
     try:
-        _post_exit_notice_sync(settings.memory_api_url, settings.memory_api_token, payload)
+        if _post_exit_notice_sync(settings.memory_api_url, token, payload) and _BOUND_WATCH_SESSION:
+            remove_session_token(payload["session_key"], token)
     except Exception:
         pass
 

@@ -39,6 +39,7 @@ import httpx
 
 from engram_mcp.client import MemoryClient
 from engram_mcp.config import settings
+from engram_mcp.session_token import watcher_token_source
 from engram_mcp.fence import _defang, _fence_body, _owner_badge
 from engram_mcp.identity import (
     compute_identity,
@@ -1014,6 +1015,14 @@ def _dying_gasp(reason: str) -> None:
     _out(line, block_on_detach=False)
 
 
+def _sender_binding(event: dict) -> dict:
+    if not event.get("from_child_key_id"):
+        return {}
+    fields = ("from_principal", "from_parent_key_id", "from_child_key_id",
+              "from_seat", "from_nonce", "from_project")
+    return {field: event[field] for field in fields if field in event}
+
+
 def _emit_wake(w: dict) -> None:
     """One JSON line per wake — an utterance's ping, never a letter (O6).
     `ref` is where the record lives; nothing landed in the inbox."""
@@ -1025,6 +1034,7 @@ def _emit_wake(w: dict) -> None:
                 "ref": w.get("ref"),
                 "from": _defang(w.get("from_") or w.get("from")),
                 "from_principal": w.get("from_principal"),
+                **_sender_binding(w),
                 # RELAY-1: the declared AUTHOR when a relay posted the wake
                 # (None on a direct wake). `from` is the relay's display
                 # label; `from_principal` is who actually posted.
@@ -1054,6 +1064,7 @@ def _mail_wake_header(msg: dict) -> dict:
         # a seat can tell its own mail from a group's or a predecessor's.
         "to": _defang(msg.get("to")),
         "subject": _defang(msg.get("subject", "")),
+        **_sender_binding(msg),
     }
     if msg.get("owner_message") is True:
         header["sender_badge"] = _owner_badge(msg)
@@ -1782,6 +1793,11 @@ def _open_fifo_for_write(path: str):
     return f
 
 
+def _watcher_client():
+    source = watcher_token_source(settings.memory_api_token)
+    return MemoryClient(settings.memory_api_url, token_source=source)
+
+
 async def _run(args) -> int:
     # This process's cwd is whatever shell launched it, not the session's
     # project root, so `--project-dir` is the only authoritative anchor the
@@ -1812,7 +1828,7 @@ async def _run(args) -> int:
         listen_set = [a.strip() for a in args.address.split(",") if a.strip()]
 
     _warn_plaintext_url(settings.memory_api_url)
-    client = MemoryClient(settings.memory_api_url, settings.memory_api_token)
+    client = _watcher_client()
 
     # v2 spawn path (watch-claim design). ORDER IS LOAD-BEARING: the FIFO
     # attach comes FIRST, because open-for-write blocks until a reader
@@ -2166,7 +2182,7 @@ def _release_after_signal() -> None:
         return
 
     async def _go():
-        client = MemoryClient(settings.memory_api_url, settings.memory_api_token)
+        client = _watcher_client()
         try:
             await asyncio.wait_for(st.release(client), 3.0)
         finally:
@@ -2216,7 +2232,7 @@ def _farewell_after_signal(
         time.sleep(poll)
 
     async def _go():
-        client = MemoryClient(settings.memory_api_url, settings.memory_api_token)
+        client = _watcher_client()
         try:
             await asyncio.wait_for(
                 _farewell(client, ident, _WATCHED_PROJECT_DIR), 3.0)

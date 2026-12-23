@@ -105,6 +105,7 @@ class RequestLogMiddleware:
             finish()
             duration_ms = int((finished - started) * 1000)
             principal = getattr(request.state, "principal", None)
+            child = principal and principal.get("key_kind") == "session"
             await record_request(
                 principal=(principal or {}).get("name") if principal else None,
                 principal_key=getattr(request.state, "principal_key", None),
@@ -131,6 +132,6 @@ class RequestLogMiddleware:
                 # against a caller that lies. That is enough for the question
                 # they exist for: separating our own fleet's traffic by origin.
                 machine=_clip(machine),
-                project=_clip(project),
-                seat=_clip(seat),
+                project=principal.get("bound_project") if child else _clip(project),
+                seat=principal.get("bound_seat") if child else _clip(seat),
             )

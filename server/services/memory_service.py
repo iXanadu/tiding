@@ -18,7 +18,7 @@ import numpy as np
 from server.config import settings
 from server.db import get_pool
 from server.embeddings import embed
-from server.models import InboxMessage, MemoryItem
+from server.models import InboxMessage, MemoryItem, SenderBinding
 from server.services.inbox_authz import Decision, held_addresses, lock_names
 
 # NS-1: inbox/presence rows live in the primary (provider-agnostic) namespace.
@@ -570,10 +570,10 @@ async def memory_get(
                 project,
             )
         if check_inbox:
-            allowed = (
-                row and ((authz.name and row["sender"] == authz.name)
-                         or user_id in await held_addresses(conn, authz, [user_id]))
-            )
+            sender_allowed = row and authz.name and row["sender"] == authz.name
+            if sender_allowed:
+                await _observe_inbox_sender(conn, authz, user_id, _inbox_metadata(row["metadata"]))
+            allowed = sender_allowed or (row and user_id in await held_addresses(conn, authz, [user_id]))
             if not allowed:
                 authz.refuse("inbox_party_required", key, site="inbox.get")
         if row:
@@ -592,7 +592,10 @@ async def memory_get(
             item = dict(row)
             metadata = item.pop("metadata", None)
             if scope == INBOX_SCOPE and namespace == INBOX_NAMESPACE:
-                item["owner_message"] = inbox_owner_message(_inbox_metadata(metadata))
+                md = _inbox_metadata(metadata)
+                item["owner_message"] = inbox_owner_message(md)
+                if md.get("from_child_key_id"):
+                    item.update(_sender_fields(md), from_=md["from"])
             # MEM-4: hand back the version so a caller that intends to
             # read-modify-write this value can pass it as if_match.
             item["version"] = compute_version(item.get("value"))
@@ -1287,6 +1290,10 @@ def inbox_owner_message(metadata: dict) -> bool:
     )
 
 
+def _sender_fields(metadata: dict) -> dict:
+    return {field: metadata.get(field) for field in SenderBinding.model_fields}
+
+
 def _row_to_inbox_message(row: dict) -> InboxMessage:
     md = _inbox_metadata(row.get("metadata"))
     created_at = row["created_at"]
@@ -1300,7 +1307,7 @@ def _row_to_inbox_message(row: dict) -> InboxMessage:
         id=row["key"],
         to=row["user_id"],
         from_=md.get("from"),
-        from_principal=md.get("from_principal"),
+        **_sender_fields(md),
         authority=bool(md.get("authority", False)),
         owner_message=inbox_owner_message(md),
         relayed_from=md.get("relayed_from"),
@@ -1313,7 +1320,6 @@ def _row_to_inbox_message(row: dict) -> InboxMessage:
         model=md.get("model"),
         model_source=md.get("model_source"),
         from_lane=md.get("from_lane"),
-        from_project=md.get("from_project"),
         in_reply_to=md.get("in_reply_to"),
         intent=md.get("intent"),
         subject=md.get("subject", ""),
@@ -1351,6 +1357,7 @@ async def inbox_send(
     from_project: str | None = None,
     in_reply_to: str | None = None,
     huddle_lifecycle: bool = False,
+    sender_binding: dict | None = None,
     relayed_from: str | None = None,
     authz: Decision | None = None,
 ) -> str:
@@ -1425,6 +1432,7 @@ async def inbox_send(
         # ordinary 1:1 mail — the presence of this key is what marks a thread
         # as multi-party, so it must NOT be defaulted to an empty list here.
         "participants": participants or None,
+        **(sender_binding or {}),
     }
     # Minimal embedding — we never semantic-search inbox, but the column is NOT NULL.
     search_text = f"{subject} {body}"
@@ -1437,12 +1445,14 @@ async def inbox_send(
         if supersedes and authz and authz.checking:
             sender = await conn.fetchrow(
                 """
-                SELECT metadata->>'from_principal' AS principal
+                SELECT metadata->>'from_principal' AS principal, metadata->>'from_child_key_id' AS child
                 FROM memories WHERE namespace = $1 AND scope = $2 AND key = $3
                 FOR UPDATE
                 """,
                 INBOX_NAMESPACE, INBOX_SCOPE, supersedes,
             )
+            if sender:
+                authz.observe_sender(sender["principal"], sender["child"])
             if not sender or not authz.name or sender["principal"] != authz.name:
                 authz.refuse("inbox_sender_required", supersedes, site="inbox.supersede")
         await conn.execute(
@@ -1724,6 +1734,7 @@ async def inbox_list_page(
     scoped_reader: str | None = None,
     sent_to: list[str] | None = None,
     count_hidden: bool = True,
+    authz: Decision | None = None,
 ) -> tuple[list[InboxMessage], int]:
     """List inbox messages addressed to any member of ``listen_set``.
 
@@ -1847,6 +1858,13 @@ async def inbox_list_page(
         # NOTE THE LIMIT HONESTLY: delivered means the bytes went into a tool
         # result for that reader. Whether the model attended to them is not
         # observable from here and this field must never be read as "seen".
+        if authz and authz.session_caller:
+            foreign = [m for m in messages if m.from_principal == authz.name
+                       and m.from_child_key_id != str(authz.principal["key_id"])]
+            if foreign:
+                held = await held_addresses(conn, authz, [m.to for m in foreign], bound_only=True)
+                if any(m.to not in held for m in foreign):
+                    authz.observe_session("session_sender_mismatch")
         if mark_delivered:
             await _mark_delivered(conn, messages, reader_identity)
     return messages, hidden_count
@@ -3321,6 +3339,12 @@ async def _inbox_action(conn, row, action: str, label: str | None,
     )
 
 
+async def _observe_inbox_sender(conn, authz, recipient, metadata):
+    if (authz.session_caller and metadata.get("from_principal") == authz.name
+            and recipient not in await held_addresses(conn, authz, [recipient], bound_only=True)):
+        authz.observe_sender(metadata.get("from_principal"), metadata.get("from_child_key_id"))
+
+
 async def _change_inbox(message_id: str, action: str, label: str | None,
                         authz: Decision | None) -> bool:
     pool = await get_pool()
@@ -3340,6 +3364,7 @@ async def _change_inbox(message_id: str, action: str, label: str | None,
         holder = False
         if authz and authz.checking:
             holder = row["user_id"] in await held_addresses(conn, authz, [row["user_id"]])
+            await _observe_inbox_sender(conn, authz, row["user_id"], _inbox_metadata(row["metadata"]))
             if not holder and (not authz.name or row["sender"] != authz.name):
                 authz.refuse("inbox_party_required", message_id, site="inbox.party")
         await _inbox_action(conn, row, action, label, authz, holder)
@@ -3674,6 +3699,7 @@ async def wake_send(
     from_: str | None = None,
     from_principal: str | None = None,
     relayed_from: str | None = None,
+    sender_binding: dict | None = None,
 ) -> list[str]:
     """Record ephemeral wake rows for each target address. Returns ids."""
     relayed_from = (relayed_from or "").strip().lower() or None
@@ -3705,7 +3731,8 @@ async def wake_send(
                             # principal, so this is provenance, not proof
                             # — see WakeRequest).
                             "relayed_from": relayed_from,
-                            "created_at": now.isoformat()}),
+                            "created_at": now.isoformat(),
+                            **(sender_binding or {})}),
             )
             ids.append(wid)
     return ids
@@ -3808,7 +3835,7 @@ async def wake_list_fresh(
             "to": r["user_id"],
             "ref": md.get("ref"),
             "from_": md.get("from"),
-            "from_principal": md.get("from_principal"),
+            **_sender_fields(md),
             "relayed_from": md.get("relayed_from"),
             "note": r["value"],
             "at": r["created_at"].isoformat() if r["created_at"] else None,

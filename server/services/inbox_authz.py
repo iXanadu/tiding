@@ -31,6 +31,7 @@ class Decision:
     mode: str
     reported: bool = False
     restriction: str | None = None
+    _session_reasons: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
     _report_record: dict | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
@@ -87,6 +88,24 @@ class Decision:
             logger.warning("inbox_authz_refused_partial %s", record)
         else:
             logger.warning("inbox_authz_would_refuse %s", record)
+
+    @property
+    def session_report_enabled(self) -> bool:
+        return settings.session_keys == "on" and self.checking
+
+    @property
+    def session_caller(self) -> bool:
+        return self.session_report_enabled and (self.principal or {}).get("key_kind") == "session"
+
+    def observe_session(self, reason: str) -> None:
+        if self.session_report_enabled and reason not in self._session_reasons:
+            self._session_reasons.add(reason)
+            with _report_lock:
+                _counts[self.endpoint, reason, self.name or ""] += 1
+
+    def observe_sender(self, sender: str | None, child_key_id: str | None) -> None:
+        if self.session_caller and sender == self.name and child_key_id != str(self.principal["key_id"]):
+            self.observe_session("session_sender_mismatch")
 
     def record_seat_mail_block(self, seat: str) -> None:
         """Annotate the one would-refuse record after the marked claim succeeds."""
@@ -180,7 +199,7 @@ async def principal_addresses(conn, addresses: list[str]) -> dict[str, set[str]]
     return reserved
 
 
-async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[str]:
+async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_only=False) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
         return set(addresses)
@@ -192,6 +211,9 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         owner = settings.owner_principal_name.strip().lower()
         return {a for a in addresses if a.partition("@")[0] == owner}
 
+    bound_seat = policy.principal.get("bound_seat") if bound_only else None
+    if bound_only and not bound_seat:
+        return set()
     namespace = settings.primary_namespace
     bare = list({a.partition("@")[0] for a in addresses})
     roles = {row["role"]: row["holder"] for row in await conn.fetch(
@@ -202,6 +224,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         SELECT substr(m.key, 6) AS seat, m.project, metadata->>'host' AS host,
                metadata->>'provider' AS provider,
                metadata->>'claimant_principal' AS claimant, true AS active,
+               metadata->>'session_nonce' AS nonce, metadata->>'session_credential_id' AS child_id,
                (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
                 h.claimant IS DISTINCT FROM metadata->>'claimant_principal')) AS mail_blocked
         FROM memories m LEFT JOIN seat_claimants h
@@ -209,7 +232,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         WHERE m.namespace = $1 AND m.scope = 'seat'
           AND (m.key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
         UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, h.mail_blocked
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL, h.mail_blocked
         FROM seat_claimants h
         WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
           AND NOT EXISTS (
@@ -220,6 +243,11 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
         """,
         namespace, [f"seat/{a}" for a in bare], policy.name, bare,
     )
+    if bound_only:
+        seats = [row for row in seats if row["active"] and row["seat"] == bound_seat
+                 and row["project"] == policy.principal["bound_project"]
+                 and row["nonce"] == policy.principal["bound_nonce"]
+                 and row["child_id"] == str(policy.principal["key_id"])]
     families = {seat["project"]: project_alias.family(seat["project"]) for seat in seats
                 if seat["claimant"] == policy.name}
     words = set(bare).union(addresses, (seat["seat"] for seat in seats))
@@ -267,7 +295,10 @@ async def held_addresses(conn, policy: Decision, addresses: list[str]) -> set[st
     holds = set()
     for address in addresses:
         base, _, host = address.partition("@")
-        if base in roles:
+        if bound_only and base not in exact_seats:
+            if address in shared:
+                holds.add(address)
+        elif base in roles:
             if roles[base] == policy.name:
                 holds.add(address)
         elif base == policy.name or base in reserved or address in reserved:
@@ -321,6 +352,34 @@ async def seat_attempt(conn, authz: Decision | None, names):
             await savepoint.commit()
         else:
             await savepoint.rollback()
+
+
+async def session_report(policy: Decision, request, *, seat_proof=True,
+                         project=None, listen_set=(), reader=None) -> None:
+    if not policy.session_report_enabled:
+        return
+    principal = policy.principal or {}
+    if principal.get("key_kind") == "machine":
+        if seat_proof and principal.get("type") == "agent" and not policy.admin:
+            from server.auth import is_owner_relay
+            if not is_owner_relay(principal):
+                policy.observe_session("session_credential_missing")
+        return
+    if not policy.session_caller:
+        return
+    projects = (project, request.headers.get("x-engram-project"))
+    if any(value and project_alias.canonical(value) != principal["bound_project"]
+           for value in projects):
+        policy.observe_session("session_project_mismatch")
+    addresses = {a.strip().lower() for a in (*listen_set, reader) if a and a.strip()}
+    if addresses:
+        from server.db import get_pool
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            held = await held_addresses(conn, policy, sorted(addresses), bound_only=True)
+        if addresses - held:
+            policy.observe_session("session_seat_mismatch")
 
 
 @asynccontextmanager

@@ -666,6 +666,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   errors on exempt paths.
   · Status: OPEN · Root: service-sender fence · Found: source review
 
+- **TOKEN-ECHO-1** *(DEGRADING, found 2026-12-22 by a test pass)* A
+  bearer token can be echoed back in two places: a 422 validation error
+  that repeats malformed request input, and the auth-failure log line when
+  a token is put in the request path. Neither is the normal client path.
+  Fix: redact token-shaped values in validation errors and in the logged
+  path.
+  · Status: OPEN · Root: write validation / auth logging · Found: test pass
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot
@@ -816,8 +824,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   therefore per provider at best. The order above closes what principal
   level proof can close; what remains needs a credential bound to a
   project or a session. Build 1 adds opt-in server issuance and seat
-  binding. Remaining work covers launcher and bridge adoption, sender
-  attribution, and enforcement.
+  binding. Build 2 adds sender attribution, bridge credential handoff,
+  and report counters. Remaining work covers launcher adoption and enforcement.
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
   Cursor session has no engram tools and no wake stream: no FIFO exists for

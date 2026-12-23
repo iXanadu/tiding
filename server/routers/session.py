@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
-from server.services.inbox_authz import decision
+from server.services.inbox_authz import decision, session_report
 from server.services import project_alias, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal
 from server.models import (
@@ -72,6 +72,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request, response: Response
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
     policy = decision("/session/claim", principal)
+    await session_report(policy, request, seat_proof=False, project=req.project)
     try:
         result = await seat_claim(
             session_key=req.session_key,
@@ -138,6 +139,8 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    policy = decision("/session/release", principal)
+    await session_report(policy, request, seat_proof=False, project=req.project)
     if principal and principal.get("key_kind") == "session" and (
         req.session_key != principal["bound_session_key"]
         or project_alias.canonical(req.project) != principal["bound_project"]
@@ -149,7 +152,7 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
             req.project,
             req.evidence,
             session_nonce=req.session_nonce,
-            authz=decision("/session/release", principal),
+            authz=policy,
             credential=getattr(request.state, "principal_credential", None),
             actor=(principal or {}).get("name"),
             granted_seat=req.seat.strip().lower() if req.seat is not None else None,
@@ -207,6 +210,8 @@ async def certify_death(req: DeathCertRequest, request: Request):
                    f"in the mailbox where the granted seat belongs. Send the "
                    f"granted occupant seat or empty.",
         )
+    policy = decision("/session/death", principal)
+    await session_report(policy, request, seat_proof=False, project=req.project)
     if principal and principal.get("key_kind") == "session" and (
         not principal["bound_seat"] or req.seat != principal["bound_seat"]
         or (req.session_key and req.session_key != principal["bound_session_key"])
@@ -226,7 +231,7 @@ async def certify_death(req: DeathCertRequest, request: Request):
             cause=req.cause,
             graceful=req.graceful,
             certified_by=certifier,
-            authz=decision("/session/death", principal),
+            authz=policy,
             credential=getattr(request.state, "principal_credential", None),
         )
     except HTTPException:
@@ -351,7 +356,10 @@ class WatchBeatRequest(_BM):
 
 @router.post("/watch/claim")
 async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
-    check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "write")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    await session_report(decision("/session/watch/claim", principal), request,
+                         reader=req.seat, listen_set=req.listen_set or ())
     try:
         return await _watch_claim(
             seat=req.seat, nonce=req.nonce, armed_by=req.armed_by,
@@ -365,7 +373,10 @@ async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
 
 @router.post("/watch/beat")
 async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
-    check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "write")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    await session_report(decision("/session/watch/beat", principal), request,
+                         reader=req.seat)
     try:
         return await _watch_beat(seat=req.seat, nonce=req.nonce,
                                  fetched_through=req.fetched_through)
@@ -376,7 +387,10 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
 
 @router.post("/watch/release")
 async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
-    check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "write")
+    principal = get_current_principal(request)
+    check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    await session_report(decision("/session/watch/release", principal), request,
+                         reader=req.seat)
     try:
         return await _watch_release(seat=req.seat, nonce=req.nonce)
     except Exception:

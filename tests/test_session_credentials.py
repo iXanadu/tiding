@@ -529,3 +529,226 @@ async def test_legacy_adoption_preserves_live_seat_and_refuses_child_reseat(harn
     assert_refused(await harness.claim(adopted["raw_token"], runtime_seat=True, preferred_seat="other-seat"),
                    409, "session_key_reseat_forbidden")
     assert (await harness.claim(adopted["raw_token"])).json()["seat"] == seat
+
+
+async def _mail(client, path, token, payload, **headers):
+    response = await client.post(f"/memory/{path}", headers={**bearer(token), **headers}, json=payload)
+    assert response.is_success, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(("endpoint", "revocation", "early"), [
+    ("inbox/wait", "child", False),
+    ("inbox/wait", "parent", True),
+    ("wake/poll", "principal", False),
+    ("wake/poll", "machine", False),
+])
+async def test_warm_held_delivery_rechecks_after_revocation(
+    harness, client, db_pool, monkeypatch, endpoint, revocation, early,
+):
+    from server.routers import memory
+    from server.services.watch_claim import mint_nonce, watch_claim, watch_release
+
+    principal, parent = await harness.create_principal("parent")
+    _, sender = await harness.create_principal("sender")
+    claim = (await harness.claim(parent)).json()
+    seat, child = claim["seat"], claim["raw_token"]
+    token = parent if revocation == "machine" else child
+    assert (await harness.who(token)).is_success
+    assert ps._token_lookup(token) in ps._verified
+
+    entered_hold = asyncio.Event()
+    send_committed = asyncio.Event()
+
+    async def wait_for_send(_generation, _interval):
+        entered_hold.set()
+        await send_committed.wait()
+
+    monkeypatch.setattr(memory.inbox_notify, "wait_for_change", wait_for_send)
+    headers = bearer(token)
+    data = {"listen_set": [seat], "reader_identity": seat, "timeout_seconds": 5}
+    if early:
+        nonce = mint_nonce()
+        await watch_claim(seat, nonce, "bridge", "/tmp/example", [seat])
+        data["watch_nonce"] = nonce
+        headers["X-Watch-Ack"] = "early"
+
+    wait = asyncio.create_task(client.post(f"/memory/{endpoint}", headers=headers, json=data))
+    try:
+        await asyncio.wait_for(entered_hold.wait(), 4)
+        if revocation == "child":
+            assert (await harness.post("release", child, session_nonce="epoch-one")).json()["released"]
+        elif revocation == "parent":
+            # Deactivate the parent alone so the child check must inspect its parent.
+            await db_pool.execute("UPDATE principal_keys SET active = false WHERE id = $1",
+                                  (await harness.row(parent))["id"])
+        elif revocation == "principal":
+            await db_pool.execute("UPDATE principals SET active = false WHERE id = $1", principal["id"])
+        else:
+            await ps.revoke_key(principal, "default", None)
+
+        if endpoint == "inbox/wait":
+            await _mail(client, "send", sender, {"to": seat, "body": "arrived after revoke"})
+        else:
+            await _mail(client, "wake", sender, {"to": seat, "ref": "room/after-revoke"})
+        send_committed.set()
+        result = await asyncio.wait_for(wait, 4)
+        if early:
+            assert result.headers["X-Watch-Status"] == "renewed"
+            assert result.json()["status_code"] == 401
+        else:
+            assert result.status_code == 401, result.text
+        assert "messages" not in result.json() and "wakes" not in result.json()
+    finally:
+        if not wait.done():
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+        if early:
+            await watch_release(seat, nonce)
+        await db_pool.execute("DELETE FROM memories WHERE user_id = $1 AND scope IN ('inbox', 'wake')", seat)
+
+
+async def test_session_sender_binding_ignores_spoofs_and_survives_every_read(
+    harness, client, db_pool, monkeypatch,
+):
+    from datetime import timedelta
+
+    principal, machine = await harness.create_principal("sender")
+    _, reader = await harness.create_principal("reader")
+    claim = (await harness.claim(machine)).json()
+    child, seat = claim["raw_token"], claim["seat"]
+    child_row = await harness.row(child)
+    target = harness.project + "-mailbox"
+    header = {"X-Engram-Project": "spoof-project", "X-Engram-Seat": "spoof-seat"}
+    monkeypatch.setattr(settings, "request_log_enabled", True)
+    expected = {
+        "from_": seat, "from_seat": seat, "from_nonce": "epoch-one",
+        "from_project": harness.project, "from_principal": principal["name"],
+        "from_parent_key_id": str(child_row["parent_key_id"]),
+        "from_child_key_id": str(child_row["id"]),
+    }
+
+    def assert_binding(event):
+        assert {k: event[k] for k in expected} == expected
+
+    since = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    try:
+        sent = await _mail(client, "send", child, {
+            "to": target, "body": "attested mail", "from_": "spoof-seat",
+            "relayed_from": "claimed-author", "from_nonce": "forged-epoch",
+        }, **header)
+        assert sum("bound seat" in w for w in sent["recipient_warnings"]) == 1
+        wake = await _mail(client, "wake", child, {
+            "to": target, "ref": "room/attested", "from_": "spoof-seat",
+        }, **header)
+        assert len(wake["warnings"]) == 1
+
+        query = {"listen_set": [target], "reader_identity": "reader", "since": since}
+        exact = {"scope": "inbox", "key": sent["id"], "user_id": target,
+                 "namespace": settings.primary_namespace}
+        assert_binding((await _mail(client, "get", reader, exact))["memory"])
+        listed = (await _mail(client, "inbox", reader, query))["messages"]
+        assert len(listed) == 1
+        assert listed[0]["relayed_from"] is None
+        assert_binding(listed[0])
+        waited = await _mail(client, "inbox/wait", reader, {**query, "timeout_seconds": 2})
+        assert_binding(waited["messages"][0])
+        assert_binding(waited["wakes"][0])
+        assert_binding((await _mail(client, "wake/poll", reader, query))["wakes"][0])
+
+        for key in (sent["id"], wake["ids"][0]):
+            updated = await db_pool.fetchval("""
+                UPDATE memories SET metadata = metadata || $2::jsonb
+                WHERE key = $1 RETURNING metadata
+                """, key, json.dumps({**{k: "forged" for k in expected if k != "from_"},
+                                      "from": "forged", "status": "resolved"}))
+            md = json.loads(updated)
+            assert_binding({**md, "from_": md["from"]})
+            assert md["status"] == "resolved"
+
+        logs = await db_pool.fetch("""
+            SELECT seat, project FROM request_log
+            WHERE principal = $1 AND path IN ('/memory/send', '/memory/wake')
+            """, principal["name"])
+        assert [(row["seat"], row["project"]) for row in logs] == [(seat, harness.project)] * 2
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE user_id = $1 AND scope IN ('inbox', 'wake')", target)
+        await db_pool.execute("DELETE FROM request_log WHERE principal = $1", principal["name"])
+
+
+async def test_unclaimed_machine_legacy_and_relay_mail_has_no_attested_seat(
+    harness, client, db_pool, monkeypatch,
+):
+    relay, relay_token = await harness.create_principal("relay")
+    _, machine = await harness.create_principal("machine")
+    pending = (await harness.post("credentials", machine)).json()["raw_token"]
+    owner = harness.project + "-owner"
+    monkeypatch.setattr(settings, "owner_principal_name", owner)
+    monkeypatch.setattr(settings, "owner_relay_principals", relay["name"])
+    monkeypatch.setattr(settings, "require_auth", False)
+    monkeypatch.setattr(settings, "api_token", "test-legacy-key")
+    try:
+        for token, via in ((machine, "machine"), (pending, "pending"),
+                           (relay_token, "relay"), ("test-legacy-key", "legacy")):
+            payload = {"to": owner, "from_": via}
+            mail = await _mail(client, "send", token, {**payload, "body": via})
+            if via != "relay":
+                await _mail(client, "wake", token, {**payload, "ref": "room/" + via})
+            else:
+                refused = await client.post("/memory/wake", headers=bearer(token),
+                                            json={**payload, "ref": "room/relay"})
+                assert refused.status_code == 403
+            assert mail["id"]
+        data = {"listen_set": [owner], "reader_identity": "different-reader"}
+        inbox = (await _mail(client, "inbox", machine, data))["messages"]
+        wakes = (await _mail(client, "wake/poll", machine, data))["wakes"]
+        assert {row["from_"] for row in inbox} == {"machine", "pending", "relay", "legacy"}
+        assert {row["from_"] for row in wakes} == {"machine", "pending", "legacy"}
+        for row in inbox + wakes:
+            assert {"from_seat", "from_nonce", "from_child_key_id", "from_parent_key_id"}.isdisjoint(row)
+        assert next(row for row in inbox if row["from_"] == "relay")["relayed_from"] == owner
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE user_id = $1 AND scope IN ('inbox', 'wake')", owner)
+
+
+async def test_session_report_counts_each_reason_without_changing_inbox_decisions(
+    harness, client, db_pool, monkeypatch,
+):
+    principal, machine = await harness.create_principal("sender")
+    _, admin = await harness.create_principal("admin", is_admin=True)
+    one = (await harness.claim(machine, host="test-host")).json()
+    two = (await harness.claim(machine, session_key="another-slot", session_nonce="epoch-two")).json()
+    child, other_seat = one["raw_token"], two["seat"]
+    target = harness.project + "-recipient"
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    try:
+        sent = await _mail(client, "send", machine, {"to": target, "body": "machine-authored"})
+        foreign = await _mail(client, "inbox", child, {
+            "listen_set": [other_seat], "reader_identity": other_seat,
+        }, **{"X-Engram-Project": "other-project"})
+        assert foreign["status"] == "ok"
+        shared = await _mail(client, "inbox", child, {
+            "listen_set": [harness.project, f"{harness.project}-test@test-host",
+                           "machine:test-host"], "reader_identity": one["seat"] + "@test-host",
+        })
+        assert shared["status"] == "ok"
+        found = await _mail(client, "get", child, {
+            "scope": "inbox", "key": sent["id"], "user_id": target,
+            "namespace": settings.primary_namespace,
+        })
+        assert found["status"] == "ok"
+        assert_refused(await harness.post("credentials", child), 403, "session_key_child_ceiling")
+        report = await client.get("/admin/inbox-authz/report", headers=bearer(admin))
+        assert report.status_code == 200, report.text
+        counts = {(row["endpoint"], row["reason"]): row["count"]
+                  for row in report.json()["counts_by_principal"]
+                  if row["principal"] == principal["name"] and row["reason"].startswith("session_")}
+        assert counts == {
+            ("/memory/send", "session_credential_missing"): 1,
+            ("/memory/inbox", "session_project_mismatch"): 1,
+            ("/memory/inbox", "session_seat_mismatch"): 1,
+            ("/memory/get", "session_sender_mismatch"): 1,
+            ("/session/credentials", "session_child_ceiling"): 1,
+        }
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE user_id = $1 AND scope = 'inbox'", target)
