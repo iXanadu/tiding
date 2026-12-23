@@ -816,8 +816,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   therefore per provider at best. The order above closes what principal
   level proof can close; what remains needs a credential bound to a
   project or a session. Build 1 adds opt-in server issuance and seat
-  binding. Remaining work covers launcher and bridge adoption, sender
-  attribution, and enforcement.
+  binding. Build 2 adds sender attribution, bridge credential handoff,
+  and report counters. Remaining work covers launcher adoption and enforcement.
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
   Cursor session has no engram tools and no wake stream: no FIFO exists for

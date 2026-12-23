@@ -3,8 +3,10 @@ import logging
 from contextlib import asynccontextmanager
 from urllib.parse import unquote
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server.auth import PrincipalAuthMiddleware
 from server.config import settings
@@ -21,6 +23,7 @@ from server.routers import (
     session,
 )
 from server.services import address_roles, project_alias, seat_homes
+from server.services.inbox_authz import decision as inbox_decision
 from server.services.cleanup_task import (
     expiration_cleanup_loop,
     inbox_autoresolve_loop,
@@ -291,6 +294,15 @@ app.add_middleware(
 from server.request_logging import RequestLogMiddleware  # noqa: E402
 
 app.add_middleware(RequestLogMiddleware)
+
+@app.exception_handler(StarletteHTTPException)
+async def report_session_ceiling(request: Request, exc: StarletteHTTPException):
+    if isinstance(exc.detail, dict) and exc.detail.get("code") == "session_key_child_ceiling":
+        route = request.scope["route"]
+        policy = inbox_decision(route.path, getattr(request.state, "principal", None))
+        policy.observe_session("session_child_ceiling")
+    return await http_exception_handler(request, exc)
+
 
 app.include_router(memory.router)
 app.include_router(session.router)

@@ -123,7 +123,7 @@ from server.services.memory_service import (
     roster_list,
 )
 
-from server.services.inbox_authz import Decision, decision, inbox_read_scope
+from server.services.inbox_authz import Decision, decision, inbox_read_scope, session_report
 from server.auth import invalid_token_detail, is_owner_relay  # noqa: E402
 from server.config import settings as _relay_settings  # noqa: E402
 from server.write_validation import TokenCheckedRoute, reject_raw_token
@@ -381,14 +381,16 @@ async def get_memory(req: MemoryGetRequest, request: Request):
     logger.debug(f"GET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
     principal = get_current_principal(request)
     check_namespace_access(principal, req.namespace, "read")
+    policy = decision("/memory/get", principal)
     try:
+        await session_report(policy, request, seat_proof=req.scope == INBOX_SCOPE, project=req.project)
         item = await memory_get(
             namespace=req.namespace,
             key=req.key,
             scope=req.scope,
             user_id=req.user_id,
             project=req.project,
-            authz=decision("/memory/get", principal),
+            authz=policy,
         )
         if item:
             if req.scope == "shared" and not settings.standby_mode:
@@ -872,6 +874,23 @@ def _retired_recipient_addresses(corrected: list[tuple[str, str | None]]) -> lis
     return [target for target, _ in corrected if target.startswith("#")]
 
 
+def _sender_binding(principal, asserted_from):
+    seat = (principal or {}).get("bound_seat")
+    if not seat or is_owner_relay(principal):
+        return {}, None
+    warning = ("The supplied from_ was replaced with the sender's bound seat."
+               if asserted_from is not None and asserted_from != seat else None)
+    return {
+        "from": seat,
+        "from_principal": principal["name"],
+        "from_project": principal["bound_project"],
+        "from_parent_key_id": str(principal["parent_key_id"]),
+        "from_child_key_id": str(principal["key_id"]),
+        "from_seat": seat,
+        "from_nonce": principal["bound_nonce"],
+    }, warning
+
+
 @router.post("/send", response_model=InboxSendResponse)
 async def send_inbox(req: InboxSendRequest, request: Request):
     """Send an inbox message to a project, machine, #channel, or a list of
@@ -1088,7 +1107,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
     # principal's name; label and principal then agree, which is exactly the
     # state the render layer badges as verified. Anonymous mode (no
     # principal) keeps the old behavior — there is no truth to default to.
-    sender_label = (req.from_ or "").strip() or (principal or {}).get("name")
+    binding, sender_warning = _sender_binding(principal, req.from_)
+    sender_label = binding.get("from_seat") or (req.from_ or "").strip() or (principal or {}).get("name")
     # RELAY-1: relayed authorship is an ENVELOPE fact, honored only from an
     # admin principal (the owner-token path the relay uses). Anyone else
     # has it dropped and is told so — warn, never reject (ADDR-2 doctrine).
@@ -1140,6 +1160,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
         group_fyi_defaulted = True
     try:
         ids: list[str] = []
+        policy = decision("/memory/send", principal)
+        await session_report(policy, request)
         for to, _orig in corrected:
             msg_id = await inbox_send(
                 to=to,
@@ -1149,7 +1171,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 thread_id=thread_id,
                 participants=participants,
                 supersedes=req.supersedes if not ids else None,  # supersede once
-                authz=decision("/memory/send", principal),
+                authz=policy,
+                sender_binding=binding,
                 intent=req.intent,
                 # Server-derived, unspoofable: taken from the authenticated principal
                 # (request.state), NOT the request body — a client cannot assert
@@ -1202,6 +1225,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
         warnings: list[str] = []
         if relay_warning:
             warnings.append(relay_warning)
+        if sender_warning:
+            warnings.append(sender_warning)
         if reply_retarget_note:
             warnings.append(reply_retarget_note)
         warnings.extend(rename_notes)
@@ -1379,6 +1404,7 @@ async def list_inbox(req: InboxListRequest, request: Request):
                        "Refused addresses: " + ", ".join(_foreign[:8]))
     try:
         policy = decision("/memory/inbox", _principal)
+        await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
         requested = listen_set
         enforced = policy.mode == "enforce"
         async with inbox_read_scope(policy, listen_set, admin_expansion=True) as (allowed, refused, conn):
@@ -1395,6 +1421,7 @@ async def list_inbox(req: InboxListRequest, request: Request):
                 scoped_reader=policy.name if enforced else None,
                 connection=conn,
                 sent_to=requested if enforced and not is_owner_relay(_principal) else None,
+                authz=policy,
             )
             counts = await inbox_counts(allowed, expand_addresses=not enforced, connection=conn)
         return InboxListResponse(
@@ -1438,6 +1465,7 @@ async def inbox_unread_summary(req: InboxUnreadSummaryRequest, request: Request)
         raise HTTPException(status_code=422, detail=str(e))
     try:
         policy = decision("/memory/inbox/unread-summary", principal)
+        await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
         enforced = policy.mode == "enforce"
         async with inbox_read_scope(policy, listen_set) as (allowed, refused, conn):
             rows = await inbox_unread_by_sender(
@@ -1480,10 +1508,12 @@ async def ack_inbox(message_id: str, req: InboxAckRequest, request: Request):
     # resolving a message addressed to you is not a write to shared memory.
     principal = get_current_principal(request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
+    policy = decision("/memory/inbox/ack", principal)
     try:
+        await session_report(policy, request, reader=req.reader_identity)
         updated = await inbox_ack(
             message_id=message_id, reader_identity=req.reader_identity,
-            authz=decision("/memory/inbox/ack", principal),
+            authz=policy,
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Inbox message {message_id!r} not found")
@@ -1502,11 +1532,13 @@ async def archive_inbox(message_id: str, req: InboxAckRequest, request: Request)
     # resolving a message addressed to you is not a write to shared memory.
     principal = get_current_principal(request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
+    policy = decision("/memory/inbox/archive", principal)
     try:
+        await session_report(policy, request, reader=req.reader_identity)
         updated = await inbox_archive(
             message_id=message_id,
             reader_identity=req.reader_identity,
-            authz=decision("/memory/inbox/archive", principal),
+            authz=policy,
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Inbox message {message_id!r} not found")
@@ -1529,11 +1561,13 @@ async def resolve_inbox(message_id: str, req: InboxResolveRequest, request: Requ
     # resolving a message addressed to you is not a write to shared memory.
     principal = get_current_principal(request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
+    policy = decision("/memory/inbox/resolve", principal)
     try:
+        await session_report(policy, request, reader=req.reader_identity)
         updated = await inbox_resolve(
             message_id=message_id,
             resolver_identity=req.reader_identity,
-            authz=decision("/memory/inbox/resolve", principal),
+            authz=policy,
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Inbox message {message_id!r} not found")
@@ -1563,6 +1597,7 @@ async def resolve_inbox_thread(req: InboxResolveThreadRequest, request: Request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
     policy = decision("/memory/inbox/resolve-thread", principal)
     try:
+        await session_report(policy, request, listen_set=req.listen_set, reader=req.reader_identity)
         n = await inbox_resolve_thread(
             thread_id=req.thread_id,
             listen_set=req.listen_set,
@@ -1602,6 +1637,7 @@ async def send_wake(req: WakeRequest, request: Request):
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
     try:
         policy = decision("/memory/wake", principal)
+        await session_report(policy, request)
         targets = req.to
         if policy.checking:
             raw_targets = targets if isinstance(targets, list) else [targets]
@@ -1620,11 +1656,13 @@ async def send_wake(req: WakeRequest, request: Request):
                     policy.refuse("wake_recipient_not_sendable", prohibited[0], site="wake.prohibited")
                 if policy.mode == "enforce":
                     targets = list(dict.fromkeys(a for a, _ in canonical))
+        binding, warning = _sender_binding(principal, req.from_)
         ids = await wake_send(to=targets, ref=req.ref, note=req.note,
+                              sender_binding=binding,
                               from_=req.from_,
                               from_principal=(principal or {}).get("name"),
                               relayed_from=req.relayed_from)
-        return WakeResponse(status="ok", ids=ids)
+        return WakeResponse(status="ok", ids=ids, warnings=[warning] if warning else [])
     except HTTPException:
         raise
     except Exception:
@@ -1646,6 +1684,7 @@ async def poll_wakes(req: WakePollRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(e))
     try:
         policy = decision("/memory/wake/poll", principal)
+        await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
         if req.timeout_seconds > 0:
             return await _held_wait(
                 req, request, policy, listen_set, include_messages=False)
@@ -1653,6 +1692,7 @@ async def poll_wakes(req: WakePollRequest, request: Request):
             wakes = await wake_list_fresh(
                 listen_set=allowed, since=req.since, connection=conn,
                 reader_identity=req.reader_identity, expand_addresses=policy.mode != "enforce")
+        await _recheck_delivery(getattr(request.state, "principal_credential", None))
         return InboxWaitResponse(status="ok", messages=[], waited_seconds=0.0,
                                  wakes=[WakeEvent(**w) for w in wakes],
                                  cursor=req.since,
@@ -1662,6 +1702,11 @@ async def poll_wakes(req: WakePollRequest, request: Request):
     except Exception:
         logger.exception("wake poll failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
+
+
+async def _recheck_delivery(credential):
+    if credential is not None and not await is_principal_credential_active(credential):
+        raise HTTPException(status_code=401, detail=invalid_token_detail())
 
 
 _INBOX_WAIT_AUTHZ_TTL = 30.0
@@ -1701,6 +1746,7 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(e))
     policy = decision("/memory/inbox/wait", principal)
     try:
+        await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
         return await _held_wait(
             req, request, policy, listen_set, include_messages=True)
     except HTTPException:
@@ -1776,8 +1822,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
         nonlocal refresh_at, allowed, refused
         # Age starts before the lookup. Never keep a connection across a sleep.
         refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
-        if credential is not None and not await is_principal_credential_active(credential):
-            raise HTTPException(status_code=401, detail=invalid_token_detail())
+        await _recheck_delivery(credential)
         if policy.checking:
             async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
                 allowed, refused, _ = scope
@@ -1799,6 +1844,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             if now >= refresh_at:
                 stopped = await refresh(now)
                 if stopped:
+                    await _recheck_delivery(credential)
                     return stopped
                 if renewed is not None:
                     await renewed()
@@ -1840,6 +1886,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             waited = now - started
             # A database read can straddle expiry. Recheck before returning its results.
             if now < refresh_at and (fresh or wakes):
+                await _recheck_delivery(credential)
                 fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
                 return InboxWaitResponse(
                     watch_status="renewed" if nonce else None,
@@ -1857,6 +1904,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                     ),
                 )
             if waited >= req.timeout_seconds:
+                await _recheck_delivery(credential)
                 return InboxWaitResponse(
                     watch_status="renewed" if nonce else None,
                     **_inbox_refusal_fields(refused if now < refresh_at else []),
@@ -1884,6 +1932,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                             max(0.05, req.timeout_seconds - waited))
             await inbox_notify.wait_for_change(gen, sleep_for)
             if shutting_down.is_set():
+                await _recheck_delivery(credential)
                 now = monotonic()
                 return InboxWaitResponse(
                     watch_status="renewed" if nonce else None,
@@ -1897,6 +1946,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
     if nonce and request.headers.get("X-Watch-Ack") == "early":
         stopped = await refresh(started)
         if stopped:
+            await _recheck_delivery(credential)
             return stopped
         return _RenewedWait(poll)
     return await poll()

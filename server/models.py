@@ -2,7 +2,7 @@ import re
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
 from server.config import settings
 
@@ -179,7 +179,37 @@ class MemoryForgetRequest(_ProjectAliasedRequest):
 
 # --- Response models ---
 
-class MemoryItem(BaseModel):
+class SenderBinding(BaseModel):
+    from_principal: str | None = None
+    from_project: str | None = None
+    from_parent_key_id: str | None = None
+    from_child_key_id: str | None = None
+    from_seat: str | None = None
+    from_nonce: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_sender_binding(self, handler):
+        data = handler(self)
+        for field in SenderBinding.model_fields:
+            if data.get(field) is None and field not in self.legacy_sender_fields:
+                data.pop(field, None)
+        return data
+
+    @property
+    def legacy_sender_fields(self) -> tuple[str, ...]:
+        return ()
+
+
+class MemoryItem(SenderBinding):
+    from_: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_sender_binding(self, handler):
+        data = super().serialize_sender_binding(handler)
+        if data.get("from_") is None:
+            data.pop("from_", None)
+        return data
+
     namespace: str
     key: str
     value: str
@@ -830,14 +860,14 @@ class InboxSendRequest(BaseModel):
         return v
 
 
-class InboxMessage(BaseModel):
+class InboxMessage(SenderBinding):
+    @property
+    def legacy_sender_fields(self) -> tuple[str, ...]:
+        return ("from_principal", "from_project")
+
     id: str  # memory key, e.g. "inbox/<uuid>"
     to: str
     from_: str | None = None
-    # Server-verified provenance (MSG-1/MSG-2): `from_` above is the sender's
-    # self-asserted label; these two are derived from the authenticated token
-    # and cannot be spoofed by the client.
-    from_principal: str | None = None  # which principal actually sent it (None = unverified/legacy/anon)
     authority: bool = False            # legacy admin/relay authority
     owner_message: bool = False        # configured owner's own words
     # RELAY-1: the AUTHOR when an admin-token relay sent this on someone's
@@ -858,12 +888,6 @@ class InboxMessage(BaseModel):
     # LANE-5: the sender's immortal lane, when its bridge stamped one — the
     # address a reply should target so it survives the sender's death.
     from_lane: str | None = None
-    # O2 (reply-to-channel): the sender's PROJECT, server-derived from the
-    # X-Engram-Project provenance header every client already sends. A
-    # cross-project reply targets this channel — the requesting project's
-    # root — because the asking seat (and even its lane's provider) may be
-    # gone by the time the answer comes. Absent on pre-field rows.
-    from_project: str | None = None
     # Step 12 — the handled-vs-read discriminator (STRUCTURAL, never
     # read-state). Only ASK-class letters get a verdict:
     #   handled=True  — resolved/superseded, or an answer-class reply TO
@@ -1039,12 +1063,15 @@ class InboxWaitResponse(BaseModel):
     cursor: datetime | None = None
 
 
-class WakeEvent(BaseModel):
+class WakeEvent(SenderBinding):
+    @property
+    def legacy_sender_fields(self) -> tuple[str, ...]:
+        return ("from_principal",)
+
     id: str
     to: str
     ref: str | None = None      # what to look at, e.g. "huddle/<id>"
-    from_: str | None = None            # self-asserted label
-    from_principal: str | None = None   # server-stamped from the token
+    from_: str | None = None
     # RELAY-1: declared author when a relay posted this wake (see WakeRequest).
     relayed_from: str | None = None
     note: str = ""
@@ -1077,6 +1104,14 @@ class WakeRequest(BaseModel):
 class WakeResponse(BaseModel):
     status: str
     ids: list[str] = []
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def serialize_warnings(self, handler):
+        data = handler(self)
+        if not self.warnings:
+            data.pop("warnings", None)
+        return data
 
 
 # --- Presence / liveness roster (MSG-4) ---------------------------------

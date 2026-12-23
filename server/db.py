@@ -592,6 +592,24 @@ CREATE OR REPLACE TRIGGER revoke_displaced_session_key
           AND OLD.metadata->>'session_credential_id' IS NOT NULL)
     EXECUTE FUNCTION revoke_displaced_session_key();
 
+CREATE OR REPLACE FUNCTION preserve_sender_binding() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    binding jsonb;
+BEGIN
+    SELECT jsonb_object_agg(key, value) INTO binding
+    FROM jsonb_each(OLD.metadata)
+    WHERE key IN ('from', 'from_principal', 'from_project', 'from_parent_key_id',
+                  'from_child_key_id', 'from_seat', 'from_nonce');
+    NEW.metadata := COALESCE(NEW.metadata, '{}'::jsonb) || binding;
+    RETURN NEW;
+END $$;
+REVOKE EXECUTE ON FUNCTION preserve_sender_binding() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER preserve_sender_binding
+    BEFORE UPDATE OF metadata ON memories FOR EACH ROW
+    WHEN (OLD.metadata->>'from_child_key_id' IS NOT NULL)
+    EXECUTE FUNCTION preserve_sender_binding();
+
 LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE;
 DO $$
 DECLARE

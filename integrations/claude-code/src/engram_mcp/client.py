@@ -15,6 +15,7 @@ from engram_mcp.identity import (
     resolve_session_identity,
 )
 from engram_mcp.model import resolve_model
+from engram_mcp.session_token import SESSION_TOKEN_PREFIX, remove_session_token
 
 # TIME-1: the server's clock as of the LAST response seen, captured from the
 # HTTP Date header every request already carries — engram's host clock is the
@@ -209,9 +210,10 @@ class MemoryClient:
 
     def __init__(
         self, base_url: str = "http://localhost:8920", api_token: str = "",
-        *, standby_url: str = "",
+        *, standby_url: str = "", token_source: Callable[[], str] | None = None,
     ):
         self.base_url = base_url.rstrip("/")
+        self.api_token = api_token
         standby_url = standby_url.strip()
         self.standby_warning = None
         if standby_url and not _allowed_standby_url(standby_url):
@@ -225,6 +227,18 @@ class MemoryClient:
         if standby_url:
             timeout = httpx.Timeout(30.0, connect=_FALLBACK_CONNECT_TIMEOUT)
         hooks = {"request": [_attach_seat]}
+        if token_source is not None:
+            async def attach_token(request: httpx.Request) -> None:
+                try:
+                    token = token_source()
+                except (OSError, ValueError):
+                    raise httpx.HTTPStatusError(
+                        "401: Session token sidecar unavailable or invalid",
+                        request=request, response=httpx.Response(401, request=request),
+                    ) from None
+                if token:
+                    request.headers["Authorization"] = f"Bearer {token}"
+            hooks["request"].append(attach_token)
         self._client = httpx.AsyncClient(
             base_url=self.base_url, headers=headers, timeout=timeout, event_hooks=hooks,
         )
@@ -233,6 +247,12 @@ class MemoryClient:
             self._standby = httpx.AsyncClient(
                 base_url=standby_url.rstrip("/"), headers=headers, timeout=timeout, event_hooks=hooks,
             )
+
+    def use_session_token(self, token: str) -> None:
+        self.api_token = token
+        self._client.headers["Authorization"] = f"Bearer {token}"
+        if self._standby is not None:
+            self._standby.headers["Authorization"] = f"Bearer {token}"
 
     @property
     def standby_configured(self) -> bool:
@@ -711,12 +731,16 @@ class MemoryClient:
             body["evidence"] = evidence
         if session_nonce is not None:
             body["session_nonce"] = session_nonce
-        return await self._request(
+        token = self.api_token
+        result = await self._request(
             "POST",
             "/session/release",
             json=body,
             headers=self._provenance_headers(project_dir),
         )
+        if result.get("released") and token.startswith(SESSION_TOKEN_PREFIX):
+            remove_session_token(session_key, token)
+        return result
 
     async def roster(
         self,

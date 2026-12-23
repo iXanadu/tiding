@@ -164,6 +164,21 @@ A machine key can also call `/session/claim` directly to mint and bind the
 child in one operation. The session uses the returned bearer to refresh its
 claim with the same nonce. A refresh keeps the granted seat.
 
+On a hand-started bridge, a claim that returns a child bearer switches the
+bridge to that bearer for the rest of the session. The watcher reads it
+from a private per-session sidecar under `~/.local/state/engram/seats/`.
+If that file is missing or invalid for a bound watcher, the watcher
+fails authentication. Launchers can supply the child bearer directly.
+The identity file still holds the machine credential.
+
+Mail and wakes from a claimed child carry the server-stamped principal,
+parent and child key IDs, seat, occupancy nonce, and project. An open
+wait checks the caller's credential again before delivering data. For
+watchers that opted into early renewal headers, a late denial uses the
+existing in-band `status_code: 401` response. With inbox authorization
+reporting enabled, `GET /admin/inbox-authz/report` shows would-refuse
+session decisions by principal and endpoint.
+
 Both issuance paths can replace a pending child if the original response
 was lost. A bound child holds its occupancy until release, recognized
 death, or registry reclamation. A launcher using the exact parent key
