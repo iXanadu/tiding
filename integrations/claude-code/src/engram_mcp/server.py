@@ -2848,7 +2848,9 @@ async def memory_roster(
         wa = e.get("watcher_alive")
         fa = e.get("farewell_at")
         death = e.get("death") or None
-        if death:
+        if e.get("state") == "assistant":
+            ear = " · assistant"
+        elif death:
             # LANE-4 certificate: the spawner performed the kill and said so.
             # Outranks an observed farewell (same fact, stronger witness) and
             # every beat state. Dead-shows-dead, 2026-08-21: AB had certified

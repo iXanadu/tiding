@@ -240,11 +240,17 @@ class Settings(BaseSettings):
 
     display_aliases: str = ""
     team: str = ""
+    assistant_principals: str = ""
 
     @property
     def team_addresses(self) -> list[str]:
         addresses = (part.strip().lower() for part in self.team.split(","))
-        return list(dict.fromkeys(address for address in addresses if address))
+        return list(dict.fromkeys(address for address in addresses if address)) or self.assistant_names
+
+    @property
+    def assistant_names(self) -> list[str]:
+        names = (part.strip().lower() for part in self.assistant_principals.split(","))
+        return list(dict.fromkeys(name for name in names if name))
 
     @property
     def service_sender_names(self) -> set[str]:

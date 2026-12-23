@@ -329,3 +329,13 @@ async def test_roster_renders_team_first_in_server_order(monkeypatch):
     rendered = await srv.memory_roster()
     assert rendered.startswith("Team\n  researcher last mail never\n  coordinator last mail 2026-01-01\n")
     assert rendered.index("coordinator") < rendered.index("Addresses on record")
+
+
+@pytest.mark.asyncio
+async def test_roster_renders_assistant_without_watcher_advisory(monkeypatch):
+    rendered = await _render(monkeypatch, [
+        _entry("researcher", state="assistant", watcher_alive=False),
+    ])
+    assert " · assistant" in rendered
+    assert "watcher gone quiet" not in rendered
+    assert "NO WATCHER BEAT" not in rendered

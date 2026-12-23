@@ -2750,7 +2750,9 @@ async def roster_list(
         # one per entry.
         seat_rows = await conn.fetch(
             """
-            SELECT key, project, metadata, metadata->>'assigned_by' AS assigned_by FROM memories
+            SELECT key, project, metadata, metadata->>'assigned_by' AS assigned_by,
+                   metadata->>'claimant_principal' AS claimant_principal
+            FROM memories
             WHERE namespace = $1 AND scope = $2 AND user_id = $3
               AND ($4::text IS NULL OR project = $4)
             """,
@@ -2797,6 +2799,11 @@ async def roster_list(
         r["key"].removeprefix("seat/"): _superseded_from_seat(r["metadata"])
         for r in seat_rows
     }
+    claimants = {
+        (r["project"], r["key"].removeprefix("seat/")): r["claimant_principal"]
+        for r in seat_rows if r["claimant_principal"]
+    }
+    assistants = set(settings.assistant_names)
     # Three-valued, same vocabulary watch_status serves: covered = a holder
     # beating inside the window; expired = a holder that went silent past it;
     # ABSENT = unheld, supplied at the point of use so "no row" and "stale
@@ -2825,7 +2832,10 @@ async def roster_list(
         # No default. A row whose metadata says nothing about state is a row
         # that told us nothing — the old `or "running"` manufactured a claim
         # for exactly the sessions that had never made one.
-        state = md.get("state")
+        ident = r["key"].removeprefix("presence/")
+        claimant = claimants.get((r["user_id"], ident))
+        assistant = (claimant or ident.partition("@")[0]) in assistants
+        state = "assistant" if assistant else md.get("state")
         if state == "done" and not include_done:
             continue
         # Step 18 (#channels rip): the channel filter keys on data no longer
@@ -2840,9 +2850,8 @@ async def roster_list(
         # talk to right now" is actively harmful when two days of corpses bury
         # the handful of live sessions: the owner could not reach the start
         # button in his own huddle picker, which is a roster consumer.
-        if age >= PRESENCE_RETENTION_SECONDS and not include_expired:
+        if age >= PRESENCE_RETENTION_SECONDS and not (include_expired or assistant):
             continue
-        ident = r["key"].removeprefix("presence/")
         fresh = _fresh_sessions(md, now, superseded_by_ident.get(ident))
         # Legacy presence without nonces still counts as one. A release or
         # certificate that removed the last tracked nonce establishes zero.
@@ -2877,9 +2886,9 @@ async def roster_list(
             "channels": [],
             "last_seen": last_seen,
             "age_seconds": round(age, 1),
-            "is_stale": age >= PRESENCE_STALE_AFTER_SECONDS,
+            "is_stale": not assistant and age >= PRESENCE_STALE_AFTER_SECONDS,
             "live_sessions": live,
-            "collision": live > 1 and ident not in SEAT_EXEMPT_IDENTITIES,
+            "collision": not assistant and live > 1 and ident not in SEAT_EXEMPT_IDENTITIES,
             "providers_seen": sorted({(i.get("provider") or "unknown") for i in fresh.values()}) if fresh else [],
             # PRES-2: the machine axis, from the beats themselves. `host` is
             # the row-level value (last beater for shared roles); hosts_seen
@@ -2903,13 +2912,13 @@ async def roster_list(
             # A fact, served like every other: "a watcher observed this
             # session's process exit at T". Absent means no such observation
             # was ever made, which is NOT a claim that the session is alive.
-            "farewell_at": md.get("farewell_at"),
+            "farewell_at": None if assistant else md.get("farewell_at"),
             # LANE-4 testimony: the spawner certified this session dead at
             # died_at (who/why/graceful carried). None = no certificate, or a
             # certificate VOIDED by a beat after its died_at (a reused name).
             # Never a verdict from silence — a cert is an observation by the
             # process that performed the kill.
-            "death": _death_for(ident, death_by_seat, last_seen, watcher_seen),
+            "death": None if assistant else _death_for(ident, death_by_seat, last_seen, watcher_seen),
         })
     return entries
 
@@ -3193,10 +3202,21 @@ async def send_cost_facts(
                 )
                 fresh = {row["claim"] for row in claims}
                 woken.update(addr for addr, key in shared.items() if key in fresh)
+            relayed = set()
+            if settings.assistant_names:
+                from server.services.mail_signal import waking_assistants
+
+                relayed = await waking_assistants(
+                    conn, recips + [addr.partition("@")[0] for addr in shared],
+                    me, settings.assistant_names,
+                )
+            count = len(woken | relayed)
+            labels = [f"{display_address(name)} (relay)" for name in relayed]
+            if count <= 8:
+                labels.extend(map(display_address, woken - relayed))
             out.append(
-                f"Woke {len(woken)} agent{'s' if len(woken) != 1 else ''}"
-                + (f": {', '.join(sorted(map(display_address, woken)))}." if 0 < len(woken) <= 8
-                   else ".")
+                f"Woke {count} agent{'s' if count != 1 else ''}"
+                + (f": {', '.join(sorted(labels))}." if labels else ".")
             )
             for addr in sorted(shared.keys() - woken):
                 out.append(f"{display_address(addr)} queued — no live watcher.")
