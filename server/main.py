@@ -24,6 +24,7 @@ from server.routers import (
 )
 from server.services import address_roles, project_alias, seat_homes
 from server.services.inbox_authz import decision as inbox_decision
+from server.services.display_names import validate_display_aliases
 from server.services.cleanup_task import (
     expiration_cleanup_loop,
     inbox_autoresolve_loop,
@@ -244,6 +245,7 @@ async def lifespan(app: FastAPI):
     # PROJECT-RENAME-1: request validators read the alias map from cache.
     await project_alias.refresh(force=True)
     await address_roles.refresh(force=True)
+    await validate_display_aliases()
     background_tasks.append(asyncio.create_task(_project_alias_refresh_loop()))
     yield
     logger.info("Shutting down")

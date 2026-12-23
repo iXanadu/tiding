@@ -1179,3 +1179,22 @@ async def test_seat_mail_between_grant_and_attach(respx_mock, monkeypatch, tmp_p
         assert await _run(args) == iw.EXIT_AUTH_FAILED
         restart = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert [e["id"] for e in restart if "id" in e] == ["inbox/7"]
+
+
+def test_mail_and_room_wake_render_display_names(capsys):
+    sender = {"from_": "coordinator@example-host", "from_principal": "coordinator"}
+    from engram_mcp.server import _format_inbox_message
+
+    message = _msg(1, **sender, authority=True, reply_address="operator-bot@example-host",
+                   **{"from": None, "to": "coordinator-2@example-host"})
+    _emit(message)
+    _emit_wake({"id": "wake/1", **sender})
+    mail, room = map(json.loads, capsys.readouterr().out.splitlines())
+    assert mail["from"] == room["from"] == "coordinator@example-host"
+    assert mail["sender_badge"] == "[peer: coordinator]"
+    assert room["from_principal"] == "coordinator"
+    assert mail["to"] == "coordinator-2@example-host"
+    assert "reply_address" not in mail
+    formatted = _format_inbox_message(message)
+    assert "→  coordinator-2@example-host" in formatted
+    assert "operator-bot" not in formatted

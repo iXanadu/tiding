@@ -9,6 +9,8 @@ return value, so guidance updates land on the next call after a server restart.
 
 from __future__ import annotations
 
+from server.services.display_names import display_address
+
 
 def derive_listen_set(reader_identity: str | None) -> list[str]:
     """APPROXIMATE a listen_set from a reader_identity. Fallback only.
@@ -58,7 +60,8 @@ def send_guidance(
     """
     approximate = not listen_set
     listen_set = listen_set or derive_listen_set(reader_identity)
-    ri_display = reader_identity or "(unknown)"
+    ri_display = display_address(reader_identity) or "(unknown)"
+    listen_set = [display_address(address) for address in listen_set]
     qualifier = (
         " (approximate — your bridge did not report it; a seat's project group "
         "and channels cannot be recovered from the identity string)"
@@ -101,6 +104,8 @@ def inbox_list_guidance(
     counts: dict | None = None,
 ) -> str:
     digest = _digest_line(counts)
+    reader_identity = display_address(reader_identity)
+    listen_set = [display_address(address) for address in listen_set]
     if msg_count == 0:
         open_n = (counts or {}).get("open", 0) or 0
         drained = counts and ((counts.get("resolved", 0) or 0) + (counts.get("superseded", 0) or 0))

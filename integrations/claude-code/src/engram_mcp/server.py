@@ -2601,14 +2601,14 @@ async def memory_whoami(project_dir: str = "") -> str:
         write = ", ".join(who.get("write_namespaces", [])) or "(none)"
         return (
             standby
-            + f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})\n"
+            + f"Principal: {who.get('display_name') or who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})\n"
             + f"Snapshot read grants: {read}\n"
             + f"Snapshot write grants on primary: {write}"
         )
     principal = _cache_principal(who)
     namespace = principal.namespace
     lines = [
-        f"Principal: {who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})",
+        f"Principal: {who.get('display_name') or who.get('name')} (type={who.get('type')}, admin={who.get('is_admin')})",
         f"Server: {settings.memory_api_url}",
         f"Config source: {CONFIG_SOURCE}",
         f"This bridge writes to namespace: {namespace}",
@@ -2802,8 +2802,9 @@ async def memory_roster(
     if result.get("status") != "ok":
         return f"Roster error: {result}"
     entries = result.get("entries", [])
+    team = result.get("team") or []
     directory = result.get("directory") or []
-    if not entries and not directory:
+    if not entries and not directory and not team:
         scope = channel or project or "any project"
         return (
             f"Roster empty for {scope} — no session has heartbeat. "
@@ -2988,6 +2989,13 @@ async def memory_roster(
             last_mail = row.get("last_mail_at") or "never"
             reachable.append(f"  {row['address']} ({kind}) last mail {last_mail}")
         head += "\n\nAlso reachable\n" + "\n".join(reachable)
+    if team:
+        members = []
+        for row in team:
+            address, holder = row["address"], row["holder"]
+            label = f"{address} (held by {holder})" if holder != address else address
+            members.append(f"  {label} last mail {row.get('last_mail_at') or 'never'}")
+        head = "Team\n" + "\n".join(members) + "\n\n" + head
     return _append_guidance(head, result)
 
 
@@ -3089,12 +3097,14 @@ async def memory_send(
         return result
     corrected_from = result.get("corrected_from")
     ids = result.get("ids")
+    shown = ", ".join(result.get("display_recipients") or []) or to
+    sender = result.get("display_sender") or reader_identity
     if ids:
-        head = f"Fan-out: sent {len(ids)} messages → {to} (from {reader_identity})"
+        head = f"Fan-out: sent {len(ids)} messages → {shown} (from {sender})"
     elif corrected_from:
-        head = f"Sent inbox message {result['id']} → (from {reader_identity})\n⚠️  Address auto-corrected: '{corrected_from}' was rewritten. See guidance below."
+        head = f"Sent inbox message {result['id']} → (from {sender})\n⚠️  Address auto-corrected: '{corrected_from}' was rewritten. See guidance below."
     else:
-        head = f"Sent inbox message {result['id']} → {to} (from {reader_identity})"
+        head = f"Sent inbox message {result['id']} → {shown} (from {sender})"
     return _append_guidance(head + leak_warning, result)
 
 
@@ -3288,7 +3298,7 @@ async def memory_reply(
     if parent is None:
         return f"Cannot reply: parent message {message_id} not found in this session's listen_set."
 
-    raw_from = parent.get("from_")
+    raw_from = parent.get("reply_address") or parent.get("from_")
     if not raw_from:
         # Label-less mail: some surfaces send without the self-asserted
         # `from` label (measured 2026-08-15 — an app DM composer), and the
@@ -3416,7 +3426,8 @@ async def memory_reply(
         reader_identity=reader_identity,
         project_dir=project_dir or None,
     )
-    shown = ", ".join(reply_to) if isinstance(reply_to, list) else reply_to
+    recipients = send_result.get("display_recipients") or reply_to
+    shown = ", ".join(recipients) if isinstance(recipients, list) else recipients
     if isinstance(reply_to, list):
         shown = f"{shown} (group of {len(reply_to)})"
     head = f"Replied to {message_id} → {shown} (thread {thread_id}); sent {send_result['id']}"

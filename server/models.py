@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
 from server.config import settings
+from server.services.display_names import display_address
 
 # KEY-NAME-NORMALIZE-1: names and aliases are compared after strip and lower
 # only, so they are limited to ASCII; a Unicode lookalike of a protected
@@ -195,6 +196,13 @@ class SenderBinding(BaseModel):
                 data.pop(field, None)
         return data
 
+    def display_sender(self, data: dict) -> dict:
+        for field in ("from_", "from_principal", "relayed_from", "from_seat",
+                      "from_project", "from_lane", "to"):
+            if field in data:
+                data[field] = display_address(data[field])
+        return data
+
     @property
     def legacy_sender_fields(self) -> tuple[str, ...]:
         return ()
@@ -206,6 +214,11 @@ class MemoryItem(SenderBinding):
     @model_serializer(mode="wrap")
     def serialize_sender_binding(self, handler):
         data = super().serialize_sender_binding(handler)
+        if self.scope == "inbox":
+            self.display_sender(data)
+            for field in ("user_id", "project"):
+                if field in data:
+                    data[field] = display_address(data[field])
         if data.get("from_") is None:
             data.pop("from_", None)
         return data
@@ -672,6 +685,7 @@ class WhoamiResponse(PrincipalResponse):
     # addressed by its principal name. Say so, with what it should listen on,
     # instead of leaving it to convention. A bridge session's seat may differ.
     inbox_address: str | None
+    display_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     listen_set: list[str]
     key_name: str | None = None
     key_kind: Literal["machine", "session"] = "machine"
@@ -861,6 +875,14 @@ class InboxSendRequest(BaseModel):
 
 
 class InboxMessage(SenderBinding):
+    @model_serializer(mode="wrap")
+    def serialize_sender_binding(self, handler):
+        data = self.display_sender(super().serialize_sender_binding(handler))
+        reply_address = self.from_ or self.from_principal
+        if reply_address and reply_address != (data.get("from_") or data.get("from_principal")):
+            data["reply_address"] = reply_address
+        return data
+
     @property
     def legacy_sender_fields(self) -> tuple[str, ...]:
         return ("from_principal", "from_project")
@@ -931,6 +953,8 @@ class InboxSendResponse(BaseModel):
     id: str                       # first (or only) message id — back-compat
     ids: list[str] | None = None  # all ids when 'to' was a list (fan-out)
     corrected_from: str | None = None
+    display_recipients: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    display_sender: str | None = Field(default=None, exclude_if=lambda value: value is None)
     guidance: str | None = None
     # Advisory only. A certified seat exit also warns on direct FYI mail.
     recipient_warnings: list[str] | None = None
@@ -1064,6 +1088,10 @@ class InboxWaitResponse(BaseModel):
 
 
 class WakeEvent(SenderBinding):
+    @model_serializer(mode="wrap")
+    def serialize_sender_binding(self, handler):
+        return self.display_sender(super().serialize_sender_binding(handler))
+
     @property
     def legacy_sender_fields(self) -> tuple[str, ...]:
         return ("from_principal",)
@@ -1297,15 +1325,19 @@ class RosterRequest(BaseModel):
     include_expired: bool = False
 
 
-class RosterDirectoryEntry(BaseModel):
+class RosterTeamEntry(BaseModel):
     address: str
-    kind: Literal["role", "mailbox"]
     holder: str
     last_mail_at: datetime | None
+
+
+class RosterDirectoryEntry(RosterTeamEntry):
+    kind: Literal["role", "mailbox"]
     last_read_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RosterResponse(BaseModel):
+    team: list[RosterTeamEntry] | None = Field(default=None, exclude_if=lambda value: value is None)
     status: str
     entries: list[RosterEntry]
     directory: list[RosterDirectoryEntry] | None = Field(

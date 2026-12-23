@@ -238,6 +238,14 @@ class Settings(BaseSettings):
     service_sender_principals: str = ""
     inbox_authz_mode: Literal["off", "report", "enforce"] = "off"
 
+    display_aliases: str = ""
+    team: str = ""
+
+    @property
+    def team_addresses(self) -> list[str]:
+        addresses = (part.strip().lower() for part in self.team.split(","))
+        return list(dict.fromkeys(address for address in addresses if address))
+
     @property
     def service_sender_names(self) -> set[str]:
         return {name.strip().lower() for name in self.service_sender_principals.split(",")
