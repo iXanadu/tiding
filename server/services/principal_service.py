@@ -83,6 +83,28 @@ class KeyNotFoundError(Exception):
     pass
 
 
+class AliasConflictError(Exception):
+    pass
+
+
+async def _lock_alias_spelling(conn, canonical: str) -> None:
+    # Take the table lock before checking reservations so a concurrent rename
+    # cannot insert an alias between the check and the write.
+    await conn.execute("LOCK TABLE principal_aliases IN ROW EXCLUSIVE MODE")
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"principal-alias/{canonical}",
+    )
+
+
+def _protected_alias_overrides(actor: dict | None) -> set[str]:
+    from server.auth import owner_relay_names
+
+    owner = settings.owner_principal_name.strip().lower()
+    if owner and (actor is None or actor.get("name") == owner):
+        return {owner} | owner_relay_names()
+    return set()
+
+
 # --- Row → dict helper ---
 
 def _principal_dict(row) -> dict:
@@ -139,6 +161,16 @@ async def create_principal(
 
     try:
         async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("LOCK TABLE principals IN ROW EXCLUSIVE MODE")
+            await _lock_alias_spelling(conn, name)
+            if await conn.fetchval("""
+                SELECT EXISTS(
+                    SELECT 1 FROM principal_aliases a JOIN principals p ON p.id = a.principal_id
+                    WHERE lower(btrim(a.alias)) = $1
+                      AND (a.source = 'rename' OR NOT (p.name = ANY($2::text[])))
+                )
+            """, name, list(_protected_alias_overrides(actor))):
+                raise AliasConflictError
             row = await conn.fetchrow(
                 """
                 INSERT INTO principals (name, type, is_admin, password_hash,
@@ -237,7 +269,7 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
                    k.bound_nonce, k.parent_key_id,
                    parent.name AS parent_key_name,
                    ARRAY(SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names
-                         WHERE name = p.name AND k.kind = 'machine' ORDER BY alias) AS rename_aliases
+                         WHERE name = p.name ORDER BY alias) AS rename_aliases
             FROM (
                 WITH indexed AS (
                     SELECT * FROM principal_keys WHERE token_lookup = $1
@@ -649,15 +681,14 @@ async def protected_alias_targets(
 async def add_alias(
     principal_name: str, alias: str, source: str, *,
     reserved_principals: Collection[str] = (),
+    allow_reassignment: bool = True,
+    protected_alias_overrides: Collection[str] = (),
 ) -> dict | None:
     """Add or reassign an alias. Returns alias dict or None if principal not found."""
     pool = await get_pool()
     canonical = alias.strip().lower()
     async with pool.acquire() as conn, conn.transaction():
-        # Serialize reservations across spelling and source, including first inserts.
-        await conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"principal-alias/{canonical}",
-        )
+        await _lock_alias_spelling(conn, canonical)
         if reserved_principals and await _matching_protected_alias_targets(
             conn, canonical, reserved_principals,
         ):
@@ -667,6 +698,16 @@ async def add_alias(
         )
         if not principal:
             return None
+        if await conn.fetchval("""
+            SELECT EXISTS(
+                SELECT 1 FROM principal_aliases a JOIN principals p ON p.id = a.principal_id
+                WHERE lower(btrim(a.alias)) = $1 AND a.principal_id <> $2
+                  AND (a.source = 'rename' OR NOT (
+                      ($3 AND a.alias = $4 AND a.source = $5) OR p.name = ANY($6::text[])
+                  ))
+            )
+        """, canonical, principal["id"], allow_reassignment, alias, source, list(protected_alias_overrides)):
+            raise AliasConflictError
         row = await conn.fetchrow(
             """
             INSERT INTO principal_aliases (principal_id, alias, source)
@@ -693,6 +734,20 @@ async def remove_alias(
     alias is deletable — the API path names a principal, and deleting some
     OTHER principal's alias through it is a hijack (2026-07-21 audit)."""
     pool = await get_pool()
+    if source == "rename" and principal_name:
+        canonical = alias.strip().lower()
+        async with pool.acquire() as conn, conn.transaction():
+            await _lock_alias_spelling(conn, canonical)
+            result = await conn.execute("""
+                DELETE FROM principal_aliases a USING principals p
+                WHERE p.name = $1 AND a.principal_id = p.id AND lower(btrim(a.alias)) = $2
+                  AND EXISTS (
+                      SELECT 1 FROM principal_aliases r
+                      WHERE r.principal_id = p.id AND lower(btrim(r.alias)) = $2
+                        AND r.source = 'rename'
+                  )
+            """, principal_name, canonical)
+        return result != "DELETE 0"
     clauses = ["alias = $1"]
     params: list = [alias]
     idx = 2
@@ -711,7 +766,7 @@ async def remove_alias(
             f"DELETE FROM principal_aliases WHERE {' AND '.join(clauses)}", *params
         )
     # asyncpg returns "DELETE N"
-    return not result.endswith("0")
+    return result != "DELETE 0"
 
 
 async def resolve_alias(alias: str, source: str | None = None) -> dict | None:

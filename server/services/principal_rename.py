@@ -40,7 +40,7 @@ async def rename(old, new, *, dry_run, keep_alias, actor, authorize):
         other_grants = [row["name"] for row in grants if row["name"] != old]
         counts = dict(await conn.fetchrow("""
             SELECT
-                (SELECT count(*) FROM memories WHERE namespace = $1
+                (SELECT count(*) FROM memories WHERE namespace = $1 OR owner = $1 OR custodian = $1
                     OR (scope = 'seat' AND metadata->>'claimant_principal' = $1)) AS memories,
                 (SELECT count(*) FROM memories WHERE scope = 'seat'
                     AND metadata->>'claimant_principal' = $1) AS live_seats,
@@ -50,8 +50,7 @@ async def rename(old, new, *, dry_run, keep_alias, actor, authorize):
                 (SELECT count(*) FROM address_roles WHERE holder = $1) AS address_roles,
                 (SELECT count(*) FROM address_role_history WHERE ended_at IS NULL
                     AND role IN (SELECT role FROM address_roles WHERE holder = $1))
-                    + (SELECT count(*) FROM address_roles
-                       WHERE holder = $1 AND role <> $2) AS address_role_history,
+                    + (SELECT count(*) FROM address_roles WHERE holder = $1) AS address_role_history,
                 (SELECT count(*) FROM principal_aliases
                     WHERE principal_id = $3 AND source = 'rename' AND alias = $2)
                     + CASE WHEN $4 AND NOT EXISTS (
@@ -78,21 +77,46 @@ async def _check_conflicts(conn, old, new, principal_id, keep_alias):
     alias_names = [old, new] if keep_alias else [new]
     if await conn.fetchval("""
         SELECT EXISTS(SELECT 1 FROM principal_aliases
-                      WHERE lower(alias) = ANY($1::text[]) AND principal_id <> $2)
-    """, alias_names, principal_id):
+                      WHERE principal_id <> $2 AND (
+                          lower(btrim(alias)) = ANY($1::text[])
+                          OR (split_part(lower(btrim(alias)), '@', 1) = $3
+                              AND split_part(btrim(alias), '@', 2) <> '')
+                      ))
+    """, alias_names, principal_id, new):
         raise Conflict("principal_alias_conflict")
     if await conn.fetchval("""
         SELECT EXISTS(SELECT 1 FROM address_roles
-                      WHERE role = ANY($1::text[]) AND holder <> $2)
-    """, alias_names, old):
+                      WHERE holder <> $2 AND (
+                          role = ANY($1::text[])
+                          OR (split_part(role, '@', 1) = $3 AND split_part(role, '@', 2) <> '')
+                      ))
+    """, alias_names, old, new):
         raise Conflict("address_role_conflict")
     if await conn.fetchval("""
-        SELECT EXISTS(
-            SELECT 1 FROM memories source JOIN memories target USING (key, scope, user_id)
-            WHERE source.namespace = $1 AND target.namespace = $2
-        )
-    """, old, new):
+        SELECT EXISTS(SELECT 1 FROM principals WHERE id <> $2
+                      AND ($1 = ANY(read_namespaces) OR $1 = ANY(write_namespaces)))
+    """, new, principal_id):
+        raise Conflict("namespace_grant_conflict")
+    if await conn.fetchval("""
+        SELECT EXISTS(SELECT 1 FROM memories WHERE namespace = $1)
+    """, new):
         raise Conflict("memory_namespace_conflict")
+    if await conn.fetchval("""
+        SELECT EXISTS(
+            SELECT 1 FROM seat_claimants
+            WHERE claimant <> $2 AND (
+                (seat = $1 AND host <> '')
+                OR (split_part(seat, '@', 1) = $1 AND split_part(seat, '@', 2) <> '')
+            )
+            UNION ALL
+            SELECT 1 FROM memories
+            WHERE scope = 'seat' AND metadata->>'claimant_principal' <> $2 AND (
+                (key = 'seat/' || $1 AND metadata->>'host' <> '')
+                OR (split_part(key, '@', 1) = 'seat/' || $1 AND split_part(key, '@', 2) <> '')
+            )
+        )
+    """, new, old):
+        raise Conflict("seat_claimant_conflict")
 
 
 async def _apply(conn, old, new, principal_id, keep_alias, actor):
@@ -110,7 +134,13 @@ async def _apply(conn, old, new, principal_id, keep_alias, actor):
         SET metadata = jsonb_set(metadata, '{claimant_principal}', to_jsonb($2::text))
         WHERE scope = 'seat' AND metadata->>'claimant_principal' = $1
     """, old, new)
-    await conn.execute("UPDATE memories SET namespace = $2 WHERE namespace = $1", old, new)
+    await conn.execute("""
+        UPDATE memories
+        SET namespace = CASE WHEN namespace = $1 THEN $2 ELSE namespace END,
+            owner = CASE WHEN owner = $1 THEN $2 ELSE owner END,
+            custodian = CASE WHEN custodian = $1 THEN $2 ELSE custodian END
+        WHERE namespace = $1 OR owner = $1 OR custodian = $1
+    """, old, new)
     await conn.execute("""
         UPDATE mail_signal
         SET principal = CASE WHEN principal = $1 THEN $2 ELSE principal END,
@@ -122,7 +152,6 @@ async def _apply(conn, old, new, principal_id, keep_alias, actor):
         UPDATE address_role_history SET ended_at = NOW()
         WHERE ended_at IS NULL AND role IN (SELECT role FROM address_roles WHERE holder = $1)
     """, old)
-    await conn.execute("DELETE FROM address_roles WHERE role = $2 AND holder = $1", old, new)
     await conn.execute("""
         WITH moved AS (
             UPDATE address_roles SET holder = $2, assigned_by = $3, assigned_at = NOW()

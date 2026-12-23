@@ -2,12 +2,13 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 
+import asyncpg
 import pytest
 import pytest_asyncio
 
 from server.config import settings
 from server.routers.principals import OWNER_REQUIRED
-from server.services import address_roles, mail_signal, principal_rename
+from server.services import address_roles, mail_signal
 from server.services import principal_service as ps
 from server.services.memory_service import INBOX_NAMESPACE
 
@@ -46,13 +47,14 @@ async def mailbox(db_pool, monkeypatch):
             await conn.execute("DELETE FROM seat_claimants WHERE seat LIKE $1", pattern)
             await conn.execute(
                 "DELETE FROM memories WHERE user_id LIKE $1 OR key LIKE 'seat/' || $1 "
-                "OR namespace IN ($2, $3)", pattern, old, new,
+                "OR project LIKE $1 OR namespace IN ($2, $3)", pattern, old, new,
             )
             await conn.execute(
                 "DELETE FROM audit_log WHERE principal_id IN "
                 "(SELECT id FROM principals WHERE name LIKE $1)", pattern,
             )
             await conn.execute("DELETE FROM request_log WHERE principal LIKE $1", pattern)
+            await conn.execute("DELETE FROM lesson_reads WHERE principal LIKE $1", pattern)
             await conn.execute("DELETE FROM principals WHERE name LIKE $1", pattern)
         address_roles.invalidate_cache()
 
@@ -88,9 +90,9 @@ async def seed(client, pool, box):
 async def snapshot(pool, box):
     filters = {
         "principals": "name LIKE $1",
-        "principal_aliases": "alias LIKE $1",
+        "principal_aliases": "lower(alias) LIKE $1",
         "principal_keys": "principal_id IN (SELECT id FROM principals WHERE name LIKE $1)",
-        "memories": "namespace LIKE $1 OR user_id LIKE $1 OR key LIKE 'seat/' || $1",
+        "memories": "namespace LIKE $1 OR user_id LIKE $1 OR key LIKE 'seat/' || $1 OR project LIKE $1",
         "seat_claimants": "seat LIKE $1",
         "mail_signal": "address LIKE $1",
         "address_roles": "role LIKE $1",
@@ -114,7 +116,7 @@ async def snapshot(pool, box):
 EXPECTED_COUNTS = {
     "principals": 2, "principal_aliases": 1, "memories": 2, "live_seats": 1,
     "seat_claimants": 2, "mail_signal": 1, "address_roles": 2,
-    "address_role_history": 3, "audit_log": 1,
+    "address_role_history": 4, "audit_log": 1,
 }
 
 
@@ -130,19 +132,37 @@ async def test_dry_run_reports_counts_and_changes_nothing(client, db_pool, mailb
     assert await snapshot(db_pool, mailbox) == before
 
 
-async def test_failed_audit_rolls_back_every_table(client, db_pool, mailbox, monkeypatch):
+@pytest.mark.parametrize("statement", [
+    "UPDATE principals",
+    "UPDATE seat_claimants",
+    "UPDATE memories SET metadata",
+    "UPDATE memories SET namespace",
+    "UPDATE mail_signal",
+    "UPDATE address_role_history",
+    "WITH moved AS ( UPDATE address_roles",
+    "DELETE FROM principal_aliases",
+    "INSERT INTO principal_aliases",
+    "INSERT INTO audit_log",
+])
+async def test_failed_rename_statement_rolls_back_every_table(
+    client, db_pool, mailbox, monkeypatch, statement,
+):
     await seed(client, db_pool, mailbox)
+    await ps.add_alias(mailbox.old, mailbox.new, "rename")
     before = await snapshot(db_pool, mailbox)
 
-    async def fail_audit(conn, *args):
-        assert await conn.fetchval(
-            "SELECT name FROM principals WHERE id = $1", mailbox.principals["old"]["id"],
-        ) == mailbox.new
-        raise RuntimeError("injected audit failure")
+    execute = asyncpg.Connection.execute
 
-    monkeypatch.setattr(principal_rename, "write_audit", fail_audit)
-    with pytest.raises(RuntimeError, match="injected audit failure"):
-        await rename(client, mailbox)
+    async def execute_then_fail(conn, query, *args, **kwargs):
+        result = await execute(conn, query, *args, **kwargs)
+        if " ".join(query.split()).startswith(statement):
+            raise RuntimeError("injected rename failure")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncpg.Connection, "execute", execute_then_fail)
+        with pytest.raises(RuntimeError, match="injected rename failure"):
+            await rename(client, mailbox)
     assert await snapshot(db_pool, mailbox) == before
 
 
@@ -170,6 +190,57 @@ async def test_conflicts_are_typed_and_leave_state_unchanged(client, db_pool, ma
         assert response.status_code == 409, response.text
         assert response.json() == {"detail": {"code": conflict}}
     assert await snapshot(db_pool, box) == before
+
+
+@pytest.mark.parametrize(("reservation", "code"), [
+    ("destination_only_memory", "memory_namespace_conflict"),
+    ("distinct_project", "memory_namespace_conflict"),
+    ("read_namespaces", "namespace_grant_conflict"),
+    ("write_namespaces", "namespace_grant_conflict"),
+    ("host_alias", "principal_alias_conflict"),
+    ("host_role", "address_role_conflict"),
+    ("live_seat", "seat_claimant_conflict"),
+    ("durable_seat", "seat_claimant_conflict"),
+])
+async def test_destination_reservations_refuse_rename(client, db_pool, mailbox, reservation, code):
+    box = mailbox
+    qualified = box.new + "@example-host"
+    if reservation == "destination_only_memory":
+        await db_pool.execute("""
+            INSERT INTO memories (namespace, key, scope, value)
+            VALUES ($1, 'unrelated', 'shared', '')
+        """, box.new)
+    elif reservation == "distinct_project":
+        await db_pool.execute("""
+            INSERT INTO memories (namespace, key, scope, project, value)
+            VALUES ($1, 'sample', 'project', $1, ''), ($2, 'sample', 'project', $2, '')
+        """, box.old, box.new)
+    elif reservation in {"read_namespaces", "write_namespaces"}:
+        await ps.update_principal(box.peer, **{reservation: [box.old, box.new]})
+    elif reservation == "host_alias":
+        await ps.add_alias(box.peer, qualified.upper(), "test")
+    elif reservation == "host_role":
+        await db_pool.execute(
+            "INSERT INTO address_roles (role, holder) VALUES ($1, $2)", qualified, box.peer,
+        )
+    elif reservation == "live_seat":
+        await db_pool.execute("""
+            INSERT INTO memories (namespace, key, scope, project, value, metadata)
+            VALUES ($1, 'seat/' || $2, 'seat', $2, '', jsonb_build_object(
+                'claimant_principal', $3::text, 'host', 'example-host'))
+        """, INBOX_NAMESPACE, box.new, box.peer)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE seat = $1", box.new)
+    else:
+        await db_pool.execute("""
+            INSERT INTO seat_claimants (namespace, seat, project, claimant, host)
+            VALUES ($1, $2, $2, $3, 'example-host')
+        """, INBOX_NAMESPACE, box.new, box.peer)
+    before = await snapshot(db_pool, box)
+    for dry_run in (True, False):
+        response = await rename(client, box, dry_run=dry_run)
+        assert response.status_code == 409, response.text
+        assert response.json() == {"detail": {"code": code}}
+        assert await snapshot(db_pool, box) == before
 
 
 async def test_admin_and_protected_name_checks(client, mailbox, monkeypatch):
@@ -219,6 +290,7 @@ async def test_rename_updates_tables_and_preserves_credentials_and_mail(
     old_bare = await send(client, box, "peer", box.old)
     old_qualified = await send(client, box, "peer", box.old + host)
     sent = await send(client, box, "old", box.peer)
+    await ps.add_alias(box.old, box.old.upper(), "legacy")
     before = await snapshot(db_pool, box)
 
     response = await rename(client, box, new=f" {box.new.upper()} ")
@@ -249,11 +321,13 @@ async def test_rename_updates_tables_and_preserves_credentials_and_mail(
     assert after["mail_signal"][0] == {
         **before["mail_signal"][0], "address": box.new, "principal": box.new,
     }
-    assert [(row["role"], row["holder"]) for row in after["address_roles"]] == [(box.role, box.new)]
+    roles = {(box.role, box.new), (box.new, box.new)}
+    assert {(row["role"], row["holder"]) for row in after["address_roles"]} == roles
     assert {(row["role"], row["holder"]) for row in after["address_role_history"]
-            if row["ended_at"] is None} == {(box.role, box.new)}
-    alias, = after["principal_aliases"]
+            if row["ended_at"] is None} == roles
+    alias, = [row for row in after["principal_aliases"] if row["source"] == "rename"]
     assert (alias["alias"], alias["source"], alias["principal_id"]) == (box.old, "rename", expected_principal)
+    assert [row for row in after["principal_aliases"] if row["source"] == "legacy"] == before["principal_aliases"]
     audit, = [row for row in after["audit_log"] if row["action"] == "principal.rename"]
     assert audit["principal_id"] == box.principals["admin"]["id"]
     assert audit["target_principal_id"] == expected_principal
@@ -295,6 +369,7 @@ async def test_rename_updates_tables_and_preserves_credentials_and_mail(
         json={"alias": box.old, "source": "rename"},
     )
     assert response.status_code == 200, response.text
+    assert not await ps.list_aliases(box.new)
     await send(client, box, "peer", box.old + host)
     listing = await inbox(client, box, box.new, [box.new, box.new + host, box.old, box.old + host])
     assert set(listing["refused_addresses"]) == {box.old, box.old + host}
@@ -305,11 +380,10 @@ async def test_rename_updates_tables_and_preserves_credentials_and_mail(
 async def test_rename_round_trip_removes_the_consumed_alias(client, db_pool, mailbox):
     box = mailbox
     signal = await seed(client, db_pool, box)
-    await address_roles.unassign(box.new)
     before = await snapshot(db_pool, box)
     old_mail = await send(client, box, "peer", box.old)
     assert (await rename(client, box)).status_code == 200
-    await send(client, box, "peer", box.new)
+    new_mail = await send(client, box, "peer", box.new)
 
     response = await rename(client, box, old=box.new, new=box.old, keep_alias=False)
     assert response.status_code == 200, response.text
@@ -318,13 +392,122 @@ async def test_rename_round_trip_removes_the_consumed_alias(client, db_pool, mai
     for table in ("principal_aliases", "principal_keys", "seat_claimants", "mail_signal"):
         assert after[table] == before[table]
     assert [row for row in after["memories"] if row["scope"] != "inbox"] == before["memories"]
-    assert [(row["role"], row["holder"]) for row in after["address_roles"]] == [(box.role, box.old)]
+    assert {(row["role"], row["holder"]) for row in after["address_roles"]} == {
+        (row["role"], row["holder"]) for row in before["address_roles"]
+    }
     for row in after["principals"]:
         original = next(p for p in before["principals"] if p["id"] == row["id"])
         assert {k: v for k, v in row.items() if k != "updated_at"} == {
             k: v for k, v in original.items() if k != "updated_at"
         }
-    assert [row["id"] for row in (await inbox(client, box, box.old, [box.old]))["messages"]] == [old_mail]
-    assert (await client.get(signal)).json()["pending"] == 1
+    assert {row["id"] for row in (await inbox(client, box, box.old, [box.old]))["messages"]} == {
+        old_mail, new_mail,
+    }
+    assert (await client.get(signal)).json()["pending"] == 2
     whoami = await client.get("/whoami", headers=box.headers["old"])
     assert whoami.json()["name"] == box.old
+
+
+@pytest.mark.parametrize("source", ["rename", "legacy"])
+async def test_alias_reserves_spelling_against_principal_creation_and_other_aliases(
+    client, db_pool, mailbox, monkeypatch, source,
+):
+    box = mailbox
+    caller = "admin"
+    if source == "rename":
+        monkeypatch.setattr(settings, "owner_principal_name", box.owner)
+        monkeypatch.setattr(settings, "owner_relay_principals", box.new)
+        caller = "owner"
+        assert (await rename(client, box, caller=caller)).status_code == 200
+        alias = box.old
+    else:
+        alias = box.prefix + "legacy"
+        await ps.add_alias(box.old, alias, source)
+    before = await snapshot(db_pool, box)
+    requests = [
+        ("/admin/principals", {"name": alias.upper(), "type": "human"}),
+        (f"/admin/principals/{box.peer}/aliases", {"alias": alias, "source": source}),
+        (f"/admin/principals/{box.peer}/aliases", {"alias": alias.upper(), "source": "other"}),
+    ]
+    for path, payload in requests:
+        response = await client.post(path, headers=box.headers[caller], json=payload)
+        assert response.status_code == 409, response.text
+        assert response.json() == {"detail": {"code": "principal_alias_conflict"}}
+        assert await snapshot(db_pool, box) == before
+
+
+async def test_rename_moves_memory_authorship_and_custody_but_preserves_history(client, db_pool, mailbox):
+    box = mailbox
+    await seed(client, db_pool, box)
+    project = box.prefix + "project"
+    body = {"namespace": box.old, "key": "owned", "scope": "project",
+            "project": project, "value": "original"}
+    response = await client.post("/memory/set", headers=box.headers["old"], json=body)
+    assert response.status_code == 200, response.text
+    await db_pool.execute("""
+        INSERT INTO memories (namespace, key, scope, project, value, owner, custodian)
+        VALUES ($1, 'owned', 'project', $2, 'other project', $3, NULL),
+               ($4, 'custody', 'project', $5, '', $6, $3)
+    """, box.old, project + "-other", box.old, INBOX_NAMESPACE, project, box.peer)
+    await db_pool.execute("""
+        UPDATE mail_signal SET issued_by = $1 WHERE address = $1
+    """, box.old)
+    await db_pool.execute("""
+        INSERT INTO address_role_history (role, holder, ended_at) VALUES ($1, $2, NOW())
+    """, box.role, box.old)
+    log_id = await db_pool.fetchval("""
+        INSERT INTO request_log (principal, method, path, status, duration_ms)
+        VALUES ($1, 'POST', '/memory/set', 200, 0) RETURNING id
+    """, box.old)
+    read_id = await db_pool.fetchval("""
+        INSERT INTO lesson_reads (principal, key, how) VALUES ($1, 'example', 'get') RETURNING id
+    """, box.old)
+    before = await snapshot(db_pool, box)
+    response = await rename(client, box)
+    assert response.status_code == 200, response.text
+    assert response.json()["counts"]["memories"] == 5
+    after = await snapshot(db_pool, box)
+    assert {(row["project"], row["namespace"], row["owner"], row["custodian"])
+            for row in after["memories"] if row["key"] in {"owned", "custody"}} == {
+        (project, box.new, box.new, None),
+        (project + "-other", box.new, box.new, None),
+        (project, INBOX_NAMESPACE, box.peer, box.new),
+    }
+    assert after["mail_signal"][0]["issued_by"] == box.old
+    assert await db_pool.fetchval("SELECT principal FROM request_log WHERE id = $1", log_id) == box.old
+    assert await db_pool.fetchval("SELECT principal FROM lesson_reads WHERE id = $1", read_id) == box.old
+    ended, = [row for row in before["address_role_history"] if row["ended_at"]]
+    assert ended in after["address_role_history"]
+
+    response = await client.post("/memory/set", headers=box.headers["old"], json={
+        **body, "namespace": box.new, "value": "updated",
+    })
+    assert response.status_code == 200, response.text
+    assert await db_pool.fetchval("""
+        SELECT value FROM memories WHERE namespace = $1 AND key = 'owned' AND project = $2
+    """, box.new, project) == "updated"
+
+
+async def test_session_key_lists_rename_alias_mail(client, mailbox, monkeypatch):
+    box = mailbox
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", f"{box.old},{box.new}")
+    await ps.update_principal(box.old, write_namespaces=[box.old, settings.primary_namespace])
+    issued = await client.post("/session/credentials", headers=box.headers["old"], json={
+        "project": box.prefix + "project", "session_key": "example",
+    })
+    assert issued.status_code == 200, issued.text
+    child_headers = {"Authorization": f"Bearer {issued.json()['raw_token']}"}
+    host = "@example-host"
+    old_bare = await send(client, box, "peer", box.old)
+    old_qualified = await send(client, box, "peer", box.old + host)
+    assert (await rename(client, box)).status_code == 200
+    whoami = await client.get("/whoami", headers=child_headers)
+    assert whoami.status_code == 200, whoami.text
+    assert whoami.json()["name"] == box.new
+    assert whoami.json()["key_kind"] == "session"
+    response = await client.post("/memory/inbox", headers=child_headers, json={
+        "listen_set": [box.new, box.new + host], "reader_identity": box.new,
+    })
+    assert response.status_code == 200, response.text
+    assert {row["id"] for row in response.json()["messages"]} == {old_bare, old_qualified}

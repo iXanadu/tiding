@@ -159,26 +159,31 @@ a protected principal or rename another principal to a protected name.
    `other_principals_with_namespace_grants`, then send the same request
    with `"dry_run":false`. The default `"keep_alias":true` keeps old
    addresses readable alongside the new ones. Existing bearer keys still
-   work. A same-holder role matching the new name is retired because the
-   principal now holds that address directly.
+   work for machine and session credentials. A role matching the new name
+   stays assigned when the renamed principal already holds it. The destination
+   must have an empty memory namespace, no read or write grants from other
+   principals, and no address held by another principal, including on a
+   specific host.
 2. **Switch clients.** Update the principal name, memory namespace, and
    mail addresses in client configuration. Check `GET /whoami` with an
    existing bearer. Coordinate changes to any server configuration that
-   names the principal, especially owner, relay, or service sender settings.
+   names the principal, including owner, relay, service sender, and
+   session-key settings.
 3. **Watch.** Verify that clients read the migrated namespace and receive
    mail at the new address. Check any existing mail signal. Listening on
    the new name also reads the old name with the same host qualifier, if
    supplied.
 4. **Retire the alias.** Send `DELETE /admin/principals/new-name/aliases`
-   with `{"alias":"old-name","source":"rename"}`. Mail stored under the old
-   address then stops appearing in the renamed principal's inbox and signal.
+   with `{"alias":"old-name","source":"rename"}`. This removes all aliases
+   of that spelling held by the renamed principal. Mail stored under the old
+   address then stops appearing in its inbox and signal.
 
 To reverse the rename, first preview a rename from `new-name` to
 `old-name`, then run it with `"dry_run":false,"keep_alias":false`.
 This consumes the temporary alias and moves the current namespace and
-grants back, including any data and grants added under the new name.
-Mail remains filed under its delivery address. Reassign any retired role
-that you need again.
+grants back, including any data and grants added under the new name. Roles
+return to the original holder name. Mail remains filed under its delivery
+address.
 
 ## Server-issued session credentials
 

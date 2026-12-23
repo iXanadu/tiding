@@ -117,6 +117,7 @@ async def _bootstrap_admin():
         return
 
     from server.services.principal_service import (
+        AliasConflictError,
         TokenConflictError,
         create_principal,
         list_principals,
@@ -148,6 +149,12 @@ async def _bootstrap_admin():
             "(retired or not an admin), so no admin was created. To recover: "
             "rename that row (UPDATE principals SET name = '_bootstrap-retired' "
             "WHERE name = '_bootstrap'), set a new ENGRAM_API_TOKEN, and restart."
+        )
+        return
+    except AliasConflictError:
+        logger.error(
+            "No active admin, and a principal alias reserves '_bootstrap', "
+            "so no admin was created. Retire that alias or restore an admin principal."
         )
         return
     except TokenConflictError:

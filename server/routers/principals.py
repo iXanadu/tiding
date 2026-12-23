@@ -127,6 +127,8 @@ async def create_principal(
             read_namespaces=req.read_namespaces,
             write_namespaces=req.write_namespaces,
         )
+    except ps.AliasConflictError:
+        raise HTTPException(status_code=409, detail={"code": "principal_alias_conflict"}) from None
     except asyncpg.UniqueViolationError:
         raise HTTPException(status_code=409, detail="Principal already exists.") from None
     response.headers["Cache-Control"] = "no-store"
@@ -302,13 +304,18 @@ async def add_alias(
     target = await _mutation_target(name, _caller)
     _require_owner_for_protected_principal(req.alias.lower(), _caller)
     owner, protected = _protected_principals()
+    is_owner = (_caller or {}).get("name") == owner
     try:
         alias = await ps.add_alias(
             target, req.alias, req.source,
-            reserved_principals=protected if (_caller or {}).get("name") != owner else (),
+            reserved_principals=() if is_owner else protected,
+            allow_reassignment=False,
+            protected_alias_overrides=protected if is_owner else (),
         )
     except ps.ProtectedAliasError:
         raise HTTPException(status_code=403, detail=OWNER_REQUIRED) from None
+    except ps.AliasConflictError:
+        raise HTTPException(status_code=409, detail={"code": "principal_alias_conflict"}) from None
     if not alias:
         raise HTTPException(status_code=404, detail=f"Principal '{name}' not found.")
     return AliasResponse(**alias)
