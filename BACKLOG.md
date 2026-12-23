@@ -697,6 +697,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   list already loaded with the token and skip the lookup when it is empty.
   · Status: OPEN · Root: inbox read scope · Found: source review
 
+- **ASSISTANT-CLASS-2** *(DEGRADING, review 2026-12-23)* A send to a
+  personal assistant now reports the relay wake, but the send result can
+  still warn that the assistant's last heartbeat is old ("do not expect a
+  reply"), because assistants keep stale presence rows by design. The
+  relay sentence is also added to every send's guidance while the setting
+  is on. Fix: skip the liveness warning for assistants with a live mail
+  signal; add the relay sentence only when an assistant is a recipient.
+  · Status: OPEN · Root: send result advisories · Found: source review
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot

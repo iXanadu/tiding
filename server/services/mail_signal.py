@@ -210,6 +210,34 @@ async def lookup_signal(raw_key: str) -> dict | None:
     return _row(r) if r else None
 
 
+async def waking_assistants(
+    conn: Connection, recipients: list[str], sender: str, assistants: list[str],
+) -> set[str]:
+    rows = await conn.fetch(
+        f"""
+        SELECT s.principal, split_part(s.address, '@', 1) AS mailbox,
+               ARRAY(SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names
+                     WHERE name = s.principal) AS aliases
+        FROM mail_signal s JOIN principals p ON p.name = s.principal
+        WHERE s.revoked_at IS NULL AND p.active AND s.principal = ANY($1::text[])
+        """,
+        assistants,
+    )
+    destinations = {addr: address_roles.holder(addr) or addr for addr in recipients}
+    woken = set()
+    for row in rows:
+        principal, mailbox = row["principal"], row["mailbox"]
+        mailboxes = {mailbox, *address_roles.roles_held_by(mailbox)}
+        if mailbox == principal:
+            mailboxes.update(row["aliases"])
+        if sender not in mailboxes and any(
+            addr in mailboxes and holder in {principal, *row["aliases"]}
+            for addr, holder in destinations.items()
+        ):
+            woken.add(principal)
+    return woken
+
+
 async def signal_state(address: str, *, principal: str | None = None) -> dict:
     """``{cursor, pending, latest_at}`` for one address. See module docstring."""
     address = address.strip().lower()

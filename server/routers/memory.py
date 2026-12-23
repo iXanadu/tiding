@@ -1223,6 +1223,8 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 f"Fan-out: delivered to {len(corrected)} recipients "
                 f"({', '.join(shown_recipients)}). Each got its own message id."
             )
+        if _settings.assistant_names:
+            guidance += "\nThe mail relay wakes assistants with live signals on waking mail."
         # Tell the sender NOW if a recipient that expects to be woken is not
         # there. The data has always been one query away at exactly this
         # moment; nothing looked. A peer divided work with a counterparty

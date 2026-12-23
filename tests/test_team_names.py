@@ -195,3 +195,75 @@ async def test_startup_display_alias_collision_guard(client, db_pool, mailboxes,
         assert response.json()["inbox_address"] == expected
     warnings = [record for record in caplog.records if record.name == display_names.__name__]
     assert len(warnings) == (0 if collision == "own role" else 1)
+
+
+async def test_assistant_team_fallback_preserves_order_and_explicit_team(client, mailboxes, monkeypatch):
+    names, headers = mailboxes
+    bot, research = names["bot"], names["research"]
+    monkeypatch.setenv("ENGRAM_ASSISTANT_PRINCIPALS", f" {research.upper()}, ,{bot}, {research}")
+    monkeypatch.setattr(settings, "assistant_principals", type(settings)().assistant_principals)
+    monkeypatch.setattr(settings, "team", "")
+    roster = await post(client, "roster", headers["reader"])
+    assert [item["address"] for item in roster["team"]] == [research, bot]
+
+    monkeypatch.setattr(settings, "team", names["lead"])
+    roster = await post(client, "roster", headers["reader"])
+    assert [item["address"] for item in roster["team"]] == [names["lead"]]
+
+
+async def test_assistant_signal_send_and_reply(client, db_pool, mailboxes, monkeypatch):
+    from server.services.mail_signal import issue_signal, revoke_signal
+
+    names, headers = mailboxes
+    bot, lead, reader = (names[label] for label in ("bot", "lead", "reader"))
+    await issue_signal(bot, bot, None)
+    try:
+        monkeypatch.setattr(settings, "assistant_principals", "")
+        unclassified = await post(client, "send", headers["reader"], to=bot, body="Hello")
+        assert unclassified["cost_warnings"] == ["Woke 0 agents."]
+        assert "mail relay wakes assistants" not in unclassified["guidance"]
+
+        monkeypatch.setattr(settings, "assistant_principals", bot)
+        sent = await post(client, "send", headers["reader"], to=lead, body="Action", intent="action")
+        assert sent["cost_warnings"] == [f"Woke 1 agent: {bot} (relay)."]
+        assert "mail relay wakes assistants" in sent["guidance"]
+
+        fyi = await post(client, "send", headers["reader"], to=bot, body="FYI", intent="fyi")
+        assert fyi["cost_warnings"] == ["Woke 0 agents (fyi) — delivered for their next turn."]
+
+        parent = await post(client, "send", headers["bot"], to=reader, body="Question")
+        reply = await post(client, "send", headers["reader"], to=bot, body="Answer",
+                           in_reply_to=parent["id"], intent="action")
+        assert reply["cost_warnings"] == [f"Woke 1 agent: {bot} (relay)."]
+
+        await revoke_signal(bot)
+        revoked = await post(client, "send", headers["reader"], to=bot, body="Action", intent="action")
+        assert revoked["cost_warnings"] == ["Woke 0 agents."]
+    finally:
+        await db_pool.execute("DELETE FROM mail_signal WHERE address = $1", bot)
+
+
+async def test_assistant_old_presence_has_no_seat_status(client, db_pool, mailboxes, monkeypatch):
+    names, headers = mailboxes
+    bot, reader = names["bot"], names["reader"]
+    for name in bot, reader:
+        await presence_update(identity=name, project=name, state="running",
+                              session_nonce="first")
+        await presence_update(identity=name, project=name, state="running",
+                              session_nonce="second")
+        await db_pool.execute(
+            "UPDATE memories SET last_used_at = NOW() - INTERVAL '1 hour', "
+            "metadata = metadata || jsonb_build_object('farewell_at', NOW()) "
+            "WHERE key = $1 AND user_id = $2", f"presence/{name}", name,
+        )
+    monkeypatch.setattr(settings, "assistant_principals", bot)
+    roster = await post(client, "roster", headers["reader"])
+    entries = {entry["identity"]: entry for entry in roster["entries"]}
+    assert entries[bot]["state"] == "assistant"
+    assert not entries[bot]["is_stale"]
+    assert not entries[bot]["collision"]
+    assert entries[bot].get("farewell_at") is None
+    assert entries[reader]["state"] == "running"
+    assert entries[reader]["is_stale"]
+    assert entries[reader]["collision"]
+    assert entries[reader]["farewell_at"]
