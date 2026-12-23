@@ -29,6 +29,8 @@ from collections.abc import Awaitable, Callable
 from asyncpg import Connection
 
 from server.db import get_pool
+from server.services import address_roles
+from server.services.inbox_authz import PRINCIPAL_RENAME_ALIASES_SQL
 from server.services.memory_service import (
     INBOX_NAMESPACE,
     INBOX_OPEN,
@@ -208,29 +210,35 @@ async def lookup_signal(raw_key: str) -> dict | None:
     return _row(r) if r else None
 
 
-async def signal_state(address: str) -> dict:
+async def signal_state(address: str, *, principal: str | None = None) -> dict:
     """``{cursor, pending, latest_at}`` for one address. See module docstring."""
     address = address.strip().lower()
-    # ROLE-1: a poll-only agent that holds a role must see the role's mail
-    # too — the next chief of staff may well be one.
-    from server.services import address_roles
     await address_roles.refresh()
     base = address.partition("@")[0]
-    mailboxes = [base] + address_roles.roles_held_by(address)
+    roles = address_roles.roles_held_by(address)
     pool = await get_pool()
     async with pool.acquire() as conn:
         r = await conn.fetchrow(
-            """
-            WITH waking AS (
+            f"""
+            WITH readers AS (
+                SELECT $3::text AS address
+                UNION ALL
+                SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names
+                WHERE name = $3 AND $5::boolean
+            ), mailboxes AS (
+                SELECT address FROM readers
+                UNION ALL
+                SELECT unnest($6::text[])
+            ), waking AS (
                 SELECT key, created_at, metadata
                 FROM memories
                 WHERE namespace = $1
                   AND scope = $2
-                  AND lower(split_part(user_id, '@', 1)) = ANY($5::text[])
+                  AND lower(split_part(user_id, '@', 1)) IN (SELECT address FROM mailboxes)
                   AND COALESCE((metadata->>'archived')::bool, false) = false
                   AND COALESCE(metadata->>'intent', '') <> 'fyi'
                   AND lower(split_part(COALESCE(metadata->>'from', ''), '@', 1))
-                      <> ALL($5::text[])
+                      NOT IN (SELECT address FROM mailboxes)
             )
             SELECT
                 (SELECT key FROM waking
@@ -240,12 +248,12 @@ async def signal_state(address: str) -> dict:
                  WHERE COALESCE(metadata->>'status', $4) = $4
                    AND NOT EXISTS (
                        SELECT 1
-                       FROM jsonb_array_elements_text(metadata->'read_by') AS readers(reader)
-                       WHERE lower(split_part(reader, '@', 1)) = $3
+                       FROM jsonb_array_elements_text(metadata->'read_by') AS acknowledgments(reader)
+                       WHERE lower(split_part(reader, '@', 1)) IN (SELECT address FROM readers)
                    )
                 ) AS pending
             """,
-            INBOX_NAMESPACE, INBOX_SCOPE, base, INBOX_OPEN, mailboxes,
+            INBOX_NAMESPACE, INBOX_SCOPE, base, INBOX_OPEN, principal in (None, base), roles,
         )
     latest_key = r["latest_key"]
     # Opaque on purpose: the agent only compares it for equality, and a raw

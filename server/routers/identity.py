@@ -14,6 +14,7 @@ from server.dependencies import require_principal
 from server.models import NamespacesResponse, WhoamiResponse
 from server.services.admin_service import list_namespaces
 from server.services.display_names import display_address
+from server.services.inbox_authz import expand_principal_listen_set
 from server.services.project_alias import expand_listen_set
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ async def whoami(principal: dict = Depends(require_principal)):
     else:
         address = identity["name"].strip().lower()
     listen_set = [address] + await expand_listen_set([address]) if address else []
+    listen_set = expand_principal_listen_set(principal, listen_set)
     shown_name = display_address(identity["name"])
     return WhoamiResponse(
         **identity, inbox_address=display_address(address), listen_set=listen_set,

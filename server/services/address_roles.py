@@ -44,6 +44,11 @@ def _norm(v: str | None) -> str:
     return (v or "").strip().lower()
 
 
+def invalidate_cache() -> None:
+    global _loaded_at
+    _loaded_at = 0.0
+
+
 async def refresh(force: bool = False) -> None:
     global _holder_of, _loaded_at
     if not force and (settings.standby_mode or (

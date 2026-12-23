@@ -14,6 +14,7 @@ import bcrypt
 from server.config import settings
 from server.db import get_pool
 from server.services.audit_service import write_audit
+from server.services.inbox_authz import PRINCIPAL_RENAME_ALIASES_SQL
 from server.services.session_credentials import set_revocation_actor, usable_child
 from server.token_format import PRINCIPAL_TOKEN_PREFIX, generate_raw_token
 
@@ -227,14 +228,16 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
     lookup = _token_lookup(raw_token)
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT p.id, p.name, p.type, p.is_admin, p.is_key_admin, p.password_hash, p.read_namespaces,
                    p.write_namespaces, p.active, p.created_at, p.updated_at,
                    k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
                    k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token,
                    k.kind AS key_kind, k.bound_project, k.bound_session_key, k.bound_seat,
                    k.bound_nonce, k.parent_key_id,
-                   parent.name AS parent_key_name
+                   parent.name AS parent_key_name,
+                   ARRAY(SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names
+                         WHERE name = p.name AND k.kind = 'machine' ORDER BY alias) AS rename_aliases
             FROM (
                 WITH indexed AS (
                     SELECT * FROM principal_keys WHERE token_lookup = $1
@@ -307,6 +310,7 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
         **_principal_dict(row),
         "key_name": row["key_name"],
         "key_kind": row["key_kind"],
+        "rename_aliases": row["rename_aliases"],
         **({field: row[field] for field in
             ("bound_project", "bound_session_key", "bound_seat", "parent_key_name",
              "bound_nonce", "parent_key_id", "key_id")}
