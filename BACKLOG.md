@@ -662,14 +662,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: write validation / auth logging · Found: test pass
 
 - **SESSION-KEYS-ON-GATE-1** *(BLOCKING for turning session keys on;
-  measured 2026-12-23)* A machine-key re-claim is refused once a child key
-  exists for that live session, so a bridge older than the session-key
-  bridge would lose its seat claim if its machine key were in scope. The
-  setting can now be scoped per principal or per machine key
-  (`ENGRAM_SESSION_KEYS_SCOPE`) and the mint cap is 30 per minute. Still
-  needed before adding a key to the scope: every bridge on that box runs
-  the session-key build, and its launcher mints and injects child keys.
-  Roll out one box at a time and watch the counters.
+  measured 2026-12-23)* Before adding a machine key to
+  `ENGRAM_SESSION_KEYS_SCOPE`, verify that each launcher supplies a unique
+  session key per seat and uses that seat's child credential for its own
+  requests. Roll out one box at a time and watch the counters.
   · Status: OPEN · Root: session-key rollout · Found: PM pre-flight
 
 - **ROSTER-DIR-CLAIMANT-1** *(DEGRADING, source review 2026-12-23)* The

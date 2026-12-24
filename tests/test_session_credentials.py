@@ -1,9 +1,11 @@
 import asyncio
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import bcrypt
+import httpx
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
@@ -139,7 +141,10 @@ async def test_scope_selects_machine_keys_and_excludes_legacy_claims_and_counter
     assert grant.status_code == 200, grant.text
     child = grant.json()["raw_token"]
     assert (await harness.who(child)).json()["bound_seat"] == grant.json()["seat"]
-    assert_refused(await harness.claim(machine), 409, "session_key_occupancy_held")
+    refresh = await harness.claim(machine)
+    assert refresh.status_code == 200, refresh.text
+    assert refresh.json()["seat"] == grant.json()["seat"]
+    assert_refused(await harness.claim(legacy), 409, "session_key_occupancy_held")
 
     assert_refused(await harness.post("credentials", legacy, session_key="legacy"), 403, "session_keys_disabled")
     legacy_seats = []
@@ -160,8 +165,12 @@ async def test_scope_selects_machine_keys_and_excludes_legacy_claims_and_counter
         assert report.json()["session_keys"] == {"enabled": True, "scope": [f"{name}/default"]}
         counts = [row for row in report.json()["counts_by_principal"]
                   if row["principal"] == name and row["reason"].startswith("session_")]
-        assert counts == [{"endpoint": "/memory/send", "reason": "session_credential_missing",
-                           "principal": name, "count": 1}]
+        assert counts == [
+            {"endpoint": "/memory/send", "reason": "session_credential_missing",
+             "principal": name, "count": 1},
+            {"endpoint": "/session/claim", "reason": "session_credential_missing",
+             "principal": name, "count": 1},
+        ]
         health = await client.get("/health")
         assert health.status_code == 200 and name not in health.text
     finally:
@@ -306,7 +315,12 @@ async def test_live_bound_occupancy_resists_k_k2_and_q_and_losing_race(harness, 
     same_parent_pending_race = asyncio.create_task(harness.claim(k))
     race = await asyncio.gather(same_parent_pending_race, harness.claim(k2, session_nonce="epoch-two"))
     assert sorted(r.status_code for r in race) == [200, 409]
-    winner = next(r.json() for r in race if r.status_code == 200)
+    winner_index = next(i for i, response in enumerate(race) if response.status_code == 200)
+    winner = race[winner_index].json()
+    nonce = ("epoch-one", "epoch-two")[winner_index]
+    for token in ((k2, k)[winner_index], q, pending):
+        assert_refused(await harness.claim(token, session_nonce=nonce),
+                       409, "session_key_occupancy_held")
     for token in (k, k2, q, pending):
         assert_refused(await harness.claim(token, session_nonce="epoch-three"),
                        409, "session_key_occupancy_held")
@@ -317,6 +331,120 @@ async def test_live_bound_occupancy_resists_k_k2_and_q_and_losing_race(harness, 
     assert await db_pool.fetchval(
         "SELECT count(*) FROM memories WHERE project = $1 AND scope = 'seat'", harness.project,
     ) == 1
+
+
+async def test_same_parent_claim_refreshes_without_minting(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    first = await harness.claim(machine)
+    assert first.status_code == 200, first.text
+    grant = first.json()
+    child = await harness.row(grant["raw_token"])
+
+    hashes_before = len(harness.hash_attempts)
+    refresh = await harness.claim(machine)
+    assert refresh.status_code == 200, refresh.text
+    assert refresh.json()["seat"] == grant["seat"]
+    assert refresh.json()["is_new"] is False
+    assert "raw_token" not in refresh.json()
+    assert len(harness.hash_attempts) == hashes_before
+    assert await harness.row(grant["raw_token"]) == child
+    assert await db_pool.fetchval(
+        "SELECT count(*) FROM principal_keys WHERE parent_key_id = $1", child["parent_key_id"],
+    ) == 1
+    assert (await harness.claim(grant["raw_token"])).status_code == 200
+
+
+async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, monkeypatch, tmp_path):
+    pytest.importorskip("mcp.server.mcpserver", reason="requires the MCP bridge's test environment")
+    bridge_source = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "src"
+    monkeypatch.syspath_prepend(str(bridge_source))
+
+    principal, machine = await harness.create_principal("parent")
+    monkeypatch.setattr(settings, "session_keys_scope", f"{principal['name']}/default")
+    monkeypatch.setenv("MEMORY_API_URL", str(client.base_url))
+    monkeypatch.setenv("MEMORY_API_TOKEN", machine)
+    monkeypatch.delenv("ENGRAM_IDENTITY", raising=False)
+    monkeypatch.setenv("ENGRAM_SESSION_KEY", "test-slot")
+    monkeypatch.setenv("ENGRAM_SEATS_DIR", str(tmp_path / "seats"))
+
+    from engram_mcp import identity, inbox_wait, server as bridge
+    from engram_mcp.client import MemoryClient
+
+    (tmp_path / ".engram.cfg").write_text(f"project = {harness.project}\n")
+    monkeypatch.setattr(identity, "_STARTUP_CWD", str(tmp_path))
+    monkeypatch.setattr(identity, "_SESSION_SEAT", None)
+    monkeypatch.setattr(identity, "ASSIGNMENT", None)
+    monkeypatch.setattr(identity, "ASSIGNMENT_REFUSAL", None)
+    monkeypatch.setattr(bridge, "_PRESENCE_DIR", str(tmp_path))
+    monkeypatch.setattr(bridge, "_PRESENCE_PROJECT", harness.project)
+    monkeypatch.setattr(bridge, "_EXIT_NOTICE", {})
+    monkeypatch.setattr(bridge, "_SEAT_CLAIMED", False)
+    monkeypatch.setattr(bridge, "_BOUND_WATCH_SESSION", False)
+    monkeypatch.setattr(bridge, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(inbox_wait, "_ACTIVE_CLAIM", None)
+    monkeypatch.setattr(inbox_wait.settings, "memory_api_token", machine)
+    monkeypatch.setattr(inbox_wait.settings, "memory_api_url", str(client.base_url))
+    monkeypatch.setenv("ENGRAM_SEAT_NONCE", bridge._SESSION_NONCE)
+
+    calls = []
+    tokens = []
+
+    async def capture(request):
+        response = await client._transport.handle_async_request(request)
+        calls.append((request.url.path, request.headers["Authorization"], response.status_code))
+        if request.url.path == "/session/claim" and response.is_success:
+            await response.aread()
+            if token := response.json().get("raw_token"):
+                tokens.append(token)
+        return response
+
+    bridge_client = MemoryClient(str(client.base_url), machine)
+    bridge_client._client._transport = httpx.MockTransport(capture)
+    async with bridge_client._client:
+        monkeypatch.setattr(bridge, "_client", bridge_client)
+        watchers = []
+
+        def spawn(_):
+            assert bridge._SEAT_CLAIMED and bridge._BOUND_WATCH_SESSION
+            monkeypatch.setenv("ENGRAM_WATCH_SESSION_KEY", "test-slot")
+            monkeypatch.setenv("ENGRAM_WATCH_SESSION_BOUND", "1")
+            watcher = inbox_wait._watcher_client()
+            watcher._client._transport = httpx.MockTransport(capture)
+            watchers.append(watcher)
+
+        monkeypatch.setattr(bridge, "_ensure_watcher_supervisor", spawn)
+        try:
+            await bridge._heartbeat(str(tmp_path), activity=False)
+            await bridge._claim_seat(str(tmp_path))
+            watcher, = watchers
+            seat = bridge._EXIT_NOTICE["seat"]
+            state = inbox_wait._WatchClaimState(seat)
+            assert await state.acquire(watcher, str(tmp_path), [seat, harness.project]) is None
+            assert state.held
+            await watcher.watch_beat(seat, state.nonce)
+            await watcher.inbox_list([seat])
+            await watcher.inbox_wait([seat], reader_identity=seat, timeout_seconds=0, watch_nonce=state.nonce,
+                                     watch_renewed=lambda: None)
+            await watcher.wake_poll([seat])
+            await bridge_client.inbox_send(harness.project, "Fixture message", project_dir=str(tmp_path))
+            await watcher.watch_release(seat, state.nonce)
+
+            child, = tokens
+            assert await db_pool.fetchval(
+                "SELECT count(*) FROM principal_keys WHERE principal_id = $1 AND kind = 'session'",
+                principal["id"],
+            ) == 1
+            assert [path for path, _, _ in calls if path in {
+                "/session/claim", "/session/watch/claim",
+            }] == ["/session/claim", "/session/claim", "/session/watch/claim"]
+            assert calls[0] == ("/session/claim", f"Bearer {machine}", 200)
+            assert all(auth == f"Bearer {child}" and status == 200 for _, auth, status in calls[1:])
+        finally:
+            for watcher in watchers:
+                await watcher.close()
+            await db_pool.execute(
+                "DELETE FROM memories WHERE scope = 'inbox' AND user_id = $1", harness.project,
+            )
 
 
 async def test_lost_response_remint_replaces_pending_only(harness):
