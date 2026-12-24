@@ -52,6 +52,15 @@ async def set_revocation_actor(conn, actor: str, reason: str) -> None:
     )
 
 
+async def audit_stale_takeover(conn, principal, seat):
+    await write_audit(
+        conn, "session_key.takeover", principal,
+        {"target": principal["name"], "actor": principal["name"],
+         "seat": seat, "reason": "stale_takeover"},
+        principal["id"], wall_clock=True,
+    )
+
+
 async def lock_principal(conn, credential, principal, namespace):
     from server.auth import invalid_token_detail, is_owner_relay
 
@@ -88,7 +97,7 @@ async def lock_principal(conn, credential, principal, namespace):
     return key
 
 
-async def mint_pending(conn, parent, principal, namespace, project, session_key):
+async def mint_pending(conn, parent, principal, namespace, project, session_key, nonce=None):
     from server.services.principal_service import _hash_token, _token_lookup
 
     if parent["kind"] != "machine":
@@ -169,13 +178,13 @@ async def mint_pending(conn, parent, principal, namespace, project, session_key)
         """
         INSERT INTO principal_keys
             (id, principal_id, name, token_hash, token_lookup, kind, issuer, parent_key_id,
-             bound_project, bound_session_key, pending_expires_at)
+             bound_project, bound_session_key, pending_expires_at, bound_nonce)
         VALUES ($1, $2, $3, $4, $5, 'session', '{"is_admin": false}', $6, $7, $8,
-                clock_timestamp() + make_interval(secs => $9))
+                clock_timestamp() + make_interval(secs => $9), $11)
         RETURNING *, $10::text AS parent_key_name
         """,
         key_id, parent["principal_id"], name, hashed, _token_lookup(raw), parent["id"],
-        project, session_key, settings.session_key_pending_seconds, parent["name"],
+        project, session_key, settings.session_key_pending_seconds, parent["name"], nonce,
     )
     await write_audit(conn, "session_key.mint", principal,
                       {**detail, "reason": "issued"}, principal["id"], wall_clock=True)
@@ -202,7 +211,9 @@ async def slot_claimed_child(conn, project, session_key):
     )
 
 
-async def issue(credential, principal, namespace, project, session_key):
+async def issue(credential, principal, namespace, project, session_key, nonce=None):
+    from server.services.session_registry import prepare_session_mint
+
     if not settings.session_keys_enabled_for(principal, session_key):
         raise refusal("session_keys_disabled")
     if credential is None:
@@ -215,9 +226,8 @@ async def issue(credential, principal, namespace, project, session_key):
         async with pool.acquire() as conn, conn.transaction():
             await lock_project(conn, project)
             parent = await lock_principal(conn, credential, principal, namespace)
-            if await slot_claimed_child(conn, project, session_key):
-                raise refusal("session_key_occupancy_held", 409)
-            child, raw = await mint_pending(conn, parent, principal, namespace, project, session_key)
+            await prepare_session_mint(conn, parent, principal, project, session_key, nonce)
+            child, raw = await mint_pending(conn, parent, principal, namespace, project, session_key, nonce)
     except MintQuotaExceeded as exc:
         raise await audit_quota(exc) from None
     return {"key_name": child["name"], "raw_token": raw}
@@ -263,12 +273,13 @@ async def bind(conn, child, principal, namespace, seat, nonce):
 
 async def may_close(conn, row, credential, nonce, namespace):
     child_id = row.get("session_credential_id")
+    parent_id = row.get("session_parent_key_id")
     child_caller = credential is not None and credential.kind == "session"
-    if not child_id:
+    if not parent_id:
         return not child_caller
     if not credential or not nonce or nonce != row.get("session_nonce"):
         return False
-    expected = child_id if child_caller else row.get("session_parent_key_id")
+    expected = child_id if child_caller else parent_id
     if str(credential.key_id) != expected:
         return False
 
