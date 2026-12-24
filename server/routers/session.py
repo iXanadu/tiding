@@ -8,7 +8,9 @@ row and silently share an identity.
 See docs/design/session-registry.md.
 """
 
+import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -44,11 +46,114 @@ from server.services.session_registry import (
     seat_list,
     seat_release,
 )
+from server.token_format import (
+    PRINCIPAL_TOKEN_PREFIX,
+    SESSION_TOKEN_PREFIX,
+    SIGNAL_KEY_PREFIX,
+    contains_raw_token,
+)
 from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/session", tags=["session"], route_class=TokenCheckedRoute)
+_BODY_FIELDS = ("session_key", "project", "preferred_seat", "assigned_by", "runtime_seat")
+_SAFE_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_FIELD = re.compile(r"^[a-z0-9][a-z0-9._#/@-]{0,63}$")
+_TOKEN_PREFIXES = (PRINCIPAL_TOKEN_PREFIX, SESSION_TOKEN_PREFIX, SIGNAL_KEY_PREFIX)
+
+
+def _raise_site(exc: BaseException) -> str:
+    site = "unknown"
+    tb = exc.__traceback__
+    while tb is not None:
+        path = tb.tb_frame.f_code.co_filename.replace("\\", "/")
+        if "/server/" in path:
+            site = f"{path.rsplit('/', 1)[-1]}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    return site
+
+
+def _loggable_field(value) -> bool:
+    return (
+        isinstance(value, str)
+        and _SAFE_FIELD.fullmatch(value)
+        and not any(prefix in value for prefix in _TOKEN_PREFIXES)
+        and not contains_raw_token(value)
+    )
+
+
+def _log_value(key, value) -> str:
+    if key == "runtime_seat":
+        return json.dumps(value) if isinstance(value, bool) else "<omitted>"
+    if _loggable_field(value):
+        return json.dumps(value)
+    return "<omitted>"
+
+
+def _refusal_code(detail) -> str:
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if isinstance(code, str) and _SAFE_CODE.fullmatch(code):
+            return code
+    return "<omitted>"
+
+
+def _request_fields(request: Request) -> list[str]:
+    raw = getattr(request, "_body", None)
+    if raw is None:
+        return []
+    try:
+        payload = json.loads(raw) if raw else {}
+    except (ValueError, TypeError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict):
+        return []
+    return [
+        f"{key}={_log_value(key, payload[key])}"
+        for key in _BODY_FIELDS
+        if payload.get(key) is not None
+    ]
+
+
+def _log_client_refusal(request: Request, exc: HTTPException) -> None:
+    principal = getattr(request.state, "principal", None)
+    code = _refusal_code(exc.detail)
+    parts = [
+        f"{request.method} {request.url.path} {exc.status_code}",
+        f"code={code}",
+        f"site={_raise_site(exc)}",
+    ]
+    if isinstance(principal, dict) and principal.get("name"):
+        name = principal["name"]
+        if not _loggable_field(name):
+            name = "<omitted>"
+        parts.append(f"principal={name}")
+    key_name = getattr(request.state, "principal_key", None)
+    if key_name:
+        if not _loggable_field(key_name):
+            key_name = "<omitted>"
+        parts.append(f"principal_key={key_name}")
+    if code != "raw_token_refused":
+        parts.extend(_request_fields(request))
+    logger.warning("session refusal %s", " ".join(parts))
+
+
+class SessionRoute(TokenCheckedRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_session_request(request: Request):
+            try:
+                return await handle(request)
+            except HTTPException as exc:
+                if 400 <= exc.status_code <= 499:
+                    _log_client_refusal(request, exc)
+                raise
+
+        return handle_session_request
+
+
+router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
 
 
 @router.post("/credentials", response_model=SessionCredentialResponse)
