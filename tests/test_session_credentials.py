@@ -10,10 +10,11 @@ import bcrypt
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from server import db
 from server.config import settings
+from server.routers.session import router as session_router
 from server.services import principal_service as ps
 from server.services import memory_service, session_credentials, session_registry
 from server.token_format import contains_raw_token
@@ -1279,7 +1280,6 @@ def _session_refusal_lines(caplog):
 def _assert_registry_site(text):
     match = re.search(r"session_registry\.py:(\d+)", text)
     assert match, text
-    assert match.group(1).isdigit()
 
 
 async def test_session_refusal_log_binding_mismatch(harness, caplog):
@@ -1297,8 +1297,8 @@ async def test_session_refusal_log_binding_mismatch(harness, caplog):
     _assert_registry_site(text)
     assert f"principal={principal['name']}" in text
     assert f"principal_key={child_key}" in text
-    assert "session_key=other" in text
-    assert f"project={harness.project}" in text
+    assert 'session_key="other"' in text
+    assert f'project="{harness.project}"' in text
 
 
 async def test_session_refusal_log_occupancy_held(harness, caplog):
@@ -1351,3 +1351,93 @@ async def test_session_refusal_response_body_unchanged(harness):
     held = await harness.claim(machine, session_key="held-slot", session_nonce="epoch-two")
     assert held.status_code == 409
     assert held.json() == {"detail": {"code": "session_key_occupancy_held"}}
+
+
+async def test_session_refusal_log_redacts_raw_token_in_body_fields(harness, client, caplog):
+    _, machine = await harness.create_principal("parent")
+    token = (await harness.post("credentials", machine)).json()["raw_token"]
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        refused = await harness.claim(machine, project=token)
+    assert_refused(refused, 422, "raw_token_refused")
+    text_422 = "\n".join(_session_refusal_lines(caplog))
+    assert text_422
+    assert token not in text_422
+    assert "project=" not in text_422
+    caplog.clear()
+
+    _, denied = await harness.create_principal(
+        "denied", read_namespaces=[], write_namespaces=[],
+    )
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        forbidden = await client.post(
+            "/session/seats", headers=bearer(denied), json={"project": token},
+        )
+    assert forbidden.status_code == 403, forbidden.text
+    text_403 = "\n".join(_session_refusal_lines(caplog))
+    assert text_403
+    assert token not in text_403
+    assert 'project="<redacted>"' in text_403
+
+
+async def test_session_refusal_log_escapes_newlines_as_one_line(harness, caplog, monkeypatch):
+    monkeypatch.setattr(settings, "session_keys", "off")
+    _, machine = await harness.create_principal("parent")
+    project = f"{harness.project}\nsecond-line"
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        response = await harness.post("credentials", machine, project=project)
+    assert_refused(response, 403, "session_keys_disabled")
+    lines = _session_refusal_lines(caplog)
+    assert len(lines) == 1, lines
+    text = lines[0]
+    assert "\n" not in text
+    assert f"project={json.dumps(project)}" in text
+
+
+async def test_session_refusal_log_does_not_read_uncached_body(monkeypatch):
+    monkeypatch.setattr(settings, "require_auth", True)
+    app = FastAPI()
+    app.include_router(session_router)
+    receive_calls = 0
+
+    async def receive():
+        nonlocal receive_calls
+        receive_calls += 1
+        return {"type": "http.disconnect"}
+
+    status = None
+
+    async def send(message):
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/session/projects",
+        "raw_path": b"/session/projects",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"testserver")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+        "state": {
+            "principal": {
+                "name": "probe",
+                "read_namespaces": [],
+                "write_namespaces": [],
+                "is_admin": False,
+            }
+        },
+    }
+    caught = None
+    try:
+        await app(scope, receive, send)
+    except Exception as exc:
+        caught = exc
+    assert caught is None
+    assert status == 403
+    assert receive_calls == 0

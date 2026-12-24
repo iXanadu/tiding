@@ -45,6 +45,7 @@ from server.services.session_registry import (
     seat_list,
     seat_release,
 )
+from server.token_format import contains_raw_token
 from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
@@ -63,28 +64,45 @@ def _raise_site(exc: BaseException) -> str:
     return site
 
 
+def _log_value(value) -> str:
+    if isinstance(value, str):
+        if contains_raw_token(value):
+            value = "<redacted>"
+        else:
+            value = value[:120]
+        return json.dumps(value)
+    return json.dumps(value)[:120]
+
+
 def _refusal_code(detail) -> str:
     if isinstance(detail, dict) and "code" in detail:
         return str(detail["code"])
-    return str(detail)[:120]
+    return json.dumps(str(detail)[:120])
 
 
-async def _request_fields(request: Request) -> list[str]:
+def _request_fields(request: Request) -> list[str]:
+    raw = getattr(request, "_body", None)
+    if raw is None:
+        return []
     try:
-        raw = await request.body()
         payload = json.loads(raw) if raw else {}
     except (ValueError, TypeError, RecursionError, UnicodeDecodeError):
         payload = {}
     if not isinstance(payload, dict):
         return []
-    return [f"{key}={payload[key]}" for key in _BODY_FIELDS if payload.get(key) is not None]
+    return [
+        f"{key}={_log_value(payload[key])}"
+        for key in _BODY_FIELDS
+        if payload.get(key) is not None
+    ]
 
 
-async def _log_client_refusal(request: Request, exc: HTTPException) -> None:
+def _log_client_refusal(request: Request, exc: HTTPException) -> None:
     principal = getattr(request.state, "principal", None)
+    code = _refusal_code(exc.detail)
     parts = [
         f"{request.method} {request.url.path} {exc.status_code}",
-        f"code={_refusal_code(exc.detail)}",
+        f"code={code}",
         f"site={_raise_site(exc)}",
     ]
     if isinstance(principal, dict) and principal.get("name"):
@@ -92,7 +110,8 @@ async def _log_client_refusal(request: Request, exc: HTTPException) -> None:
     key_name = getattr(request.state, "principal_key", None)
     if key_name:
         parts.append(f"principal_key={key_name}")
-    parts.extend(await _request_fields(request))
+    if code != "raw_token_refused":
+        parts.extend(_request_fields(request))
     logger.warning("session refusal %s", " ".join(parts))
 
 
@@ -105,7 +124,7 @@ class SessionRoute(TokenCheckedRoute):
                 return await handle(request)
             except HTTPException as exc:
                 if 400 <= exc.status_code <= 499:
-                    await _log_client_refusal(request, exc)
+                    _log_client_refusal(request, exc)
                 raise
 
         return handle_session_request
