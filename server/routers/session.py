@@ -8,6 +8,7 @@ row and silently share an identity.
 See docs/design/session-registry.md.
 """
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -48,7 +49,69 @@ from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/session", tags=["session"], route_class=TokenCheckedRoute)
+_BODY_FIELDS = ("session_key", "project", "preferred_seat", "assigned_by", "runtime_seat")
+
+
+def _raise_site(exc: BaseException) -> str:
+    site = "unknown"
+    tb = exc.__traceback__
+    while tb is not None:
+        path = tb.tb_frame.f_code.co_filename.replace("\\", "/")
+        if "/server/" in path:
+            site = f"{path.rsplit('/', 1)[-1]}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    return site
+
+
+def _refusal_code(detail) -> str:
+    if isinstance(detail, dict) and "code" in detail:
+        return str(detail["code"])
+    return str(detail)[:120]
+
+
+async def _request_fields(request: Request) -> list[str]:
+    try:
+        raw = await request.body()
+        payload = json.loads(raw) if raw else {}
+    except (ValueError, TypeError, RecursionError, UnicodeDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        return []
+    return [f"{key}={payload[key]}" for key in _BODY_FIELDS if payload.get(key) is not None]
+
+
+async def _log_client_refusal(request: Request, exc: HTTPException) -> None:
+    principal = getattr(request.state, "principal", None)
+    parts = [
+        f"{request.method} {request.url.path} {exc.status_code}",
+        f"code={_refusal_code(exc.detail)}",
+        f"site={_raise_site(exc)}",
+    ]
+    if isinstance(principal, dict) and principal.get("name"):
+        parts.append(f"principal={principal['name']}")
+    key_name = getattr(request.state, "principal_key", None)
+    if key_name:
+        parts.append(f"principal_key={key_name}")
+    parts.extend(await _request_fields(request))
+    logger.warning("session refusal %s", " ".join(parts))
+
+
+class SessionRoute(TokenCheckedRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_session_request(request: Request):
+            try:
+                return await handle(request)
+            except HTTPException as exc:
+                if 400 <= exc.status_code <= 499:
+                    await _log_client_refusal(request, exc)
+                raise
+
+        return handle_session_request
+
+
+router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
 
 
 @router.post("/credentials", response_model=SessionCredentialResponse)

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -1262,3 +1264,90 @@ async def test_session_report_counts_each_reason_without_changing_inbox_decision
         }
     finally:
         await db_pool.execute("DELETE FROM memories WHERE user_id = $1 AND scope = 'inbox'", target)
+
+
+def _session_refusal_lines(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "server.routers.session"
+        and record.levelno == logging.WARNING
+        and record.getMessage().startswith("session refusal ")
+    ]
+
+
+def _assert_registry_site(text):
+    match = re.search(r"session_registry\.py:(\d+)", text)
+    assert match, text
+    assert match.group(1).isdigit()
+
+
+async def test_session_refusal_log_binding_mismatch(harness, caplog):
+    principal, machine = await harness.create_principal("parent")
+    child = (await harness.post("credentials", machine)).json()["raw_token"]
+    child_key = (await harness.row(child))["name"]
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        response = await harness.claim(child, session_key="other")
+    assert_refused(response, 403, "session_key_binding_mismatch")
+    lines = _session_refusal_lines(caplog)
+    assert len(lines) == 1, lines
+    text = lines[0]
+    assert "POST /session/claim 403" in text
+    assert "code=session_key_binding_mismatch" in text
+    _assert_registry_site(text)
+    assert f"principal={principal['name']}" in text
+    assert f"principal_key={child_key}" in text
+    assert "session_key=other" in text
+    assert f"project={harness.project}" in text
+
+
+async def test_session_refusal_log_occupancy_held(harness, caplog):
+    _, machine = await harness.create_principal("parent")
+    first = await harness.claim(machine)
+    assert first.status_code == 200, first.text
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        response = await harness.claim(machine, session_nonce="epoch-two")
+    assert_refused(response, 409, "session_key_occupancy_held")
+    lines = _session_refusal_lines(caplog)
+    assert len(lines) == 1, lines
+    text = lines[0]
+    assert "409" in text
+    assert "code=session_key_occupancy_held" in text
+    _assert_registry_site(text)
+
+
+async def test_session_refusal_log_omits_token_bearer_and_nonce(harness, caplog):
+    _, machine = await harness.create_principal("parent")
+    nonce = "secret-nonce-should-never-log"
+    child = (await harness.post("credentials", machine, session_nonce=nonce)).json()["raw_token"]
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        response = await harness.claim(child, session_key="other", session_nonce=nonce)
+    assert_refused(response, 403, "session_key_binding_mismatch")
+    text = "\n".join(_session_refusal_lines(caplog))
+    assert text
+    assert child not in text
+    assert "Bearer" not in text
+    assert nonce not in text
+    assert not contains_raw_token(text)
+
+
+async def test_successful_session_calls_log_no_refusal(harness, caplog):
+    _, machine = await harness.create_principal("parent")
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        minted = await harness.post("credentials", machine)
+        claimed = await harness.claim(minted.json()["raw_token"])
+    assert minted.status_code == claimed.status_code == 200
+    assert _session_refusal_lines(caplog) == []
+
+
+async def test_session_refusal_response_body_unchanged(harness):
+    _, machine = await harness.create_principal("parent")
+    child = (await harness.post("credentials", machine)).json()["raw_token"]
+    mismatch = await harness.claim(child, session_key="other")
+    assert mismatch.status_code == 403
+    assert mismatch.json() == {"detail": {"code": "session_key_binding_mismatch"}}
+    granted = await harness.claim(machine, session_key="held-slot")
+    assert granted.status_code == 200, granted.text
+    held = await harness.claim(machine, session_key="held-slot", session_nonce="epoch-two")
+    assert held.status_code == 409
+    assert held.json() == {"detail": {"code": "session_key_occupancy_held"}}
