@@ -357,18 +357,22 @@ async def test_both_mint_paths_and_whoami_shapes(harness):
                    and event["parent_key_name"] == "default" and event["reason"] for event in events)
 
 
-async def test_child_cannot_mint_issue_rotate_delete_or_assign(harness, client, monkeypatch):
+async def test_child_assignment_and_credential_ceiling(harness, client, monkeypatch):
     principal, machine = await harness.create_principal("parent")
     await ps.update_principal(principal["name"], is_key_admin=True)
-    minted = await harness.post("credentials", machine)
+    minted = await harness.post("credentials", machine, session_nonce="epoch-one")
     child = minted.json()["raw_token"]
     assert_refused(await harness.post("credentials", child, session_key="other"),
                    403, "session_key_child_ceiling")
     assert_refused(await harness.claim(child, session_key="other"), 403, "session_key_binding_mismatch")
-    assert_refused(await harness.claim(child, assigned_by="launcher", preferred_seat="sample-test-2"),
-                   403, "session_key_child_ceiling")
     assert_refused(await harness.post("release", child, session_key="sibling"),
                    403, "session_key_child_ceiling")
+    assert_refused(await harness.death(child, "sample-test-2"), 403, "session_key_child_ceiling")
+    assigned = await harness.claim(child, assigned_by="launcher", preferred_seat="sample-test-2")
+    assert assigned.status_code == 200, assigned.text
+    row = await harness.row(child)
+    assert assigned.json()["seat"] == row["bound_seat"] == "sample-test-2"
+    assert row["claimed_at"] is not None
     root = f"/admin/principals/{principal['name']}"
     for method, route, body in (
         ("POST", "/keys", {"name": "other"}),
@@ -383,6 +387,47 @@ async def test_child_cannot_mint_issue_rotate_delete_or_assign(harness, client, 
         "name": "fixture-new-principal", "type": "agent",
     })
     assert_refused(response, 403, "session_key_child_ceiling")
+
+
+@pytest.mark.parametrize("mismatch", [
+    {"session_key": "other"},
+    {"session_nonce": "epoch-two"},
+    {"project": "other-project"},
+    {},
+], ids=["session-key", "nonce", "project", "unbound-nonce"])
+async def test_child_assignment_requires_mint_binding(harness, mismatch):
+    _, machine = await harness.create_principal("parent")
+    nonce = "epoch-one" if mismatch else None
+    minted = await harness.post("credentials", machine, session_nonce=nonce)
+    child = minted.json()["raw_token"]
+    assert_refused(await harness.claim(child, assigned_by="launcher",
+                                      preferred_seat="sample-test-2", **mismatch),
+                   403, "session_key_binding_mismatch")
+    row = await harness.row(child)
+    assert row["claimed_at"] is None and row["bound_seat"] is None
+
+
+async def test_bound_child_assignment_refresh_cannot_move_seat(harness):
+    _, machine = await harness.create_principal("parent")
+    initial = await harness.claim(machine, assigned_by="launcher", preferred_seat="sample-test-2")
+    assert initial.status_code == 200, initial.text
+    child = initial.json()["raw_token"]
+    assert_refused(await harness.claim(child, assigned_by="launcher", preferred_seat="sample-test-3"),
+                   409, "session_key_reseat_forbidden")
+    refreshed = await harness.claim(child, assigned_by="launcher", preferred_seat="sample-test-2")
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["seat"] == (await harness.row(child))["bound_seat"] == "sample-test-2"
+
+
+async def test_out_of_scope_machine_assignment_keeps_legacy_path(harness, monkeypatch):
+    _, machine = await harness.create_principal("parent")
+    monkeypatch.setattr(settings, "session_keys_scope", "unrelated-principal")
+    claim = await harness.claim(machine, assigned_by="launcher", preferred_seat="sample-test-2",
+                                session_nonce=None)
+    assert claim.status_code == 200, claim.text
+    assert claim.json()["seat"] == "sample-test-2"
+    assert "raw_token" not in claim.json()
+    assert not await harness.audit("mint")
 
 
 async def test_admin_and_owner_relay_cannot_mint(harness, monkeypatch):
@@ -547,26 +592,72 @@ async def test_recent_presence_protects_slot_from_same_parent_restart(harness, d
     assert not await harness.audit("deactivate")
 
 
-async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, monkeypatch, tmp_path):
+@pytest.mark.parametrize("launcher_minted", [False, True], ids=["bridge-mint", "launcher-mint"])
+async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, monkeypatch, tmp_path, launcher_minted):
+    for name in (
+        "ENGRAM_API_TOKEN",
+        "ENGRAM_ASSIGNMENT_REFUSAL",
+        "ENGRAM_BRIDGE_WATCHER",
+        "ENGRAM_CHANNELS",
+        "ENGRAM_IDENTITY",
+        "ENGRAM_INBOX_IDENTITY",
+        "ENGRAM_JOB",
+        "ENGRAM_MODEL",
+        "ENGRAM_PRESENCE_PROJECT",
+        "ENGRAM_PROVIDER",
+        "ENGRAM_SEATS_DIR",
+        "ENGRAM_SEAT_ASSIGNED_BY",
+        "ENGRAM_SEAT_NONCE",
+        "ENGRAM_SESSION_KEY",
+        "ENGRAM_SESSION_NONCE",
+        "ENGRAM_STANDBY_API_URL",
+        "ENGRAM_TOKEN",
+        "ENGRAM_WAKE_BY_LAUNCHER",
+        "ENGRAM_WATCHER_POLL_INTERVAL",
+        "ENGRAM_WATCH_SESSION_BOUND",
+        "ENGRAM_WATCH_SESSION_KEY",
+        "MEMORY_API_TOKEN",
+        "MEMORY_API_URL",
+        "MEMORY_DEFAULT_SCOPE",
+        "MEMORY_NAMESPACE",
+        "MEMORY_READ_NAMESPACES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        if name.startswith("ENGRAM_"):
+            monkeypatch.delenv(name.replace("ENGRAM_", "TIDING_", 1), raising=False)
+
     pytest.importorskip("mcp.server.mcpserver", reason="requires the MCP bridge's test environment")
     bridge_source = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "src"
     monkeypatch.syspath_prepend(str(bridge_source))
 
     principal, machine = await harness.create_principal("parent")
     monkeypatch.setattr(settings, "session_keys_scope", f"{principal['name']}/default")
+    initial_token = machine
+    assigned_seat = f"{harness.project}-codex-2"
+    if launcher_minted:
+        minted = await harness.post("credentials", machine, session_nonce="launcher-epoch")
+        assert minted.status_code == 200, minted.text
+        initial_token = minted.json()["raw_token"]
+        monkeypatch.setenv("ENGRAM_SESSION_NONCE", "launcher-epoch")
+        monkeypatch.setenv("ENGRAM_INBOX_IDENTITY", assigned_seat)
+        monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+        monkeypatch.setenv("ENGRAM_TOKEN", initial_token)
+        monkeypatch.setenv("ENGRAM_API_TOKEN", initial_token)
+        monkeypatch.setenv("ENGRAM_PROVIDER", "codex")
+        monkeypatch.setenv("ENGRAM_WAKE_BY_LAUNCHER", "1")
     monkeypatch.setenv("MEMORY_API_URL", str(client.base_url))
-    monkeypatch.setenv("MEMORY_API_TOKEN", machine)
-    monkeypatch.delenv("ENGRAM_IDENTITY", raising=False)
+    monkeypatch.setenv("MEMORY_API_TOKEN", initial_token)
     monkeypatch.setenv("ENGRAM_SESSION_KEY", "test-slot")
     monkeypatch.setenv("ENGRAM_SEATS_DIR", str(tmp_path / "seats"))
 
     from engram_mcp import identity, inbox_wait, server as bridge
     from engram_mcp.client import MemoryClient
+    from engram_mcp.config import Settings as BridgeSettings
 
     (tmp_path / ".engram.cfg").write_text(f"project = {harness.project}\n")
     monkeypatch.setattr(identity, "_STARTUP_CWD", str(tmp_path))
     monkeypatch.setattr(identity, "_SESSION_SEAT", None)
-    monkeypatch.setattr(identity, "ASSIGNMENT", None)
+    monkeypatch.setattr(identity, "ASSIGNMENT", identity.launch_assignment() if launcher_minted else None)
     monkeypatch.setattr(identity, "ASSIGNMENT_REFUSAL", None)
     monkeypatch.setattr(bridge, "_PRESENCE_DIR", str(tmp_path))
     monkeypatch.setattr(bridge, "_PRESENCE_PROJECT", harness.project)
@@ -574,9 +665,11 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
     monkeypatch.setattr(bridge, "_SEAT_CLAIMED", False)
     monkeypatch.setattr(bridge, "_BOUND_WATCH_SESSION", False)
     monkeypatch.setattr(bridge, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(bridge, "_SESSION_NONCE", bridge.resolve_session_nonce())
     monkeypatch.setattr(inbox_wait, "_ACTIVE_CLAIM", None)
-    monkeypatch.setattr(inbox_wait.settings, "memory_api_token", machine)
-    monkeypatch.setattr(inbox_wait.settings, "memory_api_url", str(client.base_url))
+    bridge_settings = BridgeSettings()
+    monkeypatch.setattr(inbox_wait, "settings", bridge_settings)
+    monkeypatch.setattr(bridge, "settings", bridge_settings)
     monkeypatch.setenv("ENGRAM_SEAT_NONCE", bridge._SESSION_NONCE)
 
     calls = []
@@ -591,16 +684,17 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
                 tokens.append(token)
         return response
 
-    bridge_client = MemoryClient(str(client.base_url), machine)
+    bridge_client = MemoryClient(bridge_settings.memory_api_url, bridge_settings.memory_api_token)
     bridge_client._client._transport = httpx.MockTransport(capture)
     async with bridge_client._client:
         monkeypatch.setattr(bridge, "_client", bridge_client)
         watchers = []
 
         def spawn(_):
-            assert bridge._SEAT_CLAIMED and bridge._BOUND_WATCH_SESSION
+            assert bridge._SEAT_CLAIMED
+            assert bridge._BOUND_WATCH_SESSION is not launcher_minted
             monkeypatch.setenv("ENGRAM_WATCH_SESSION_KEY", "test-slot")
-            monkeypatch.setenv("ENGRAM_WATCH_SESSION_BOUND", "1")
+            monkeypatch.setenv("ENGRAM_WATCH_SESSION_BOUND", "1" if bridge._BOUND_WATCH_SESSION else "")
             watcher = inbox_wait._watcher_client()
             watcher._client._transport = httpx.MockTransport(capture)
             watchers.append(watcher)
@@ -609,6 +703,7 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
         try:
             await bridge._heartbeat(str(tmp_path), activity=False)
             await bridge._claim_seat(str(tmp_path))
+            assert calls[0] == ("/session/claim", f"Bearer {initial_token}", 200)
             watcher, = watchers
             seat = bridge._EXIT_NOTICE["seat"]
             state = inbox_wait._WatchClaimState(seat)
@@ -622,7 +717,18 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
             await bridge_client.inbox_send(harness.project, "Fixture message", project_dir=str(tmp_path))
             await watcher.watch_release(seat, state.nonce)
 
-            child, = tokens
+            if launcher_minted:
+                assert not tokens
+                child = initial_token
+                row = await harness.row(child)
+                assert seat == row["bound_seat"] == assigned_seat
+                assert row["bound_nonce"] == "launcher-epoch"
+                inbox = await watcher.inbox_list([harness.project])
+                message, = inbox["messages"]
+                assert message["from_seat"] == assigned_seat
+                assert message["from_nonce"] == "launcher-epoch"
+            else:
+                child, = tokens
             assert await db_pool.fetchval(
                 "SELECT count(*) FROM principal_keys WHERE principal_id = $1 AND kind = 'session'",
                 principal["id"],
@@ -630,7 +736,6 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
             assert [path for path, _, _ in calls if path in {
                 "/session/claim", "/session/watch/claim",
             }] == ["/session/claim", "/session/claim", "/session/watch/claim"]
-            assert calls[0] == ("/session/claim", f"Bearer {machine}", 200)
             assert all(auth == f"Bearer {child}" and status == 200 for _, auth, status in calls[1:])
         finally:
             for watcher in watchers:
