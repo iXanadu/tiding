@@ -109,9 +109,14 @@ def _log_client_refusal(request: Request, exc: HTTPException) -> None:
         f"site={_raise_site(exc)}",
     ]
     if isinstance(principal, dict) and principal.get("name"):
-        parts.append(f"principal={principal['name']}")
+        name = principal["name"]
+        if not (isinstance(name, str) and _SAFE_FIELD.fullmatch(name) and not contains_raw_token(name)):
+            name = "<omitted>"
+        parts.append(f"principal={name}")
     key_name = getattr(request.state, "principal_key", None)
     if key_name:
+        if not (isinstance(key_name, str) and _SAFE_FIELD.fullmatch(key_name) and not contains_raw_token(key_name)):
+            key_name = "<omitted>"
         parts.append(f"principal_key={key_name}")
     if code != "raw_token_refused":
         parts.extend(_request_fields(request))

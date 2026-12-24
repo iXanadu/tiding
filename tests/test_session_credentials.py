@@ -1314,8 +1314,11 @@ async def test_session_refusal_log_binding_mismatch(harness, caplog):
     principal, machine = await harness.create_principal("parent")
     child = (await harness.post("credentials", machine)).json()["raw_token"]
     child_key = (await harness.row(child))["name"]
+    preferred = f"{harness.project}-codex-2"
     with caplog.at_level(logging.WARNING, logger="server.routers.session"):
-        response = await harness.claim(child, session_key="other")
+        response = await harness.claim(
+            child, session_key="other", preferred_seat=preferred,
+        )
     assert_refused(response, 403, "session_key_binding_mismatch")
     lines = _session_refusal_lines(caplog)
     assert len(lines) == 1, lines
@@ -1327,14 +1330,18 @@ async def test_session_refusal_log_binding_mismatch(harness, caplog):
     assert f"principal_key={child_key}" in text
     assert 'session_key="other"' in text
     assert f'project="{harness.project}"' in text
+    assert f'preferred_seat="{preferred}"' in text
 
 
 async def test_session_refusal_log_occupancy_held(harness, caplog):
-    _, machine = await harness.create_principal("parent")
+    principal, machine = await harness.create_principal("parent")
     first = await harness.claim(machine)
     assert first.status_code == 200, first.text
+    preferred = f"{harness.project}-codex-2"
     with caplog.at_level(logging.WARNING, logger="server.routers.session"):
-        response = await harness.claim(machine, session_nonce="epoch-two")
+        response = await harness.claim(
+            machine, session_nonce="epoch-two", preferred_seat=preferred,
+        )
     assert_refused(response, 409, "session_key_occupancy_held")
     lines = _session_refusal_lines(caplog)
     assert len(lines) == 1, lines
@@ -1342,6 +1349,11 @@ async def test_session_refusal_log_occupancy_held(harness, caplog):
     assert "409" in text
     assert "code=session_key_occupancy_held" in text
     _assert_registry_site(text)
+    assert f"principal={principal['name']}" in text
+    assert "principal_key=default" in text
+    assert 'session_key="test-slot"' in text
+    assert f'project="{harness.project}"' in text
+    assert f'preferred_seat="{preferred}"' in text
 
 
 async def test_session_refusal_log_omits_token_bearer_and_nonce(harness, caplog):
@@ -1532,6 +1544,36 @@ async def test_session_refusal_log_omits_token_in_string_detail(harness, caplog,
     text = lines[0]
     assert "code=<omitted>" in text
     _assert_token_absent(text, token)
+
+
+async def test_session_refusal_log_omits_long_principal_name(harness, client, caplog):
+    long_name = f"{harness.project}-{'x' * 70}"
+    assert len(long_name) > 64
+    _, admin = await harness.create_principal("admin", is_admin=True)
+    created = await client.post(
+        "/admin/principals",
+        headers=bearer(admin),
+        json={
+            "name": long_name,
+            "type": "agent",
+            "read_namespaces": [],
+            "write_namespaces": [],
+        },
+    )
+    assert created.status_code == 200, created.text
+    token = created.json()["raw_token"]
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        forbidden = await client.post(
+            "/session/seats",
+            headers=bearer(token),
+            json={"project": harness.project},
+        )
+    assert forbidden.status_code == 403, forbidden.text
+    lines = _session_refusal_lines(caplog)
+    assert len(lines) == 1, lines
+    text = lines[0]
+    assert "principal=<omitted>" in text
+    assert long_name not in text
 
 
 async def test_session_refusal_log_omits_long_token_shaped_values(harness, client, caplog):
