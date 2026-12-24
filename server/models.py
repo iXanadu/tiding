@@ -2,7 +2,7 @@ import re
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_serializer, model_validator
 
 from server.config import settings
 from server.services.display_names import display_address
@@ -1436,6 +1436,8 @@ class SessionCredentialRequest(BaseModel):
     # the bridge from its harness parent process.
     session_key: str = Field(max_length=MAX_ADDR)
     project: str = Field(max_length=MAX_ADDR)
+    session_nonce: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_ADDR)] | None = None
+
     @field_validator("session_key", "project", mode="before")
     @classmethod
     def claim_not_empty(cls, v):

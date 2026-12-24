@@ -961,15 +961,85 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
     }
 
 
-async def _claim_rows(conn, project: str, session_key: str, *, checking: bool):
+async def _claim_rows(conn, project: str, session_key: str, *, checking: bool, lock=False):
     created = ", created_at" if checking else ""
+    locking = "ORDER BY key FOR UPDATE" if lock else ""
     return await conn.fetch(
         f"""
         SELECT key, metadata, last_used_at{created} FROM memories
         WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
           AND metadata->>'session_key' = $5
+        {locking}
         """,
         SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key,
+    )
+
+
+async def _lock_session_occupancy(conn, project, session_key, rows, extra_seats=()):
+    seats = [row["key"].removeprefix("seat/") for row in rows]
+    await lock_names(conn, "seat", [*seats, *extra_seats])
+    return await _claim_rows(conn, project, session_key, checking=True, lock=True)
+
+
+def _session_occupancy_live(row, cutoff):
+    return row["last_used_at"] > cutoff and not _cert_is_for_this_occupant(row, exact_nonce=True)
+
+
+def _check_session_successor(meta, principal, parent_id, nonce):
+    if (meta.get("session_parent_key_id") not in (None, str(parent_id))
+            or meta.get("claimant_principal") not in (None, principal["name"])
+            or nonce in (meta.get("superseded_nonces") or [])):
+        raise session_credentials.refusal("session_key_occupancy_held", 409)
+
+
+async def prepare_session_mint(conn, parent, principal, project, session_key, nonce):
+    child = await session_credentials.slot_claimed_child(conn, project, session_key)
+    if child and (nonce is None or child["parent_key_id"] != parent["id"]
+                  or child["principal_id"] != parent["principal_id"]):
+        raise session_credentials.refusal("session_key_occupancy_held", 409)
+    rows = await _claim_rows(conn, project, session_key, checking=True)
+    if rows:
+        rows = await _lock_session_occupancy(conn, project, session_key, rows)
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
+    takeover = None
+    for row in rows:
+        meta = _md(row)
+        if nonce is not None or meta.get("session_parent_key_id"):
+            _check_session_successor(meta, principal, parent["id"], nonce)
+        if (nonce is not None and nonce != meta.get("session_nonce")
+                and _session_occupancy_live(row, cutoff)):
+            raise session_credentials.refusal("session_key_occupancy_held", 409)
+        if child:
+            if (row["key"] == f"seat/{child['bound_seat']}"
+                    and meta.get("session_credential_id") == str(child["id"])
+                    and meta.get("session_nonce") == child["bound_nonce"]):
+                takeover = row
+        elif (takeover is None and nonce is not None and nonce != meta.get("session_nonce")
+              and meta.get("session_parent_key_id") == str(parent["id"])):
+            takeover = row
+    if child and (takeover is None or nonce == child["bound_nonce"]):
+        raise session_credentials.refusal("session_key_occupancy_held", 409)
+    if takeover is None:
+        return
+
+    # Advance the nonce at mint so a delayed beat cannot block the matching
+    # child claim between transactions.
+    meta = _md(takeover)
+    superseded = [*(meta.get("superseded_nonces") or []), meta["session_nonce"]]
+    if child:
+        await session_credentials.set_revocation_actor(conn, principal["name"], "stale_takeover")
+    else:
+        await session_credentials.audit_stale_takeover(conn, principal, takeover["key"].removeprefix("seat/"))
+    await conn.execute(
+        """
+        UPDATE memories
+        SET metadata = (metadata - ARRAY['session_credential_id', 'granted_at', 'claimed_at',
+                                         'death_certified', 'death_certified_at', 'death_certified_nonce'])
+            || jsonb_build_object('session_nonce', $6::text, 'superseded_nonces', $7::jsonb)
+        WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4 AND key = $5
+        """,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, takeover["key"], nonce,
+        json.dumps(superseded[-MAX_SUPERSEDED_NONCES:]),
     )
 
 
@@ -1142,27 +1212,30 @@ async def seat_claim(
             key = await session_credentials.lock_principal(conn, credential, principal, SEAT_NAMESPACE)
             await session_credentials.set_revocation_actor(conn, principal["name"], "displaced")
             if key["kind"] == "session":
-                if (project, session_key) != (key["bound_project"], key["bound_session_key"]):
+                if ((project, session_key) != (key["bound_project"], key["bound_session_key"])
+                        or key["bound_nonce"] not in (None, session_nonce)):
                     raise session_credentials.refusal("session_key_binding_mismatch")
                 if key["claimed_at"] is not None:
                     return await _refresh_bound_claim(
                         conn, key, project, session_nonce, preferred, runtime_seat, authz,
                     )
+        claimed_child = None
+        takeover_seat = None
         if protect_bindings:
-            child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
-            if child:
+            claimed_child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
+            if claimed_child:
                 if (key is None or key["kind"] != "machine"
-                        or child["parent_key_id"] != key["id"]
-                        or child["principal_id"] != key["principal_id"]
-                        or child["bound_nonce"] != session_nonce):
+                        or claimed_child["parent_key_id"] != key["id"]
+                        or claimed_child["principal_id"] != key["principal_id"]):
                     raise session_credentials.refusal("session_key_occupancy_held", 409)
-                result = await _refresh_bound_claim(
-                    conn, child, project, session_nonce, preferred,
-                    runtime_seat or bool(assigned_seat), authz,
-                )
-                if authz:
-                    authz.observe_session("session_credential_missing")
-                return result
+                if claimed_child["bound_nonce"] == session_nonce:
+                    result = await _refresh_bound_claim(
+                        conn, claimed_child, project, session_nonce, preferred,
+                        runtime_seat or bool(assigned_seat), authz,
+                    )
+                    if authz:
+                        authz.observe_session("session_credential_missing")
+                    return result
         projects = await seat_homes.known_projects(conn) if checking else None
         exact_nonce = bool(authz and authz.mode == "enforce")
         # Root reservation is a hard gate even in report mode.
@@ -1196,24 +1269,41 @@ async def seat_claim(
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
         held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
+        if (protect_bindings and not binding
+                and any(_md(row).get("session_parent_key_id") for row in held_rows)):
+            raise session_credentials.refusal("session_key_occupancy_held", 409)
         if binding:
+            if held_rows:
+                held_rows = await _lock_session_occupancy(
+                    conn, project, session_key, held_rows,
+                    [preferred] if preferred and (runtime_seat or assigned_seat) else (),
+                )
+            parent_id = key["parent_key_id"] if key["kind"] == "session" else key["id"]
             live_cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
             for row in held_rows:
                 meta = _md(row)
+                _check_session_successor(meta, principal, parent_id, session_nonce)
                 prior_nonce = meta.get("session_nonce")
-                if _cert_is_for_this_occupant(row, exact_nonce=True):
-                    if meta.get("session_credential_id") and prior_nonce == session_nonce:
-                        raise session_credentials.refusal("session_key_occupancy_held", 409)
-                    continue
-                if meta.get("session_credential_id") or (
-                    row["last_used_at"] > live_cutoff and (
+                row_seat = row["key"].removeprefix("seat/")
+                if meta.get("session_parent_key_id") and not claimed_child:
+                    takeover_seat = row_seat
+                if (meta.get("session_credential_id") and prior_nonce == session_nonce) or (
+                    _session_occupancy_live(row, live_cutoff) and (
                         prior_nonce != session_nonce
-                        or meta.get("claimant_principal") not in (None, principal["name"])
-                        or (runtime_seat and preferred != row["key"].removeprefix("seat/"))
-                        or (assigned_seat and assigned_seat != row["key"].removeprefix("seat/"))
+                        or (runtime_seat and preferred != row_seat)
+                        or (assigned_seat and assigned_seat != row_seat)
                     )
                 ):
                     raise session_credentials.refusal("session_key_occupancy_held", 409)
+            if claimed_child:
+                takeover_seat = claimed_child["bound_seat"]
+                if not any(row["key"] == f"seat/{takeover_seat}"
+                           and _md(row).get("session_credential_id") == str(claimed_child["id"])
+                           for row in held_rows):
+                    raise session_credentials.refusal("session_key_occupancy_held", 409)
+                await session_credentials.set_revocation_actor(conn, principal["name"], "stale_takeover")
+            if takeover_seat and preferred and (runtime_seat or assigned_seat) and preferred != takeover_seat:
+                raise session_credentials.refusal("session_key_reseat_forbidden", 409)
 
         async def finish_binding(result):
             if key is None:
@@ -1292,6 +1382,10 @@ async def seat_claim(
                         if reason and authz.refuse(reason, name, site="claim.held_home", partial=True):
                             continue
                         held_rows.append(row)
+                if takeover_seat:
+                    held_rows = [row for row in held_rows if row["key"] == f"seat/{takeover_seat}"]
+                    if not held_rows:
+                        raise session_credentials.refusal("session_key_occupancy_held", 409)
                 if held_rows:
                         base = f"{project}-{lane_provider}"
                         # A runtime-taken seat outranks any allocated row this session
@@ -1558,6 +1652,8 @@ async def seat_claim(
                                 SEAT_NAMESPACE, SEAT_SCOPE,
                                 SEAT_USER_ID, project, held["key"],
                             )
+                            if takeover_seat and not claimed_child and held_nonce != session_nonce:
+                                await session_credentials.audit_stale_takeover(conn, principal, seat)
                             if report_mail_block:
                                 authz.record_seat_mail_block(seat)
                             await finish_grant(seat, previous)
@@ -1994,7 +2090,7 @@ async def death_certify(
                 SELECT key, metadata, created_at FROM memories
                 WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
                   AND (key = $5 OR metadata->>'session_key' = NULLIF($6, ''))
-                  AND metadata->>'session_credential_id' IS NOT NULL
+                  AND metadata->>'session_parent_key_id' IS NOT NULL
                 ORDER BY key FOR UPDATE
                 """,
                 SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, f"seat/{seat}", session_key,
@@ -2012,7 +2108,7 @@ async def death_certify(
                 await session_credentials.set_revocation_actor(conn, certified_by or "operator", "death_certified")
                 await conn.execute(
                     "UPDATE principal_keys SET active = false WHERE id = $1::text::uuid AND active",
-                    occupant["session_credential_id"],
+                    occupant.get("session_credential_id"),
                 )
             elif credential is not None and credential.kind == "session":
                 return {"created": False}
@@ -2435,7 +2531,7 @@ async def seat_release(session_key: str, project: str,
             else:
                 guard = """
                   AND CASE
-                      WHEN s.metadata->>'session_credential_id' IS NULL THEN NOT $9::bool
+                      WHEN s.metadata->>'session_parent_key_id' IS NULL THEN NOT $9::bool
                       ELSE $6 IS NOT NULL AND ($11::text IS NULL OR s.key = 'seat/' || $11)
                        AND $10::uuid::text = CASE WHEN $9 THEN s.metadata->>'session_credential_id'
                                                    ELSE s.metadata->>'session_parent_key_id' END

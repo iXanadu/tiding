@@ -55,7 +55,7 @@ router = APIRouter(prefix="/session", tags=["session"], route_class=TokenChecked
 async def issue_session_credential(req: SessionCredentialRequest, request: Request, response: Response):
     result = await session_credentials.issue(
         getattr(request.state, "principal_credential", None), get_current_principal(request),
-        SEAT_NAMESPACE, req.project, req.session_key,
+        SEAT_NAMESPACE, req.project, req.session_key, req.session_nonce,
     )
     response.headers["Cache-Control"] = "no-store"
     return result

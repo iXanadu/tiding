@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from server import db
 from server.config import settings
 from server.services import principal_service as ps
-from server.services import session_credentials, session_registry
+from server.services import memory_service, session_credentials, session_registry
 from server.token_format import contains_raw_token
 
 pytestmark = pytest.mark.asyncio
@@ -261,6 +261,10 @@ async def test_session_scope_isolates_live_sibling_and_revokes_child(
         {"endpoint": "/session/claim", "reason": "session_credential_missing",
          "principal": name, "count": 1},
     ]
+    sibling = await harness.claim(machine, session_key="live-sibling", session_nonce="sibling-restart")
+    assert sibling.status_code == 200, sibling.text
+    assert sibling.json()["seat"] == sibling_seat
+    assert "raw_token" not in sibling.json()
 
     monkeypatch.setattr(settings, "session_keys_scope", f"{selector}#TEST-SLOT, {selector}#extra")
     assert (await harness.who(child)).status_code == 401
@@ -438,6 +442,111 @@ async def test_same_parent_claim_refreshes_without_minting(harness, db_pool):
     assert (await harness.claim(grant["raw_token"])).status_code == 200
 
 
+@pytest.mark.parametrize("launch", ["mint", "claim"])
+async def test_stale_slot_restart_keeps_seat_and_one_child(harness, client, db_pool, monkeypatch, launch):
+    principal, machine = await harness.create_principal("parent")
+    first = (await harness.claim(machine)).json()
+    old_child, seat = first["raw_token"], first["seat"]
+    await db_pool.execute(
+        """
+        UPDATE memories SET last_used_at = now() - interval '11 minutes'
+        WHERE project = $1 AND scope = 'seat'
+        """,
+        harness.project,
+    )
+
+    assert_refused(await harness.post("credentials", machine), 409, "session_key_occupancy_held")
+    assert_refused(await harness.post("credentials", machine, session_nonce="epoch-one"),
+                   409, "session_key_occupancy_held")
+    _, other_key = await ps.issue_key(principal, "other", None)
+    _, foreign = await harness.create_principal("different")
+    for token in (other_key, foreign):
+        assert_refused(await harness.post("credentials", token, session_nonce="epoch-two"),
+                       409, "session_key_occupancy_held")
+        assert_refused(await harness.claim(token, session_nonce="epoch-two"),
+                       409, "session_key_occupancy_held")
+    assert (await harness.who(old_child)).status_code == 200
+
+    with monkeypatch.context() as exhausted:
+        exhausted.setattr(settings, "session_key_mints_per_minute", 1)
+        attempt = (harness.post("credentials", machine, session_nonce="epoch-two")
+                   if launch == "mint" else harness.claim(machine, session_nonce="epoch-two"))
+        assert_refused(await attempt, 429, "session_key_quota")
+    assert (await harness.who(old_child)).status_code == 200
+    assert not await harness.audit("deactivate")
+
+    if launch == "mint":
+        mint = await harness.post("credentials", machine, session_nonce="epoch-two")
+        assert mint.status_code == 200, mint.text
+        child = mint.json()["raw_token"]
+        assert (await harness.who(old_child)).status_code == 401
+        assert (await harness.row(child))["bound_nonce"] == "epoch-two"
+        assert_refused(await harness.claim(child, session_nonce="wrong"),
+                       403, "session_key_binding_mismatch")
+        assert (await harness.row(child))["claimed_at"] is None
+        assert_refused(await harness.claim(other_key, session_nonce="epoch-two"),
+                       409, "session_key_occupancy_held")
+        with monkeypatch.context() as scoped:
+            scoped.setattr(settings, "session_keys_scope", f"{principal['name']}/default#test-slot")
+            assert_refused(await harness.claim(other_key, session_nonce="epoch-two"),
+                           409, "session_key_occupancy_held")
+        assert (await harness.post("release", other_key, session_nonce="epoch-two")).json()["released"] is None
+        assert not (await harness.death(machine, seat, session_nonce="epoch-one")).json()["created"]
+        launched = await harness.claim(child, session_nonce="epoch-two")
+    else:
+        launched = await harness.claim(machine, session_nonce="epoch-two")
+    assert launched.status_code == 200, launched.text
+    assert launched.json()["seat"] == seat
+    if launch == "claim":
+        child = launched.json()["raw_token"]
+
+    watcher_refresh = await harness.claim(child, session_nonce="epoch-two")
+    assert watcher_refresh.status_code == 200, watcher_refresh.text
+    assert watcher_refresh.json()["seat"] == seat
+    watch = await client.post("/session/watch/claim", headers=bearer(child), json={
+        "seat": seat, "nonce": "watch-fixture", "seat_nonce": "epoch-two",
+        "listen_set": [seat], "project_dir": harness.project,
+    })
+    assert watch.status_code == 200, watch.text
+    assert watch.json()["verdict"] == "granted"
+    assert (await harness.who(old_child)).status_code == 401
+    assert len(await harness.audit("mint")) == 2
+    assert len(await harness.audit("claim_bind")) == 2
+    assert [event["reason"] for event in await harness.audit("deactivate")] == ["stale_takeover"]
+    assert (await harness.row(child))["bound_seat"] == seat
+    assert await db_pool.fetchval(
+        "SELECT count(*) FROM principal_keys WHERE principal_id = $1 AND kind = 'session' AND active",
+        principal["id"],
+    ) == 1
+
+
+async def test_recent_presence_protects_slot_from_same_parent_restart(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    first = (await harness.claim(machine)).json()
+    await db_pool.execute(
+        """
+        UPDATE memories SET last_used_at = now() - interval '11 minutes'
+        WHERE project = $1 AND scope = 'seat'
+        """,
+        harness.project,
+    )
+    await memory_service.presence_update(first["seat"], harness.project, "running", session_nonce="epoch-one")
+    await db_pool.execute(
+        """
+        UPDATE memories SET last_used_at = last_used_at - interval '2 minutes'
+        WHERE project = $1 AND scope = 'seat'
+        """,
+        harness.project,
+    )
+
+    assert_refused(await harness.post("credentials", machine, session_nonce="epoch-two"),
+                   409, "session_key_occupancy_held")
+    assert_refused(await harness.claim(machine, session_nonce="epoch-two"),
+                   409, "session_key_occupancy_held")
+    assert (await harness.who(first["raw_token"])).status_code == 200
+    assert not await harness.audit("deactivate")
+
+
 async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, monkeypatch, tmp_path):
     pytest.importorskip("mcp.server.mcpserver", reason="requires the MCP bridge's test environment")
     bridge_source = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "src"
@@ -605,7 +714,7 @@ async def test_lifecycle_revokes_warm_child_without_waiting_for_successor(harnes
     assert len(await harness.audit("deactivate")) == 1
 
 
-@pytest.mark.parametrize("close", ["release", "death"])
+@pytest.mark.parametrize("close", ["release", "death", "death-then-mint"])
 async def test_r7_successor_and_stale_nonce_release_death_are_noops(harness, monkeypatch, close):
     p, machine = await harness.create_principal("parent")
     _, other_key = await ps.issue_key(p, "other", None)
@@ -620,14 +729,21 @@ async def test_r7_successor_and_stale_nonce_release_death_are_noops(harness, mon
     else:
         assert (await harness.death(machine, seat)).json()["created"]
     assert (await harness.who(first["raw_token"])).status_code == 401
-    result = await harness.claim(machine, session_nonce="epoch-two")
+    claimant = machine
+    if close == "death-then-mint":
+        minted = await harness.post("credentials", machine, session_nonce="epoch-two")
+        assert minted.status_code == 200, minted.text
+        claimant = minted.json()["raw_token"]
+    result = await harness.claim(claimant, session_nonce="epoch-two")
     assert result.status_code == 200, result.text
     successor = result.json()
     assert successor["seat"] == seat
     monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
     assert (await harness.post("release", machine, session_nonce="epoch-one")).json()["released"] is None
     assert not (await harness.death(machine, seat, session_nonce="epoch-one")).json()["created"]
-    assert (await harness.who(successor["raw_token"])).status_code == 200
+    assert (await harness.who(successor.get("raw_token", claimant))).status_code == 200
+    if close != "release":
+        assert [event["seat"] for event in await harness.audit("takeover")] == [seat]
 
 
 @pytest.mark.parametrize("change", ["revoke", "rotate", "principal_delete", "principal_patch"])

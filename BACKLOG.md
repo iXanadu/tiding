@@ -702,6 +702,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   signal; add the relay sentence only when an assistant is a recipient.
   · Status: OPEN · Root: send result advisories · Found: source review
 
+- **SESSION-KEYS-SCOPE-LEFTOVER-1** *(DEGRADING, check 2026-12-24)* With
+  session keys on, an occupancy that once had a child key keeps its bound
+  marker, so a claim from a session outside the scope gets 409 on it, even
+  after a death certificate. Turning session keys fully off restores
+  newest-nonce-wins, so the documented rollback is unaffected; a partial
+  scope change is not. Fix: clear the bound marker on death or release, or
+  when the occupancy leaves the scope.
+  · Status: OPEN · Root: session-key liveness · Found: source check
+
 - **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
   exit notice (`POST /session/death`) sends only the seat header, not the
   machine header the other bridge calls send, so the request log cannot
