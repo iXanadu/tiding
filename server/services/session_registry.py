@@ -1043,7 +1043,7 @@ async def seat_claim(
     provider = (provider or "").strip().lower() or "unknown"
     lane_provider = seat_homes.lane_provider(provider)
     protect_bindings = settings.session_keys == "on"
-    keys_enabled = settings.session_keys_enabled_for(principal)
+    keys_enabled = settings.session_keys_enabled_for(principal, session_key)
     binding = keys_enabled and credential is not None
     if credential is not None and credential.kind == "session" and not keys_enabled:
         raise session_credentials.refusal("session_keys_disabled")

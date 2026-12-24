@@ -234,7 +234,7 @@ class PrincipalCredential:
 async def credential_active_on(conn, credential: PrincipalCredential) -> bool:
     row = await conn.fetchrow(
         f"""
-        SELECT p.name, k.kind AS key_kind, parent.name AS parent_key_name
+        SELECT p.name, k.kind AS key_kind, parent.name AS parent_key_name, k.bound_session_key
         FROM principal_keys k JOIN principals p ON p.id = k.principal_id
         LEFT JOIN principal_keys parent ON parent.id = k.parent_key_id
           AND parent.principal_id = p.id AND parent.kind = 'machine' AND parent.active

@@ -238,18 +238,22 @@ requests with a session credential return HTTP 401. Before downgrading a
 standby, turn the setting off, deactivate every child on the primary, and
 restore a snapshot reflecting the deactivations.
 
-### Roll out one box at a time
+### Start with one test seat
 
 1. Update the bridges and launchers on the first box to support session keys.
-2. Turn on `ENGRAM_SESSION_KEYS` with that box's `principal/keyname` in
-   `ENGRAM_SESSION_KEYS_SCOPE`. The scope is a comma-separated list. A bare
-   `principal` includes all its keys, and an empty list includes every principal
-   while session keys are on.
+2. Turn on `ENGRAM_SESSION_KEYS` with a disposable seat's
+   `principal/keyname#session_key` in `ENGRAM_SESSION_KEYS_SCOPE`, for example
+   `codex/test-box#codex-check-1`. The session suffix must match the stored
+   session key exactly. Use `principal#session_key` to match that session
+   across the principal's machine keys.
 3. Check the configured scope and watch the session counters in
    `GET /admin/inbox-authz/report` with inbox authorization reporting enabled.
-4. Repeat for the next box, keeping the preceding entries in the list.
+4. Expand one box at a time with `principal/keyname` entries for the verified
+   machine keys. Separate entries with commas. A bare `principal` includes all
+   its keys. An empty list includes every principal while session keys are on.
 
-Removing a parent from scope blocks its children on their next request.
+Children whose parent and session no longer match any scope entry receive
+HTTP 401 on their next request.
 To roll back the last entry, turn session keys off so the empty list does
 not enable every principal.
 

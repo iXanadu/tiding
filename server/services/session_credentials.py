@@ -81,6 +81,7 @@ async def lock_principal(conn, credential, principal, namespace):
     if key is None or (key["kind"] == "session" and (
         key["parent_key_name"] is None or not settings.session_keys_enabled_for({
             "name": current["name"], "key_kind": "session", "parent_key_name": key["parent_key_name"],
+            "bound_session_key": key["bound_session_key"],
         })
     )):
         raise HTTPException(401, detail=invalid_token_detail())
@@ -112,12 +113,16 @@ async def mint_pending(conn, parent, principal, namespace, project, session_key)
         WHERE k.principal_id = $2 AND k.kind = 'session' AND k.active AND {usable_child("$3")}
           AND ($5::bool OR EXISTS (
               SELECT 1 FROM principal_keys parent WHERE parent.id = k.parent_key_id
-                AND parent.name = ANY($6::text[])
+                AND (
+                    ($7::text || '/' || parent.name) = ANY($6::text[])
+                    OR ($7 || '#' || k.bound_session_key) = ANY($6::text[])
+                    OR ($7 || '/' || parent.name || '#' || k.bound_session_key) = ANY($6::text[])
+                )
           ))
         """,
         parent["id"], parent["principal_id"], namespace, session_key,
         not selectors or principal_name in selectors,
-        [entry.split("/", 1)[1] for entry in selectors if entry.startswith(principal_name + "/")],
+        list(selectors), principal_name,
     )
     minted = await conn.fetchval(
         """
@@ -198,7 +203,7 @@ async def slot_claimed_child(conn, project, session_key):
 
 
 async def issue(credential, principal, namespace, project, session_key):
-    if not settings.session_keys_enabled_for(principal):
+    if not settings.session_keys_enabled_for(principal, session_key):
         raise refusal("session_keys_disabled")
     if credential is None:
         raise refusal("session_key_machine_required", 401)

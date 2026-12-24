@@ -29,6 +29,7 @@ class Decision:
     endpoint: str
     principal: dict | None
     mode: str
+    session_key: str | None = field(default=None, kw_only=True)
     reported: bool = False
     restriction: str | None = None
     _session_reasons: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
@@ -91,7 +92,7 @@ class Decision:
 
     @property
     def session_report_enabled(self) -> bool:
-        return self.checking and settings.session_keys_enabled_for(self.principal)
+        return self.checking and settings.session_keys_enabled_for(self.principal, self.session_key)
 
     @property
     def session_caller(self) -> bool:
@@ -135,8 +136,8 @@ def _partial_warning_due(key: tuple[str | None, str | None, str]) -> bool:
     return True
 
 
-def decision(endpoint: str, principal: dict | None) -> Decision:
-    return Decision(endpoint, principal, settings.inbox_authz_mode)
+def decision(endpoint: str, principal: dict | None, *, session_key: str | None = None) -> Decision:
+    return Decision(endpoint, principal, settings.inbox_authz_mode, session_key=session_key)
 
 
 def report_snapshot() -> dict:

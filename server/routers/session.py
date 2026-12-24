@@ -71,7 +71,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request, response: Response
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
-    policy = decision("/session/claim", principal)
+    policy = decision("/session/claim", principal, session_key=req.session_key)
     await session_report(policy, request, seat_proof=False, project=req.project)
     try:
         result = await seat_claim(

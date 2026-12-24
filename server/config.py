@@ -155,9 +155,14 @@ class Settings(BaseSettings):
 
     @property
     def session_key_selectors(self) -> set[str]:
-        return {entry.strip().lower() for entry in self.session_keys_scope.split(",") if entry.strip()}
+        selectors = set()
+        for entry in self.session_keys_scope.split(","):
+            if entry := entry.strip():
+                parent, separator, session = entry.partition("#")
+                selectors.add(parent.lower() + separator + session)
+        return selectors
 
-    def session_keys_enabled_for(self, principal: dict | None) -> bool:
+    def session_keys_enabled_for(self, principal: dict | None, session_key: str | None = None) -> bool:
         if self.session_keys == "off":
             return False
         selectors = self.session_key_selectors
@@ -165,8 +170,18 @@ class Settings(BaseSettings):
             return True
         principal = principal or {}
         name = principal.get("name")
-        key = principal.get("parent_key_name" if principal.get("key_kind") == "session" else "key_name")
-        return bool(name and key and (name in selectors or f"{name}/{key}" in selectors))
+        if principal.get("key_kind") == "session":
+            key = principal.get("parent_key_name")
+            session_key = principal.get("bound_session_key")
+        else:
+            key = principal.get("key_name")
+        if not name or not key:
+            return False
+        parent = f"{name}/{key}"
+        return name in selectors or parent in selectors or (
+            session_key is not None
+            and (f"{name}#{session_key}" in selectors or f"{parent}#{session_key}" in selectors)
+        )
 
     standby_mode: bool = False
     standby_stamp_path: Path | None = None

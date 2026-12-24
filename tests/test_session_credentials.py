@@ -184,6 +184,90 @@ async def test_scope_selects_machine_keys_and_excludes_legacy_claims_and_counter
     assert (await harness.who(pending)).status_code == 200
 
 
+@pytest.mark.parametrize("key_selector", ["", "/DEFAULT"], ids=["principal", "machine-key"])
+async def test_session_scope_isolates_live_sibling_and_revokes_child(
+    harness, client, db_pool, monkeypatch, key_selector,
+):
+    principal, machine = await harness.create_principal("parent")
+    _, admin = await harness.create_principal("admin", is_admin=True)
+    name = principal["name"]
+    selector = f"{name.upper()}{key_selector}"
+    scope = f"{selector}#test-slot, {selector}#LIVE-SIBLING, {selector}#extra"
+    monkeypatch.setattr(settings, "session_keys", "off")
+    monkeypatch.setattr(settings, "session_keys_scope", scope)
+    monkeypatch.setattr(settings, "inbox_authz_mode", "report")
+    sibling_fields = {"session_key": "live-sibling", "session_nonce": "sibling-epoch"}
+    first = await harness.claim(machine, **sibling_fields)
+    baseline = await harness.claim(machine, **sibling_fields)
+    assert first.status_code == baseline.status_code == 200
+    sibling_seat = first.json()["seat"]
+    assert baseline.json()["seat"] == sibling_seat
+
+    async def sibling_binding():
+        return await db_pool.fetchrow(
+            """
+            SELECT id, metadata->>'session_key' AS slot, metadata->>'session_nonce' AS nonce,
+                   metadata->>'session_credential_id' AS child
+            FROM memories WHERE project = $1 AND scope = 'seat' AND key = $2
+            """,
+            harness.project, f"seat/{sibling_seat}",
+        )
+
+    before = await sibling_binding()
+    assert before["slot"] == "live-sibling" and before["child"] is None
+    monkeypatch.setattr(settings, "session_keys", "on")
+    issued = await harness.post("credentials", machine)
+    assert issued.status_code == 200, issued.text
+    pending = issued.json()["raw_token"]
+    assert (await harness.who(pending)).status_code == 200
+    grant = await harness.claim(machine)
+    assert grant.status_code == 200, grant.text
+    child = grant.json()["raw_token"]
+    assert grant.json()["seat"] != sibling_seat
+    credential = (await ps.get_principal_by_token(child))["_credential"]
+    child_refresh = await harness.claim(child)
+    assert child_refresh.status_code == 200, child_refresh.text
+    assert child_refresh.json()["seat"] == grant.json()["seat"]
+    refresh = await harness.claim(machine)
+    assert refresh.status_code == 200 and "raw_token" not in refresh.json()
+
+    assert_refused(
+        await harness.post("credentials", machine, session_key="live-sibling"),
+        403, "session_keys_disabled",
+    )
+    for _ in range(5):
+        sibling = await harness.claim(machine, **sibling_fields)
+        assert sibling.status_code == 200, sibling.text
+        assert sibling.json() == baseline.json()
+    assert await sibling_binding() == before
+    assert len(await harness.audit("mint")) == 2
+
+    monkeypatch.setattr(settings, "session_keys_per_parent", 1)
+    assert_refused(
+        await harness.post("credentials", machine, session_key="extra"),
+        429, "session_key_quota",
+    )
+    report = await client.get("/admin/inbox-authz/report", headers=bearer(admin))
+    assert report.status_code == 200, report.text
+    parent = name + key_selector.lower()
+    assert report.json()["session_keys"] == {
+        "enabled": True,
+        "scope": [f"{parent}#LIVE-SIBLING", f"{parent}#extra", f"{parent}#test-slot"],
+    }
+    assert [
+        row for row in report.json()["counts_by_principal"]
+        if row["principal"] == name and row["reason"].startswith("session_")
+    ] == [
+        {"endpoint": "/session/claim", "reason": "session_credential_missing",
+         "principal": name, "count": 1},
+    ]
+
+    monkeypatch.setattr(settings, "session_keys_scope", f"{selector}#TEST-SLOT, {selector}#extra")
+    assert (await harness.who(child)).status_code == 401
+    assert not await ps.is_principal_credential_active(credential)
+    assert (await harness.who(machine)).status_code == 200
+
+
 async def test_removed_parent_scope_blocks_warm_children_and_preserves_deactivation(harness, monkeypatch):
     principal, machine = await harness.create_principal("parent")
     _, other = await ps.issue_key(principal, "other", None)
