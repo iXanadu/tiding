@@ -1123,8 +1123,6 @@ async def seat_claim(
         session_nonce = (session_nonce or "").strip()
         if not session_nonce or len(session_nonce) > MAX_ADDR:
             raise session_credentials.refusal("session_key_nonce_required", 422)
-        if credential.kind == "session" and assigned_by:
-            raise session_credentials.refusal("session_key_child_ceiling")
         if principal["is_admin"]:
             raise session_credentials.refusal("session_key_privileged_principal")
 
@@ -1212,12 +1210,14 @@ async def seat_claim(
             key = await session_credentials.lock_principal(conn, credential, principal, SEAT_NAMESPACE)
             await session_credentials.set_revocation_actor(conn, principal["name"], "displaced")
             if key["kind"] == "session":
+                bound_nonce = key["bound_nonce"]
                 if ((project, session_key) != (key["bound_project"], key["bound_session_key"])
-                        or key["bound_nonce"] not in (None, session_nonce)):
+                        or (bound_nonce != session_nonce and (assigned_by or bound_nonce is not None))):
                     raise session_credentials.refusal("session_key_binding_mismatch")
                 if key["claimed_at"] is not None:
                     return await _refresh_bound_claim(
-                        conn, key, project, session_nonce, preferred, runtime_seat, authz,
+                        conn, key, project, session_nonce, preferred,
+                        runtime_seat or bool(assigned_seat), authz,
                     )
         claimed_child = None
         takeover_seat = None
