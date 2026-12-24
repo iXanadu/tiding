@@ -15,7 +15,7 @@ def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(identity, "_SESSION_SEAT", None)
     monkeypatch.setattr(identity, "_IDENTITY_OVERRIDE_NOTICE", None)
     monkeypatch.setattr(srv, "_EXIT_NOTICE", {})
-    monkeypatch.setattr(srv, "_LAUNCHED_CLAIM_LOCK", asyncio.Lock())
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_LOCK", asyncio.Lock())
     monkeypatch.setattr(srv, "_SEAT_CLAIMED", False)
     monkeypatch.setattr(srv, "_SEAT_CLAIM_FAILURES", 0)
     monkeypatch.setattr(srv, "_SEAT_LAST_CLAIM_ERROR", None)

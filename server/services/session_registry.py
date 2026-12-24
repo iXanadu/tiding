@@ -1042,6 +1042,7 @@ async def seat_claim(
         project = project_alias.canonical(project)
     provider = (provider or "").strip().lower() or "unknown"
     lane_provider = seat_homes.lane_provider(provider)
+    protect_bindings = settings.session_keys == "on"
     keys_enabled = settings.session_keys_enabled_for(principal)
     binding = keys_enabled and credential is not None
     if credential is not None and credential.kind == "session" and not keys_enabled:
@@ -1130,10 +1131,11 @@ async def seat_claim(
             )
         except Exception:
             pass
-        if checking or assigned_seat or keys_enabled:
+        if checking or assigned_seat or protect_bindings:
             await transaction.enter_async_context(conn.transaction())
-            if keys_enabled:
-                await session_credentials.lock_project(conn, project)
+            if protect_bindings:
+                binding_project = project_alias.canonical(project)
+                await session_credentials.lock_project(conn, binding_project)
             await lock_names(conn, "session", [json.dumps([project, session_key])])
         key = None
         if binding:
@@ -1146,6 +1148,21 @@ async def seat_claim(
                     return await _refresh_bound_claim(
                         conn, key, project, session_nonce, preferred, runtime_seat, authz,
                     )
+        if protect_bindings:
+            child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
+            if child:
+                if (key is None or key["kind"] != "machine"
+                        or child["parent_key_id"] != key["id"]
+                        or child["principal_id"] != key["principal_id"]
+                        or child["bound_nonce"] != session_nonce):
+                    raise session_credentials.refusal("session_key_occupancy_held", 409)
+                result = await _refresh_bound_claim(
+                    conn, child, project, session_nonce, preferred,
+                    runtime_seat or bool(assigned_seat), authz,
+                )
+                if authz:
+                    authz.observe_session("session_credential_missing")
+                return result
         projects = await seat_homes.known_projects(conn) if checking else None
         exact_nonce = bool(authz and authz.mode == "enforce")
         # Root reservation is a hard gate even in report mode.
@@ -1179,29 +1196,24 @@ async def seat_claim(
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
         held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
-        if keys_enabled:
-            # A certified row can remain for allocator history. Its exact
-            # predecessor must already be revoked before granting a successor.
-            if await session_credentials.slot_has_claimed_child(conn, project, session_key):
-                raise session_credentials.refusal("session_key_occupancy_held", 409)
-            if binding:
-                live_cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
-                for row in held_rows:
-                    meta = _md(row)
-                    prior_nonce = meta.get("session_nonce")
-                    if _cert_is_for_this_occupant(row, exact_nonce=True):
-                        if meta.get("session_credential_id") and prior_nonce == session_nonce:
-                            raise session_credentials.refusal("session_key_occupancy_held", 409)
-                        continue
-                    if meta.get("session_credential_id") or (
-                        row["last_used_at"] > live_cutoff and (
-                            prior_nonce != session_nonce
-                            or meta.get("claimant_principal") not in (None, principal["name"])
-                            or (runtime_seat and preferred != row["key"].removeprefix("seat/"))
-                            or (assigned_seat and assigned_seat != row["key"].removeprefix("seat/"))
-                        )
-                    ):
+        if binding:
+            live_cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
+            for row in held_rows:
+                meta = _md(row)
+                prior_nonce = meta.get("session_nonce")
+                if _cert_is_for_this_occupant(row, exact_nonce=True):
+                    if meta.get("session_credential_id") and prior_nonce == session_nonce:
                         raise session_credentials.refusal("session_key_occupancy_held", 409)
+                    continue
+                if meta.get("session_credential_id") or (
+                    row["last_used_at"] > live_cutoff and (
+                        prior_nonce != session_nonce
+                        or meta.get("claimant_principal") not in (None, principal["name"])
+                        or (runtime_seat and preferred != row["key"].removeprefix("seat/"))
+                        or (assigned_seat and assigned_seat != row["key"].removeprefix("seat/"))
+                    )
+                ):
+                    raise session_credentials.refusal("session_key_occupancy_held", 409)
 
         async def finish_binding(result):
             if key is None:

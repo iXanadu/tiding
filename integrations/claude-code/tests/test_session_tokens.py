@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import stat
@@ -84,18 +85,24 @@ async def test_bound_watcher_uses_child_and_fails_closed_on_missing_or_invalid_s
     monkeypatch.setenv("ENGRAM_WATCH_SESSION_BOUND", "1")
     monkeypatch.setattr(inbox_wait.settings, "memory_api_token", MACHINE)
     monkeypatch.setattr(inbox_wait.settings, "memory_api_url", "http://example.test")
+    claim = respx_mock.post("http://example.test/session/watch/claim").respond(
+        json={"verdict": "granted"},
+    )
     poll = respx_mock.post("http://example.test/memory/wake/poll").respond(json={"wakes": []})
     client = inbox_wait._watcher_client()
     try:
         with pytest.raises(httpx.HTTPStatusError, match="401"):
-            await client.wake_poll(["seat"])
+            await client.watch_claim("seat", "watch-nonce", "bridge", "", ["seat"])
         session_token.write_session_token("fixture-session", CHILD)
+        await client.watch_claim("seat", "watch-nonce", "bridge", "", ["seat"])
         await client.wake_poll(["seat"])
+        assert claim.call_count == 1
+        assert claim.calls.last.request.headers["Authorization"] == f"Bearer {CHILD}"
         assert poll.calls.last.request.headers["Authorization"] == f"Bearer {CHILD}"
         path = sidecar_dir / "fixture-session.token"
         path.chmod(0o644)
         with pytest.raises(httpx.HTTPStatusError, match="401"):
-            await client.wake_poll(["seat"])
+            await client.watch_claim("seat", "watch-nonce", "bridge", "", ["seat"])
         path.chmod(0o600)
         path.write_text("malformed")
         with pytest.raises(httpx.HTTPStatusError, match="401"):
@@ -187,14 +194,10 @@ def test_token_sweep_rechecks_pair_after_concurrent_publish(sidecar_dir, monkeyp
     assert (sidecar_dir / "reused.bound").exists()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("initial", "issued"), [(MACHINE, CHILD), (CHILD, None), (MACHINE, None)],
-                         ids=["mint-at-claim", "launcher-child", "setting-off"])
-async def test_claim_switches_bridge_bearer_only_when_a_child_is_issued(
-    sidecar_dir, tmp_path, monkeypatch, respx_mock, initial, issued,
-):
-    identity_path = tmp_path / "identity"
-    identity_path.write_text(MACHINE)
+@pytest.fixture
+def fresh_bridge(sidecar_dir, monkeypatch):
+    monkeypatch.setattr(server, "_LAUNCHER_SEAT", None)
+    monkeypatch.setattr(server, "_SEAT_CLAIM_LOCK", asyncio.Lock())
     monkeypatch.setattr(server, "_SEAT_CLAIM_REPROBE_AT", None)
     monkeypatch.setattr(server, "_BOUND_WATCH_SESSION", False)
     monkeypatch.setattr(server, "_EXIT_NOTICE", {})
@@ -203,6 +206,16 @@ async def test_claim_switches_bridge_bearer_only_when_a_child_is_issued(
     monkeypatch.setattr(server, "compute_identity", lambda _: ("sample-agent@host", []))
     monkeypatch.setattr(identity, "ASSIGNMENT", None)
     monkeypatch.setattr(identity, "ASSIGNMENT_REFUSAL", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initial", "issued"), [(MACHINE, CHILD), (CHILD, None), (MACHINE, None)],
+                         ids=["mint-at-claim", "launcher-child", "setting-off"])
+async def test_claim_switches_bridge_bearer_only_when_a_child_is_issued(
+    fresh_bridge, sidecar_dir, tmp_path, monkeypatch, respx_mock, initial, issued,
+):
+    identity_path = tmp_path / "identity"
+    identity_path.write_text(MACHINE)
     client = MemoryClient("http://example.test", initial)
     monkeypatch.setattr(server, "_client", client)
     claim = respx_mock.post("http://example.test/session/claim").respond(json={
@@ -227,6 +240,39 @@ async def test_claim_switches_bridge_bearer_only_when_a_child_is_issued(
             assert not (sidecar_dir / "fixture-session.token").exists()
             with pytest.raises(OSError):
                 session_token.watcher_token_source(MACHINE)()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_startup_claims_wait_for_child(fresh_bridge, monkeypatch, respx_mock):
+    first_in_flight = asyncio.Event()
+    release_first = asyncio.Event()
+    bearers = []
+
+    async def claim(request):
+        bearers.append(request.headers["Authorization"])
+        if len(bearers) == 1:
+            first_in_flight.set()
+            await release_first.wait()
+            return httpx.Response(200, json={"seat": "sample-agent", "raw_token": CHILD})
+        if request.headers["Authorization"] != f"Bearer {CHILD}":
+            return httpx.Response(409, json={"detail": {"code": "session_key_occupancy_held"}})
+        return httpx.Response(200, json={"seat": "sample-agent"})
+
+    respx_mock.post("http://example.test/session/claim").mock(side_effect=claim)
+    client = MemoryClient("http://example.test", MACHINE)
+    monkeypatch.setattr(server, "_client", client)
+    try:
+        first = asyncio.create_task(server._claim_seat(None))
+        await asyncio.wait_for(first_in_flight.wait(), 1)
+        second = asyncio.create_task(server._claim_seat(None))
+        await asyncio.sleep(0)
+        calls_while_first_in_flight = list(bearers)
+        release_first.set()
+        await asyncio.gather(first, second)
+        assert calls_while_first_in_flight == [f"Bearer {MACHINE}"]
+        assert bearers == [f"Bearer {MACHINE}", f"Bearer {CHILD}"]
     finally:
         await client.close()
 

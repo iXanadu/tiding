@@ -155,7 +155,7 @@ _PRESENCE_PROJECT = derive_project_name(_PRESENCE_DIR)
 _LAUNCHER_SEAT = _read_launcher_seat()
 # The repair eligibility check and the server grant must see the same
 # registration, even when the background heartbeat or another tool is due.
-_LAUNCHED_CLAIM_LOCK = asyncio.Lock()
+_SEAT_CLAIM_LOCK = asyncio.Lock()
 
 
 def _keep_launched_seat() -> str:
@@ -801,12 +801,11 @@ def _mark_unseated(banner: str, log: str) -> None:
 _BOUND_WATCH_SESSION = False
 
 
-async def _claim_seat(project_dir: str | None) -> None:
-    if _LAUNCHER_SEAT is None:
-        await _refresh_seat_registration(project_dir)
-        return
-    async with _LAUNCHED_CLAIM_LOCK:
-        await _refresh_seat_registration(project_dir)
+async def _claim_seat(
+    project_dir: str | None, *, requested: str | None = None,
+) -> str | None:
+    async with _SEAT_CLAIM_LOCK:
+        return await _refresh_seat_registration(project_dir, requested=requested)
 
 
 async def _refresh_seat_registration(
@@ -902,7 +901,7 @@ async def _refresh_seat_registration(
             preferred_seat=send_preferred,
             project_dir=project_dir or None,
             runtime_seat=runtime,
-            assigned_by=assignment[1] if assignment else None,
+            assigned_by=assignment[1] if assignment and not _BOUND_WATCH_SESSION else None,
         )
         granted = (resp.get("seat") or "").strip().lower()
         raw_token = resp.get("raw_token")
@@ -1519,24 +1518,24 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     _last_heartbeat = now
     if activity:
         _last_activity_beat = now
-    # watch-claim v2: the bridge, not the agent, owns the watcher. Lazily
-    # started here because the event loop is guaranteed live on a tool call.
-    if not session_identity.ASSIGNMENT:
-        if not _WATCHER_SUP["started"]:
-            compute_identity(project_dir)
-        _ensure_watcher_supervisor(_PRESENCE_DIR)
     # BRIDGE-2: backoff-and-STOP. BRIDGE-1 rightly treats claim/presence
     # failures as transient and keeps retrying — but a 401/403 is a FINAL
     # answer, not a blip, and retrying it forever is what put weeks of silent
     # 401s in prod's logs. A real tool call still attempts and surfaces its own
     # error; only this best-effort path gives up.
-    if auth_is_refused():
-        return
-    await _claim_seat(project_dir)
+    refused = auth_is_refused()
+    if not refused:
+        await _claim_seat(project_dir)
+    # Mint-at-claim must publish the child before the watcher can make its
+    # first request, even when the FIFO reader is already attached.
     if session_identity.ASSIGNMENT:
-        if not (_SEAT_CLAIMED or session_identity.ASSIGNMENT_REFUSAL):
+        if refused or not (_SEAT_CLAIMED or session_identity.ASSIGNMENT_REFUSAL):
             return
-        _ensure_watcher_supervisor(_PRESENCE_DIR)
+    elif not _WATCHER_SUP["started"]:
+        compute_identity(project_dir)
+    _ensure_watcher_supervisor(_PRESENCE_DIR)
+    if refused:
+        return
     try:
         reader_identity, _listen_set = compute_identity(project_dir or None)
         identity = reader_identity.split("@", 1)[0]
@@ -2182,7 +2181,7 @@ async def memory_supersede(
 
 
 async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: str) -> str:
-    async with _LAUNCHED_CLAIM_LOCK:
+    async with _SEAT_CLAIM_LOCK:
         if session_identity.ASSIGNMENT_REFUSAL:
             return session_identity.ASSIGNMENT_REFUSAL
         registered = _EXIT_NOTICE.get("seat")
@@ -2277,7 +2276,7 @@ async def memory_take_seat(
     if _client.standby_configured:
         # When the registry is unreachable, leave the existing local seat
         # intact. Best-effort heartbeat claims still retry separately.
-        final = await _refresh_seat_registration(project_dir or None, requested=seat)
+        final = await _claim_seat(project_dir or None, requested=seat)
         if final is None:
             globals()["_SEAT_CLAIMED"] = False
             final = take_seat(seat)
