@@ -10,11 +10,11 @@ import bcrypt
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from server import db
 from server.config import settings
-from server.routers.session import router as session_router
+from server.routers.session import _log_client_refusal, router as session_router
 from server.services import principal_service as ps
 from server.services import memory_service, session_credentials, session_registry
 from server.token_format import contains_raw_token
@@ -1282,6 +1282,34 @@ def _assert_registry_site(text):
     assert match, text
 
 
+def _assert_token_absent(text, token):
+    for secret in {token, token.lower()}:
+        assert secret not in text
+        for i in range(len(secret) - 15):
+            assert secret[i:i + 16] not in text
+
+
+def _refusal_request(body):
+    request = Request({
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/session/seats",
+        "raw_path": b"/session/seats",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"testserver")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+        "state": {},
+    })
+    request._body = json.dumps(body).encode()
+    request.state.principal = {"name": "probe"}
+    return request
+
+
 async def test_session_refusal_log_binding_mismatch(harness, caplog):
     principal, machine = await harness.create_principal("parent")
     child = (await harness.post("credentials", machine)).json()["raw_token"]
@@ -1376,7 +1404,7 @@ async def test_session_refusal_log_redacts_raw_token_in_body_fields(harness, cli
     text_403 = "\n".join(_session_refusal_lines(caplog))
     assert text_403
     assert token not in text_403
-    assert 'project="<redacted>"' in text_403
+    assert "project=<omitted>" in text_403
 
 
 async def test_session_refusal_log_escapes_newlines_as_one_line(harness, caplog, monkeypatch):
@@ -1390,7 +1418,7 @@ async def test_session_refusal_log_escapes_newlines_as_one_line(harness, caplog,
     assert len(lines) == 1, lines
     text = lines[0]
     assert "\n" not in text
-    assert f"project={json.dumps(project)}" in text
+    assert "project=<omitted>" in text
 
 
 async def test_session_refusal_log_does_not_read_uncached_body(monkeypatch):
@@ -1441,3 +1469,93 @@ async def test_session_refusal_log_does_not_read_uncached_body(monkeypatch):
     assert caught is None
     assert status == 403
     assert receive_calls == 0
+
+
+async def test_session_refusal_log_omits_token_in_non_string_body_fields(harness, client, caplog):
+    _, machine = await harness.create_principal("parent")
+    token = (await harness.post("credentials", machine)).json()["raw_token"]
+    _, denied = await harness.create_principal(
+        "denied", read_namespaces=[], write_namespaces=[],
+    )
+    assigned_by_values = (
+        [token],
+        {"nested": token},
+        int.from_bytes(token.encode()[:8], "big"),
+    )
+    for assigned_by in assigned_by_values:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+            forbidden = await client.post(
+                "/session/seats",
+                headers=bearer(denied),
+                json={"project": harness.project, "assigned_by": assigned_by},
+            )
+        assert forbidden.status_code == 403, forbidden.text
+        lines = _session_refusal_lines(caplog)
+        assert len(lines) == 1, lines
+        text = lines[0]
+        _assert_token_absent(text, token)
+        assert "assigned_by=<omitted>" in text
+
+    project_values = (
+        [token],
+        {"nested": token},
+        int.from_bytes(token.encode()[8:16], "big"),
+    )
+    for project in project_values:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+            _log_client_refusal(
+                _refusal_request({"project": project, "assigned_by": "ok"}),
+                HTTPException(403, detail={"code": "session_key_binding_mismatch"}),
+            )
+        lines = _session_refusal_lines(caplog)
+        assert len(lines) == 1, lines
+        text = lines[0]
+        _assert_token_absent(text, token)
+        assert "project=<omitted>" in text
+
+
+async def test_session_refusal_log_omits_token_in_string_detail(harness, caplog, monkeypatch):
+    monkeypatch.setattr(settings, "lane_reservation_enabled", True)
+    _, machine = await harness.create_principal("parent")
+    token = (await harness.post("credentials", machine)).json()["raw_token"]
+    project = f"x{token}x"
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        response = await harness.death(
+            machine, f"{project}-claude", project=project, provider="claude",
+        )
+    assert response.status_code == 422, response.text
+    assert isinstance(response.json()["detail"], str)
+    lines = _session_refusal_lines(caplog)
+    assert len(lines) == 1, lines
+    text = lines[0]
+    assert "code=<omitted>" in text
+    _assert_token_absent(text, token)
+
+
+async def test_session_refusal_log_omits_long_token_shaped_values(harness, client, caplog):
+    _, machine = await harness.create_principal("parent")
+    token = (await harness.post("credentials", machine)).json()["raw_token"]
+    _, denied = await harness.create_principal(
+        "denied", read_namespaces=[], write_namespaces=[],
+    )
+    long_shaped = token + ("a" * (121 - len(token)))
+    straddling = ("n" * 95) + long_shaped
+    assert len(long_shaped) > 120
+    assert not contains_raw_token(long_shaped)
+    assert not contains_raw_token(straddling)
+    for project in (long_shaped, straddling):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+            forbidden = await client.post(
+                "/session/seats",
+                headers=bearer(denied),
+                json={"project": project},
+            )
+        assert forbidden.status_code == 403, forbidden.text
+        lines = _session_refusal_lines(caplog)
+        assert len(lines) == 1, lines
+        text = lines[0]
+        _assert_token_absent(text, token)
+        assert "project=<omitted>" in text

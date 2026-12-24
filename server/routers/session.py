@@ -10,6 +10,7 @@ See docs/design/session-registry.md.
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -51,6 +52,8 @@ from server.write_validation import TokenCheckedRoute
 logger = logging.getLogger(__name__)
 
 _BODY_FIELDS = ("session_key", "project", "preferred_seat", "assigned_by", "runtime_seat")
+_SAFE_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_FIELD = re.compile(r"^[a-z0-9][a-z0-9._#/@-]{0,63}$")
 
 
 def _raise_site(exc: BaseException) -> str:
@@ -64,20 +67,20 @@ def _raise_site(exc: BaseException) -> str:
     return site
 
 
-def _log_value(value) -> str:
-    if isinstance(value, str):
-        if contains_raw_token(value):
-            value = "<redacted>"
-        else:
-            value = value[:120]
+def _log_value(key, value) -> str:
+    if key == "runtime_seat":
+        return json.dumps(value) if isinstance(value, bool) else "<omitted>"
+    if isinstance(value, str) and _SAFE_FIELD.fullmatch(value) and not contains_raw_token(value):
         return json.dumps(value)
-    return json.dumps(value)[:120]
+    return "<omitted>"
 
 
 def _refusal_code(detail) -> str:
-    if isinstance(detail, dict) and "code" in detail:
-        return str(detail["code"])
-    return json.dumps(str(detail)[:120])
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if isinstance(code, str) and _SAFE_CODE.fullmatch(code):
+            return code
+    return "<omitted>"
 
 
 def _request_fields(request: Request) -> list[str]:
@@ -86,12 +89,12 @@ def _request_fields(request: Request) -> list[str]:
         return []
     try:
         payload = json.loads(raw) if raw else {}
-    except (ValueError, TypeError, RecursionError, UnicodeDecodeError):
+    except (ValueError, TypeError, RecursionError):
         payload = {}
     if not isinstance(payload, dict):
         return []
     return [
-        f"{key}={_log_value(payload[key])}"
+        f"{key}={_log_value(key, payload[key])}"
         for key in _BODY_FIELDS
         if payload.get(key) is not None
     ]
