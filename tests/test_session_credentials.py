@@ -594,6 +594,38 @@ async def test_recent_presence_protects_slot_from_same_parent_restart(harness, d
 
 @pytest.mark.parametrize("launcher_minted", [False, True], ids=["bridge-mint", "launcher-mint"])
 async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, monkeypatch, tmp_path, launcher_minted):
+    for name in (
+        "ENGRAM_API_TOKEN",
+        "ENGRAM_ASSIGNMENT_REFUSAL",
+        "ENGRAM_BRIDGE_WATCHER",
+        "ENGRAM_CHANNELS",
+        "ENGRAM_IDENTITY",
+        "ENGRAM_INBOX_IDENTITY",
+        "ENGRAM_JOB",
+        "ENGRAM_MODEL",
+        "ENGRAM_PRESENCE_PROJECT",
+        "ENGRAM_PROVIDER",
+        "ENGRAM_SEATS_DIR",
+        "ENGRAM_SEAT_ASSIGNED_BY",
+        "ENGRAM_SEAT_NONCE",
+        "ENGRAM_SESSION_KEY",
+        "ENGRAM_SESSION_NONCE",
+        "ENGRAM_STANDBY_API_URL",
+        "ENGRAM_TOKEN",
+        "ENGRAM_WAKE_BY_LAUNCHER",
+        "ENGRAM_WATCHER_POLL_INTERVAL",
+        "ENGRAM_WATCH_SESSION_BOUND",
+        "ENGRAM_WATCH_SESSION_KEY",
+        "MEMORY_API_TOKEN",
+        "MEMORY_API_URL",
+        "MEMORY_DEFAULT_SCOPE",
+        "MEMORY_NAMESPACE",
+        "MEMORY_READ_NAMESPACES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        if name.startswith("ENGRAM_"):
+            monkeypatch.delenv(name.replace("ENGRAM_", "TIDING_", 1), raising=False)
+
     pytest.importorskip("mcp.server.mcpserver", reason="requires the MCP bridge's test environment")
     bridge_source = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "src"
     monkeypatch.syspath_prepend(str(bridge_source))
@@ -609,11 +641,12 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
         monkeypatch.setenv("ENGRAM_SESSION_NONCE", "launcher-epoch")
         monkeypatch.setenv("ENGRAM_INBOX_IDENTITY", assigned_seat)
         monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+        monkeypatch.setenv("ENGRAM_TOKEN", initial_token)
+        monkeypatch.setenv("ENGRAM_API_TOKEN", initial_token)
         monkeypatch.setenv("ENGRAM_PROVIDER", "codex")
         monkeypatch.setenv("ENGRAM_WAKE_BY_LAUNCHER", "1")
     monkeypatch.setenv("MEMORY_API_URL", str(client.base_url))
     monkeypatch.setenv("MEMORY_API_TOKEN", initial_token)
-    monkeypatch.delenv("ENGRAM_IDENTITY", raising=False)
     monkeypatch.setenv("ENGRAM_SESSION_KEY", "test-slot")
     monkeypatch.setenv("ENGRAM_SEATS_DIR", str(tmp_path / "seats"))
 
@@ -632,8 +665,7 @@ async def test_replay_mint_refresh_and_watch_claim(harness, client, db_pool, mon
     monkeypatch.setattr(bridge, "_SEAT_CLAIMED", False)
     monkeypatch.setattr(bridge, "_BOUND_WATCH_SESSION", False)
     monkeypatch.setattr(bridge, "_last_heartbeat", float("-inf"))
-    if launcher_minted:
-        monkeypatch.setattr(bridge, "_SESSION_NONCE", bridge.resolve_session_nonce())
+    monkeypatch.setattr(bridge, "_SESSION_NONCE", bridge.resolve_session_nonce())
     monkeypatch.setattr(inbox_wait, "_ACTIVE_CLAIM", None)
     bridge_settings = BridgeSettings()
     monkeypatch.setattr(inbox_wait, "settings", bridge_settings)
