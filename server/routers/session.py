@@ -46,7 +46,12 @@ from server.services.session_registry import (
     seat_list,
     seat_release,
 )
-from server.token_format import contains_raw_token
+from server.token_format import (
+    PRINCIPAL_TOKEN_PREFIX,
+    SESSION_TOKEN_PREFIX,
+    SIGNAL_KEY_PREFIX,
+    contains_raw_token,
+)
 from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
@@ -54,6 +59,7 @@ logger = logging.getLogger(__name__)
 _BODY_FIELDS = ("session_key", "project", "preferred_seat", "assigned_by", "runtime_seat")
 _SAFE_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
 _SAFE_FIELD = re.compile(r"^[a-z0-9][a-z0-9._#/@-]{0,63}$")
+_TOKEN_PREFIXES = (PRINCIPAL_TOKEN_PREFIX, SESSION_TOKEN_PREFIX, SIGNAL_KEY_PREFIX)
 
 
 def _raise_site(exc: BaseException) -> str:
@@ -67,10 +73,19 @@ def _raise_site(exc: BaseException) -> str:
     return site
 
 
+def _loggable_field(value) -> bool:
+    return (
+        isinstance(value, str)
+        and _SAFE_FIELD.fullmatch(value)
+        and not any(prefix in value for prefix in _TOKEN_PREFIXES)
+        and not contains_raw_token(value)
+    )
+
+
 def _log_value(key, value) -> str:
     if key == "runtime_seat":
         return json.dumps(value) if isinstance(value, bool) else "<omitted>"
-    if isinstance(value, str) and _SAFE_FIELD.fullmatch(value) and not contains_raw_token(value):
+    if _loggable_field(value):
         return json.dumps(value)
     return "<omitted>"
 
@@ -110,12 +125,12 @@ def _log_client_refusal(request: Request, exc: HTTPException) -> None:
     ]
     if isinstance(principal, dict) and principal.get("name"):
         name = principal["name"]
-        if not (isinstance(name, str) and _SAFE_FIELD.fullmatch(name) and not contains_raw_token(name)):
+        if not _loggable_field(name):
             name = "<omitted>"
         parts.append(f"principal={name}")
     key_name = getattr(request.state, "principal_key", None)
     if key_name:
-        if not (isinstance(key_name, str) and _SAFE_FIELD.fullmatch(key_name) and not contains_raw_token(key_name)):
+        if not _loggable_field(key_name):
             key_name = "<omitted>"
         parts.append(f"principal_key={key_name}")
     if code != "raw_token_refused":

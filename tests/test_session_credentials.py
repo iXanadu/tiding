@@ -14,10 +14,16 @@ from fastapi import FastAPI, HTTPException, Request
 
 from server import db
 from server.config import settings
-from server.routers.session import _log_client_refusal, router as session_router
+from server.routers.session import _SAFE_FIELD, _log_client_refusal, router as session_router
 from server.services import principal_service as ps
 from server.services import memory_service, session_credentials, session_registry
-from server.token_format import contains_raw_token
+from server.services.mail_signal import generate_key
+from server.token_format import (
+    PRINCIPAL_TOKEN_PREFIX,
+    SESSION_TOKEN_PREFIX,
+    contains_raw_token,
+    generate_raw_token,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -1601,3 +1607,35 @@ async def test_session_refusal_log_omits_long_token_shaped_values(harness, clien
         text = lines[0]
         _assert_token_absent(text, token)
         assert "project=<omitted>" in text
+
+
+@pytest.mark.parametrize("kind", ["principal", "session", "signal"])
+async def test_session_refusal_log_omits_generated_value_plus_allowed_char(
+    harness, client, caplog, monkeypatch, kind,
+):
+    entropy = "a" * 42 + "c"
+    monkeypatch.setattr("server.token_format.secrets.token_urlsafe", lambda n: entropy)
+    generated = {
+        "principal": lambda: generate_raw_token(PRINCIPAL_TOKEN_PREFIX),
+        "session": lambda: generate_raw_token(SESSION_TOKEN_PREFIX),
+        "signal": generate_key,
+    }[kind]()
+    value = generated + "a"
+    assert _SAFE_FIELD.fullmatch(value)
+    assert not contains_raw_token(value)
+    _, denied = await harness.create_principal(
+        "denied", read_namespaces=[], write_namespaces=[],
+    )
+    with caplog.at_level(logging.WARNING, logger="server.routers.session"):
+        forbidden = await client.post(
+            "/session/seats",
+            headers=bearer(denied),
+            json={"project": value},
+        )
+    assert forbidden.status_code == 403, forbidden.text
+    lines = _session_refusal_lines(caplog)
+    assert len(lines) == 1, lines
+    text = lines[0]
+    assert value not in text
+    assert entropy not in text
+    assert "project=<omitted>" in text
