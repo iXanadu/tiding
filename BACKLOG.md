@@ -611,6 +611,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **PROJECT-SILO-1** *(DEGRADING, found 2026-12-24)* Project-scope memory is
+  partitioned by harness: user_id is the harness name, so one project holds
+  one `startup/next` row per harness. Owner principle (2026-12-24): the
+  project is the channel; the harness is identity only. A PM on a different
+  harness would read a months-old handoff. Wanted: one row per project key,
+  with the writer kept in `owner`, a newest-wins merge of existing
+  duplicates, and get/store resolving project rows independent of harness.
+  Detail: project memory backlog/project-silo-1.
 - **STANDBY-PROBE-1** *(DEGRADING, found 2026-12-19)* Nothing alerts when the
   read-only standby's SEARCH fails; only its /health is watched, and /health
   stayed ok through a past multi-day crash loop. Wanted: a periodic
