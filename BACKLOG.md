@@ -620,6 +620,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   handoffs) by role; record harness and model as attribution only; merge
   duplicates newest-wins and archive the older copies, with decision
   conflicts ruled on first. Detail: project memory backlog/project-silo-1.
+- **WAKE-COUNT-COVERAGE-1** *(DEGRADING, found 2026-12-25)* The "Woke N"
+  line on send counts a recipient as woken when its watch claim has a fresh
+  heartbeat, not when a reader is attached. A remote seat whose watcher never
+  started was reported "woke 1" and stayed idle. Wanted: count only covered
+  seats, and report uncovered ones as "queued, no reader". The heartbeat
+  writer for remote seats is being confirmed with the launcher hub. Site:
+  memory_service.py, the wake summary near line 3192.
 - **STANDBY-PROBE-1** *(DEGRADING, found 2026-12-19)* Nothing alerts when the
   read-only standby's SEARCH fails; only its /health is watched, and /health
   stayed ok through a past multi-day crash loop. Wanted: a periodic
