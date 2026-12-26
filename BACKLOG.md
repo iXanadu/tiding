@@ -891,13 +891,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   or report a project wake.
   · Status: OPEN · Root: bridge · Found: TOKEN-BIND-1 diagnostic
 
-- **DEATH-403-LOOP-1** *(DEGRADING, found 2026-12-26)* About 3,500
-  `/session/death` reports were refused 403 `seat_claimant_required` in
-  about 40 hours, with session keys off. About 3,260 came from one Cursor
-  session repeating every minute. The death report loops instead of
-  stopping on a refusal, and a death report from a process that holds no
-  claim may not need refusing at all.
-  · Status: OPEN · Root: bridge/server · Found: refusal-log tally
+- **DEATH-403-LOOP-1** *(DEGRADING, found 2026-12-26)* About 4,600
+  `/session/death` reports refused 403 `seat_claimant_required` in 22 hours
+  (still running), with session keys off. Nearly all come from one launcher
+  host's Cursor sessions under the launcher project: the same few session
+  keys repeat once a minute. The bridge sends one report at exit and never
+  retries, so the loop is on the launcher side (asked to stop retrying on
+  4xx). Engram side: decide whether a launcher's death report for a seat it
+  no longer holds is accepted, or answered once with a non-retryable code.
+  · Status: OPEN · Root: launcher retry + server policy · Found: refusal-log tally
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
   Cursor session has no engram tools and no wake stream: no FIFO exists for
