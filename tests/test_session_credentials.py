@@ -600,7 +600,7 @@ async def test_parent_runtime_relaunch_on_idle_bound_seat_still_refused(harness,
     assert await _slot_binding(db_pool, harness.project, old_seat)
 
 
-async def test_supersede_idle_row_cannot_return_through_authz_refresh(
+async def test_same_slot_destination_row_blocks_supersede(
     harness, db_pool, monkeypatch,
 ):
     """Destination already has a seat row — including a same-slot duplicate.
@@ -639,15 +639,9 @@ async def test_supersede_idle_row_cannot_return_through_authz_refresh(
     assert await _slot_binding(db_pool, harness.project, old_seat)
 
 
-async def test_supersede_refresh_does_not_grant_the_old_or_extra_row(
+async def test_supersede_keeps_predecessor_nonce_past_history_cap(
     harness, db_pool, monkeypatch,
 ):
-    """Extra continuity row so checking refresh runs; dest is empty.
-
-    Load-bearing for the superseded-keys filter: if that filter is removed
-    and dest-split still happens after refresh, continuity can keep the old
-    row. Assertion that breaks: ``launched.json()["seat"] == new_seat``.
-    """
     monkeypatch.setattr(settings, "inbox_authz_mode", "report")
     _, machine = await harness.create_principal("parent")
     old_seat = f"{harness.project}-codex-2"
@@ -655,17 +649,29 @@ async def test_supersede_refresh_does_not_grant_the_old_or_extra_row(
     new_seat = f"{harness.project}-codex-3"
     first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
     assert first.status_code == 200, first.text
+    history = [f"prior-{i}" for i in range(session_registry.MAX_SUPERSEDED_NONCES)]
     await db_pool.execute(
         """
         INSERT INTO memories
             (namespace, key, value, scope, user_id, project,
              tags, tags_search, search_text, embedding, metadata)
         SELECT namespace, $1, $2, scope, user_id, project,
-               tags, tags_search, $2, NULL, metadata
+               tags, tags_search, $2, NULL, metadata || jsonb_build_object(
+                   'session_nonce', 'extra-epoch', 'superseded_nonces', $5::jsonb
+               )
         FROM memories
         WHERE project = $3 AND scope = 'seat' AND key = $4
         """,
         f"seat/{extra}", extra, harness.project, f"seat/{old_seat}",
+        json.dumps([f"extra-{nonce}" for nonce in history]),
+    )
+    await db_pool.execute(
+        """
+        UPDATE memories
+        SET metadata = jsonb_set(metadata, '{superseded_nonces}', $1::jsonb)
+        WHERE project = $2 AND scope = 'seat' AND key = $3
+        """,
+        json.dumps(history), harness.project, f"seat/{old_seat}",
     )
     await _age_slot(db_pool, harness.project)
     launched = await harness.claim(
@@ -673,6 +679,15 @@ async def test_supersede_refresh_does_not_grant_the_old_or_extra_row(
     )
     assert launched.status_code == 200, launched.text
     assert launched.json()["seat"] == new_seat
+    granted = await _seat_row(db_pool, harness.project, new_seat)
+    assert session_registry._md(granted)["superseded_nonces"] == history[1:] + ["epoch-one"]
+    await _age_slot(db_pool, harness.project)
+    assert_refused(
+        await harness.claim(
+            machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-one",
+        ),
+        409, "session_key_occupancy_held",
+    )
 
 
 async def test_runtime_occupied_target_does_not_fallback_onto_idle_bound_seat(
@@ -750,6 +765,7 @@ async def test_qualified_host_mail_parks_superseded_row(harness, db_pool):
     assert launched.status_code == 200, launched.text
     assert launched.json()["seat"] == new_seat
     assert await _slot_binding(db_pool, harness.project, old_seat) is None
+    # Keeping the superseded row out of ordinary move cleanup preserves qualified mail.
     assert await _seat_row(db_pool, harness.project, old_seat)
 
 
@@ -809,34 +825,6 @@ async def test_null_key_destination_row_blocks_supersede(harness, db_pool):
             machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
         ),
         409, "session_key_reseat_forbidden",
-    )
-
-
-async def test_supersede_keeps_predecessor_nonce_past_history_cap(harness, db_pool):
-    _, machine = await harness.create_principal("parent")
-    seat_a = f"{harness.project}-codex-2"
-    seat_b = f"{harness.project}-codex-3"
-    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=seat_a)
-    assert first.status_code == 200, first.text
-    await db_pool.execute(
-        """
-        UPDATE memories
-        SET metadata = jsonb_set(metadata, '{superseded_nonces}', $1::jsonb)
-        WHERE project = $2 AND scope = 'seat' AND key = $3
-        """,
-        json.dumps([f"prior-{i}" for i in range(8)]), harness.project, f"seat/{seat_a}",
-    )
-    await _age_slot(db_pool, harness.project)
-    second = await harness.claim(
-        machine, assigned_by="launcher", preferred_seat=seat_b, session_nonce="epoch-two",
-    )
-    assert second.status_code == 200, second.text
-    await _age_slot(db_pool, harness.project)
-    assert_refused(
-        await harness.claim(
-            machine, assigned_by="launcher", preferred_seat=seat_b, session_nonce="epoch-one",
-        ),
-        409, "session_key_occupancy_held",
     )
 
 

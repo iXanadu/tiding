@@ -871,13 +871,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the first claim was refused 409 `session_key_reseat_forbidden` at
   `session_registry.py:1306`. A dead bound seat row left by an earlier
   test pinned the reused session key to its old seat, and the launcher's
-  assigned seat differed. Fix next (red, then green): a dead bound row is
-  superseded by a different assigned seat instead of refusing it, plus any
-  launcher-side ordinal fix the hub identifies. Then a retest with both GOs.
-  Ruling 2026-12-26: the hub reuses one session key per worker slot by design
-  (continuity), so the fix is on the server side: supersede a non-live bound
-  row and keep refusing a live one. The bridge's UNSEATED line must also
-  carry the refusal code and site.
+  assigned seat differed. The registry change allows the launcher to
+  supersede an idle bound row only when the assigned destination is empty.
+  Remaining: any launcher-side ordinal fix identified by the hub, then a
+  retest with both approvals.
   Detail: project memory backlog/token-bind-1.
 
 - **UNSEATED-HOLDS-WAKE-1** *(DEGRADING, found 2026-12-26)* A seat whose
