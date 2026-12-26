@@ -885,12 +885,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   retest with both approvals.
   Detail: project memory backlog/token-bind-1.
 
-- **UNSEATED-HOLDS-WAKE-1** *(DEGRADING, found 2026-12-26)* A seat whose
-  claim was refused (whoami: UNSEATED) still reported its wake stream
-  COVERED on the project-wide address. An unseated process should not hold
-  or report a project wake.
-  · Status: OPEN · Root: bridge · Found: TOKEN-BIND-1 diagnostic
-
 - **DEATH-403-LOOP-1** *(DEGRADING, found 2026-12-26)* About 4,600
   `/session/death` reports refused 403 `seat_claimant_required` in 22 hours
   (still running), with session keys off. Nearly all come from one launcher

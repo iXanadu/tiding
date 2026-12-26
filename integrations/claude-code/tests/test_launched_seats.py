@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from engram_mcp import identity, server as srv
+from engram_mcp import identity, inbox_wait, server as srv
 
 
 @pytest.fixture
@@ -17,6 +18,8 @@ def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_EXIT_NOTICE", {})
     monkeypatch.setattr(srv, "_SEAT_CLAIM_LOCK", asyncio.Lock())
     monkeypatch.setattr(srv, "_SEAT_CLAIMED", False)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", None)
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"state": None, "checked": 0.0})
     monkeypatch.setattr(srv, "_SEAT_CLAIM_FAILURES", 0)
     monkeypatch.setattr(srv, "_SEAT_LAST_CLAIM_ERROR", None)
     monkeypatch.setattr(srv, "_SEAT_REVERT_NOTICE", None)
@@ -608,3 +611,116 @@ async def test_provider_on_heartbeat_and_status(launch, registry, monkeypatch, r
         assert len(hints) == 1 and "unset" in hints[0] and "ENGRAM_PROVIDER=" in hints[0]
     else:
         assert not hints
+
+
+@pytest.fixture
+def wake_supervisor(monkeypatch):
+    monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "on")
+    monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=""))
+    monkeypatch.setattr(srv._client, "presence_update", AsyncMock(return_value={}))
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"started": False, "proc": None})
+    thread = Mock()
+    monkeypatch.setattr(srv, "threading", SimpleNamespace(Thread=thread))
+    return thread
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "cursor", "grok"])
+async def test_refused_seat_has_no_wake(launch, wake_supervisor, provider, monkeypatch, mock_api):
+    seat = f"proj-{provider}-2"
+    root = launch(assigned=seat, provider=provider, registered=seat)
+    monkeypatch.setenv("ENGRAM_WAKE_BY_LAUNCHER", "1")
+    monkeypatch.setattr(srv, "_wake_state_dir", lambda: str(root))
+    monkeypatch.setattr(inbox_wait, "start_wake_file_sweep", Mock())
+    monkeypatch.setattr(srv, "subprocess", SimpleNamespace(Popen=Mock(), DEVNULL=-1))
+    mock_api.post("/session/claim").respond(
+        409, json={"detail": {"code": "session_key_reseat_forbidden"}},
+    )
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    watch_status = AsyncMock(return_value={"state": "covered"})
+    monkeypatch.setattr(srv._client, "watch_status", watch_status)
+
+    # Model an existing watcher receiving SIGTERM. Run its real release
+    # handler on a separate loop, just as the watcher does on exit.
+    held = inbox_wait._WatchClaimState(seat)
+    held.held = True
+    child = Mock()
+    child.poll.return_value = None
+    release = AsyncMock(return_value={"verdict": "released"})
+    watcher_client = SimpleNamespace(watch_release=release, close=AsyncMock())
+    monkeypatch.setattr(inbox_wait, "_ACTIVE_CLAIM", held)
+    monkeypatch.setattr(inbox_wait, "_watcher_client", lambda: watcher_client)
+    srv._WATCHER_SUP.update(proc=child, fifo=str(root / "existing.fifo"))
+
+    await srv._heartbeat(None, activity=False)
+    child.terminate.assert_called_once()
+    await asyncio.to_thread(inbox_wait._release_after_signal)
+    release.assert_awaited_once_with(seat, held.nonce)
+    assert not held.held
+    wake_supervisor.assert_not_called()
+
+    # An already-running supervisor must also wait before any respawn.
+    def check_gate(predicate):
+        assert not predicate()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(srv._WATCHER_GATE, "wait_for", check_gate)
+    with pytest.raises(KeyboardInterrupt):
+        srv._watcher_supervisor_thread(str(root))
+    srv.subprocess.Popen.assert_not_called()
+    assert all(call.request.url.path != "/session/watch/claim" for call in mock_api.calls)
+    watch_status.assert_not_awaited()
+    srv._WATCH_STATE.update(state="unheld", seat="proj")
+    assert srv._wake_stream_banner() == ""
+    status = await srv.memory_status()
+    assert "wake stream: unavailable because this process is unseated" in status
+    assert "session_key_reseat_forbidden" in status
+    assert "COVERED" not in status and "attach" not in status
+    watch_status.assert_not_awaited()
+
+
+async def test_successful_reprobe_starts_watcher(launch, wake_supervisor, monkeypatch, mock_api):
+    launch()
+    claim = mock_api.post("/session/claim").respond(
+        409, json={"detail": {"code": "session_key_reseat_forbidden"}},
+    )
+    await srv._heartbeat(None, activity=False)
+    wake_supervisor.assert_not_called()
+
+    claim.respond(200, json={"seat": "proj-claude-2"})
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", 0.0)
+    monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+    await srv._heartbeat(None, activity=False)
+    assert claim.call_count == 2
+    assert srv._SEAT_CLAIMED and not identity.ASSIGNMENT_REFUSAL
+    wake_supervisor.assert_called_once()
+    wake_supervisor.return_value.start.assert_called_once()
+
+
+async def test_seated_watcher_starts_and_reports_covered(launch, wake_supervisor, monkeypatch, mock_api):
+    root = launch()
+    mock_api.post("/session/claim").respond(200, json={"seat": "proj-claude-2"})
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    mock_api.get("/session/watch/status").respond(200, json={"state": "covered"})
+    monkeypatch.setattr(srv, "_wake_state_dir", lambda: str(root))
+    monkeypatch.setattr(inbox_wait, "start_wake_file_sweep", Mock())
+    monkeypatch.setattr(inbox_wait, "count_fifo_readers", lambda _: 1)
+    child = Mock()
+    child.poll.return_value = None
+    spawn = Mock(return_value=child)
+    monkeypatch.setattr(srv, "subprocess", SimpleNamespace(Popen=spawn, DEVNULL=-1))
+
+    await srv._heartbeat(None, activity=False)
+    wake_supervisor.return_value.start.assert_called_once()
+
+    def stop_supervisor(_):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(srv.time, "sleep", stop_supervisor)
+        with pytest.raises(KeyboardInterrupt):
+            wake_supervisor.call_args.kwargs["target"](str(root))
+    spawn.assert_called_once()
+    assert "--claim" in spawn.call_args.args[0]
+    assert "wake stream: COVERED (seat proj-claude-2, reader attached" in await srv.memory_status()

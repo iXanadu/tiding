@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Awaitable
@@ -783,7 +784,7 @@ def _refuse_assignment(seat: str, detail: dict) -> None:
         holder = detail.get("seat") or seat
         key = detail.get("session_key_short") or "unknown"
         beat = detail.get("last_beat") or "unknown"
-        message = f"is held by {holder} (session {key}, last beat {beat})"
+        message = f"is held by {holder} (session {key}, last beat {beat}; assigned_seat_held)"
         log = f"UNSEATED: {detail}"
     else:
         message = "was refused"
@@ -809,12 +810,24 @@ def _refuse_inherited_identity(name: str, project: str) -> None:
 
 def _mark_unseated(banner: str, log: str) -> None:
     global _SEAT_CLAIMED
-    session_identity.ASSIGNMENT_REFUSAL = banner
+    # Serialize refusal with child creation so we always stop any child
+    # that won the race. SIGTERM runs the child's watch-release path.
+    with _WATCHER_GATE:
+        session_identity.ASSIGNMENT_REFUSAL = banner
+        _SEAT_CLAIMED = False
+        _kill_watcher_child()
+    _WATCH_STATE.update(state=None, checked=0.0)
     print(log, file=sys.stderr, flush=True)
-    _SEAT_CLAIMED = False
     session_identity.clear_seat()
     _EXIT_NOTICE.clear()
-    _kill_watcher_child()
+
+
+def _resume_wake_after_grant() -> None:
+    with _WATCHER_GATE:
+        if session_identity.ASSIGNMENT_REFUSAL:
+            session_identity.ASSIGNMENT_REFUSAL = None
+            _WATCHER_GATE.notify_all()
+            _ensure_watcher_supervisor(_PRESENCE_DIR)
 
 
 _BOUND_WATCH_SESSION = False
@@ -851,7 +864,7 @@ async def _refresh_seat_registration(
     that (its key no longer holds the row), allocates a fresh seat, and the
     seat file carries the change to the watcher.
 
-    A refused assignment leaves only the shared addresses active.
+    A refused assignment leaves only the shared addresses available for polling.
     On transient failures — engram unreachable, an old
     server with no /session/claim, no resolvable session key — the session
     keeps the seat it resolves locally today (env, .engram.cfg, or its project
@@ -860,13 +873,17 @@ async def _refresh_seat_registration(
     """
     global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
     global _SEAT_CLAIM_REPROBE_AT, _BOUND_WATCH_SESSION
-    if session_identity.ASSIGNMENT_REFUSAL:
-        return
     assignment = session_identity.ASSIGNMENT
+    if session_identity.ASSIGNMENT_REFUSAL and requested is None:
+        if not assignment or _SEAT_CLAIM_REPROBE_AT is None:
+            return
     if _SEAT_CLAIM_REPROBE_AT is not None:
         if requested is None and time.monotonic() < _SEAT_CLAIM_REPROBE_AT:
             return
-        _SEAT_CLAIM_REPROBE_AT = None
+        _SEAT_CLAIM_REPROBE_AT = (
+            time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
+            if session_identity.ASSIGNMENT_REFUSAL else None
+        )
     session_key = resolve_session_key()
     if not session_key:
         # Nothing to key on — keep the locally-resolved seat FOR NOW. Not
@@ -880,7 +897,9 @@ async def _refresh_seat_registration(
         # The SEAT's project is this session's own project (anchor), never
         # the project of the memory call that triggered the heartbeat.
         project = _own_project()
-        if requested is None:
+        if requested is None and session_identity.ASSIGNMENT_REFUSAL:
+            preferred = assignment[0]
+        elif requested is None:
             reader_identity, _ = compute_identity(project_dir or None)
             if session_identity.ASSIGNMENT_REFUSAL:
                 return
@@ -937,7 +956,8 @@ async def _refresh_seat_registration(
                 print("Could not publish or sweep session token sidecars", file=sys.stderr)
             _kill_watcher_child()
         if assignment and granted != preferred:
-            detail = {"reason": "assignment_not_honored", "seat": preferred}
+            detail = {"code": "assignment_not_honored", "seat": preferred}
+            _refuse_assignment(preferred, detail)
             if granted:
                 try:
                     await _client.session_release(
@@ -945,8 +965,8 @@ async def _refresh_seat_registration(
                         evidence="performed", session_nonce=_SESSION_NONCE,
                     )
                 except Exception as exc:
-                    detail["release_error"] = type(exc).__name__
-            _refuse_assignment(preferred, detail)
+                    print(f"Could not release mismatched seat: {type(exc).__name__}", file=sys.stderr)
+            _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
             return
         previously_registered = _EXIT_NOTICE.get("seat")
         # EXIT-NOTICE-1: remember what to say goodbye AS. Refreshed on every
@@ -968,6 +988,7 @@ async def _refresh_seat_registration(
                 "pid": os.getpid(),
             })
         _SEAT_CLAIMED = True
+        _SEAT_CLAIM_REPROBE_AT = None
         _SEAT_CLAIM_FAILURES = 0
         _SEAT_LAST_CLAIM_ERROR = None
         if requested is not None:
@@ -982,6 +1003,8 @@ async def _refresh_seat_registration(
                 f"The requested seat {requested!r} was not available."
                 if granted and granted != requested else None
             )
+            if granted:
+                _resume_wake_after_grant()
             return granted or None
         if granted and granted != preferred:
             # Writing the seat file is what carries the grant to the watcher:
@@ -1024,14 +1047,19 @@ async def _refresh_seat_registration(
             # never go stale, and the once-flag already limits it to a single
             # announcement.)
             _SEAT_REVERT_NOTICE = None
+        if granted:
+            _resume_wake_after_grant()
     except Exception as e:
-        if assignment and isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
             try:
                 detail = e.response.json()["detail"]
             except (KeyError, ValueError, TypeError):
                 detail = str(e)
-            _refuse_assignment(preferred, detail if isinstance(detail, dict) else {"detail": detail})
-            return
+            if assignment or (isinstance(detail, dict)
+                              and detail.get("code") == "session_key_reseat_forbidden"):
+                _refuse_assignment(preferred, detail if isinstance(detail, dict) else {"detail": detail})
+                _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
+                return
         if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
             _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
             _SEAT_CLAIM_FAILURES = 0
@@ -1119,6 +1147,14 @@ def _seat_claim_health_banner() -> str:
 # bridge, which dies with the session — the SEAT-13 zombie class ends by
 # process lineage, not by protocol.
 
+# A process whose seat was refused cannot hold a wake on any address.
+_WATCHER_GATE = threading.Condition()
+
+
+def _watcher_allowed() -> bool:
+    return not session_identity.ASSIGNMENT_REFUSAL
+
+
 _WATCHER_SUP: dict = {"started": False, "proc": None, "fifo": None, "log": None}
 
 # WATCH-RECLAIM-1 F2: reclaim stays at or under claim expiry (~150s).
@@ -1178,7 +1214,7 @@ def _watcher_attach_command() -> str | None:
     (`read` sees EOF, the inner loop ends, reopen and block until the
     respawned writer attaches). The sleep keeps a missing FIFO from spinning."""
     fifo = _WATCHER_SUP.get("fifo")
-    if not fifo:
+    if not fifo or not _watcher_allowed():
         return None
     from engram_mcp.inbox_wait import wake_consumer_command
     return wake_consumer_command(fifo)
@@ -1191,6 +1227,7 @@ def _wake_uncovered_line(reason: str, attach: str) -> str:
     )
 
 
+_WAKE_UNSEATED_LINE = "  wake stream: unavailable because this process is unseated"
 _NO_WAKE_READERS = "store says covered, 0 readers on this box's FIFO"
 
 
@@ -1228,7 +1265,6 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
     is the exact population watchers exist for. A thread owes nothing to the
     loop: plain subprocess + sleep, it ticks while the session dreams.
     """
-    import subprocess
     import time as _t
     key = resolve_session_key() or "unkeyed"
     safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in key)
@@ -1247,7 +1283,9 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
             # stderr goes to a real log, never DEVNULL — a watcher that died
             # silently behind DEVNULL cost the fleet a deaf seat tonight and
             # nobody could say why.
-            with open(log_path, "a") as logf:
+            with _WATCHER_GATE, open(log_path, "a") as logf:
+                _WATCHER_GATE.wait_for(_watcher_allowed)
+                started = _t.monotonic()
                 cmd = [sys.executable, "-m", "engram_mcp.inbox_wait",
                        "--follow", "--claim",
                        "--project-dir", (project_dir or os.getcwd()),
@@ -1281,14 +1319,14 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                     # displaced at once instead of waited out.
                     env={
                         **os.environ,
-                        "ENGRAM_ASSIGNMENT_REFUSAL": session_identity.ASSIGNMENT_REFUSAL or "",
+                        "ENGRAM_ASSIGNMENT_REFUSAL": "",
                         "ENGRAM_SEAT_NONCE": _SESSION_NONCE,
                         "ENGRAM_WATCH_SESSION_KEY": key,
                         "ENGRAM_WATCH_SESSION_BOUND": "1" if bound else "",
                         "ENGRAM_PRESENCE_PROJECT": _PRESENCE_PROJECT,
                     },
                 )
-            _WATCHER_SUP["proc"] = proc
+                _WATCHER_SUP["proc"] = proc
             if not bound and _BOUND_WATCH_SESSION:
                 _kill_watcher_child()
             while proc.poll() is None:
@@ -1313,12 +1351,11 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
 
 
 def _ensure_watcher_supervisor(project_dir: str | None) -> None:
-    if _WATCHER_SUP["started"]:
+    if _WATCHER_SUP["started"] or not _watcher_allowed():
         return
     if os.environ.get("ENGRAM_BRIDGE_WATCHER", "on").lower() in ("off", "0", "false"):
         return
     _WATCHER_SUP["started"] = True
-    import threading
     t = threading.Thread(target=_watcher_supervisor_thread,
                          args=(project_dir,), daemon=True,
                          name="engram-watcher-supervisor")
@@ -1429,7 +1466,7 @@ def _watcher_child_alive() -> bool:
 async def _refresh_watch_state(project_dir: str | None) -> None:
     """Best-effort; never fails the caller. Skipped when the bridge does not
     own a watcher (kill-switch) — there is no stream to be attached to."""
-    if not _WATCHER_SUP.get("started") or not _WATCHER_SUP.get("fifo"):
+    if not _watcher_allowed() or not _WATCHER_SUP.get("started") or not _WATCHER_SUP.get("fifo"):
         return
     now = time.monotonic()
     # The supervisor already knows whether its child lives. Re-GET
@@ -1444,6 +1481,8 @@ async def _refresh_watch_state(project_dir: str | None) -> None:
     _WATCH_STATE["checked"] = now
     try:
         reader_identity, _ = compute_identity(project_dir or None)
+        if not _watcher_allowed():
+            return
         seat = reader_identity.split("@", 1)[0]
         r = await _client.watch_status(seat)
         if not isinstance(r, dict) or not r.get("state"):
@@ -2284,12 +2323,6 @@ async def memory_take_seat(
     except ValueError as e:
         return f"Error: {e}"
 
-    # A hand-started session can replace a refused launch with a deliberate
-    # seat. Its watcher inherited the refusal at spawn and needs a fresh env.
-    if session_identity.ASSIGNMENT_REFUSAL:
-        session_identity.ASSIGNMENT_REFUSAL = None
-        _kill_watcher_child()
-
     # ID-2: register the runtime seat with the server NOW, synchronously —
     # not on the next heartbeat. Before this, the tool set the seat locally
     # and the next heartbeat's claim got the OLD seat back from continuity
@@ -2298,7 +2331,11 @@ async def memory_take_seat(
     # reversal. Claiming here (with the runtime flag) makes the registry
     # move the registration, so continuity returns THIS seat from now on —
     # and a refusal surfaces in this very response instead of never.
-    if _client.standby_configured:
+    if session_identity.ASSIGNMENT_REFUSAL:
+        final = await _claim_seat(project_dir or None, requested=seat)
+        if session_identity.ASSIGNMENT_REFUSAL:
+            return session_identity.ASSIGNMENT_REFUSAL
+    elif _client.standby_configured:
         # When the registry is unreachable, leave the existing local seat
         # intact. Best-effort heartbeat claims still retry separately.
         final = await _claim_seat(project_dir or None, requested=seat)
@@ -2466,9 +2503,7 @@ async def memory_status() -> str:
         hint = "Provider unset (unknown). Set ENGRAM_PROVIDER=<provider> in the bridge environment."
         warning = f"{warning}\n{hint}" if warning else hint
     launcher_line = ""
-    if session_identity.ASSIGNMENT_REFUSAL:
-        launcher_line = session_identity.ASSIGNMENT_REFUSAL
-    elif _LAUNCHER_SEAT is not None:
+    if _LAUNCHER_SEAT is not None:
         launcher_line = (
             "  seat fixed by a launcher "
             f"(session key: {_LAUNCHER_SEAT.session_key!r}, "
@@ -2496,6 +2531,8 @@ async def memory_status() -> str:
                 identity = None
             if standby_line(result):
                 output = _standby_status(result, identity, identity_error)
+                if not _watcher_allowed():
+                    output = f"{output}\n{session_identity.ASSIGNMENT_REFUSAL}\n{_WAKE_UNSEATED_LINE}"
                 return f"{output}\n{warning}" if warning else output
         checks = result.get("checks", {})
         status = result.get("status", "unknown")
@@ -2539,8 +2576,6 @@ async def memory_status() -> str:
             )
         else:
             lines.append("  seat claim: not yet attempted")
-        if launcher_line:
-            lines.append(launcher_line)
         # watch-claim v2: the wake stream's attach point. The one act left to
         # the agent (where a Monitor tool exists) is running this command; a
         # session that never attaches stays honestly UNHELD in the register.
@@ -2552,7 +2587,7 @@ async def memory_status() -> str:
             await _refresh_watch_state(None)
             st = _WATCH_STATE.get("state") or "unknown"
             if st == "covered":
-                lines.append(await _wake_covered_line(attach))
+                wake_line = await _wake_covered_line(attach)
             elif _wake_by_launcher():
                 # CODEX-WAKE-NOISE-1 (2026-10-07): a launcher that delivers
                 # wakes itself (AB's Codex manager) never attaches this FIFO,
@@ -2560,17 +2595,23 @@ async def memory_status() -> str:
                 # here made every such session follow the global rule and
                 # mail engram — 58 identical reports in 11 days. State the
                 # store's measurement, and that it is expected.
-                lines.append(
+                wake_line = (
                     f"  wake stream: COVERED BY LAUNCHER (bridge stream "
                     f"state={st} is expected — the launcher delivers wakes; "
                     f"nothing to attach, nothing to report)"
                 )
             else:
-                lines.append(_wake_uncovered_line(f"state={st}", attach))
+                wake_line = _wake_uncovered_line(f"state={st}", attach)
         else:
-            lines.append("  wake stream: bridge watcher not started "
+            wake_line = ("  wake stream: bridge watcher not started "
                          "(ENGRAM_BRIDGE_WATCHER=off, or no tool call yet)")
         rename_line = await _project_rename_line(os.getcwd())
+        if not _watcher_allowed():
+            lines.extend((session_identity.ASSIGNMENT_REFUSAL, _WAKE_UNSEATED_LINE))
+        else:
+            if launcher_line:
+                lines.append(launcher_line)
+            lines.append(wake_line)
         if rename_line:
             lines.append(rename_line)
         if warning:
