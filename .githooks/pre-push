@@ -12,6 +12,10 @@
 # Docs/backlog/scripts dirt does not block — the hazard is code that tests
 # ran against but the commit lacks.
 #
+# The hook also runs the repo hygiene check over outgoing commits. A clone
+# without a denylist, or with an outstanding image review (exit 3), cannot
+# push until the denylist is installed or the image review is completed.
+#
 # Activate in a fresh clone with:  git config core.hooksPath .githooks
 set -uo pipefail
 
@@ -34,7 +38,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # A deletion has no outgoing commits. Match zero SHAs of either hash size.
     [[ "$local_sha" =~ ^0+$ ]] && continue
 
-    if [[ "$remote_sha" =~ ^0+$ ]]; then
+    if [[ "$remote_sha" =~ ^0+$ ]] ||
+        ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
         hygiene_args=(--commits "$local_sha" --exclude-remotes)
     else
         hygiene_args=(--commits "$remote_sha..$local_sha")

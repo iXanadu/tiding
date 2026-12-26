@@ -190,9 +190,16 @@ check_commit_metadata() {
 }
 
 if [ -n "$commit_range" ]; then
-  if ! git --no-replace-objects log -z --no-show-signature --no-notes --format='%h%x00%an%x00%ae%x00%cn%x00%ce' \
+  if git --no-replace-objects log -z --no-show-signature --no-notes --format='%h%x00%an%x00%ae%x00%cn%x00%ce' \
       "$commit_range" "${commit_exclusions[@]+"${commit_exclusions[@]}"}" -- |
       check_commit_metadata; then
+    :
+  else
+    commit_status=("${PIPESTATUS[@]}")
+    if [ "${commit_status[0]}" -ne 0 ]; then
+      echo "repo-hygiene: Git could not read the commit range." >&2
+      exit 1
+    fi
     fail=1
   fi
 fi

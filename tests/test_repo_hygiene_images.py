@@ -130,32 +130,77 @@ def test_commit_metadata(monkeypatch):
     assert personal_email not in output
 
 
-def test_pre_push_new_branch(monkeypatch):
+def test_invalid_commit_range():
+    result = subprocess.run(
+        [SCRIPT, "--commits", "missing..HEAD"], capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert "Git could not read the commit range" in result.stderr
+    assert "violate the assume-public doctrine" not in result.stdout
+
+
+@pytest.fixture
+def pre_push():
     # The hook runs from the repository root during a push.
     Path("scripts").mkdir()
     copy2(SCRIPT, Path("scripts") / SCRIPT.name)
     hook = SCRIPT.parents[1] / ".githooks/pre-push"
 
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.org")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Allowed")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.org")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "ForbiddenWord")
-    git("commit", "-qm", "Flagged", "--allow-empty")
-    flagged = git("rev-parse", "HEAD")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Allowed")
+    def run(*updates):
+        return subprocess.run(
+            [hook, "origin", "."], input="\n".join((*updates, "")),
+            capture_output=True, text=True,
+        )
+
+    return run
+
+
+def flagged_commit(monkeypatch):
+    with monkeypatch.context() as env:
+        env.setenv("GIT_AUTHOR_NAME", "ForbiddenWord")
+        env.setenv("GIT_AUTHOR_EMAIL", "test@example.org")
+        env.setenv("GIT_COMMITTER_NAME", "Allowed")
+        env.setenv("GIT_COMMITTER_EMAIL", "test@example.org")
+        git("commit", "-qm", "Flagged", "--allow-empty")
+    return git("rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("remote_digit", ["0", "1"], ids=["new-branch", "missing-remote"])
+def test_pre_push_falls_back_to_remote_tracking_refs(pre_push, monkeypatch, remote_digit):
+    flagged = flagged_commit(monkeypatch)
     git("commit", "-qm", "Clean", "--allow-empty")
     tip = git("rev-parse", "HEAD")
-    update = f"refs/heads/new {tip} refs/heads/new {'0' * len(tip)}\n"
+    update = f"refs/heads/new {tip} refs/heads/new {remote_digit * len(tip)}"
 
-    def pre_push():
-        return subprocess.run([hook, "origin", "."], input=update, capture_output=True, text=True)
-
-    result = pre_push()
+    result = pre_push(update)
     assert result.returncode == 1
-    assert "author name" in result.stdout
+    assert f"✗ {git('rev-parse', '--short', flagged)} author name" in result.stdout
     assert "Refusing push" in result.stderr
 
     git("update-ref", "refs/remotes/origin/main", flagged)
-    result = pre_push()
+    result = pre_push(update)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "denylist enforced" in result.stdout
+
+
+def test_pre_push_branch_deletion(pre_push):
+    remote = git("rev-parse", "HEAD")
+    Path(".hygiene-denylist").unlink()
+    result = pre_push(f"(delete) {'0' * len(remote)} refs/heads/old {remote}")
+    assert result.returncode == 0
+    assert result.stdout == result.stderr == ""
+
+
+def test_pre_push_checks_second_ref(pre_push, monkeypatch):
+    base = git("rev-parse", "HEAD")
+    git("commit", "-qm", "Clean", "--allow-empty")
+    clean = git("rev-parse", "HEAD")
+    flagged = flagged_commit(monkeypatch)
+    result = pre_push(
+        f"refs/heads/first {clean} refs/heads/first {base}",
+        f"refs/heads/second {flagged} refs/heads/second {clean}",
+    )
+    assert result.returncode == 1
+    assert "denylist enforced" in result.stdout
+    assert f"✗ {git('rev-parse', '--short', flagged)} author name" in result.stdout
+    assert "failed for refs/heads/second" in result.stderr
