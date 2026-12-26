@@ -428,6 +428,42 @@ async def test_bound_child_assignment_refresh_cannot_move_seat(harness):
     assert refreshed.json()["seat"] == (await harness.row(child))["bound_seat"] == "sample-test-2"
 
 
+async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, db_pool):
+    """TOKEN-BIND-SUPERSEDE-1: a launcher slot key names the slot, not a launch.
+
+    A dead bound row must not pin the next parent-key claim to that seat.
+    """
+    principal, machine = await harness.create_principal("parent")
+    old_seat = f"{harness.project}-codex-2"
+    new_seat = f"{harness.project}-codex-3"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
+    assert first.status_code == 200, first.text
+    assert first.json()["seat"] == old_seat
+    old_child = first.json()["raw_token"]
+    await db_pool.execute(
+        """
+        UPDATE memories SET last_used_at = now() - interval '11 minutes'
+        WHERE project = $1 AND scope = 'seat'
+        """,
+        harness.project,
+    )
+    launched = await harness.claim(
+        machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
+    )
+    assert launched.status_code == 200, launched.text
+    assert launched.json()["seat"] == new_seat
+    assert (await harness.who(old_child)).status_code == 401
+    assert not (await harness.row(old_child))["active"]
+    child = launched.json()["raw_token"]
+    assert (await harness.who(child)).status_code == 200
+    assert (await harness.row(child))["bound_seat"] == new_seat
+    assert [event["reason"] for event in await harness.audit("deactivate")] == ["stale_takeover"]
+    assert await db_pool.fetchval(
+        "SELECT count(*) FROM principal_keys WHERE principal_id = $1 AND kind = 'session' AND active",
+        principal["id"],
+    ) == 1
+
+
 async def test_out_of_scope_machine_assignment_keeps_legacy_path(harness, monkeypatch):
     _, machine = await harness.create_principal("parent")
     monkeypatch.setattr(settings, "session_keys_scope", "unrelated-principal")
