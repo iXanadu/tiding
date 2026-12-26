@@ -90,11 +90,11 @@ async def test_off_matches_base_request_statement_counts(client, db_pool, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scope", "assigned_by", "lock_count"),
-    [("", None, 3), ("other-principal", None, 2), ("", "launcher", 3)],
+    ("scope", "assigned_by"),
+    [("", None), ("other-principal", None), ("", "launcher")],
 )
 async def test_keys_on_fresh_claim_advisory_lock_budget(
-    client, db_pool, monkeypatch, scope, assigned_by, lock_count,
+    client, db_pool, monkeypatch, scope, assigned_by,
 ):
     monkeypatch.setattr(settings, "inbox_authz_mode", "off")
     monkeypatch.setattr(settings, "session_keys", "on")
@@ -110,8 +110,8 @@ async def test_keys_on_fresh_claim_advisory_lock_budget(
             })
         assert response.status_code == 200, response.text
         assert response.json()["seat"] == seat
-        # Project and session locks are shared by all three cases.
-        assert statements.count("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))") == lock_count
+        # Each claim takes a project lock, a session lock, and one seat-name lock.
+        assert statements.count("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))") == 3
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
 

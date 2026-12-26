@@ -1974,8 +1974,8 @@ async def seat_claim(
                         report_mail_block = True
                         meta["inherited_mail_blocked"] = True
                 if row is None:
-                    if keys_enabled and not checking and not assigned_seat:
-                        # Checked and assigned claims already hold this name lock.
+                    if protect_bindings and not checking and not assigned_seat:
+                        # Out-of-scope allocations can still race an in-scope supersede.
                         await lock_names(conn, "seat", [seat])
                     if await _try_insert(conn, seat, project, meta, checking=checking):
                         await seat_homes.record_grant(conn, seat, project, projects)

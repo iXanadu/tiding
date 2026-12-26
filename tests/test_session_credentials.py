@@ -691,13 +691,18 @@ async def test_supersede_keeps_predecessor_nonce_past_history_cap(
     )
 
 
-async def test_unassigned_allocation_serializes_with_supersede(harness, db_pool, monkeypatch):
-    _, machine = await harness.create_principal("parent")
+@pytest.mark.parametrize("selective_rollout", [False, True], ids=["global", "launcher-scope"])
+async def test_unassigned_allocation_serializes_with_supersede(
+    harness, db_pool, monkeypatch, selective_rollout,
+):
+    parent, machine = await harness.create_principal("parent")
     _, other = await harness.create_principal("other")
+    monkeypatch.setattr(settings, "session_keys_scope", parent["name"] if selective_rollout else "")
     old_seat = f"{harness.project}-codex-2"
     new_seat = f"{harness.project}-codex-3"
     first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
     assert first.status_code == 200, first.text
+    assert "raw_token" in first.json()
     await _age_slot(db_pool, harness.project)
 
     loop = asyncio.get_running_loop()
@@ -752,6 +757,7 @@ async def test_unassigned_allocation_serializes_with_supersede(harness, db_pool,
         ordinary = await asyncio.wait_for(allocator, timeout=3)
         assert ordinary.status_code == 200, ordinary.text
         assert ordinary.json()["seat"] == new_seat
+        assert ("raw_token" in ordinary.json()) == (not selective_rollout)
         assert_refused(
             await asyncio.wait_for(supersede, timeout=3), 409, "session_key_reseat_forbidden",
         )
