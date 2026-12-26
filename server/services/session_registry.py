@@ -866,26 +866,29 @@ async def _try_insert(conn, seat: str, project: str, meta: dict, *, checking=Fal
 
     ``ON CONFLICT DO NOTHING`` against the existing
     ``UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)``
-    is a correct compare-and-swap: concurrent claimants are serialised by the
-    index, exactly one inserts, the losers get zero rows and advance to the next
-    ordinal. No advisory locks, no retry loop, no transaction gymnastics.
+    serializes claims within the project. The advisory seat-name lock also
+    serializes inserts with flat vacancy checks in other projects.
     """
     # The checked path can wait on a flat-name lock after its transaction starts.
     # Record insertion order, rather than the order in which transactions started.
     created_column = ", created_at" if checking else ""
     created_value = ", clock_timestamp()" if checking else ""
-    row = await conn.fetchrow(
-        f"""
-        INSERT INTO memories
-            (namespace, key, value, scope, user_id, project,
-             tags, tags_search, search_text, embedding, metadata{created_column})
-        VALUES ($1, $2, $3, $4, $5, $6, '', '', $3, NULL, $7::jsonb{created_value})
-        ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
-        RETURNING key
-        """,
-        SEAT_NAMESPACE, f"seat/{seat}", seat, SEAT_SCOPE, SEAT_USER_ID,
-        project, json.dumps(meta),
-    )
+    async with AsyncExitStack() as transaction:
+        if not checking:
+            await transaction.enter_async_context(conn.transaction())
+            await lock_names(conn, "seat", [seat])
+        row = await conn.fetchrow(
+            f"""
+            INSERT INTO memories
+                (namespace, key, value, scope, user_id, project,
+                 tags, tags_search, search_text, embedding, metadata{created_column})
+            VALUES ($1, $2, $3, $4, $5, $6, '', '', $3, NULL, $7::jsonb{created_value})
+            ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
+            RETURNING key
+            """,
+            SEAT_NAMESPACE, f"seat/{seat}", seat, SEAT_SCOPE, SEAT_USER_ID,
+            project, json.dumps(meta),
+        )
     return row is not None
 
 
@@ -996,6 +999,22 @@ async def _lock_session_occupancy(conn, project, session_key, rows, extra_seats=
 
 def _session_occupancy_live(row, cutoff):
     return row["last_used_at"] > cutoff and not _cert_is_for_this_occupant(row, exact_nonce=True)
+
+
+def _supersede_nonce_history(rows, bound, successor_nonce):
+    # Read the other rows oldest first and give the bound predecessor priority.
+    others = sorted(
+        (row for row in rows if row["key"] != bound["key"]),
+        key=lambda row: (row["last_used_at"], row["key"]),
+    )
+    history = []
+    for row in [*others, bound]:
+        meta = _md(row)
+        history.extend(meta.get("superseded_nonces") or [])
+        if meta.get("session_nonce"):
+            history.append(meta["session_nonce"])
+    newest_first = dict.fromkeys(nonce for nonce in reversed(history) if nonce != successor_nonce)
+    return list(reversed(newest_first))
 
 
 async def _retire_session_occupancy(conn, row, project, session_key, displaced):
@@ -1363,6 +1382,7 @@ async def seat_claim(
                     and bound["last_used_at"] < live_cutoff
                 ):
                     raise session_credentials.refusal("session_key_reseat_forbidden", 409)
+                # _lock_session_occupancy holds the same flat name lock as _try_insert.
                 destination_exists = await conn.fetchval(
                     """
                     SELECT EXISTS (
@@ -1382,9 +1402,7 @@ async def seat_claim(
                     """,
                     claimed_child["id"],
                 )
-                displaced = list(bound_meta.get("superseded_nonces") or [])
-                if bound_meta.get("session_nonce"):
-                    displaced.append(bound_meta["session_nonce"])
+                displaced = _supersede_nonce_history(held_rows, bound, session_nonce)
                 superseded_row = bound
                 # Retirement handles qualified mail before removing the old binding.
                 held_rows = [row for row in held_rows if row["key"] != bound["key"]]
@@ -1861,10 +1879,8 @@ async def seat_claim(
                 # handed a stranger a dead session's unread mail — 2026-08-13);
                 # takeover on ONE condition, past the full grace window (the
                 # "same slot" shortcut was a live-address steal, dropped
-                # 2026-07-24); check-then-act residual stated not papered over:
-                # no transaction can serialise a foreign INSERT against our
-                # read, so a milliseconds window remains, against the unbounded
-                # one it replaced.
+                # 2026-07-24). The insert takes the flat name lock shared with
+                # the supersede vacancy check.
                 row = await _seat_holder(conn, project, seat)
                 age = ((now - row["last_used_at"]).total_seconds()
                        if row is not None else None)

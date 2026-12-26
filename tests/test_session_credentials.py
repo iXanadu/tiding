@@ -690,6 +690,95 @@ async def test_supersede_keeps_predecessor_nonce_past_history_cap(
     )
 
 
+async def test_unassigned_allocation_serializes_with_supersede(harness, db_pool, monkeypatch):
+    _, machine = await harness.create_principal("parent")
+    _, other = await harness.create_principal("other")
+    old_seat = f"{harness.project}-codex-2"
+    new_seat = f"{harness.project}-codex-3"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
+    assert first.status_code == 200, first.text
+    await _age_slot(db_pool, harness.project)
+
+    allocated_lock = asyncio.Event()
+    supersede_waiting = asyncio.Event()
+    release_allocator = asyncio.Event()
+    lock_names = session_registry.lock_names
+    allocator = None
+    supersede = None
+
+    async def observe_lock(conn, kind, names):
+        watches_destination = kind == "seat" and new_seat in names
+        allocator_lock = watches_destination and supersede is None
+        if watches_destination and not allocator_lock:
+            supersede_waiting.set()
+        await lock_names(conn, kind, names)
+        if allocator_lock:
+            assert conn.is_in_transaction()
+            allocated_lock.set()
+            await release_allocator.wait()
+
+    monkeypatch.setattr(session_registry, "lock_names", observe_lock)
+    allocator = asyncio.create_task(harness.claim(
+        other, project=f"{harness.project}-other", session_key="other-slot", preferred_seat=new_seat,
+    ))
+    try:
+        await asyncio.wait_for(allocated_lock.wait(), timeout=3)
+        supersede = asyncio.create_task(harness.claim(
+            machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
+        ))
+        await asyncio.wait_for(supersede_waiting.wait(), timeout=3)
+        assert not supersede.done()
+        release_allocator.set()
+        ordinary = await asyncio.wait_for(allocator, timeout=3)
+        assert ordinary.status_code == 200, ordinary.text
+        assert ordinary.json()["seat"] == new_seat
+        assert_refused(
+            await asyncio.wait_for(supersede, timeout=3), 409, "session_key_reseat_forbidden",
+        )
+    finally:
+        release_allocator.set()
+        tasks = [task for task in (allocator, supersede) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_supersede_preserves_in_budget_nonces_from_other_slot_rows(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    old_seat = f"{harness.project}-codex-2"
+    extra = f"{harness.project}-codex-9"
+    new_seat = f"{harness.project}-codex-3"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
+    assert first.status_code == 200, first.text
+    await db_pool.execute(
+        """
+        INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+        SELECT namespace, $1, $2, scope, user_id, project,
+               metadata || '{"session_nonce":"extra-epoch",
+                             "superseded_nonces":["extra-prior","extra-prior","epoch-one"]}'::jsonb
+        FROM memories
+        WHERE project = $3 AND scope = 'seat' AND key = $4
+        """,
+        f"seat/{extra}", extra, harness.project, f"seat/{old_seat}",
+    )
+    await _age_slot(db_pool, harness.project)
+    launched = await harness.claim(
+        machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
+    )
+    assert launched.status_code == 200, launched.text
+    await _age_slot(db_pool, harness.project)
+    for nonce in ("extra-epoch", "extra-prior"):
+        assert_refused(
+            await harness.claim(
+                machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce=nonce,
+            ),
+            409, "session_key_occupancy_held",
+        )
+    row = await _seat_row(db_pool, harness.project, new_seat)
+    assert session_registry._md(row)["superseded_nonces"] == ["extra-prior", "extra-epoch", "epoch-one"]
+
+
 async def test_runtime_occupied_target_does_not_fallback_onto_idle_bound_seat(
     harness, db_pool,
 ):
