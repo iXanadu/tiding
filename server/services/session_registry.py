@@ -985,6 +985,43 @@ def _session_occupancy_live(row, cutoff):
     return row["last_used_at"] > cutoff and not _cert_is_for_this_occupant(row, exact_nonce=True)
 
 
+def _occupancy_idle_by_age(row, cutoff):
+    return row["last_used_at"] <= cutoff
+
+
+async def _retire_session_occupancy(conn, row, project, session_key):
+    """Unbind this session_key from a seat row so it cannot be reclaimed.
+
+    Open mail parks the name in place (R8). Without mail the vacant name goes.
+    """
+    meta = _md(row)
+    superseded = list(meta.get("superseded_nonces") or [])
+    if meta.get("session_nonce"):
+        superseded.append(meta["session_nonce"])
+    await conn.execute(
+        """
+        UPDATE memories
+        SET metadata = (metadata - ARRAY['session_credential_id', 'session_parent_key_id',
+                                         'session_key', 'granted_at', 'claimed_at'])
+            || jsonb_build_object('superseded_nonces', $6::jsonb)
+        WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4 AND key = $5
+          AND metadata->>'session_key' = $7
+        """,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, row["key"],
+        json.dumps(superseded[-MAX_SUPERSEDED_NONCES:]), session_key,
+    )
+    old = row["key"].removeprefix("seat/")
+    if not await _address_holds_mail(conn, old):
+        await conn.execute(
+            """
+            DELETE FROM memories
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3
+              AND project = $4 AND key = $5
+            """,
+            SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, row["key"],
+        )
+
+
 def _check_session_successor(meta, principal, parent_id, nonce):
     if (meta.get("session_parent_key_id") not in (None, str(parent_id))
             or meta.get("claimant_principal") not in (None, principal["name"])
@@ -1221,7 +1258,7 @@ async def seat_claim(
                     )
         claimed_child = None
         takeover_seat = None
-        superseded_dead = []
+        superseded_keys = set()
         if protect_bindings:
             claimed_child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
             if claimed_child:
@@ -1304,23 +1341,43 @@ async def seat_claim(
                     raise session_credentials.refusal("session_key_occupancy_held", 409)
                 await session_credentials.set_revocation_actor(conn, principal["name"], "stale_takeover")
             if takeover_seat and preferred and (runtime_seat or assigned_seat) and preferred != takeover_seat:
-                # Live occupancy already raised session_key_occupancy_held.
-                # A child asking for a different seat is session_key_reseat_forbidden
-                # in _refresh_bound_claim. Reaching here with a parent key and a
-                # dead bound row is a new launch on the slot: the requested seat
-                # supersedes the stale binding.
-                if key["kind"] == "session":
+                # A launcher slot key names the slot, not a launch. Only a parent
+                # machine key with an assigned seat, a new nonce, an aged bound
+                # child row, and a free assignment may supersede. Runtime reseats
+                # and every other mismatch keep session_key_reseat_forbidden.
+                bound = next((row for row in held_rows if row["key"] == f"seat/{takeover_seat}"), None)
+                bound_meta = _md(bound) if bound else {}
+                credential_id = bound_meta.get("session_credential_id")
+                assigned_free = (
+                    assigned_seat is not None
+                    and await _seat_holder(conn, project, assigned_seat) is None
+                )
+                if not (
+                    key["kind"] == "machine"
+                    and assigned_seat
+                    and bound is not None
+                    and bound_meta.get("session_nonce") != session_nonce
+                    and credential_id
+                    and claimed_child
+                    and str(claimed_child["id"]) == str(credential_id)
+                    and _occupancy_idle_by_age(bound, live_cutoff)
+                    and assigned_free
+                ):
                     raise session_credentials.refusal("session_key_reseat_forbidden", 409)
-                superseded_dead = [
-                    row for row in held_rows if row["key"] == f"seat/{takeover_seat}"
-                ]
-                held_rows = [
-                    row for row in held_rows if row["key"] != f"seat/{takeover_seat}"
-                ]
-                if not claimed_child:
-                    await session_credentials.audit_stale_takeover(
-                        conn, principal, takeover_seat,
-                    )
+                await session_credentials.set_revocation_actor(
+                    conn, principal["name"], "stale_takeover",
+                )
+                await conn.execute(
+                    """
+                    UPDATE principal_keys
+                    SET active = false
+                    WHERE id = $1 AND kind = 'session' AND active
+                    """,
+                    claimed_child["id"],
+                )
+                await _retire_session_occupancy(conn, bound, project, session_key)
+                superseded_keys.add(bound["key"])
+                held_rows = [row for row in held_rows if row["key"] != bound["key"]]
                 takeover_seat = None
 
         async def finish_binding(result):
@@ -1341,9 +1398,6 @@ async def seat_claim(
             target = f"seat/{assigned_seat}"
             previous = [row for row in held_rows if row["key"] != target]
             held_rows = [row for row in held_rows if row["key"] == target]
-        if superseded_dead:
-            seen = {row["key"] for row in previous}
-            previous.extend(row for row in superseded_dead if row["key"] not in seen)
         previous_names = [row["key"].removeprefix("seat/") for row in previous]
         if assigned_seat and not checking:
             # Crossed restarts share seat names but hold different session locks.
@@ -1403,6 +1457,8 @@ async def seat_claim(
                         if reason and authz.refuse(reason, name, site="claim.held_home", partial=True):
                             continue
                         held_rows.append(row)
+                    if superseded_keys:
+                        held_rows = [row for row in held_rows if row["key"] not in superseded_keys]
                 if takeover_seat:
                     held_rows = [row for row in held_rows if row["key"] == f"seat/{takeover_seat}"]
                     if not held_rows:
@@ -1753,6 +1809,9 @@ async def seat_claim(
         # lookup is a single indexed `key = ANY(...)`.
         candidates = ([assigned_seat] if assigned_seat
                       else list(seat_candidates(project, lane_provider, preferred)))
+        if superseded_keys:
+            skip = {name.removeprefix("seat/") for name in superseded_keys}
+            candidates = [seat for seat in candidates if seat not in skip]
         breathing = await _breathing_at(conn, candidates, project,
                                         exclude_nonce=session_nonce)
         for seat in candidates:
