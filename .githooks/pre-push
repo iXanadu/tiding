@@ -29,4 +29,19 @@ if [[ -n "$dirty" ]]; then
     } >&2
     exit 1
 fi
+# Git supplies one update per line: local ref/SHA and remote ref/SHA.
+while read -r local_ref local_sha remote_ref remote_sha; do
+    # A deletion has no outgoing commits. Match zero SHAs of either hash size.
+    [[ "$local_sha" =~ ^0+$ ]] && continue
+
+    if [[ "$remote_sha" =~ ^0+$ ]]; then
+        hygiene_args=(--commits "$local_sha" --exclude-remotes)
+    else
+        hygiene_args=(--commits "$remote_sha..$local_sha")
+    fi
+    if ! scripts/repo-hygiene-check.sh "${hygiene_args[@]}"; then
+        echo "Repo hygiene check failed for $remote_ref. Refusing push." >&2
+        exit 1
+    fi
+done
 exit 0

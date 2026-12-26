@@ -7,7 +7,10 @@
 # names that must never appear (people, clients, internal hosts).
 #
 # Usage:
-#   scripts/repo-hygiene-check.sh [repo-root]
+#   scripts/repo-hygiene-check.sh [--commits <range>] [repo-root]
+#   --commits checks raw author and committer names and emails in a Git
+#   revision range (e.g. origin/main..HEAD) in addition to the file scan.
+#   --exclude-remotes with --commits skips commits on remote-tracking refs.
 #   Exit 1 for text findings or a missing denylist, 2 outside Git,
 #   3 for outstanding image reviews alone. Text findings take precedence.
 #
@@ -23,12 +26,24 @@
 set -euo pipefail
 
 ALLOW_NO_DENYLIST=0
+commit_range=
+commit_exclusions=()
 args=()
-for a in "$@"; do
-  case "$a" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --no-denylist) ALLOW_NO_DENYLIST=1 ;;
-    *) args+=("$a") ;;
+    --commits)
+      if [ "$#" -lt 2 ] || [[ "$2" = -* ]] || [ -z "$2" ]; then
+        echo "usage: $0 --commits <range> [repo-root]" >&2
+        exit 2
+      fi
+      commit_range="$2"
+      shift
+      ;;
+    --exclude-remotes) commit_exclusions=(--not --remotes) ;;
+    *) args+=("$1") ;;
   esac
+  shift
 done
 set -- "${args[@]+"${args[@]}"}"
 
@@ -124,8 +139,9 @@ scan "US-format phone number" \
 # ERE, not -P: the system grep has no -P, and with stderr discarded this scan
 # had been failing silently since it was written. Doc/test domains are
 # excluded by ALLOW below instead of by a lookahead.
-scan "personal email address" \
-  '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+PERSONAL_EMAIL='\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+
+scan "personal email address" "$PERSONAL_EMAIL"
 
 # --- local denylist ----------------------------------------------------------
 # ⚠️ THIS BLOCK USED TO FAIL SILENTLY. If no denylist existed, the scan for
@@ -134,6 +150,7 @@ scan "personal email address" \
 # commits were reported clean by a check that had never once looked at a
 # hostname. A check that skips is not a check that passes — say so, loudly.
 denylist_found=0
+denylist_patterns=()
 for DL in ".hygiene-denylist" "$HOME/.config/repo-hygiene/denylist"; do
   if [ -f "$DL" ]; then
     denylist_found=1
@@ -145,10 +162,40 @@ for DL in ".hygiene-denylist" "$HOME/.config/repo-hygiene/denylist"; do
       # Translate to alphanumeric-only boundaries. Plain ERE on purpose:
       # the grep xargs finds is the system one, which has no -P.
       pat="$(printf '%s' "$pat" | sed -E 's/^\\b/(^|[^A-Za-z0-9])/; s/\\b$/([^A-Za-z0-9]|$)/')"
-      scan "denylist: $pat" "$pat" -i
+      if [ -n "$commit_range" ]; then
+        denylist_patterns+=(-e "$pat")
+        scan "denylist" "$pat" -i
+      else
+        scan "denylist: $pat" "$pat" -i
+      fi
     done < "$DL"
   fi
 done
+
+check_commit_metadata() {
+  local sha field value findings=0
+  while IFS= read -r -d '' sha; do
+    for field in "author name" "author email" "committer name" "committer email"; do
+      IFS= read -r -d '' value || return 1
+      if { [ -n "${denylist_patterns[0]-}" ] &&
+           grep -Eiq "${denylist_patterns[@]}" 2>/dev/null <<< "$value"; } ||
+         { grep -Eq "$PERSONAL_EMAIL" <<< "$value" &&
+           ! grep -Eq "$ALLOW" <<< "$value"; }; then
+        printf '✗ %s %s\n' "$sha" "$field"
+        findings=1
+      fi
+    done
+  done
+  return "$findings"
+}
+
+if [ -n "$commit_range" ]; then
+  if ! git --no-replace-objects log -z --no-show-signature --no-notes --format='%h%x00%an%x00%ae%x00%cn%x00%ce' \
+      "$commit_range" "${commit_exclusions[@]+"${commit_exclusions[@]}"}" -- |
+      check_commit_metadata; then
+    fail=1
+  fi
+fi
 
 if [ "$denylist_found" -eq 0 ] && [ "$ALLOW_NO_DENYLIST" -eq 0 ]; then
   fail=1

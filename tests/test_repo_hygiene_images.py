@@ -1,6 +1,7 @@
 """Run the public-repo gate against isolated Git indexes and working trees."""
 
 from pathlib import Path
+from shutil import copy2
 import subprocess
 
 import pytest
@@ -26,8 +27,8 @@ def repo(tmp_path, monkeypatch):
     git("commit", "-qm", "Initial")
 
 
-def check(expected):
-    result = subprocess.run([SCRIPT], capture_output=True, text=True)
+def check(expected, *args):
+    result = subprocess.run([SCRIPT, *args], capture_output=True, text=True)
     assert result.returncode == expected, result.stdout + result.stderr
     return result.stdout
 
@@ -102,3 +103,59 @@ def test_text_finding_takes_precedence():
     assert "denylist: forbiddenword" in output
     assert "REQUIRED-REVIEW photo.png" in output
     assert "text clean" not in output
+
+
+def test_commit_metadata(monkeypatch):
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Allowed")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.org")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Allowed")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.org")
+    git("commit", "-qm", "Clean", "--allow-empty")
+    assert "denylist enforced" in check(0, "--commits", "HEAD^..HEAD")
+
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "ForbiddenWord")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "forbiddenword@example.org")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "ForbiddenWord")
+    personal_email = "{}@{}".format("person", "invalid.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", personal_email)
+    git("commit", "-qm", "Flagged", "--allow-empty")
+    Path("drawing.png").touch()
+
+    assert "REQUIRED-REVIEW" in check(3)
+    output = check(1, "--commits", "HEAD^..HEAD")
+    sha = git("rev-parse", "--short", "HEAD")
+    for field in ("author name", "author email", "committer name", "committer email"):
+        assert f"✗ {sha} {field}\n" in output
+    assert "forbiddenword" not in output.lower()
+    assert personal_email not in output
+
+
+def test_pre_push_new_branch(monkeypatch):
+    # The hook runs from the repository root during a push.
+    Path("scripts").mkdir()
+    copy2(SCRIPT, Path("scripts") / SCRIPT.name)
+    hook = SCRIPT.parents[1] / ".githooks/pre-push"
+
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.org")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Allowed")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.org")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "ForbiddenWord")
+    git("commit", "-qm", "Flagged", "--allow-empty")
+    flagged = git("rev-parse", "HEAD")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Allowed")
+    git("commit", "-qm", "Clean", "--allow-empty")
+    tip = git("rev-parse", "HEAD")
+    update = f"refs/heads/new {tip} refs/heads/new {'0' * len(tip)}\n"
+
+    def pre_push():
+        return subprocess.run([hook, "origin", "."], input=update, capture_output=True, text=True)
+
+    result = pre_push()
+    assert result.returncode == 1
+    assert "author name" in result.stdout
+    assert "Refusing push" in result.stderr
+
+    git("update-ref", "refs/remotes/origin/main", flagged)
+    result = pre_push()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "denylist enforced" in result.stdout
