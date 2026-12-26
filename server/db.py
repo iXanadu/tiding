@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS memories (
     embedding       vector(768),
     search_text     TEXT NOT NULL DEFAULT '',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    written_at      TIMESTAMPTZ,
     last_used_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at      TIMESTAMPTZ,
     metadata        JSONB,
@@ -352,6 +353,7 @@ CREATE INDEX IF NOT EXISTS idx_address_role_history_role
 
 # Migration: add namespace column to tables created before this column existed.
 MIGRATE_SQL = """
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS written_at TIMESTAMPTZ;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS via_public BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS project TEXT;

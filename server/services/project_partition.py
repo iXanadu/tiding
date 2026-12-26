@@ -13,10 +13,9 @@ LIVE_PROJECT_ROW = """(expires_at IS NULL OR expires_at > NOW())
     AND COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested')"""
 
 
-def newest_project_row(preferred: str | None = None) -> str:
-    """Sort live candidates by creation time, then by partition."""
-    tie_break = f"user_id = {preferred}::text DESC, " if preferred else ""
-    return f"created_at DESC, {tie_break}user_id"
+def newest_project_row(preferred: str) -> str:
+    """Sort live candidates by last write, then by partition."""
+    return f"COALESCE(written_at, created_at) DESC, user_id = {preferred}::text DESC, user_id"
 
 
 

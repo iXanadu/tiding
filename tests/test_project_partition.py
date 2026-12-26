@@ -52,6 +52,7 @@ async def test_harnesses_share_person_partition(client, db_pool, family, monkeyp
     name, token = agents[writer]
     key = "decision/test"
     version = ""
+    previous_write = None
     for value in (writer, f"{writer} updated"):
         with monkeypatch.context() as patch:
             embedding = AsyncMock(wraps=embed)
@@ -62,7 +63,7 @@ async def test_harnesses_share_person_partition(client, db_pool, family, monkeyp
         assert result["user_id"] == person
         version = result["version"]
         rows = await db_pool.fetch(
-            """SELECT user_id, owner, value, created_at FROM memories
+            """SELECT user_id, owner, value, created_at, written_at FROM memories
                WHERE namespace = 'test' AND project = $1 AND key = $2""",
             person, key,
         )
@@ -70,6 +71,10 @@ async def test_harnesses_share_person_partition(client, db_pool, family, monkeyp
             (person, name, value), (name, name, value),
         }
         assert rows[0]["created_at"] == rows[1]["created_at"]
+        written_at = rows[0]["written_at"]
+        assert written_at is not None and written_at == rows[1]["written_at"]
+        assert previous_write is None or written_at > previous_write
+        previous_write = written_at
 
     for _, reader in agents.values():
         item = await memory(client, "get", reader, person, key=key, user_id="*")
@@ -215,8 +220,16 @@ async def test_principal_flag_preserves_legacy_queries(client, db_pool, family, 
     assert len(statements) == 9
     # Normalized statements captured from the same requests on origin/main.
     normalized = [" ".join(statement.split()) for statement in statements]
+    before_written_at = [
+        statement.replace(", written_at)", ")").replace(", NOW())", ")")
+        .replace(" written_at = EXCLUDED.written_at,", "")
+        for statement in normalized
+    ]
+    assert hashlib.sha256(json.dumps(before_written_at).encode()).hexdigest() == (
+        "01caa5042ed7e0b97d27c1c4dc63f584285561336067acd7187cfd625a8d0382"
+    )
     digest = hashlib.sha256(json.dumps(normalized).encode()).hexdigest()
-    assert digest == "01caa5042ed7e0b97d27c1c4dc63f584285561336067acd7187cfd625a8d0382"
+    assert digest == "39f01db533d3c3523072136e0858f833df4258bb34dac59a811e1f00e1fc8ef0"
     assert all("project_rows" not in query and "COALESCE(person, name)" not in query
                for query in (record.query for record in queries))
 
@@ -255,7 +268,7 @@ async def seed_project_row(db_pool, project, key, user_id, owner, value, *, stat
         await _upsert_memory(conn, "test", key, value, "project", user_id, project,
                              "", "", await embed(value), value, None, metadata, owner)
         await conn.execute(
-            """UPDATE memories SET created_at = $4::text::timestamptz
+            """UPDATE memories SET created_at = $4::text::timestamptz, written_at = NULL
                WHERE namespace = 'test' AND project = $1 AND key = $2 AND user_id = $3""",
             project, key, user_id, created_at,
         )
@@ -342,6 +355,37 @@ async def test_retired_twins_do_not_win_collapse(client, db_pool, family, status
         updated = await memory(client, "set", token, person, key=key, value="guarded update",
                                if_match=result["memory"]["version"])
         assert updated["created"] is False
+
+
+async def test_rewritten_legacy_copy_outranks_later_creation(client, db_pool, family):
+    person, agents = family
+    older, _ = agents["grok"]
+    newer, reader_token = agents["codex"]
+    key = "decision/rewrite"
+    await seed_project_row(db_pool, person, key, older, older, "first value")
+    await seed_project_row(db_pool, person, key, newer, newer, "sibling value",
+                           created_at="2026-01-02")
+    first_read = await memory(client, "get", reader_token, person, key=key)
+    assert first_read["memory"]["user_id"] == newer
+
+    value = "rewritten value"
+    async with db_pool.acquire() as conn:
+        await _upsert_memory(conn, "test", key, value, "project", older, person,
+                             "", "", await embed(value), value, None, None, older)
+        rows = await conn.fetch(
+            """SELECT created_at, written_at FROM memories
+               WHERE namespace = 'test' AND project = $1 AND key = $2
+               ORDER BY created_at""",
+            person, key,
+        )
+    assert rows[0]["created_at"] < rows[1]["created_at"] < rows[0]["written_at"]
+    assert rows[1]["written_at"] is None
+    item = (await memory(client, "get", reader_token, person, key=key))["memory"]
+    assert item["value"] == value and item["user_id"] == older
+    hits = await memory(client, "search", reader_token, person, query=value)
+    assert [row["user_id"] for row in hits["results"]] == [older]
+    listing = await memory(client, "keys", reader_token, person, prefix=key)
+    assert [row["user_id"] for row in listing["keys"]] == [older]
 
 
 async def test_equal_timestamps_prefer_person_then_partition_name(client, db_pool, family):

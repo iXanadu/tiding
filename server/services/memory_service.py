@@ -465,8 +465,8 @@ async def _insert_if_absent(
     returning = "id, created_at" if return_created_at else "id"
     return await conn.fetchrow(
         f"""
-            INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner, written_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW())
             ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
             RETURNING {returning}
             """,
@@ -496,8 +496,8 @@ async def _upsert_memory(
     returning = ", created_at" if return_created_at else ""
     return await conn.fetchrow(
         f"""
-            INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner{timestamp_column})
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13{timestamp_value})
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner, written_at{timestamp_column})
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW(){timestamp_value})
             ON CONFLICT (namespace, key, scope, user_id, project) DO UPDATE SET
                 value = EXCLUDED.value,
                 tags = EXCLUDED.tags,
@@ -507,6 +507,7 @@ async def _upsert_memory(
                 expires_at = EXCLUDED.expires_at,
                 metadata = EXCLUDED.metadata,
                 owner = EXCLUDED.owner,
+                written_at = EXCLUDED.written_at,
                 created_at = CASE
                     WHEN {refresh}memories.metadata->>'status' = ANY($14::text[]) THEN {refreshed_at}
                     ELSE memories.created_at
@@ -582,6 +583,7 @@ async def memory_get(
             if partition:
                 filter_sql = f"AND {partition.predicate('$5', '$6')}"
                 partition_args = (partition.readers, partition.writer, partition.destination)
+            order_by = newest_project_row("$7") if partition else "created_at DESC, user_id"
             row = await conn.fetchrow(
                 f"""
                 SELECT namespace, key, value, scope, user_id, project, tags,
@@ -591,7 +593,7 @@ async def memory_get(
                   AND project IS NOT DISTINCT FROM $4
                   {filter_sql}
                   AND {LIVE_PROJECT_ROW}
-                ORDER BY {newest_project_row("$7" if partition else None)}
+                ORDER BY {order_by}
                 LIMIT 1
                 """,
                 namespace, key, scope, project, *partition_args,
