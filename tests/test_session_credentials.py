@@ -454,6 +454,7 @@ async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, clie
     assert launched.status_code == 200, launched.text
     assert launched.json()["seat"] == new_seat
     assert await _slot_binding(db_pool, harness.project, old_seat) is None
+    assert await _seat_row(db_pool, harness.project, old_seat)
     assert (await harness.who(old_child)).status_code == 401
     assert not (await harness.row(old_child))["active"]
     child = launched.json()["raw_token"]
@@ -529,6 +530,7 @@ async def test_parent_relaunch_supersedes_dead_bound_seat_for_every_harness(
     assert launched.status_code == 200, launched.text
     assert launched.json()["seat"] == new_seat
     assert await _slot_binding(db_pool, harness.project, old_seat) is None
+    assert await _seat_row(db_pool, harness.project, old_seat)
     assert (await harness.who(old_child)).status_code == 401
     assert not (await harness.row(old_child))["active"]
     assert (await harness.row(launched.json()["raw_token"]))["bound_seat"] == new_seat
@@ -568,6 +570,7 @@ async def test_parent_relaunch_supersedes_idle_assigned_seat_with_open_mail(
     assert launched.status_code == 200, launched.text
     assert launched.json()["seat"] == new_seat
     assert await _slot_binding(db_pool, harness.project, old_seat) is None
+    assert await _seat_row(db_pool, harness.project, old_seat)
     assert (await harness.who(old_child)).status_code == 401
     assert not (await harness.row(old_child))["active"]
     assert (await harness.row(launched.json()["raw_token"]))["bound_seat"] == new_seat

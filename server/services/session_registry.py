@@ -435,7 +435,11 @@ async def _address_holds_mail(conn, seat: str) -> bool:
     is exactly this query, and it is the set the guard has to protect.
     """
     row = await conn.fetchrow(
-        f"SELECT 1 FROM memories WHERE {_OPEN_MAIL} AND user_id = $3 LIMIT 1",
+        f"""
+        SELECT 1 FROM memories WHERE {_OPEN_MAIL}
+          AND (user_id = $3 OR starts_with(user_id, $3 || '@'))
+        LIMIT 1
+        """,
         INBOX_NAMESPACE, INBOX_SCOPE, seat, INBOX_OPEN,
     )
     return row is not None
@@ -1259,6 +1263,8 @@ async def seat_claim(
         claimed_child = None
         takeover_seat = None
         superseded_keys = set()
+        superseded_rows = []
+        displaced_nonces = []
         if protect_bindings:
             claimed_child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
             if claimed_child:
@@ -1348,10 +1354,16 @@ async def seat_claim(
                 bound = next((row for row in held_rows if row["key"] == f"seat/{takeover_seat}"), None)
                 bound_meta = _md(bound) if bound else {}
                 credential_id = bound_meta.get("session_credential_id")
-                assigned_free = (
-                    assigned_seat is not None
-                    and await _seat_holder(conn, project, assigned_seat) is None
-                )
+                assigned_free = assigned_seat is not None and await conn.fetchval(
+                    """
+                    SELECT 1 FROM memories
+                    WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND key = $4
+                      AND NOT (project = $5 AND metadata->>'session_key' = $6)
+                    LIMIT 1
+                    """,
+                    SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, f"seat/{assigned_seat}",
+                    project, session_key,
+                ) is None
                 if not (
                     key["kind"] == "machine"
                     and assigned_seat
@@ -1375,12 +1387,18 @@ async def seat_claim(
                     """,
                     claimed_child["id"],
                 )
-                await _retire_session_occupancy(conn, bound, project, session_key)
+                displaced_nonces.extend(bound_meta.get("superseded_nonces") or [])
+                if bound_meta.get("session_nonce"):
+                    displaced_nonces.append(bound_meta["session_nonce"])
                 superseded_keys.add(bound["key"])
+                superseded_rows.append(bound)
                 held_rows = [row for row in held_rows if row["key"] != bound["key"]]
                 takeover_seat = None
 
         async def finish_binding(result):
+            for row in superseded_rows:
+                await _retire_session_occupancy(conn, row, project, session_key)
+            superseded_rows.clear()
             if key is None:
                 return result
             child = key
@@ -1403,7 +1421,7 @@ async def seat_claim(
             # Crossed restarts share seat names but hold different session locks.
             # Use the same lock order as checking-mode seat_attempt before writing.
             await lock_names(conn, "seat", [assigned_seat, *previous_names])
-        displaced = []
+        displaced = list(displaced_nonces)
         for row in previous:
             prior = _md(row)
             displaced.extend(prior.get("superseded_nonces") or [])
