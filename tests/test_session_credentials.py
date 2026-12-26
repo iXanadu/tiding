@@ -598,12 +598,11 @@ async def test_parent_runtime_relaunch_on_idle_bound_seat_still_refused(harness,
 
 
 async def test_supersede_idle_row_cannot_return_through_authz_refresh(
-    harness, client, db_pool, monkeypatch,
+    harness, db_pool, monkeypatch,
 ):
     monkeypatch.setattr(settings, "inbox_authz_mode", "report")
     _, machine = await harness.create_principal("parent")
     old_seat = f"{harness.project}-codex-2"
-    extra = f"{harness.project}-codex-9"
     new_seat = f"{harness.project}-codex-3"
     first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
     assert first.status_code == 200, first.text
@@ -618,9 +617,8 @@ async def test_supersede_idle_row_cannot_return_through_authz_refresh(
         FROM memories
         WHERE project = $3 AND scope = 'seat' AND key = $4
         """,
-        f"seat/{extra}", extra, harness.project, f"seat/{old_seat}",
+        f"seat/{new_seat}", new_seat, harness.project, f"seat/{old_seat}",
     )
-    await _park_mail(client, harness, old_seat)
     await _age_slot(db_pool, harness.project)
     launched = await harness.claim(
         machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
@@ -657,6 +655,79 @@ async def test_runtime_occupied_target_does_not_fallback_onto_idle_bound_seat(
     assert (await harness.row(old_child))["bound_seat"] == old_seat
     assert await _slot_binding(db_pool, harness.project, old_seat)
     assert held.json()["seat"] == occupied
+
+
+async def _seat_row(db_pool, project, seat):
+    return await db_pool.fetchrow(
+        "SELECT key, metadata FROM memories WHERE project = $1 AND scope = 'seat' AND key = $2",
+        project, f"seat/{seat}",
+    )
+
+
+async def test_supersede_carries_displaced_nonce_so_predecessor_cannot_return(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    seat_a = f"{harness.project}-codex-2"
+    seat_b = f"{harness.project}-codex-3"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=seat_a)
+    assert first.status_code == 200, first.text
+    await _age_slot(db_pool, harness.project)
+    second = await harness.claim(
+        machine, assigned_by="launcher", preferred_seat=seat_b, session_nonce="epoch-two",
+    )
+    assert second.status_code == 200, second.text
+    await _age_slot(db_pool, harness.project)
+    assert_refused(
+        await harness.claim(
+            machine, assigned_by="launcher", preferred_seat=seat_b, session_nonce="epoch-one",
+        ),
+        409, "session_key_occupancy_held",
+    )
+
+
+async def test_qualified_host_mail_parks_superseded_row(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    old_seat = f"{harness.project}-codex-2"
+    new_seat = f"{harness.project}-codex-3"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
+    assert first.status_code == 200, first.text
+    await db_pool.execute(
+        """
+        INSERT INTO memories (namespace, key, value, scope, user_id, metadata)
+        VALUES ($1, $2, 'qualified parked mail', 'inbox', $3,
+                jsonb_build_object('status', 'open'))
+        """,
+        settings.primary_namespace, f"inbox/{uuid4()}", f"{old_seat}@host",
+    )
+    await _age_slot(db_pool, harness.project)
+    launched = await harness.claim(
+        machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
+    )
+    assert launched.status_code == 200, launched.text
+    assert launched.json()["seat"] == new_seat
+    assert await _slot_binding(db_pool, harness.project, old_seat) is None
+    assert await _seat_row(db_pool, harness.project, old_seat)
+
+
+async def test_cross_project_holder_blocks_assigned_supersede(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    _, other = await harness.create_principal("other")
+    old_seat = f"{harness.project}-codex-2"
+    new_seat = f"{harness.project}-codex-3"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=old_seat)
+    assert first.status_code == 200, first.text
+    held = await harness.claim(
+        other, project=f"{harness.project}-other", session_key="other-slot",
+        assigned_by="launcher", preferred_seat=new_seat,
+    )
+    assert held.status_code == 200, held.text
+    await _age_slot(db_pool, harness.project)
+    assert_refused(
+        await harness.claim(
+            machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
+        ),
+        409, "session_key_reseat_forbidden",
+    )
+    assert await _slot_binding(db_pool, harness.project, old_seat)
 
 
 async def test_out_of_scope_machine_assignment_keeps_legacy_path(harness, monkeypatch):
