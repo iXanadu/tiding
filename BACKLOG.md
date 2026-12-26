@@ -867,6 +867,32 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   project or a session. Build 1 adds opt-in server issuance and seat
   binding. Build 2 adds sender attribution, bridge credential handoff,
   and report counters. Remaining work covers launcher adoption and enforcement.
+  **Diagnostic switch-on 2026-12-26 (one scope, about 26 s, rolled back):**
+  the first claim was refused 409 `session_key_reseat_forbidden` at
+  `session_registry.py:1306`. A dead bound seat row left by an earlier
+  test pinned the reused session key to its old seat, and the launcher's
+  assigned seat differed. Fix next (red, then green): a dead bound row is
+  superseded by a different assigned seat instead of refusing it, plus any
+  launcher-side ordinal fix the hub identifies. Then a retest with both GOs.
+  Ruling 2026-12-26: the hub reuses one session key per worker slot by design
+  (continuity), so the fix is on the server side: supersede a non-live bound
+  row and keep refusing a live one. The bridge's UNSEATED line must also
+  carry the refusal code and site.
+  Detail: project memory backlog/token-bind-1.
+
+- **UNSEATED-HOLDS-WAKE-1** *(DEGRADING, found 2026-12-26)* A seat whose
+  claim was refused (whoami: UNSEATED) still reported its wake stream
+  COVERED on the project-wide address. An unseated process should not hold
+  or report a project wake.
+  · Status: OPEN · Root: bridge · Found: TOKEN-BIND-1 diagnostic
+
+- **DEATH-403-LOOP-1** *(DEGRADING, found 2026-12-26)* About 3,500
+  `/session/death` reports were refused 403 `seat_claimant_required` in
+  about 40 hours, with session keys off. About 3,260 came from one Cursor
+  session repeating every minute. The death report loops instead of
+  stopping on a refusal, and a death report from a process that holds no
+  claim may not need refusing at all.
+  · Status: OPEN · Root: bridge/server · Found: refusal-log tally
 
 - **CURSOR-WAKE-1** *(DEGRADING, peer report 2026-11-30)* A launcher-started
   Cursor session has no engram tools and no wake stream: no FIFO exists for
