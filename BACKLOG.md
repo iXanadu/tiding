@@ -611,6 +611,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **HYGIENE-AUTHOR-1** *(DEGRADING, found 2026-12-26)* Builder seats commit
+  under an author name that names the internal launcher, and the hygiene
+  check scans tracked files only, so 19 public commits carry that name.
+  Wanted: the hygiene check (and pre-push) also scans the author and
+  committer names of the commits being pushed; builder seats use a generic
+  author name. History stays as is (no rewrite).
+  · Status: OPEN · Root: hygiene script + launcher git config · Found: merge review
+
 - **PROJECT-SILO-1** *(DEGRADING, found 2026-12-24)* Project-scope memory is
   partitioned by harness: user_id is the harness login, so a PM on a
   different harness reads a months-old handoff, and 162 keys (26 of them
