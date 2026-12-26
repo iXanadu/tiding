@@ -15,9 +15,9 @@ from server.services import address_roles, project_alias
 # SEND-ADVISORY-STALE-1: claim/renew void predecessor farewell on presence
 # (+1 UPDATE); send consults the seat claim row when composing the advisory
 # (+1 SELECT).
-BASELINE_SHA = "staleadv"
+# A fresh allocation takes one seat-name lock in a transaction (+3).
 BASELINE_COUNTS = {
-    "claim": 11, "renew": 7, "send": 16, "list": 7,
+    "claim": 14, "renew": 7, "send": 16, "list": 7,
     "ack": 4, "resolve": 4, "archive": 7, "release": 8,
 }
 # SHA-256 of the exact off-mode SQL strings, including whitespace.
@@ -60,8 +60,10 @@ async def test_off_matches_base_request_statement_counts(client, db_pool, monkey
         with record_statements(monkeypatch) as statements:
             response = await client.post(path, json=payload)
         assert response.status_code == 200, response.text
-        assert not any("pg_advisory_xact_lock(" in sql or "pg_advisory_lock(" in sql
-                       for sql in statements)
+        locks = [sql for sql in statements if "pg_advisory_xact_lock(" in sql
+                 or "pg_advisory_lock(" in sql]
+        assert locks == (["SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"]
+                         if name == "claim" else [])
         counts[name] = len(statements)
         return response.json()
 
@@ -81,7 +83,7 @@ async def test_off_matches_base_request_statement_counts(client, db_pool, monkey
         await call("release", "/session/release", {
             name: claim[name] for name in ("project", "session_key", "session_nonce")
         })
-        assert counts == BASELINE_COUNTS, BASELINE_SHA
+        assert counts == BASELINE_COUNTS
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
                               project, target)
