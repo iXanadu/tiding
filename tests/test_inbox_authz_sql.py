@@ -15,9 +15,9 @@ from server.services import address_roles, project_alias
 # SEND-ADVISORY-STALE-1: claim/renew void predecessor farewell on presence
 # (+1 UPDATE); send consults the seat claim row when composing the advisory
 # (+1 SELECT).
-# A fresh allocation takes one seat-name lock in a transaction (+3).
+BASELINE_SHA = "staleadv"
 BASELINE_COUNTS = {
-    "claim": 14, "renew": 7, "send": 16, "list": 7,
+    "claim": 11, "renew": 7, "send": 16, "list": 7,
     "ack": 4, "resolve": 4, "archive": 7, "release": 8,
 }
 # SHA-256 of the exact off-mode SQL strings, including whitespace.
@@ -48,6 +48,7 @@ def record_statements(monkeypatch, *, exact=False):
 
 @pytest.mark.asyncio
 async def test_off_matches_base_request_statement_counts(client, db_pool, monkeypatch):
+    monkeypatch.setattr(settings, "session_keys", "off")
     if hasattr(settings, "inbox_authz_mode"):
         monkeypatch.setattr(settings, "inbox_authz_mode", "off")
     project = f"sql-count-{uuid4().hex[:12]}"
@@ -60,10 +61,8 @@ async def test_off_matches_base_request_statement_counts(client, db_pool, monkey
         with record_statements(monkeypatch) as statements:
             response = await client.post(path, json=payload)
         assert response.status_code == 200, response.text
-        locks = [sql for sql in statements if "pg_advisory_xact_lock(" in sql
-                 or "pg_advisory_lock(" in sql]
-        assert locks == (["SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"]
-                         if name == "claim" else [])
+        assert not any("pg_advisory_xact_lock(" in sql or "pg_advisory_lock(" in sql
+                       for sql in statements)
         counts[name] = len(statements)
         return response.json()
 
@@ -83,10 +82,38 @@ async def test_off_matches_base_request_statement_counts(client, db_pool, monkey
         await call("release", "/session/release", {
             name: claim[name] for name in ("project", "session_key", "session_nonce")
         })
-        assert counts == BASELINE_COUNTS
+        assert counts == BASELINE_COUNTS, BASELINE_SHA
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
                               project, target)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "assigned_by", "lock_count"),
+    [("", None, 3), ("other-principal", None, 2), ("", "launcher", 3)],
+)
+async def test_keys_on_fresh_claim_advisory_lock_budget(
+    client, db_pool, monkeypatch, scope, assigned_by, lock_count,
+):
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", scope)
+    project = f"sql-count-{uuid4().hex[:12]}"
+    seat = f"{project}-codex-2"
+    try:
+        with record_statements(monkeypatch) as statements:
+            response = await client.post("/session/claim", json={
+                "session_key": "test-slot", "session_nonce": "test-nonce",
+                "project": project, "provider": "codex", "preferred_seat": seat,
+                "assigned_by": assigned_by,
+            })
+        assert response.status_code == 200, response.text
+        assert response.json()["seat"] == seat
+        # Project and session locks are shared by all three cases.
+        assert statements.count("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))") == lock_count
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
 
 
 @pytest.mark.asyncio

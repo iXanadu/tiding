@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+import asyncpg
 import bcrypt
 import httpx
 import pytest
@@ -699,8 +700,9 @@ async def test_unassigned_allocation_serializes_with_supersede(harness, db_pool,
     assert first.status_code == 200, first.text
     await _age_slot(db_pool, harness.project)
 
-    allocated_lock = asyncio.Event()
-    supersede_waiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    allocator_pid = loop.create_future()
+    supersede_pid = loop.create_future()
     release_allocator = asyncio.Event()
     lock_names = session_registry.lock_names
     allocator = None
@@ -709,12 +711,12 @@ async def test_unassigned_allocation_serializes_with_supersede(harness, db_pool,
     async def observe_lock(conn, kind, names):
         watches_destination = kind == "seat" and new_seat in names
         allocator_lock = watches_destination and supersede is None
-        if watches_destination and not allocator_lock:
-            supersede_waiting.set()
+        if watches_destination and not allocator_lock and not supersede_pid.done():
+            supersede_pid.set_result(conn.get_server_pid())
         await lock_names(conn, kind, names)
         if allocator_lock:
             assert conn.is_in_transaction()
-            allocated_lock.set()
+            allocator_pid.set_result(conn.get_server_pid())
             await release_allocator.wait()
 
     monkeypatch.setattr(session_registry, "lock_names", observe_lock)
@@ -722,12 +724,30 @@ async def test_unassigned_allocation_serializes_with_supersede(harness, db_pool,
         other, project=f"{harness.project}-other", session_key="other-slot", preferred_seat=new_seat,
     ))
     try:
-        await asyncio.wait_for(allocated_lock.wait(), timeout=3)
+        blocking_pid = await asyncio.wait_for(allocator_pid, timeout=3)
         supersede = asyncio.create_task(harness.claim(
             machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
         ))
-        await asyncio.wait_for(supersede_waiting.wait(), timeout=3)
-        assert not supersede.done()
+        waiting_pid = await asyncio.wait_for(supersede_pid, timeout=3)
+        # Both pool connections are in use by the contenders.
+        observer = await asyncpg.connect(
+            host=settings.db_host, port=settings.db_port, user=settings.db_user,
+            password=settings.db_password, database=settings.db_name,
+        )
+        try:
+            async with asyncio.timeout(3):
+                while not await observer.fetchval(
+                    """
+                    SELECT $1 = ANY(pg_blocking_pids($2)) AND EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE pid = $2 AND locktype = 'advisory' AND NOT granted
+                    )
+                    """,
+                    blocking_pid, waiting_pid,
+                ):
+                    await asyncio.sleep(0.01)
+        finally:
+            await observer.close()
         release_allocator.set()
         ordinary = await asyncio.wait_for(allocator, timeout=3)
         assert ordinary.status_code == 200, ordinary.text
