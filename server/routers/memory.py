@@ -619,19 +619,23 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
     check_namespace_access(principal, req.namespace, "write")
     partition = await project_partition(principal, req.scope, req.key)
     user_id = req.user_id
-    if partition:
+    implicit_target = partition is not None and "user_id" not in req.model_fields_set
+    if implicit_target:
         user_id = await project_mutation_target(partition, req.namespace, req.project)
     try:
         try:
-            deleted = await memory_forget(
-                namespace=req.namespace,
-                key=req.key,
-                scope=req.scope,
-                user_id=user_id,
-                project=req.project,
-                actor_principal=(principal or {}).get("name"),
-                actor_is_admin=bool((principal or {}).get("is_admin")),
-            )
+            deleted = False
+            if user_id is not None:
+                deleted = await memory_forget(
+                    namespace=req.namespace,
+                    key=req.key,
+                    scope=req.scope,
+                    user_id=user_id,
+                    project=req.project,
+                    actor_principal=(principal or {}).get("name"),
+                    actor_is_admin=bool((principal or {}).get("is_admin")),
+                    live_only=implicit_target,
+                )
         except ForgetDenied as denied:
             # MEM-8: destruction is self-only. Refusals are audited — a
             # denied delete attempt is exactly the event the trail is for.
@@ -712,18 +716,22 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
     check_namespace_access(principal, req.namespace, "write")
     partition = await project_partition(principal, req.scope, req.key)
     user_id = req.user_id
-    if partition:
+    implicit_target = partition is not None and "user_id" not in req.model_fields_set
+    if implicit_target:
         user_id = await project_mutation_target(partition, req.namespace, req.project)
     try:
-        row = await memory_flag_deletion(
-            namespace=req.namespace,
-            key=req.key,
-            scope=req.scope,
-            user_id=user_id,
-            project=req.project,
-            actor_principal=(principal or {}).get("name"),
-            reason=req.reason,
-        )
+        row = None
+        if user_id is not None:
+            row = await memory_flag_deletion(
+                namespace=req.namespace,
+                key=req.key,
+                scope=req.scope,
+                user_id=user_id,
+                project=req.project,
+                actor_principal=(principal or {}).get("name"),
+                reason=req.reason,
+                live_only=implicit_target,
+            )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     await audit("memory.flag_deletion", principal, {
@@ -772,19 +780,27 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
     ns_candidates = [req.namespace]
     partition = await project_partition(principal, req.scope, req.key)
     target_user_id = req.target_user_id
-    if partition:
+    if target_user_id is None and (partition is None or "target_user_id" in req.model_fields_set):
+        raise HTTPException(422, detail=[{
+            "type": "missing", "loc": ["body", "target_user_id"], "msg": "Field required",
+        }])
+    implicit_target = partition is not None and "target_user_id" not in req.model_fields_set
+    if implicit_target:
         target_user_id = await project_mutation_target(partition, req.namespace, req.project)
     try:
-        row = await memory_supersede(
-            namespaces=ns_candidates,
-            key=req.key,
-            project=req.project,
-            target_user_id=target_user_id,
-            actor_principal=(principal or {}).get("name"),
-            reason=req.reason,
-            replacement_key=req.replacement_key,
-            scope=req.scope,
-        )
+        row = None
+        if target_user_id is not None:
+            row = await memory_supersede(
+                namespaces=ns_candidates,
+                key=req.key,
+                project=req.project,
+                target_user_id=target_user_id,
+                actor_principal=(principal or {}).get("name"),
+                reason=req.reason,
+                replacement_key=req.replacement_key,
+                scope=req.scope,
+                live_only=implicit_target,
+            )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     # AUDIT-1: a supersede is an edit to what readers will retrieve — exactly
@@ -806,14 +822,17 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
         # both read the 404 as "permission refused / row not found". The work
         # was done and the answer said it was not. Look before answering, and
         # if it was already retired, say so with the receipt.
-        stamp = await supersede_stamp(
-            namespaces=ns_candidates,
-            key=req.key,
-            project=req.project,
-            target_user_id=target_user_id,
-            scope=req.scope,
-        )
+        stamp = None
+        if target_user_id is not None:
+            stamp = await supersede_stamp(
+                namespaces=ns_candidates,
+                key=req.key,
+                project=req.project,
+                target_user_id=target_user_id,
+                scope=req.scope,
+            )
         if stamp:
+            history_hint = "" if partition else " Read it with include_superseded=true."
             who = stamp.get("superseded_by_principal") or "an unrecorded actor"
             when = stamp.get("superseded_at") or "an unrecorded time"
             extra = ""
@@ -826,8 +845,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
                     f"was ALREADY superseded at {when} by {who}{extra} — so "
                     f"there is no live row to stamp. This is not a permission "
                     f"refusal and not a missing row: the retirement you asked "
-                    f"for has already happened. Read it with "
-                    f"include_superseded=true."
+                    f"for has already happened.{history_hint}"
                 ),
             )
         raise HTTPException(
@@ -844,6 +862,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
         target_user_id=row["user_id"],
         namespace=row["namespace"],
         guidance=(
+            "The row was kept as history." if partition else
             "The row is retired from default search but KEPT — readers can "
             "still reach it via include_superseded=true. Nothing was deleted."
         ),

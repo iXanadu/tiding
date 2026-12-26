@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     test_db_user: str | None = None
     test_db_password: str | None = None
 
+    # ENGRAM_PROJECT_PARTITION=person stores shared project rows under the person's user_id.
+    # After rollback, ordinary principal-partition reads cannot see those rows.
     project_partition: Literal["person", "principal"] = "principal"
 
     # Embeddings

@@ -392,8 +392,8 @@ class MemorySupersedeRequest(_ProjectAliasedRequest):
     key: str
     scope: str = Field(default="project", pattern="^(project|shared)$")
     project: str | None = Field(default=None, max_length=MAX_ADDR)
-    # The WRITER whose row is being retired — from search results' user_id.
-    target_user_id: str = Field(max_length=MAX_ADDR)
+    # Required outside person-mode project memory. Omission there resolves the caller's own rows.
+    target_user_id: str | None = Field(default=None, max_length=MAX_ADDR)
     # Required: becomes the audit trail a future reader sees.
     reason: str = Field(min_length=3, max_length=2000)
     # The key that replaces it, when one exists — renders as a redirect.

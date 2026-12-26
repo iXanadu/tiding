@@ -4,7 +4,7 @@ import json
 import re
 import uuid
 
-from server.services.project_partition import ProjectPartition
+from server.services.project_partition import LIVE_PROJECT_ROW, ProjectPartition, newest_project_row
 from server.services.identity import admin_listen_expansion
 from server.services import address_roles
 from server.services.project_alias import canonical as canonical_project
@@ -286,7 +286,7 @@ async def memory_set(
                       AND project IS NOT DISTINCT FROM $5
                       AND {partition.predicate("$7", "$8")}
                       AND (expires_at IS NULL OR expires_at > NOW() OR user_id = $4)
-                    ORDER BY expired, created_at DESC, user_id = $4 DESC, user_id
+                    ORDER BY ({LIVE_PROJECT_ROW}) DESC, expired, {newest_project_row("$4")}
                     LIMIT 1 FOR UPDATE
                     """,
                     namespace, key, scope, user_id, project, if_match is not None,
@@ -560,47 +560,27 @@ async def memory_get(
     sender_column = ", metadata->>'from_principal' AS sender" if check_inbox else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
-        if partition:
+        if partition or all_writers:
+            filter_sql = ""
+            partition_args = ()
+            if partition:
+                filter_sql = f"AND {partition.predicate('$5', '$6')}"
+                partition_args = (partition.readers, partition.writer, partition.destination)
             row = await conn.fetchrow(
                 f"""
-                SELECT namespace, key, value, scope, user_id, project, tags,
-                       tags_search, created_at, metadata
-                FROM memories
-                WHERE namespace = $1 AND key = $2 AND scope = $3
-                  AND project IS NOT DISTINCT FROM $4
-                  AND {partition.predicate("$5", "$6")}
-                  AND (expires_at IS NULL OR expires_at > NOW())
-                ORDER BY created_at DESC, user_id = $7 DESC, user_id
-                LIMIT 1
-                """,
-                namespace, key, scope, project, partition.readers, partition.writer,
-                partition.destination,
-            )
-            if row and _inbox_metadata(row["metadata"]).get("status") == "deletion_requested":
-                return None
-            if row:
-                user_id = row["user_id"]
-        elif all_writers:
-            row = await conn.fetchrow(
-                """
                 SELECT namespace, key, value, scope, user_id, project, tags,
                        tags_search, created_at
                 FROM memories
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND project IS NOT DISTINCT FROM $4
-                  AND (expires_at IS NULL OR expires_at > NOW())
-                  AND COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested')
-                ORDER BY created_at DESC
+                  {filter_sql}
+                  AND {LIVE_PROJECT_ROW}
+                ORDER BY {newest_project_row("$7" if partition else None)}
                 LIMIT 1
                 """,
-                namespace,
-                key,
-                scope,
-                project,
+                namespace, key, scope, project, *partition_args,
             )
             if row:
-                # The touch targets the row actually returned — its real
-                # writer, not the wildcard.
                 user_id = row["user_id"]
         else:
             row = await conn.fetchrow(
@@ -668,8 +648,8 @@ def _project_read_source(partition, namespaces, project, readers, writer, person
         WHERE namespace = ANY({namespaces}::text[])
           AND scope = 'project' AND project IS NOT DISTINCT FROM {project}
           AND {partition.predicate(readers, writer)}
-          AND (expires_at IS NULL OR expires_at > NOW())
-        ORDER BY namespace, key, created_at DESC, user_id = {person}::text DESC, user_id
+          AND {LIVE_PROJECT_ROW}
+        ORDER BY namespace, key, {newest_project_row(person)}
     ) AS project_rows"""
 
 
@@ -713,10 +693,8 @@ async def memory_search(
     async with pool.acquire() as conn:
         source = "memories"
         partition_args = ()
-        deletion_filter = ""
         vector_score = "1 - (embedding <=> $1)"
         if partition:
-            deletion_filter = "\n                  AND COALESCE(metadata->>'status', '') <> 'deletion_requested'"
             vector_score = "COALESCE(1 - (embedding <=> $1), 0)"
             source = _project_read_source(partition, "$3", "$6", "$13", "$14", "$15")
             partition_args = (partition.readers, partition.writer, partition.person)
@@ -737,7 +715,7 @@ async def memory_search(
                   AND scope <> 'inbox'
                   AND ($11 OR user_id IS NOT DISTINCT FROM $5)
                   AND project IS NOT DISTINCT FROM $6
-                  AND ($12 OR COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested')){deletion_filter}
+                  AND ($12 OR COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested'))
                 ORDER BY embedding <=> $1
                 LIMIT $7 * 3
             )
@@ -919,6 +897,8 @@ async def memory_forget(
     project: str | None = None,
     actor_principal: str | None = None,
     actor_is_admin: bool = False,
+    *,
+    live_only: bool = False,
 ) -> bool:
     """Hard-delete a memory. Returns True if found and deleted.
 
@@ -940,15 +920,16 @@ async def memory_forget(
     namespace, key, scope, user_id, project = _normalize_key_fields(
         namespace, key, scope, user_id, project
     )
+    live_filter = f" AND {LIVE_PROJECT_ROW}" if live_only else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
             if actor_principal is not None and not actor_is_admin:
                 row = await conn.fetchrow(
-                    """SELECT owner, custodian FROM memories
+                    f"""SELECT owner, custodian FROM memories
                        WHERE namespace = $1 AND key = $2 AND scope = $3
                          AND user_id IS NOT DISTINCT FROM $4
-                         AND project IS NOT DISTINCT FROM $5
+                         AND project IS NOT DISTINCT FROM $5{live_filter}
                        FOR UPDATE""",
                     namespace, key, scope, user_id, project,
                 )
@@ -957,10 +938,10 @@ async def memory_forget(
                     if controller is not None and controller != actor_principal:
                         raise ForgetDenied(controller, actor_principal)
             result = await conn.execute(
-                """DELETE FROM memories
+                f"""DELETE FROM memories
                    WHERE namespace = $1 AND key = $2 AND scope = $3
                      AND user_id IS NOT DISTINCT FROM $4
-                     AND project IS NOT DISTINCT FROM $5""",
+                     AND project IS NOT DISTINCT FROM $5{live_filter}""",
                 namespace,
                 key,
                 scope,
@@ -978,6 +959,8 @@ async def memory_flag_deletion(
     project: str | None,
     actor_principal: str | None,
     reason: str,
+    *,
+    live_only: bool = False,
 ) -> dict | None:
     """MEM-8 verb 2: request physical destruction of a row you may not delete.
 
@@ -1006,6 +989,7 @@ async def memory_flag_deletion(
             "flag_deletion requires a reason — the reviewer who executes "
             "the destruction acts on it"
         )
+    live_filter = f" AND {LIVE_PROJECT_ROW}" if live_only else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -1026,13 +1010,13 @@ async def memory_flag_deletion(
             if prior:
                 stamp["deletion_prior_status"] = prior
             row = await conn.fetchrow(
-                """
+                f"""
                 UPDATE memories
-                SET metadata = COALESCE(metadata, '{}'::jsonb) || $6::jsonb
+                SET metadata = COALESCE(metadata, '{{}}'::jsonb) || $6::jsonb
                 WHERE namespace = $1 AND key = $2 AND scope = $3
                   AND user_id IS NOT DISTINCT FROM $4
                   AND project IS NOT DISTINCT FROM $5
-                  AND COALESCE(metadata->>'status', '') <> 'deletion_requested'
+                  AND COALESCE(metadata->>'status', '') <> 'deletion_requested'{live_filter}
                 RETURNING namespace, key, scope, user_id, project, owner
                 """,
                 namespace, key, scope, user_id, project, json.dumps(stamp),
@@ -1215,6 +1199,8 @@ async def memory_supersede(
     reason: str,
     replacement_key: str | None = None,
     scope: str = "project",
+    *,
+    live_only: bool = False,
 ) -> dict | None:
     """Mark ANOTHER writer's project row as superseded — correction, not deletion.
 
@@ -1272,16 +1258,17 @@ async def memory_supersede(
     }
     if replacement_key:
         stamp["superseded_by_key"] = replacement_key.strip()
+    live_filter = f" AND {LIVE_PROJECT_ROW}" if live_only else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
+            f"""
             UPDATE memories
-            SET metadata = COALESCE(metadata, '{}'::jsonb) || $6::jsonb
+            SET metadata = COALESCE(metadata, '{{}}'::jsonb) || $6::jsonb
             WHERE namespace = ANY($1::text[]) AND key = $2 AND scope = $7
               AND user_id IS NOT DISTINCT FROM $3
               AND project IS NOT DISTINCT FROM $4
-              AND COALESCE(metadata->>'status', '') <> $5
+              AND COALESCE(metadata->>'status', '') <> $5{live_filter}
             RETURNING namespace, key, user_id, project
             """,
             [ns.lower() for ns in namespaces],

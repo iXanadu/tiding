@@ -8,6 +8,15 @@ from server.config import settings
 from server.db import get_pool
 
 _WIP_PREFIX = "wip/"
+LIVE_PROJECT_ROW = """(expires_at IS NULL OR expires_at > NOW())
+    AND COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested')"""
+
+
+def newest_project_row(preferred: str | None = None) -> str:
+    """Sort live candidates by creation time, then by partition."""
+    tie_break = f"user_id = {preferred}::text DESC, " if preferred else ""
+    return f"created_at DESC, {tie_break}user_id"
+
 
 
 @dataclass(frozen=True)
@@ -64,21 +73,20 @@ async def project_partition(principal: dict | None, scope: str,
 
 
 async def project_mutation_target(partition: ProjectPartition, namespace: str,
-                                  project: str | None) -> str:
+                                  project: str | None) -> str | None:
     """Resolve a single-row lifecycle operation within the caller's partition."""
     pool = await get_pool()
     async with pool.acquire() as conn:
-        target = await conn.fetchval(
+        return await conn.fetchval(
             f"""
             SELECT user_id FROM memories
             WHERE namespace = $1 AND key = $2 AND scope = 'project'
               AND project IS NOT DISTINCT FROM $3
               AND {partition.predicate("$4", "$5")}
-              AND (expires_at IS NULL OR expires_at > NOW())
-            ORDER BY created_at DESC, user_id = $6 DESC, user_id
+              AND {LIVE_PROJECT_ROW}
+            ORDER BY {newest_project_row("$6")}
             LIMIT 1
             """,
             namespace.lower(), partition.key, project.lower() if project else project,
-            partition.readers, partition.writer, partition.destination,
+            [partition.person, partition.writer], partition.writer, partition.destination,
         )
-    return target or partition.destination

@@ -187,3 +187,142 @@ async def test_admin_can_set_and_clear_person_with_audit(client, db_pool, family
         agent_name, f"admin-{person}",
     )
     assert [json.loads(row["detail"])["person"] for row in records] == [person, None]
+
+
+async def seed_project_row(db_pool, project, key, user_id, owner, value, *, status=None,
+                           created_at="2026-01-01"):
+    metadata = json.dumps({"status": status}) if status else None
+    async with db_pool.acquire() as conn:
+        await _upsert_memory(conn, "test", key, value, "project", user_id, project,
+                             "", "", await embed(value), value, None, metadata, owner)
+        await conn.execute(
+            """UPDATE memories SET created_at = $4::text::timestamptz
+               WHERE namespace = 'test' AND project = $1 AND key = $2 AND user_id = $3""",
+            project, key, user_id, created_at,
+        )
+
+
+async def mutate(client, verb, token, project, key, *, target=None):
+    fields = {}
+    if target is not None:
+        field = "target_user_id" if verb == "supersede" else "user_id"
+        fields[field] = target
+    if verb != "forget":
+        fields["reason"] = "test lifecycle target"
+    return await client.post(
+        f"/memory/{verb}",
+        json={"namespace": "test", "scope": "project", "project": project, "key": key, **fields},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+async def physical_status(db_pool, project, key, user_id):
+    return await db_pool.fetchrow(
+        """SELECT COALESCE(metadata->>'status', 'live') AS status FROM memories
+           WHERE namespace = 'test' AND project = $1 AND key = $2 AND user_id = $3""",
+        project, key, user_id,
+    )
+
+
+@pytest.mark.parametrize("verb,retired", [
+    ("flag_deletion", "deletion_requested"), ("supersede", "superseded"), ("forget", None),
+])
+@pytest.mark.parametrize("partition_name", ["own", "person", "sibling"])
+async def test_implicit_lifecycle_stays_in_own_partitions(
+    client, db_pool, family, verb, retired, partition_name,
+):
+    person, agents = family
+    writer, token = agents["grok"]
+    sibling, _ = agents["codex"]
+    key = "decision/lifecycle"
+    await seed_project_row(db_pool, person, key, sibling, sibling, "sibling copy",
+                           created_at="2026-01-03")
+    if partition_name != "sibling":
+        target = writer if partition_name == "own" else person
+        older = person if partition_name == "own" else writer
+        await seed_project_row(db_pool, person, key, older, writer, "older eligible copy")
+        await seed_project_row(db_pool, person, key, target, writer, "eligible copy",
+                               created_at="2026-01-02")
+
+    response = await mutate(client, verb, token, person, key)
+    assert (await physical_status(db_pool, person, key, sibling))["status"] == "live"
+    if partition_name != "sibling":
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "ok"
+        updated = await physical_status(db_pool, person, key, target)
+        assert (updated["status"] if updated else None) == retired
+        assert (await physical_status(db_pool, person, key, older))["status"] == "live"
+    else:
+        if verb == "forget":
+            assert response.status_code == 200
+            assert response.json()["status"] == "not_found"
+        else:
+            assert response.status_code == 404
+        response = await mutate(client, verb, token, person, key, target=sibling)
+        assert response.status_code == (403 if verb == "forget" else 200), response.text
+        updated = await physical_status(db_pool, person, key, sibling)
+        assert updated["status"] == ("live" if verb == "forget" else retired)
+
+
+@pytest.mark.parametrize("status", ["superseded", "deletion_requested"])
+async def test_retired_twins_do_not_win_collapse(client, db_pool, family, status):
+    person, agents = family
+    key = "decision/live-twin"
+    writer, token = agents["grok"]
+    await seed_project_row(db_pool, person, key, writer, writer, "live copy")
+    await seed_project_row(db_pool, person, key, person, writer, "newer retired copy",
+                           status=status, created_at="2026-01-02")
+    result = await memory(client, "get", token, person, key=key)
+    assert result["memory"]["value"] == "live copy"
+    results = await memory(client, "search", token, person, query="live copy",
+                           include_superseded=True)
+    assert [row["value"] for row in results["results"]] == ["live copy"]
+    listing = await memory(client, "keys", token, person, prefix=key)
+    assert [row["user_id"] for row in listing["keys"]] == [writer]
+    if status == "superseded":
+        updated = await memory(client, "set", token, person, key=key, value="guarded update",
+                               if_match=result["memory"]["version"])
+        assert updated["created"] is False
+
+
+async def test_equal_timestamps_prefer_person_then_partition_name(client, db_pool, family):
+    person, agents = family
+    key = "decision/tie"
+    ids = sorted((agents["grok"][0], agents["codex"][0]), reverse=True)
+    for user_id in ids:
+        await seed_project_row(db_pool, person, key, user_id, user_id, "tie copy")
+    token = agents["cursor"][1]
+    assert (await memory(client, "get", token, person, key=key))["memory"]["user_id"] == ids[-1]
+    await seed_project_row(db_pool, person, key, person, ids[0], "tie copy")
+    for verb, fields, field in [
+        ("get", {"key": key}, "memory"),
+        ("search", {"query": "tie copy"}, "results"),
+        ("keys", {"prefix": key}, "keys"),
+    ]:
+        rows = (await memory(client, verb, token, person, **fields))[field]
+        if verb == "get":
+            rows = [rows]
+        assert [row["user_id"] for row in rows] == [person]
+
+
+@pytest.mark.parametrize("verb,retired", [
+    ("flag_deletion", "deletion_requested"), ("supersede", "superseded"), ("forget", None),
+])
+async def test_principal_mode_lifecycle_respects_explicit_partition(
+    client, db_pool, family, monkeypatch, verb, retired,
+):
+    monkeypatch.setattr(settings, "project_partition", "principal")
+    person, agents = family
+    writer, token = agents["grok"]
+    key = "decision/legacy-mutation"
+    await seed_project_row(db_pool, person, key, writer, writer, "own copy")
+    await seed_project_row(db_pool, person, key, person, writer, "newer person copy",
+                           created_at="2026-01-02")
+    if verb == "supersede":
+        missing = await mutate(client, verb, token, person, key)
+        assert missing.status_code == 422
+    response = await mutate(client, verb, token, person, key, target=writer)
+    assert response.status_code == 200, response.text
+    row = await physical_status(db_pool, person, key, writer)
+    assert (row["status"] if row else None) == retired
+    assert (await physical_status(db_pool, person, key, person))["status"] == "live"
