@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     test_db_user: str | None = None
     test_db_password: str | None = None
 
+    project_partition: Literal["person", "principal"] = "principal"
+
     # Embeddings
     embed_model: str = "nomic-ai/nomic-embed-text-v1.5"
     # Pinned HF revision (2026-07-21 audit): without it, an online (re)fetch

@@ -1698,7 +1698,14 @@ async def memory_store(
     verb = "Stored"
     if result.get("created") is False:
         verb = "Stored (REPLACED an existing value)"
-    head = f"{verb} memory '{result['key']}' (namespace: {stored_ns}, scope: {resolved_scope}, user_id: {user_id}{proj_suffix})"
+    stored_id = result.get("user_id")
+    if stored_id is None and resolved_scope != "project":
+        stored_id = user_id
+    partition_suffix = f", user_id: {stored_id}" if stored_id is not None else ""
+    head = (
+        f"{verb} memory '{result['key']}' "
+        f"(namespace: {stored_ns}, scope: {resolved_scope}{partition_suffix}{proj_suffix})"
+    )
     # SEC-7: the server reports fields it ignored (almost always a typo'd
     # option). One visible line here is the whole point of the feature.
     if result.get("warning"):
@@ -1893,11 +1900,8 @@ async def memory_keys(
     if not keys:
         # SEC-9 discipline: an empty enumeration IS a definitive answer, but
         # only for the partition actually searched — name it.
-        return (
-            standby + f"No keys matching prefix {prefix!r} ({where}, "
-            f"user_id={user_id}). This listing is deterministic — unlike "
-            f"search, an empty result here proves absence in this partition."
-        )
+        partition = f", user_id={user_id}" if resolved_scope != "project" else ""
+        return standby + f"No keys matching prefix {prefix!r} ({where}{partition})."
     lines = []
     for k in keys:
         recency = _format_recency(k.get("created_at"))
@@ -1988,11 +1992,9 @@ async def memory_get(
     tags = f"\nTags: {_defang(tag_value) if is_inbox else tag_value}" if tag_value else ""
     recency = _format_recency(mem.get("created_at"))
     stored = f"\nStored: {recency}" if recency else ""
-    # Provenance rides the result on cross-writer reads: which agent wrote
-    # what you are about to trust is the fact namespaces exist to preserve.
     wrote = ""
     if user_id == "*" and mem.get("user_id"):
-        wrote = f"\nWritten by: {mem['user_id']}"
+        wrote = f"\nPartition: {mem['user_id']}"
     value = mem["value"]
     if is_inbox:
         owner_message = mem.get("owner_message") is True
@@ -2193,7 +2195,7 @@ async def memory_supersede(
             )
         raise
     return _append_guidance(
-        f"Superseded '{key}' (writer: {result.get('target_user_id')}) — kept "
+        f"Superseded '{key}' (partition: {result.get('target_user_id')}) — kept "
         f"as history, hidden from default search.",
         result,
     )

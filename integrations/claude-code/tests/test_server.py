@@ -268,10 +268,7 @@ async def test_memory_get_project_scope_spans_writers(respx_mock, tmp_path):
         "caller's own partition is how the handoff keys silently missed"
     )
     assert "grok's handoff" in result
-    assert "Written by: grok" in result, (
-        "provenance must ride a cross-writer read — which agent wrote what "
-        "you are about to trust is the fact namespaces exist to preserve"
-    )
+    assert "Partition: grok" in result
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -443,7 +440,7 @@ async def test_memory_store_project_scope(respx_mock):
         # Phase 4: project name moves to the project column; user_id is the
         # principal (or 'unknown' when the bridge is anonymous in tests).
         assert "scope: project" in result
-        assert "user_id: unknown" in result
+        assert "user_id:" not in result
         assert "project: my-app" in result
 
 
@@ -453,7 +450,7 @@ async def test_memory_store_admin_override_project_and_user_id(respx_mock):
     write into another project's partition without curl. Skips
     ensure_project_identity entirely when both are given."""
     route = respx_mock.post("/memory/set").mock(
-        return_value=httpx.Response(200, json={"status": "ok", "key": "x"})
+        return_value=httpx.Response(200, json={"status": "ok", "key": "x", "user_id": "resolved-owner"})
     )
     result = await memory_store(
         key="x",
@@ -462,7 +459,7 @@ async def test_memory_store_admin_override_project_and_user_id(respx_mock):
         project="other-app",
         user_id="owner",
     )
-    assert "user_id: owner" in result
+    assert "user_id: resolved-owner" in result
     assert "project: other-app" in result
     body = route.calls.last.request.read()
     assert b'"user_id":"owner"' in body

@@ -65,7 +65,7 @@ def _loopback_bind() -> bool:
 def admin_or_open(request: Request) -> dict | None:
     """Gate for /admin/* and principal CRUD.
 
-    - require_auth=true → admin principal required (as always).
+    - require_auth=true or person partitioning → admin principal required.
     - require_auth=false + loopback bind → open (operator's own box; the
       documented local posture).
     - require_auth=false + NON-loopback bind → the admin surface must not be
@@ -77,7 +77,7 @@ def admin_or_open(request: Request) -> dict | None:
     if principal and principal.get("key_kind") == "session":
         from server.services.session_credentials import refusal
         raise refusal("session_key_child_ceiling")
-    if settings.require_auth:
+    if settings.require_auth or settings.project_partition == "person":
         return require_admin(request)
 
     if _loopback_bind():

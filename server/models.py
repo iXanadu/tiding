@@ -255,6 +255,7 @@ class InboxBanner(BaseModel):
 
 
 class MemorySetResponse(BaseModel):
+    user_id: str | None = None
     status: str
     key: str
     # The CANONICAL namespace the write landed in (request namespaces are
@@ -672,7 +673,12 @@ class PrincipalUpdate(BaseModel):
         return value
 
 
+class PrincipalPersonUpdate(BaseModel):
+    person: str | None
+
+
 class PrincipalResponse(BaseModel):
+    person: str | None = None
     id: str
     name: str
     type: str

@@ -21,6 +21,7 @@ from server.models import (
     PrincipalKeyResponse,
     PrincipalKeyTokenResponse,
     PrincipalListResponse,
+    PrincipalPersonUpdate,
     PrincipalRename,
     PrincipalResponse,
     PrincipalUpdate,
@@ -200,6 +201,18 @@ async def update_principal(
         },
         target_principal_id=updated.get("id"),
     )
+    return PrincipalResponse(**updated)
+
+
+@router.put("/{name}/person", response_model=PrincipalResponse, dependencies=[Depends(admin_or_open)])
+async def set_principal_person(name: str, req: PrincipalPersonUpdate, caller=Depends(require_admin)):
+    name = await _mutation_target(name.strip().lower(), caller)
+    try:
+        updated = await ps.set_person(name, req.person, caller)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if updated is None:
+        raise HTTPException(404, f"Principal '{name}' not found.")
     return PrincipalResponse(**updated)
 
 

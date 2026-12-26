@@ -476,6 +476,9 @@ BEGIN
 
     ALTER TABLE principals ADD COLUMN IF NOT EXISTS is_key_admin BOOLEAN NOT NULL DEFAULT FALSE;
 
+    ALTER TABLE principals ADD COLUMN IF NOT EXISTS person TEXT
+        REFERENCES principals(name) ON UPDATE CASCADE;
+
     -- Keys predating issuer tracking are treated as admin-issued.
     ALTER TABLE principal_keys ADD COLUMN IF NOT EXISTS issuer JSONB NOT NULL DEFAULT '{"is_admin": true}';
 

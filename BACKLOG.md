@@ -625,7 +625,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   knowledge by the person who owns the principal; key working state (wip,
   handoffs) by role; record harness and model as attribution only; merge
   duplicates newest-wins and archive the older copies, with decision
-  conflicts ruled on first. Detail: project memory backlog/project-silo-1.
+  conflicts ruled on first. Phase 1 adds person partitioning behind a flag.
+  Role keying and duplicate reconciliation remain open. Detail: project memory
+  backlog/project-silo-1.
 - **WAKE-COUNT-COVERAGE-1** *(DEGRADING, found 2026-12-25)* The "Woke N"
   line on send counts a recipient as woken when its watch claim has a fresh
   heartbeat, not when a reader is attached. A remote seat whose watcher never

@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 
+from server.services.project_partition import ProjectPartition
 from server.services.identity import admin_listen_expansion
 from server.services import address_roles
 from server.services.project_alias import canonical as canonical_project
@@ -211,6 +212,7 @@ async def memory_set(
     owner: str | None = None,
     if_match: str | None = None,
     actor_is_admin: bool = False,
+    partition: ProjectPartition | None = None,
 ) -> tuple[str, bool, str]:
     """Store or update a memory with its embedding.
 
@@ -255,7 +257,9 @@ async def memory_set(
     # parties other than their author BY DESIGN (acks, resolves, releases), so
     # an ownership gate there would break messaging fleet-wide to fix a problem
     # those scopes do not have.
-    enforce_owner = scope == "project" and not actor_is_admin
+    enforce_owner = scope == "project" and not actor_is_admin and (
+        partition is None or partition.is_wip
+    )
 
     async with pool.acquire() as conn:
         # The if_match check and the write MUST be one transaction, with the
@@ -267,21 +271,44 @@ async def memory_set(
         async with conn.transaction():
             # A hidden row counts as an empty slot. Lock its prior status
             # because the upsert replaces metadata even on a reclaim.
-            existing = await conn.fetchrow(
-                """
-                SELECT owner, metadata->>'status' AS lifecycle_status,
-                       CASE WHEN $6::boolean THEN value END AS value
-                FROM memories
-                WHERE namespace = $1 AND key = $2 AND scope = $3
-                  AND user_id IS NOT DISTINCT FROM $4
-                  AND project IS NOT DISTINCT FROM $5
-                FOR UPDATE
-                """,
-                namespace, key, scope, user_id, project, bool(if_match),
-            )
+            if partition and not partition.is_wip:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    json.dumps([namespace, key, project, user_id]),
+                )
+                existing = await conn.fetchrow(
+                    f"""
+                    SELECT owner, metadata->>'status' AS lifecycle_status,
+                           CASE WHEN $6::boolean THEN value END AS value,
+                           (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired
+                    FROM memories
+                    WHERE namespace = $1 AND key = $2 AND scope = $3
+                      AND project IS NOT DISTINCT FROM $5
+                      AND {partition.predicate("$7", "$8")}
+                      AND (expires_at IS NULL OR expires_at > NOW() OR user_id = $4)
+                    ORDER BY expired, created_at DESC, user_id = $4 DESC, user_id
+                    LIMIT 1 FOR UPDATE
+                    """,
+                    namespace, key, scope, user_id, project, if_match is not None,
+                    partition.readers, partition.writer,
+                )
+            else:
+                existing = await conn.fetchrow(
+                    """
+                    SELECT owner, metadata->>'status' AS lifecycle_status,
+                           CASE WHEN $6::boolean THEN value END AS value
+                    FROM memories
+                    WHERE namespace = $1 AND key = $2 AND scope = $3
+                      AND user_id IS NOT DISTINCT FROM $4
+                      AND project IS NOT DISTINCT FROM $5
+                    FOR UPDATE
+                    """,
+                    namespace, key, scope, user_id, project, bool(if_match),
+                )
             drained = (
                 existing is not None
-                and existing["lifecycle_status"] in HIDDEN_STATUSES
+                and (existing["lifecycle_status"] in HIDDEN_STATUSES
+                     or (partition and not partition.is_wip and existing["expired"]))
             )
             if enforce_owner and existing is not None:
                 existing_owner = existing["owner"]
@@ -327,11 +354,13 @@ async def memory_set(
                 # Reclaim it via upsert and report created=True — the caller
                 # asked for a fresh key, and default reads already treated the
                 # slot as empty.
+                if partition and not partition.is_wip and existing is not None and not drained:
+                    raise VersionConflict(existing["value"], compute_version(existing["value"]))
                 if drained:
                     await _upsert_memory(
                         conn, namespace, key, value, scope, user_id, project,
                         tags, tags_search, embedding, search_text, expires_at,
-                        metadata_json, owner,
+                        metadata_json, owner, refresh_created=partition is not None,
                     )
                     return key, True, compute_version(value)
                 created_row = await _insert_if_absent(
@@ -358,9 +387,9 @@ async def memory_set(
             row = await _upsert_memory(
                 conn, namespace, key, value, scope, user_id, project, tags,
                 tags_search, embedding, search_text, expires_at,
-                metadata_json, owner,
+                metadata_json, owner, refresh_created=partition is not None,
             )
-        if scope == "project":
+        if scope == "project" and partition is None:
             # MEM-6: a project write SUPERSEDES any other writer's live row on
             # the same logical key. Project memory belongs to the PROJECT
             # (owner directive 2026-08-13); the writer principal is provenance,
@@ -406,7 +435,8 @@ async def memory_set(
                 """,
                 namespace, key, scope, project, user_id, json.dumps(stamp),
             )
-    return key, drained or bool(row["created"]), compute_version(value)
+    created = existing is None if partition and not partition.is_wip else bool(row["created"])
+    return key, drained or created, compute_version(value)
 
 
 async def _insert_if_absent(
@@ -438,7 +468,7 @@ async def _insert_if_absent(
 
 async def _upsert_memory(
     conn, namespace, key, value, scope, user_id, project, tags, tags_search,
-    embedding, search_text, expires_at, metadata_json, owner,
+    embedding, search_text, expires_at, metadata_json, owner, *, refresh_created=False,
 ):
     """The upsert itself. Returns a row with a ``created`` flag.
 
@@ -447,8 +477,10 @@ async def _upsert_memory(
     an updated row it carries the conflicting transaction. It costs nothing
     extra — no second query, no race window.
     """
+    refreshed_at = "clock_timestamp()" if refresh_created else "NOW()"
+    refresh = "TRUE OR " if refresh_created else ""
     return await conn.fetchrow(
-        """
+        f"""
             INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
             ON CONFLICT (namespace, key, scope, user_id, project) DO UPDATE SET
@@ -461,7 +493,7 @@ async def _upsert_memory(
                 metadata = EXCLUDED.metadata,
                 owner = EXCLUDED.owner,
                 created_at = CASE
-                    WHEN memories.metadata->>'status' = ANY($14::text[]) THEN NOW()
+                    WHEN {refresh}memories.metadata->>'status' = ANY($14::text[]) THEN {refreshed_at}
                     ELSE memories.created_at
                 END,
                 last_used_at = NOW()
@@ -491,6 +523,7 @@ async def memory_get(
     user_id: str = "default",
     project: str | None = None,
     authz: Decision | None = None,
+    partition: ProjectPartition | None = None,
 ) -> MemoryItem | None:
     """Retrieve a memory by exact key within a namespace.
 
@@ -527,7 +560,27 @@ async def memory_get(
     sender_column = ", metadata->>'from_principal' AS sender" if check_inbox else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
-        if all_writers:
+        if partition:
+            row = await conn.fetchrow(
+                f"""
+                SELECT namespace, key, value, scope, user_id, project, tags,
+                       tags_search, created_at, metadata
+                FROM memories
+                WHERE namespace = $1 AND key = $2 AND scope = $3
+                  AND project IS NOT DISTINCT FROM $4
+                  AND {partition.predicate("$5", "$6")}
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                ORDER BY created_at DESC, user_id = $7 DESC, user_id
+                LIMIT 1
+                """,
+                namespace, key, scope, project, partition.readers, partition.writer,
+                partition.destination,
+            )
+            if row and _inbox_metadata(row["metadata"]).get("status") == "deletion_requested":
+                return None
+            if row:
+                user_id = row["user_id"]
+        elif all_writers:
             row = await conn.fetchrow(
                 """
                 SELECT namespace, key, value, scope, user_id, project, tags,
@@ -607,6 +660,19 @@ async def memory_get(
     return None
 
 
+def _project_read_source(partition, namespaces, project, readers, writer, person):
+    """Choose one row per logical key before ranking, counting or limiting."""
+    return f"""(
+        SELECT DISTINCT ON (namespace, key) *
+        FROM memories
+        WHERE namespace = ANY({namespaces}::text[])
+          AND scope = 'project' AND project IS NOT DISTINCT FROM {project}
+          AND {partition.predicate(readers, writer)}
+          AND (expires_at IS NULL OR expires_at > NOW())
+        ORDER BY namespace, key, created_at DESC, user_id = {person}::text DESC, user_id
+    ) AS project_rows"""
+
+
 async def memory_search(
     namespaces: list[str],
     query: str,
@@ -615,6 +681,7 @@ async def memory_search(
     project: str | None = None,
     limit: int = 5,
     include_superseded: bool = False,
+    partition: ProjectPartition | None = None,
 ) -> list[MemoryItem]:
     """Hybrid vector + trigram search, scoped to namespace(s) and user.
 
@@ -644,23 +711,33 @@ async def memory_search(
     query_embedding = await embed(query)
 
     async with pool.acquire() as conn:
+        source = "memories"
+        partition_args = ()
+        deletion_filter = ""
+        vector_score = "1 - (embedding <=> $1)"
+        if partition:
+            deletion_filter = "\n                  AND COALESCE(metadata->>'status', '') <> 'deletion_requested'"
+            vector_score = "COALESCE(1 - (embedding <=> $1), 0)"
+            source = _project_read_source(partition, "$3", "$6", "$13", "$14", "$15")
+            partition_args = (partition.readers, partition.writer, partition.person)
+            all_writers = True
         rows = await conn.fetch(
-            """
+            f"""
             WITH vector_results AS (
                 SELECT
                     namespace, key, value, scope, user_id, project, tags, tags_search,
                     created_at,
                     metadata->>'status' AS lifecycle_status,
-                    1 - (embedding <=> $1) AS vec_score,
+                    {vector_score} AS vec_score,
                     similarity(search_text, $2) AS trgm_score
-                FROM memories
+                FROM {source}
                 WHERE (expires_at IS NULL OR expires_at > NOW())
                   AND namespace = ANY($3::text[])
                   AND scope = $4
                   AND scope <> 'inbox'
                   AND ($11 OR user_id IS NOT DISTINCT FROM $5)
                   AND project IS NOT DISTINCT FROM $6
-                  AND ($12 OR COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested'))
+                  AND ($12 OR COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested')){deletion_filter}
                 ORDER BY embedding <=> $1
                 LIMIT $7 * 3
             )
@@ -683,10 +760,11 @@ async def memory_search(
             settings.trigram_threshold,
             all_writers,
             include_superseded,
+            *partition_args,
         )
 
         results = []
-        keys_to_update: dict[str, list[str]] = {}
+        keys_to_update: dict[tuple[str, str | None], list[str]] = {}
         for row in rows:
             results.append(
                 MemoryItem(
@@ -704,9 +782,10 @@ async def memory_search(
                 )
             )
             if not settings.standby_mode:
-                keys_to_update.setdefault(row["namespace"], []).append(row["key"])
+                partition_id = row["user_id"] if partition else user_id
+                keys_to_update.setdefault((row["namespace"], partition_id), []).append(row["key"])
 
-        for ns, keys in keys_to_update.items():
+        for (ns, partition_id), keys in keys_to_update.items():
             await conn.execute(
                 """UPDATE memories SET last_used_at = NOW()
                    WHERE namespace = $1 AND key = ANY($2) AND scope = $3
@@ -715,9 +794,9 @@ async def memory_search(
                 ns,
                 keys,
                 scope,
-                user_id,
+                partition_id,
                 project,
-                all_writers,
+                all_writers and partition is None,
             )
 
     return results
@@ -730,6 +809,7 @@ async def memory_keys(
     user_id: str = "default",
     project: str | None = None,
     limit: int = 500,
+    partition: ProjectPartition | None = None,
 ) -> tuple[list[dict], int]:
     """Deterministic key enumeration under a prefix (MEM-2).
 
@@ -766,8 +846,14 @@ async def memory_keys(
     )
     pool = await get_pool()
     async with pool.acquire() as conn:
+        source = "memories"
+        partition_args = ()
+        if partition:
+            source = _project_read_source(partition, "$1", "$4", "$8", "$9", "$10")
+            partition_args = (partition.readers, partition.writer, partition.person)
+            all_writers = True
         rows = await conn.fetch(
-            r"""
+            rf"""
             SELECT namespace, key, scope, user_id, project, tags, created_at,
                    last_used_at, length(value) AS value_chars,
                    metadata->>'status' AS lifecycle_status,
@@ -780,7 +866,7 @@ async def memory_keys(
                    -- — after deciding what to do.
                    owner, custodian,
                    count(*) OVER () AS total
-            FROM memories
+            FROM {source}
             WHERE (expires_at IS NULL OR expires_at > NOW())
               AND namespace = ANY($1::text[])
               AND scope = $2
@@ -798,6 +884,7 @@ async def memory_keys(
             all_writers,
             f"{escaped}%",
             limit,
+            *partition_args,
         )
     total = rows[0]["total"] if rows else 0
     entries = [

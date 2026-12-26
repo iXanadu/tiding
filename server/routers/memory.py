@@ -82,6 +82,7 @@ from server.services.inbox_guidance import (
 from server.services import project_alias
 from server.request_logging import provenance_project
 from server.services.request_log import record_lesson_reads
+from server.services.project_partition import project_mutation_target, project_partition
 from server.services.memory_service import (
     commit_watermark,
     compute_version,
@@ -243,14 +244,16 @@ async def set_memory(req: MemorySetRequest, request: Request):
     if model:
         metadata["model"] = model
     owner = principal["name"] if principal else None
+    partition = await project_partition(principal, req.scope, req.key)
+    user_id = partition.destination if partition else req.user_id
     try:
         # MEM-6 auto-supersedes live twins during the write, so probe first.
         fork_warnings: list[str] = []
-        if req.scope == "project" and req.namespace.lower() in {
+        if partition is None and req.scope == "project" and req.namespace.lower() in {
             n.lower() for n in await _probe_namespaces(principal, req.namespace)
         }:
             others = await partition_siblings(
-                [req.namespace], req.key, req.project, exclude_user_id=req.user_id
+                [req.namespace], req.key, req.project, exclude_user_id=user_id
             )
             fork_warnings = [
                 f"'{req.key}' was also held in this project by writer '{w}'. "
@@ -263,7 +266,7 @@ async def set_memory(req: MemorySetRequest, request: Request):
             key=req.key,
             value=req.value,
             scope=req.scope,
-            user_id=req.user_id,
+            user_id=user_id,
             project=req.project,
             tags=req.tags,
             tags_search=req.tags_search,
@@ -272,12 +275,13 @@ async def set_memory(req: MemorySetRequest, request: Request):
             owner=owner,
             if_match=req.if_match,
             actor_is_admin=bool(principal and principal.get("is_admin")),
+            partition=partition,
         )
         # AUDIT-1: the write trail. Overwrites matter most — "created": false
         # is the overwrite that no backup window could reconstruct.
         await audit("memory.set", principal, {
             "namespace": req.namespace, "key": req.key, "scope": req.scope,
-            "user_id": req.user_id, "project": req.project,
+            "user_id": user_id, "project": req.project,
             "created": created,
         })
         banner = None
@@ -313,6 +317,7 @@ async def set_memory(req: MemorySetRequest, request: Request):
             key=key,
             namespace=req.namespace,
             created=created,
+            user_id=user_id.lower() if user_id else user_id,
             version=version,
             partition_warnings=fork_warnings,
             # Positive confirmation that the guard ran. A client MUST treat
@@ -386,6 +391,7 @@ async def get_memory(req: MemoryGetRequest, request: Request):
     principal = get_current_principal(request)
     check_namespace_access(principal, req.namespace, "read")
     policy = decision("/memory/get", principal)
+    partition = await project_partition(principal, req.scope, req.key)
     try:
         await session_report(policy, request, seat_proof=req.scope == INBOX_SCOPE, project=req.project)
         item = await memory_get(
@@ -395,6 +401,7 @@ async def get_memory(req: MemoryGetRequest, request: Request):
             user_id=req.user_id,
             project=req.project,
             authz=policy,
+            partition=partition,
         )
         if item:
             if req.scope == "shared" and not settings.standby_mode:
@@ -406,7 +413,7 @@ async def get_memory(req: MemoryGetRequest, request: Request):
         # with the exact call that works (measured 2026-08-10: three verbs
         # reported a cross-writer collision as a clean slate).
         warnings: list[str] = []
-        if req.scope == "project":
+        if partition is None and req.scope == "project":
             principal = get_current_principal(request)
             readable = await _probe_namespaces(principal, req.namespace)
             others = await partition_siblings(
@@ -479,6 +486,7 @@ async def search_memory(req: MemorySearchRequest, request: Request):
         ns_list = explicit
         check_namespaces_access(principal, ns_list, "read")
     logger.debug(f"SEARCH ns={ns_list} query={req.query!r} user_id={req.user_id} scope={req.scope}")
+    partition = await project_partition(principal, req.scope)
     try:
         results = await memory_search(
             namespaces=ns_list,
@@ -488,6 +496,7 @@ async def search_memory(req: MemorySearchRequest, request: Request):
             project=req.project,
             limit=req.limit,
             include_superseded=req.include_superseded,
+            partition=partition,
         )
         # REMOTE-AGENT-1: hand back the version a hit would need as if_match,
         # from the FULL value (a snippet would hash to the wrong version).
@@ -532,7 +541,7 @@ async def search_memory(req: MemorySearchRequest, request: Request):
             searched = [
                 f"namespace(s)={', '.join(ns_list) if ns_list else '(none)'}",
                 f"scope={req.scope}",
-                f"user_id={req.user_id}",
+                f"user_id={partition.person if partition else req.user_id}",
             ]
             if req.project:
                 searched.append(f"project={req.project}")
@@ -578,6 +587,7 @@ async def list_keys(req: MemoryKeysRequest, request: Request):
         f"KEYS ns={ns_list} prefix={req.prefix!r} scope={req.scope} "
         f"user_id={req.user_id}"
     )
+    partition = await project_partition(principal, req.scope)
     try:
         entries, total = await memory_keys(
             namespaces=ns_list,
@@ -586,6 +596,7 @@ async def list_keys(req: MemoryKeysRequest, request: Request):
             user_id=req.user_id,
             project=req.project,
             limit=req.limit,
+            partition=partition,
         )
         return MemoryKeysResponse(
             status="ok",
@@ -606,13 +617,17 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
     principal = get_current_principal(request)
     _check_protocol_write(req.scope, req.key, decision("/memory/forget", principal))
     check_namespace_access(principal, req.namespace, "write")
+    partition = await project_partition(principal, req.scope, req.key)
+    user_id = req.user_id
+    if partition:
+        user_id = await project_mutation_target(partition, req.namespace, req.project)
     try:
         try:
             deleted = await memory_forget(
                 namespace=req.namespace,
                 key=req.key,
                 scope=req.scope,
-                user_id=req.user_id,
+                user_id=user_id,
                 project=req.project,
                 actor_principal=(principal or {}).get("name"),
                 actor_is_admin=bool((principal or {}).get("is_admin")),
@@ -622,7 +637,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
             # denied delete attempt is exactly the event the trail is for.
             await audit("memory.forget.denied", principal, {
                 "namespace": req.namespace, "key": req.key,
-                "scope": req.scope, "user_id": req.user_id,
+                "scope": req.scope, "user_id": user_id,
                 "project": req.project, "controller": denied.controller,
             })
             raise HTTPException(
@@ -637,10 +652,10 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
             )
         status = "ok" if deleted else "not_found"
         forget_warnings: list[str] = []
-        if req.scope == "project":
+        if partition is None and req.scope == "project":
             readable = await _probe_namespaces(principal, req.namespace)
             others = await partition_siblings(
-                readable, req.key, req.project, exclude_user_id=req.user_id
+                readable, req.key, req.project, exclude_user_id=user_id
             )
             if deleted:
                 # The delete SUCCEEDING is the sharper trap: an agent probing
@@ -649,7 +664,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
                 # a session used forget as a lookup and silently destroyed
                 # its own mitigation. Say whose row died and whose survive.
                 forget_warnings = [
-                    f"Deleted YOUR row ('{req.user_id}') — '{req.key}' STILL "
+                    f"Deleted YOUR row ('{user_id}') — '{req.key}' STILL "
                     f"exists in this project under writer '{w}'. If you meant "
                     f"to retire theirs, that is memory/supersede, and your "
                     f"deleted row may have been a correction worth restoring."
@@ -669,7 +684,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
         # there is forensically interesting in its own right.
         await audit("memory.forget", principal, {
             "namespace": req.namespace, "key": req.key, "scope": req.scope,
-            "user_id": req.user_id, "project": req.project,
+            "user_id": user_id, "project": req.project,
             "deleted": deleted,
         })
         return MemoryForgetResponse(
@@ -695,12 +710,16 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
     principal = get_current_principal(request)
     _check_protocol_write(req.scope, req.key, decision("/memory/flag-deletion", principal))
     check_namespace_access(principal, req.namespace, "write")
+    partition = await project_partition(principal, req.scope, req.key)
+    user_id = req.user_id
+    if partition:
+        user_id = await project_mutation_target(partition, req.namespace, req.project)
     try:
         row = await memory_flag_deletion(
             namespace=req.namespace,
             key=req.key,
             scope=req.scope,
-            user_id=req.user_id,
+            user_id=user_id,
             project=req.project,
             actor_principal=(principal or {}).get("name"),
             reason=req.reason,
@@ -709,7 +728,7 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(e))
     await audit("memory.flag_deletion", principal, {
         "namespace": req.namespace, "key": req.key, "scope": req.scope,
-        "user_id": req.user_id, "project": req.project,
+        "user_id": user_id, "project": req.project,
         "reason": req.reason, "found": row is not None,
     })
     if row is None:
@@ -717,7 +736,7 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
             status_code=404,
             detail=(
                 f"no row '{req.key}' at scope={req.scope} "
-                f"user_id='{req.user_id}' (rows already flagged for deletion "
+                f"user_id='{user_id}' (rows already flagged for deletion "
                 f"are not re-stamped — the queue holds the first reason)"
             ),
         )
@@ -751,12 +770,16 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
     # normal cross-provider case this exists for).
     check_namespace_access(principal, req.namespace, "read")
     ns_candidates = [req.namespace]
+    partition = await project_partition(principal, req.scope, req.key)
+    target_user_id = req.target_user_id
+    if partition:
+        target_user_id = await project_mutation_target(partition, req.namespace, req.project)
     try:
         row = await memory_supersede(
             namespaces=ns_candidates,
             key=req.key,
             project=req.project,
-            target_user_id=req.target_user_id,
+            target_user_id=target_user_id,
             actor_principal=(principal or {}).get("name"),
             reason=req.reason,
             replacement_key=req.replacement_key,
@@ -768,7 +791,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
     # the class of action the trail exists for.
     await audit("memory.supersede", principal, {
         "key": req.key, "scope": req.scope, "project": req.project,
-        "target_user_id": req.target_user_id,
+        "target_user_id": target_user_id,
         "reason": req.reason, "replacement_key": req.replacement_key,
         "found": row is not None,
     })
@@ -787,7 +810,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
             namespaces=ns_candidates,
             key=req.key,
             project=req.project,
-            target_user_id=req.target_user_id,
+            target_user_id=target_user_id,
             scope=req.scope,
         )
         if stamp:
@@ -799,7 +822,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
             raise HTTPException(
                 status_code=404,
                 detail=(
-                    f"'{req.key}' under writer '{req.target_user_id}' {where} "
+                    f"'{req.key}' under writer '{target_user_id}' {where} "
                     f"was ALREADY superseded at {when} by {who}{extra} — so "
                     f"there is no live row to stamp. This is not a permission "
                     f"refusal and not a missing row: the retirement you asked "
@@ -810,7 +833,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
         raise HTTPException(
             status_code=404,
             detail=(
-                f"no live row '{req.key}' under writer '{req.target_user_id}' "
+                f"no live row '{req.key}' under writer '{target_user_id}' "
                 f"{where} within your readable namespaces "
                 f"(already superseded rows are not re-stamped)"
             ),

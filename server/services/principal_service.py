@@ -112,6 +112,7 @@ def _principal_dict(row) -> dict:
         "id": str(row["id"]),
         "name": row["name"],
         "type": row["type"],
+        "person": row["person"] if "person" in row else None,
         "is_admin": row["is_admin"],
         "is_key_admin": row["is_key_admin"],
         "has_token": row["has_token"],
@@ -467,6 +468,29 @@ async def update_principal(
                 row["id"],
             )
     return _principal_dict(row) if row else None
+
+
+async def set_person(name: str, person: str | None, actor: dict) -> dict | None:
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        if person is not None:
+            person = person.strip().lower()
+            human = await conn.fetchval(
+                "SELECT name FROM principals WHERE name = $1 AND type = 'human' AND active FOR SHARE",
+                person,
+            )
+            if human is None:
+                raise ValueError("Person must name an active human principal.")
+        row = await conn.fetchrow(
+            f"""UPDATE principals p SET person = $2, updated_at = NOW()
+                WHERE name = $1 RETURNING p.*, {_HAS_TOKEN}""",
+            name, person,
+        )
+        if row is None:
+            return None
+        await write_audit(conn, "principal.person.set", actor,
+                          {"target": name, "person": person}, row["id"])
+        return _principal_dict(row)
 
 
 async def deactivate_principal(name: str, actor: dict | None = None) -> bool:
