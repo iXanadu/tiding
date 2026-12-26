@@ -1,5 +1,6 @@
 """Resolve project memory partitions from the authenticated principal."""
 
+import json
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -33,6 +34,12 @@ class ProjectPartition:
     @property
     def destination(self) -> str:
         return self.writer if self.is_wip else self.person
+
+    @property
+    def write_partitions(self) -> list[str]:
+        if self.is_wip or self.person == self.writer:
+            return [self.destination]
+        return [self.person, self.writer]
 
     def predicate(self, readers_param: str, writer_param: str) -> str:
         """Apply the same WIP rule to exact and multi-key queries."""
@@ -72,21 +79,28 @@ async def project_partition(principal: dict | None, scope: str,
                             key.lower() if key else None)
 
 
-async def project_mutation_target(partition: ProjectPartition, namespace: str,
-                                  project: str | None) -> str | None:
-    """Resolve a single-row lifecycle operation within the caller's partition."""
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            f"""
-            SELECT user_id FROM memories
-            WHERE namespace = $1 AND key = $2 AND scope = 'project'
-              AND project IS NOT DISTINCT FROM $3
-              AND {partition.predicate("$4", "$5")}
-              AND {LIVE_PROJECT_ROW}
-            ORDER BY {newest_project_row("$6")}
-            LIMIT 1
-            """,
-            namespace.lower(), partition.key, project.lower() if project else project,
-            [partition.person, partition.writer], partition.writer, partition.destination,
-        )
+async def lock_project_write(conn, namespace: str, key: str, project: str | None,
+                             user_id: str) -> None:
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        json.dumps([namespace, key, project, user_id]),
+    )
+
+
+async def project_mutation_targets(conn, partition: ProjectPartition, namespace: str,
+                                   key: str, project: str | None) -> list[str]:
+    """Select and lock the live copies the caller can target implicitly."""
+    await lock_project_write(conn, namespace, key, project, partition.destination)
+    rows = await conn.fetch(
+        f"""
+        SELECT user_id FROM memories
+        WHERE namespace = $1 AND key = $2 AND scope = 'project'
+          AND project IS NOT DISTINCT FROM $3
+          AND user_id = ANY($4::text[])
+          AND {LIVE_PROJECT_ROW}
+        ORDER BY {newest_project_row("$5")}
+        FOR UPDATE
+        """,
+        namespace, key, project, partition.write_partitions, partition.destination,
+    )
+    return [row["user_id"] for row in rows]

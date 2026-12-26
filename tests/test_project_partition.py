@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
@@ -10,7 +11,7 @@ import pytest_asyncio
 
 from server.config import settings
 from server.embeddings import embed
-from server.services import principal_service
+from server.services import memory_service, principal_service
 from server.services.memory_service import _upsert_memory
 
 pytestmark = pytest.mark.asyncio
@@ -46,20 +47,78 @@ async def memory(client, verb, token, project, **fields):
 
 
 @pytest.mark.parametrize("writer", HARNESSES)
-async def test_harnesses_share_person_partition(client, family, writer):
+async def test_harnesses_share_person_partition(client, db_pool, family, monkeypatch, writer):
     person, agents = family
     name, token = agents[writer]
-    result = await memory(client, "set", token, person, key="decision/test", value=writer,
-                          user_id="unrelated")
-    assert result["user_id"] == person
+    key = "decision/test"
+    version = ""
+    for value in (writer, f"{writer} updated"):
+        with monkeypatch.context() as patch:
+            embedding = AsyncMock(wraps=embed)
+            patch.setattr(memory_service, "embed", embedding)
+            result = await memory(client, "set", token, person, key=key, value=value,
+                                  user_id="unrelated", if_match=version)
+            embedding.assert_awaited_once()
+        assert result["user_id"] == person
+        version = result["version"]
+        rows = await db_pool.fetch(
+            """SELECT user_id, owner, value, created_at FROM memories
+               WHERE namespace = 'test' AND project = $1 AND key = $2""",
+            person, key,
+        )
+        assert {(row["user_id"], row["owner"], row["value"]) for row in rows} == {
+            (person, name, value), (name, name, value),
+        }
+        assert rows[0]["created_at"] == rows[1]["created_at"]
+
     for _, reader in agents.values():
-        item = await memory(client, "get", reader, person, key="decision/test", user_id="*")
-        assert item["memory"]["value"] == writer
+        item = await memory(client, "get", reader, person, key=key, user_id="*")
+        assert item["memory"]["value"] == value
         assert item["memory"]["user_id"] == person
         listing = await memory(client, "keys", reader, person, prefix="decision/")
         assert [(row["user_id"], row["owner"]) for row in listing["keys"]] == [(person, name)]
-        hits = await memory(client, "search", reader, person, query=writer)
-        assert [row["key"] for row in hits["results"]] == ["decision/test"]
+        hits = await memory(client, "search", reader, person, query=value)
+        assert [(row["key"], row["user_id"]) for row in hits["results"]] == [(key, person)]
+
+    monkeypatch.setattr(settings, "project_partition", "principal")
+    rolled_back = await memory(client, "get", token, person, key=key, user_id=name)
+    assert rolled_back["memory"]["user_id"] == name
+    assert rolled_back["memory"]["value"] == value
+
+
+async def test_legacy_twin_failure_rolls_back_person_write(client, db_pool, family, monkeypatch):
+    person, agents = family
+    writer, token = agents["grok"]
+    key = "decision/atomic"
+    upsert = memory_service._upsert_memory
+    first_write = None
+
+    async def fail_legacy_write(conn, namespace, key, value, scope, user_id, project,
+                                *args, **kwargs):
+        nonlocal first_write
+        if user_id == writer:
+            value_in_transaction = await conn.fetchval(
+                """SELECT value FROM memories
+                   WHERE namespace = $1 AND key = $2 AND project = $3 AND user_id = $4""",
+                namespace, key, project, person,
+            )
+            first_write = conn.is_in_transaction(), value_in_transaction
+            await conn.execute("SELECT 1 / 0")
+        return await upsert(conn, namespace, key, value, scope, user_id, project, *args, **kwargs)
+
+    monkeypatch.setattr(memory_service, "_upsert_memory", fail_legacy_write)
+    response = await client.post(
+        "/memory/set",
+        json={"namespace": "test", "scope": "project", "project": person,
+              "key": key, "value": "atomic write"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 500
+    assert first_write == (True, "atomic write")
+    assert await db_pool.fetchval(
+        "SELECT count(*) FROM memories WHERE namespace = 'test' AND project = $1 AND key = $2",
+        person, key,
+    ) == 0
 
 
 async def test_people_and_wip_are_separate(client, db_pool, family):
@@ -249,9 +308,9 @@ async def test_implicit_lifecycle_stays_in_own_partitions(
     if partition_name != "sibling":
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "ok"
-        updated = await physical_status(db_pool, person, key, target)
-        assert (updated["status"] if updated else None) == retired
-        assert (await physical_status(db_pool, person, key, older))["status"] == "live"
+        for user_id in (target, older):
+            updated = await physical_status(db_pool, person, key, user_id)
+            assert (updated["status"] if updated else None) == retired
     else:
         if verb == "forget":
             assert response.status_code == 200

@@ -4,7 +4,13 @@ import json
 import re
 import uuid
 
-from server.services.project_partition import LIVE_PROJECT_ROW, ProjectPartition, newest_project_row
+from server.services.project_partition import (
+    LIVE_PROJECT_ROW,
+    ProjectPartition,
+    lock_project_write,
+    newest_project_row,
+    project_mutation_targets,
+)
 from server.services.identity import admin_listen_expansion
 from server.services import address_roles
 from server.services.project_alias import canonical as canonical_project
@@ -261,6 +267,7 @@ async def memory_set(
         partition is None or partition.is_wip
     )
 
+    dual_write = partition is not None and len(partition.write_partitions) == 2
     async with pool.acquire() as conn:
         # The if_match check and the write MUST be one transaction, with the
         # row locked — otherwise the guard has the very race it exists to
@@ -272,10 +279,7 @@ async def memory_set(
             # A hidden row counts as an empty slot. Lock its prior status
             # because the upsert replaces metadata even on a reclaim.
             if partition and not partition.is_wip:
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                    json.dumps([namespace, key, project, user_id]),
-                )
+                await lock_project_write(conn, namespace, key, project, user_id)
                 existing = await conn.fetchrow(
                     f"""
                     SELECT owner, metadata->>'status' AS lifecycle_status,
@@ -356,39 +360,43 @@ async def memory_set(
                 # slot as empty.
                 if partition and not partition.is_wip and existing is not None and not drained:
                     raise VersionConflict(existing["value"], compute_version(existing["value"]))
-                if drained:
-                    await _upsert_memory(
-                        conn, namespace, key, value, scope, user_id, project,
-                        tags, tags_search, embedding, search_text, expires_at,
-                        metadata_json, owner, refresh_created=partition is not None,
+                if not drained:
+                    row = await _insert_if_absent(
+                        conn, namespace, key, value, scope, user_id, project, tags,
+                        tags_search, embedding, search_text, expires_at,
+                        metadata_json, owner, return_created_at=dual_write,
                     )
-                    return key, True, compute_version(value)
-                created_row = await _insert_if_absent(
-                    conn, namespace, key, value, scope, user_id, project, tags,
-                    tags_search, embedding, search_text, expires_at,
-                    metadata_json, owner,
-                )
-                if created_row is None:
-                    current = await conn.fetchval(
-                        """
-                        SELECT value FROM memories
-                        WHERE namespace = $1 AND key = $2 AND scope = $3
-                          AND user_id IS NOT DISTINCT FROM $4
-                          AND project IS NOT DISTINCT FROM $5
-                        """,
-                        namespace, key, scope, user_id, project,
-                    )
-                    raise VersionConflict(current, compute_version(current))
-                return key, True, compute_version(value)
-            if if_match is not None:
+                    if row is None:
+                        current = await conn.fetchval(
+                            """
+                            SELECT value FROM memories
+                            WHERE namespace = $1 AND key = $2 AND scope = $3
+                              AND user_id IS NOT DISTINCT FROM $4
+                              AND project IS NOT DISTINCT FROM $5
+                            """,
+                            namespace, key, scope, user_id, project,
+                        )
+                        raise VersionConflict(current, compute_version(current))
+            elif if_match is not None:
                 current = existing["value"] if existing is not None else None
                 if compute_version(current) != if_match:
                     raise VersionConflict(current, compute_version(current))
-            row = await _upsert_memory(
-                conn, namespace, key, value, scope, user_id, project, tags,
-                tags_search, embedding, search_text, expires_at,
-                metadata_json, owner, refresh_created=partition is not None,
-            )
+            if if_match != "" or drained:
+                row = await _upsert_memory(
+                    conn, namespace, key, value, scope, user_id, project, tags,
+                    tags_search, embedding, search_text, expires_at,
+                    metadata_json, owner, refresh_created=partition is not None,
+                    return_created_at=dual_write,
+                )
+            if dual_write:
+                # Use the stored timestamp so equal-age reads prefer the person copy.
+                await _upsert_memory(
+                    conn, namespace, key, value, scope, partition.writer, project,
+                    tags, tags_search, embedding, search_text, expires_at,
+                    metadata_json, owner, refresh_created=True, created_at=row["created_at"],
+                )
+            if if_match == "":
+                return key, True, compute_version(value)
         if scope == "project" and partition is None:
             # MEM-6: a project write SUPERSEDES any other writer's live row on
             # the same logical key. Project memory belongs to the PROJECT
@@ -441,7 +449,7 @@ async def memory_set(
 
 async def _insert_if_absent(
     conn, namespace, key, value, scope, user_id, project, tags, tags_search,
-    embedding, search_text, expires_at, metadata_json, owner,
+    embedding, search_text, expires_at, metadata_json, owner, *, return_created_at=False,
 ):
     """Insert only if the key is unused. Returns the row, or None if taken.
 
@@ -454,12 +462,13 @@ async def _insert_if_absent(
     a NULL user_id or project: without it those rows would never collide and
     every concurrent create would "win".
     """
+    returning = "id, created_at" if return_created_at else "id"
     return await conn.fetchrow(
-        """
+        f"""
             INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
             ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
-            RETURNING id
+            RETURNING {returning}
             """,
         namespace, key, value, scope, user_id, project, tags, tags_search,
         embedding, search_text, expires_at, metadata_json, owner,
@@ -469,6 +478,7 @@ async def _insert_if_absent(
 async def _upsert_memory(
     conn, namespace, key, value, scope, user_id, project, tags, tags_search,
     embedding, search_text, expires_at, metadata_json, owner, *, refresh_created=False,
+    return_created_at=False, created_at=None,
 ):
     """The upsert itself. Returns a row with a ``created`` flag.
 
@@ -479,10 +489,15 @@ async def _upsert_memory(
     """
     refreshed_at = "clock_timestamp()" if refresh_created else "NOW()"
     refresh = "TRUE OR " if refresh_created else ""
+    timestamp_column, timestamp_value, timestamp_args = "", "", ()
+    if created_at is not None:
+        timestamp_column, timestamp_value, timestamp_args = ", created_at", ", $15", (created_at,)
+        refreshed_at = "EXCLUDED.created_at"
+    returning = ", created_at" if return_created_at else ""
     return await conn.fetchrow(
         f"""
-            INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, tags, tags_search, embedding, search_text, expires_at, metadata, owner{timestamp_column})
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13{timestamp_value})
             ON CONFLICT (namespace, key, scope, user_id, project) DO UPDATE SET
                 value = EXCLUDED.value,
                 tags = EXCLUDED.tags,
@@ -497,7 +512,7 @@ async def _upsert_memory(
                     ELSE memories.created_at
                 END,
                 last_used_at = NOW()
-            RETURNING (xmax = 0) AS created
+            RETURNING (xmax = 0) AS created{returning}
             """,
             namespace,
             key,
@@ -513,6 +528,7 @@ async def _upsert_memory(
             metadata_json,
             owner,
             HIDDEN_STATUSES,
+            *timestamp_args,
         )
 
 
@@ -898,7 +914,7 @@ async def memory_forget(
     actor_principal: str | None = None,
     actor_is_admin: bool = False,
     *,
-    live_only: bool = False,
+    partition: ProjectPartition | None = None,
 ) -> bool:
     """Hard-delete a memory. Returns True if found and deleted.
 
@@ -920,35 +936,40 @@ async def memory_forget(
     namespace, key, scope, user_id, project = _normalize_key_fields(
         namespace, key, scope, user_id, project
     )
-    live_filter = f" AND {LIVE_PROJECT_ROW}" if live_only else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            if actor_principal is not None and not actor_is_admin:
-                row = await conn.fetchrow(
-                    f"""SELECT owner, custodian FROM memories
+            targets = [user_id] if partition is None else await project_mutation_targets(
+                conn, partition, namespace, key, project,
+            )
+            deleted = False
+            for user_id in targets:
+                if actor_principal is not None and not actor_is_admin:
+                    row = await conn.fetchrow(
+                        """SELECT owner, custodian FROM memories
+                           WHERE namespace = $1 AND key = $2 AND scope = $3
+                             AND user_id IS NOT DISTINCT FROM $4
+                             AND project IS NOT DISTINCT FROM $5
+                           FOR UPDATE""",
+                        namespace, key, scope, user_id, project,
+                    )
+                    if row is not None:
+                        controller = row["custodian"] or row["owner"]
+                        if controller is not None and controller != actor_principal:
+                            raise ForgetDenied(controller, actor_principal)
+                result = await conn.execute(
+                    """DELETE FROM memories
                        WHERE namespace = $1 AND key = $2 AND scope = $3
                          AND user_id IS NOT DISTINCT FROM $4
-                         AND project IS NOT DISTINCT FROM $5{live_filter}
-                       FOR UPDATE""",
-                    namespace, key, scope, user_id, project,
+                         AND project IS NOT DISTINCT FROM $5""",
+                    namespace,
+                    key,
+                    scope,
+                    user_id,
+                    project,
                 )
-                if row is not None:
-                    controller = row["custodian"] or row["owner"]
-                    if controller is not None and controller != actor_principal:
-                        raise ForgetDenied(controller, actor_principal)
-            result = await conn.execute(
-                f"""DELETE FROM memories
-                   WHERE namespace = $1 AND key = $2 AND scope = $3
-                     AND user_id IS NOT DISTINCT FROM $4
-                     AND project IS NOT DISTINCT FROM $5{live_filter}""",
-                namespace,
-                key,
-                scope,
-                user_id,
-                project,
-            )
-    return result == "DELETE 1"
+                deleted |= result == "DELETE 1"
+    return deleted
 
 
 async def memory_flag_deletion(
@@ -960,7 +981,7 @@ async def memory_flag_deletion(
     actor_principal: str | None,
     reason: str,
     *,
-    live_only: bool = False,
+    partition: ProjectPartition | None = None,
 ) -> dict | None:
     """MEM-8 verb 2: request physical destruction of a row you may not delete.
 
@@ -989,39 +1010,45 @@ async def memory_flag_deletion(
             "flag_deletion requires a reason — the reviewer who executes "
             "the destruction acts on it"
         )
-    live_filter = f" AND {LIVE_PROJECT_ROW}" if live_only else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            prior = await conn.fetchval(
-                """SELECT metadata->>'status' FROM memories
-                   WHERE namespace = $1 AND key = $2 AND scope = $3
-                     AND user_id IS NOT DISTINCT FROM $4
-                     AND project IS NOT DISTINCT FROM $5
-                   FOR UPDATE""",
-                namespace, key, scope, user_id, project,
+            targets = [user_id] if partition is None else await project_mutation_targets(
+                conn, partition, namespace, key, project,
             )
-            stamp = {
+            base_stamp = {
                 "status": "deletion_requested",
                 "deletion_flagged_at": datetime.now(timezone.utc).isoformat(),
                 "deletion_flagged_by_principal": actor_principal,
                 "deletion_reason": reason.strip(),
             }
-            if prior:
-                stamp["deletion_prior_status"] = prior
-            row = await conn.fetchrow(
-                f"""
-                UPDATE memories
-                SET metadata = COALESCE(metadata, '{{}}'::jsonb) || $6::jsonb
-                WHERE namespace = $1 AND key = $2 AND scope = $3
-                  AND user_id IS NOT DISTINCT FROM $4
-                  AND project IS NOT DISTINCT FROM $5
-                  AND COALESCE(metadata->>'status', '') <> 'deletion_requested'{live_filter}
-                RETURNING namespace, key, scope, user_id, project, owner
-                """,
-                namespace, key, scope, user_id, project, json.dumps(stamp),
-            )
-    return dict(row) if row else None
+            first_row = None
+            for user_id in targets:
+                prior = await conn.fetchval(
+                    """SELECT metadata->>'status' FROM memories
+                       WHERE namespace = $1 AND key = $2 AND scope = $3
+                         AND user_id IS NOT DISTINCT FROM $4
+                         AND project IS NOT DISTINCT FROM $5
+                       FOR UPDATE""",
+                    namespace, key, scope, user_id, project,
+                )
+                stamp = base_stamp.copy()
+                if prior:
+                    stamp["deletion_prior_status"] = prior
+                row = await conn.fetchrow(
+                    """
+                    UPDATE memories
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) || $6::jsonb
+                    WHERE namespace = $1 AND key = $2 AND scope = $3
+                      AND user_id IS NOT DISTINCT FROM $4
+                      AND project IS NOT DISTINCT FROM $5
+                      AND COALESCE(metadata->>'status', '') <> 'deletion_requested'
+                    RETURNING namespace, key, scope, user_id, project, owner
+                    """,
+                    namespace, key, scope, user_id, project, json.dumps(stamp),
+                )
+                first_row = first_row or row
+    return dict(first_row) if first_row else None
 
 
 async def deletion_queue_list(limit: int = 200) -> list[dict]:
@@ -1200,7 +1227,7 @@ async def memory_supersede(
     replacement_key: str | None = None,
     scope: str = "project",
     *,
-    live_only: bool = False,
+    partition: ProjectPartition | None = None,
 ) -> dict | None:
     """Mark ANOTHER writer's project row as superseded — correction, not deletion.
 
@@ -1258,28 +1285,34 @@ async def memory_supersede(
     }
     if replacement_key:
         stamp["superseded_by_key"] = replacement_key.strip()
-    live_filter = f" AND {LIVE_PROJECT_ROW}" if live_only else ""
     pool = await get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            f"""
-            UPDATE memories
-            SET metadata = COALESCE(metadata, '{{}}'::jsonb) || $6::jsonb
-            WHERE namespace = ANY($1::text[]) AND key = $2 AND scope = $7
-              AND user_id IS NOT DISTINCT FROM $3
-              AND project IS NOT DISTINCT FROM $4
-              AND COALESCE(metadata->>'status', '') <> $5{live_filter}
-            RETURNING namespace, key, user_id, project
-            """,
-            [ns.lower() for ns in namespaces],
-            key,
-            target,
-            project,
-            "superseded",
-            json.dumps(stamp),
-            scope,
-        )
-    return dict(row) if row else None
+        async with (conn.transaction() if partition else contextlib.nullcontext()):
+            targets = [target] if partition is None else await project_mutation_targets(
+                conn, partition, namespaces[0].lower(), key, project,
+            )
+            first_row = None
+            for target in targets:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE memories
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) || $6::jsonb
+                    WHERE namespace = ANY($1::text[]) AND key = $2 AND scope = $7
+                      AND user_id IS NOT DISTINCT FROM $3
+                      AND project IS NOT DISTINCT FROM $4
+                      AND COALESCE(metadata->>'status', '') <> $5
+                    RETURNING namespace, key, user_id, project
+                    """,
+                    [ns.lower() for ns in namespaces],
+                    key,
+                    target,
+                    project,
+                    "superseded",
+                    json.dumps(stamp),
+                    scope,
+                )
+                first_row = first_row or row
+    return dict(first_row) if first_row else None
 
 
 async def supersede_stamp(

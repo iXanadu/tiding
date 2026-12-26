@@ -82,7 +82,7 @@ from server.services.inbox_guidance import (
 from server.services import project_alias
 from server.request_logging import provenance_project
 from server.services.request_log import record_lesson_reads
-from server.services.project_partition import project_mutation_target, project_partition
+from server.services.project_partition import project_partition
 from server.services.memory_service import (
     commit_watermark,
     compute_version,
@@ -621,7 +621,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
     user_id = req.user_id
     implicit_target = partition is not None and "user_id" not in req.model_fields_set
     if implicit_target:
-        user_id = await project_mutation_target(partition, req.namespace, req.project)
+        user_id = partition.destination
     try:
         try:
             deleted = False
@@ -634,7 +634,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
                     project=req.project,
                     actor_principal=(principal or {}).get("name"),
                     actor_is_admin=bool((principal or {}).get("is_admin")),
-                    live_only=implicit_target,
+                    partition=partition if implicit_target else None,
                 )
         except ForgetDenied as denied:
             # MEM-8: destruction is self-only. Refusals are audited — a
@@ -718,7 +718,7 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
     user_id = req.user_id
     implicit_target = partition is not None and "user_id" not in req.model_fields_set
     if implicit_target:
-        user_id = await project_mutation_target(partition, req.namespace, req.project)
+        user_id = partition.destination
     try:
         row = None
         if user_id is not None:
@@ -730,13 +730,13 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
                 project=req.project,
                 actor_principal=(principal or {}).get("name"),
                 reason=req.reason,
-                live_only=implicit_target,
+                partition=partition if implicit_target else None,
             )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     await audit("memory.flag_deletion", principal, {
         "namespace": req.namespace, "key": req.key, "scope": req.scope,
-        "user_id": user_id, "project": req.project,
+        "user_id": row["user_id"] if row else user_id, "project": req.project,
         "reason": req.reason, "found": row is not None,
     })
     if row is None:
@@ -786,7 +786,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
         }])
     implicit_target = partition is not None and "target_user_id" not in req.model_fields_set
     if implicit_target:
-        target_user_id = await project_mutation_target(partition, req.namespace, req.project)
+        target_user_id = partition.destination
     try:
         row = None
         if target_user_id is not None:
@@ -799,7 +799,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
                 reason=req.reason,
                 replacement_key=req.replacement_key,
                 scope=req.scope,
-                live_only=implicit_target,
+                partition=partition if implicit_target else None,
             )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
@@ -807,7 +807,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
     # the class of action the trail exists for.
     await audit("memory.supersede", principal, {
         "key": req.key, "scope": req.scope, "project": req.project,
-        "target_user_id": target_user_id,
+        "target_user_id": row["user_id"] if row else target_user_id,
         "reason": req.reason, "replacement_key": req.replacement_key,
         "found": row is not None,
     })
@@ -823,7 +823,7 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
         # was done and the answer said it was not. Look before answering, and
         # if it was already retired, say so with the receipt.
         stamp = None
-        if target_user_id is not None:
+        if target_user_id is not None and not implicit_target:
             stamp = await supersede_stamp(
                 namespaces=ns_candidates,
                 key=req.key,
