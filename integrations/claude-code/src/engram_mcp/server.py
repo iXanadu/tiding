@@ -1901,7 +1901,11 @@ async def memory_keys(
         # SEC-9 discipline: an empty enumeration IS a definitive answer, but
         # only for the partition actually searched — name it.
         partition = f", user_id={user_id}" if resolved_scope != "project" else ""
-        return standby + f"No keys matching prefix {prefix!r} ({where}{partition})."
+        return (
+            standby + f"No keys matching prefix {prefix!r} ({where}{partition}). "
+            "This listing is deterministic — unlike search, an empty result "
+            "here proves absence in this partition."
+        )
     lines = []
     for k in keys:
         recency = _format_recency(k.get("created_at"))
