@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from shutil import copy2
+import os
 import subprocess
 
 import pytest
@@ -14,17 +15,26 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+def commit(*args, author_name="Test", author_email="test@example.org",
+           committer_name="Test", committer_email="test@example.org"):
+    subprocess.check_call(["git", "commit", *args], env={
+        **os.environ,
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": committer_name,
+        "GIT_COMMITTER_EMAIL": committer_email,
+    })
+
+
 @pytest.fixture(autouse=True)
 def repo(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     git("init", "-q")
-    git("config", "user.name", "Test")
-    git("config", "user.email", "test@example.org")
     Path(".hygiene-denylist").write_text("forbiddenword\n")
     Path(".gitignore").write_text(".hygiene-denylist\nignored.png\n")
     git("add", ".gitignore")
-    git("commit", "-qm", "Initial")
+    commit("-qm", "Initial")
 
 
 def check(expected, *args):
@@ -70,11 +80,11 @@ def test_committed_image_requires_review(image_only):
     git("add", image, reviews)
     assert image.name not in check(0)
     if image_only:
-        git("commit", "-qm", "Image only", "--only", "--", image)
+        commit("-qm", "Image only", "--only", "--", image)
         git("restore", "--staged", "--", reviews)
         assert "REQUIRED-REVIEW secret.png" in check(3)
     else:
-        git("commit", "-qm", "Image and review")
+        commit("-qm", "Image and review")
         assert image.name not in check(0)
         image.write_bytes(b"changed")
         assert image.name in check(3)
@@ -105,20 +115,16 @@ def test_text_finding_takes_precedence():
     assert "text clean" not in output
 
 
-def test_commit_metadata(monkeypatch):
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Allowed")
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.org")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Allowed")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.org")
-    git("commit", "-qm", "Clean", "--allow-empty")
+def test_commit_metadata():
+    commit("-qm", "Clean", "--allow-empty")
     assert "denylist enforced" in check(0, "--commits", "HEAD^..HEAD")
 
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "ForbiddenWord")
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "forbiddenword@example.org")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "ForbiddenWord")
     personal_email = "{}@{}".format("person", "invalid.invalid")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", personal_email)
-    git("commit", "-qm", "Flagged", "--allow-empty")
+    commit(
+        "-qm", "Flagged", "--allow-empty",
+        author_name="ForbiddenWord", author_email="forbiddenword@example.org",
+        committer_name="ForbiddenWord", committer_email=personal_email,
+    )
     Path("drawing.png").touch()
 
     assert "REQUIRED-REVIEW" in check(3)
@@ -128,6 +134,21 @@ def test_commit_metadata(monkeypatch):
         assert f"✗ {sha} {field}\n" in output
     assert "forbiddenword" not in output.lower()
     assert personal_email not in output
+
+
+def test_launcher_noreply_commit_email():
+    builder_email = "codex@" + "noreply.invalid"
+    commit("-qm", "Builder", "--allow-empty",
+           author_email=builder_email, committer_email=builder_email)
+    assert "denylist enforced" in check(0, "--commits", "HEAD^..HEAD")
+
+    personal_email = "someone@" + "other.invalid"
+    commit("-qm", "Flagged", "--allow-empty",
+           author_email=personal_email, committer_email=personal_email)
+    sha = git("rev-parse", "--short", "HEAD")
+    output = check(1, "--commits", "HEAD^..HEAD")
+    assert f"✗ {sha} author email\n" in output
+    assert f"✗ {sha} committer email\n" in output
 
 
 def test_invalid_commit_range():
@@ -155,20 +176,15 @@ def pre_push():
     return run
 
 
-def flagged_commit(monkeypatch):
-    with monkeypatch.context() as env:
-        env.setenv("GIT_AUTHOR_NAME", "ForbiddenWord")
-        env.setenv("GIT_AUTHOR_EMAIL", "test@example.org")
-        env.setenv("GIT_COMMITTER_NAME", "Allowed")
-        env.setenv("GIT_COMMITTER_EMAIL", "test@example.org")
-        git("commit", "-qm", "Flagged", "--allow-empty")
+def flagged_commit():
+    commit("-qm", "Flagged", "--allow-empty", author_name="ForbiddenWord")
     return git("rev-parse", "HEAD")
 
 
 @pytest.mark.parametrize("remote_digit", ["0", "1"], ids=["new-branch", "missing-remote"])
-def test_pre_push_falls_back_to_remote_tracking_refs(pre_push, monkeypatch, remote_digit):
-    flagged = flagged_commit(monkeypatch)
-    git("commit", "-qm", "Clean", "--allow-empty")
+def test_pre_push_falls_back_to_remote_tracking_refs(pre_push, remote_digit):
+    flagged = flagged_commit()
+    commit("-qm", "Clean", "--allow-empty")
     tip = git("rev-parse", "HEAD")
     update = f"refs/heads/new {tip} refs/heads/new {remote_digit * len(tip)}"
 
@@ -191,11 +207,11 @@ def test_pre_push_branch_deletion(pre_push):
     assert result.stdout == result.stderr == ""
 
 
-def test_pre_push_checks_second_ref(pre_push, monkeypatch):
+def test_pre_push_checks_second_ref(pre_push):
     base = git("rev-parse", "HEAD")
-    git("commit", "-qm", "Clean", "--allow-empty")
+    commit("-qm", "Clean", "--allow-empty")
     clean = git("rev-parse", "HEAD")
-    flagged = flagged_commit(monkeypatch)
+    flagged = flagged_commit()
     result = pre_push(
         f"refs/heads/first {clean} refs/heads/first {base}",
         f"refs/heads/second {flagged} refs/heads/second {clean}",
