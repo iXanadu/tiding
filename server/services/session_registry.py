@@ -1221,6 +1221,7 @@ async def seat_claim(
                     )
         claimed_child = None
         takeover_seat = None
+        superseded_dead = []
         if protect_bindings:
             claimed_child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
             if claimed_child:
@@ -1303,7 +1304,24 @@ async def seat_claim(
                     raise session_credentials.refusal("session_key_occupancy_held", 409)
                 await session_credentials.set_revocation_actor(conn, principal["name"], "stale_takeover")
             if takeover_seat and preferred and (runtime_seat or assigned_seat) and preferred != takeover_seat:
-                raise session_credentials.refusal("session_key_reseat_forbidden", 409)
+                # Live occupancy already raised session_key_occupancy_held.
+                # A child asking for a different seat is session_key_reseat_forbidden
+                # in _refresh_bound_claim. Reaching here with a parent key and a
+                # dead bound row is a new launch on the slot: the requested seat
+                # supersedes the stale binding.
+                if key["kind"] == "session":
+                    raise session_credentials.refusal("session_key_reseat_forbidden", 409)
+                superseded_dead = [
+                    row for row in held_rows if row["key"] == f"seat/{takeover_seat}"
+                ]
+                held_rows = [
+                    row for row in held_rows if row["key"] != f"seat/{takeover_seat}"
+                ]
+                if not claimed_child:
+                    await session_credentials.audit_stale_takeover(
+                        conn, principal, takeover_seat,
+                    )
+                takeover_seat = None
 
         async def finish_binding(result):
             if key is None:
@@ -1323,6 +1341,9 @@ async def seat_claim(
             target = f"seat/{assigned_seat}"
             previous = [row for row in held_rows if row["key"] != target]
             held_rows = [row for row in held_rows if row["key"] == target]
+        if superseded_dead:
+            seen = {row["key"] for row in previous}
+            previous.extend(row for row in superseded_dead if row["key"] not in seen)
         previous_names = [row["key"].removeprefix("seat/") for row in previous]
         if assigned_seat and not checking:
             # Crossed restarts share seat names but hold different session locks.

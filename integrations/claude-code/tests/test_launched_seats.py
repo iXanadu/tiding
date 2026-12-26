@@ -489,6 +489,36 @@ async def test_held_assignment_stays_unseated(launch, monkeypatch, capsys, mock_
     assert claim.call_count == 1
 
 
+def test_unseated_notice_includes_allowlisted_code_and_site(launch, capsys):
+    launch()
+    srv._refuse_assignment("proj-codex-3", {
+        "code": "session_key_reseat_forbidden",
+        "site": "session_registry.py:1306",
+        "detail": "do-not-print-this",
+        "reason": "session_key_reseat_forbidden",
+    })
+    banner = identity.ASSIGNMENT_REFUSAL
+    assert banner == (
+        "⛔ UNSEATED — assigned seat proj-codex-3 was refused "
+        "(session_key_reseat_forbidden at session_registry.py:1306); tell your manager"
+    )
+    err = capsys.readouterr().err
+    assert "do-not-print-this" not in banner and "do-not-print-this" not in err
+    assert "session_key_reseat_forbidden at session_registry.py:1306" in err
+
+
+def test_unseated_notice_without_code_keeps_old_text(launch, capsys):
+    launch()
+    srv._refuse_assignment("proj-codex-3", {"reason": "other", "detail": "raw-body"})
+    banner = identity.ASSIGNMENT_REFUSAL
+    assert banner == (
+        "⛔ UNSEATED — assigned seat proj-codex-3 was refused; tell your manager"
+    )
+    err = capsys.readouterr().err
+    assert "raw-body" not in banner and "raw-body" not in err
+    assert banner in err
+
+
 @pytest.mark.parametrize("source", ["assigned", "env", "file"])
 async def test_foreign_launch_stays_unseated(launch, registry, monkeypatch, capsys, mock_api, source):
     if source == "assigned":

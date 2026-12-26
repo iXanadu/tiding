@@ -764,16 +764,35 @@ _SEAT_RENAME_NOTICE: str | None = None
 _SEAT_RENAME_ANNOUNCED = False
 
 
+_SAFE_REFUSAL_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_REFUSAL_SITE = re.compile(r"^[a-z0-9_.-]{1,64}:[0-9]{1,6}$")
+
+
+def _allowlisted_refusal_clause(detail: dict) -> str:
+    code = detail.get("code")
+    site = detail.get("site")
+    if not isinstance(code, str) or not _SAFE_REFUSAL_CODE.fullmatch(code):
+        return ""
+    if isinstance(site, str) and _SAFE_REFUSAL_SITE.fullmatch(site):
+        return f"{code} at {site}"
+    return code
+
+
 def _refuse_assignment(seat: str, detail: dict) -> None:
     if detail.get("reason") == "assigned_seat_held":
         holder = detail.get("seat") or seat
         key = detail.get("session_key_short") or "unknown"
         beat = detail.get("last_beat") or "unknown"
         message = f"is held by {holder} (session {key}, last beat {beat})"
+        log = f"UNSEATED: {detail}"
     else:
         message = "was refused"
+        clause = _allowlisted_refusal_clause(detail)
+        if clause:
+            message = f"was refused ({clause})"
+        log = f"⛔ UNSEATED — assigned seat {seat} {message}; tell your manager"
     _mark_unseated(f"⛔ UNSEATED — assigned seat {seat} {message}; tell your manager",
-                   f"UNSEATED: {detail}")
+                   log)
 
 
 def compute_identity(project_dir: str | None) -> tuple[str, list[str]]:
