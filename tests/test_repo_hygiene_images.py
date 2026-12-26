@@ -136,19 +136,42 @@ def test_commit_metadata():
     assert personal_email not in output
 
 
-def test_launcher_noreply_commit_email():
+@pytest.mark.parametrize("user,domain", [
+    ("someone", "other.invalid"),
+    ("agent", "noreply.invalid.example-real.com"),
+    ("codex", "noreply.invalidextra"),
+])
+def test_launcher_noreply_commit_email(user, domain):
     builder_email = "codex@" + "noreply.invalid"
     commit("-qm", "Builder", "--allow-empty",
            author_email=builder_email, committer_email=builder_email)
     assert "denylist enforced" in check(0, "--commits", "HEAD^..HEAD")
 
-    personal_email = "someone@" + "other.invalid"
+    personal_email = f"{user}@{domain}"
     commit("-qm", "Flagged", "--allow-empty",
            author_email=personal_email, committer_email=personal_email)
     sha = git("rev-parse", "--short", "HEAD")
     output = check(1, "--commits", "HEAD^..HEAD")
     assert f"✗ {sha} author email\n" in output
     assert f"✗ {sha} committer email\n" in output
+
+
+@pytest.mark.parametrize("template,user,domain,expected", [
+    ("{}", "codex", "noreply.invalid", 0),
+    ("Codex <{}> wrote", "codex", "noreply.invalid", 0),
+    ("x:1:{}", "codex", "noreply.invalid", 0),
+    ("{}", "agent", "noreply.invalid.example-real.com", 1),
+    ("{}", "codex", "noreply.invalidextra", 1),
+])
+def test_launcher_noreply_file_scan(template, user, domain, expected):
+    line = template.format(f"{user}@{domain}")
+    Path("text.txt").write_text(line + "\n")
+    output = check(expected)
+    if expected:
+        assert "personal email address" in output
+        assert line in output
+    else:
+        assert "denylist enforced" in output
 
 
 def test_invalid_commit_range():

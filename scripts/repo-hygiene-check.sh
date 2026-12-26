@@ -55,7 +55,7 @@ git rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git checkout"; exit 2; 
 fail=0
 # Lines matching this are placeholders, not leaks: localhost targets, doc
 # example domains (RFC 2606), format-string/template braces, <angle> stubs.
-ALLOW='placeholder|@email\.com|postgresql@|@(localhost|127\.0\.0\.1|test\.)|example\.(com|org|net)|users\.noreply\.github\.com|@noreply\.invalid|\{[A-Za-z_. ]+\}|<[^>]*>'
+ALLOW='placeholder|@email\.com|postgresql@|@(localhost|127\.0\.0\.1|test\.)|example\.(com|org|net)|users\.noreply\.github\.com|@noreply\.invalid([^A-Za-z0-9.]|$)|\{[A-Za-z_. ]+\}|<[^>]*>'
 # HYGIENE-UNTRACKED-1: what gets scanned, computed ONCE so every scan and the
 # final verdict describe the same set.
 #
