@@ -16,7 +16,7 @@ cannot enforce uniqueness across all four producers.
 
 - `spelling_registry(spelling text COLLATE "C" PRIMARY KEY, principal_id uuid
   REFERENCES principals(id), UNIQUE (spelling, principal_id))` has one
-  committed row per reserved **bare** spelling. UUIDs survive name changes
+  committed row per reserved **family key**. UUIDs survive name changes
   and deactivation. The primary key is the one-owner constraint and the
   composite key backs the claims FK. A transaction can insert a provisional
   NULL-owner row to lock a free spelling for a planned ownership write.
@@ -24,10 +24,10 @@ cannot enforce uniqueness across all four producers.
   provisional registry rows. By commit, every surviving registry row must
   have an owner and a matching claim.
 - `spelling_claims` records a normalized full spelling, kind, stable source
-  identity, bare key, and owner UUID. Key it by kind and source identity:
+  identity, family key, and owner UUID. Key it by kind and source identity:
   principal UUID, alias UUID, normalized role key, seat memory ID, or durable
   claimant row identity. A composite FK to the registry requires every claim
-  on a bare key to agree on owner. Index the referencing columns for last-claim
+  on a family key to agree on owner. Index the referencing columns for last-claim
   deletion. Multiple sources may support the same owner. Canonical aliases get
   a separate unique index on normalized **full** alias and source for the
   existing source-scoped API.
@@ -59,35 +59,57 @@ cannot enforce uniqueness across all four producers.
   and both current and durable owned seat records. An ordinary seat with an
   unqualified key grants a bare route even if its metadata has a host. A death,
   release, or age-out removes or updates presence and keeps the durable claim.
-  A qualified legacy seat spelling participates in the same family reservation.
+  A qualified legacy seat spelling follows the same family-key rule as an alias.
   Project names, provider lanes, machine routes, mail signals, history, source
   labels, and seat homes do not create principal ownership. Keep their existing
   policies and audit project/route overlaps before enabling rename. Coordinate
   changes to route reservations by the affected spelling, including project
   membership, presence keys, homes and lanes where consulted by policy.
 
-**Reservation and routing.** Reserve the whole bare family to one owner.
-A qualified-only alias can still be exact-only as a route. Reserving
-`chair@host.example.com` reserves the bare family `chair` but grants access only
-where the original route grants it. A second host may be registered by the same
-owner. A qualified alias for another owner on that bare family is refused even
-where the two routes were previously distinct. This is a deliberate compatibility
-decision for PM approval. It prevents a later bare route from changing what a
-qualified destination means. Keep `inbox_authz.held_addresses` precedence:
-bare role, bare name or alias, then exact qualified alias, then seat and shared
-fallbacks subject to their existing guards. The bound-session branch, active
-flag, host match, blocked-mail bit, and role permissions still apply. Read on
-the transaction's connection at authorization time. A registry hit alone
+**Reservation and routing.** Each family has one owner. Bare spellings and
+undotted host qualifications share a family. For example, `admin` and
+`admin@<box>` share the key `admin`. A dotted suffix denotes a separate
+exact-address family. An external alias such as `admin@example.com` reserves
+that full address only. Its owner may differ from the owner of `admin` or of
+an alias at a different domain. Multiple sources for the same full address
+still have to agree on its owner. This keeps an external alias from making
+the fleet family ambiguous and cutting off its existing mail. The suffix
+rule needs no fleet inventory, DNS lookup or client data changes.
+
+For bare addresses and undotted host qualifications, keep
+`inbox_authz.held_addresses` precedence. Check the bare role, then the bare
+name or alias, then the exact qualified alias, then seat and shared fallbacks. A host-qualified alias by itself grants only its
+exact address. For a dotted destination with an exact family reservation,
+resolve ordinary routes within that exact family. An exact alias routes to
+its holder, subject to the existing guards, even if the same local part has
+a bare owner. A foreign bare route cannot shadow the exact route or take
+over if its owner is inactive. With no exact reservation or blocker, keep
+the existing bare-first resolution and apply any bare-family reservation
+to a route inherited from that family. The bound-session branch, active
+flag, host match, blocked-mail bit, and role permissions still apply. Read
+on the transaction's connection at authorization time. A registry hit alone
 never authorizes inbox access.
+
+**Owner relay.** Preserve the existing configured `server.auth.is_owner_relay`
+branch in `held_addresses` before ordinary route resolution and registry
+checks. Keep its current match against the configured owner's mailbox,
+including qualified addresses that already match. Use the same inputs and
+comparison as the legacy branch. Keep the existing authentication, endpoint
+and mailbox limits. Relay eligibility confers no ownership and creates no
+claim, reservation, or spelling lock on the owner's address. The relay's
+own canonical name and aliases remain subject to the ordinary claim rules.
 
 ## Normalizer
 
 Provide one SQL `normalize_spelling(text) RETURNS text` as `STRICT IMMUTABLE`
 and a Python twin from the same checked-in constants. It returns a normalized
-**full** spelling or NULL/None for malformed input. The reservation key is
-`split_part(normalize_spelling(value), '@', 1)`; Python uses
-`.partition("@")[0]` on the same result. Use bytewise `"C"` collation for key
-equality, validation and ordering.
+**full** spelling or NULL/None for malformed input. Both implementations
+also provide `spelling_family_key` for normalized spellings. It returns the
+full value if the part after `@` contains a dot. Otherwise it returns the
+part before `@` (the whole value when unqualified). NULL propagates. This
+rule applies to all producers and route-reservation keys without regard to
+source, host metadata or the known hosts at evaluation time. Use bytewise
+`"C"` collation for key equality, validation and ordering.
 
 1. Trim exactly the code points in the audit query's `ws` literal from both
    ends of the whole string. The set includes tabs, line breaks, nonbreaking
@@ -110,8 +132,9 @@ equality, validation and ordering.
    Unicode decomposition, IDNA or host-resolution dependency.
 3. Use the full normalized value for alias lookup, upsert, and retire,
    including the source predicate when supplied. A source-agnostic resolve
-   returns one principal even when several source rows match. Use the bare projection only
-   for reservation and bare-first matching. Use these same forms in
+   returns one principal even when several source rows match. Use the family
+   key for ownership and reservation checks. Use the local part for legacy
+   bare matching only where the routing rules call for it. Use these forms in
    `inbox_authz.principal_addresses`, `held_addresses`, and listen-set expansion,
    role lookup, and the seat allocator/register. Keep raw values available for
    display and audit. Never relabel an inbox's stored mail as a side effect
@@ -120,13 +143,15 @@ equality, validation and ordering.
 CI compares SQL and Python outputs on mixed case, every trim character at
 both edges and beside `@`, empty parts, multiple separators, non-ASCII
 letter pairs, malformed bytes at the input boundary, and valid host-qualified
-aliases. The fixture includes `K`, `k`, and their qualified variants in the
-`k` family. Include Kelvin sign (`U+212A`), which legacy Python lowercasing
-would put in that family. Fullwidth K (`U+FF2B`) would also join `k`
+aliases and dotted-domain aliases. The fixture includes `K`, `k`, and their
+undotted host qualifications in the `k` family. Dotted-domain variants
+with the same local part get separate exact keys, with case and trim
+variants of each full address converging on that key. Include Kelvin sign
+(`U+212A`), which legacy Python lowercasing would put in the `k` family. Fullwidth K (`U+FF2B`) would also join `k`
 under compatibility normalization plus case folding. Long s (`U+017F`)
 would join `s` under Unicode case folding. The new normalizer rejects all
 three, even in a host suffix, and the audit flags their raw rows. Compare
-the bare projection too. Test under multiple database locales. Include
+the family-key projection too. Test under multiple database locales. Include
 vectors for `NULL`, a trim-only string, and the literal strings returned to
 clients. Run the same fixture against the preflight expression below. Keep
 every audited legacy value outside the grammar in the remediation report.
@@ -136,7 +161,7 @@ every audited legacy value outside the grammar in the remediation report.
 Use `READ COMMITTED` for writes. Discover the operation's complete set of
 affected spellings with ordinary reads. Prepare only the keys required by
 writes or transfers planned for this transaction. Include normalized OLD and
-NEW bare keys, any family the nested seat/durable writes will touch, affected
+NEW family keys, any family the nested seat/durable writes will touch, affected
 route reservations, and the current canonical spellings of the owners whose
 claim sets can change. An optional ordinal that the allocator only inspects
 or skips never gets a provisional row. A read of a skipped candidate can
@@ -149,7 +174,10 @@ perform these steps in one transaction for each mutation attempt.
    acquire the existing sorted `lock_names` transaction advisories for the
    union of ownership and route keys, using one shared `spelling` lock kind.
    This lets a route-only writer and an ownership writer serialize on the
-   same normalized bare key, including when the registry has no row. Share
+   same family key, including when the registry has no row. A dotted address
+   uses the full key and an undotted host qualification uses the bare key.
+   Prepare both advisories when a mutation's policy depends on both the exact
+   key and a bare fallback. The shared local part alone adds no lock. Share
    the existing `lock_names` key derivation and sorted acquisition in one SQL
    primitive used by the Python helper and the protected prepare routine.
    Then visit only the keys needed for ownership writes in bytewise order. For
@@ -166,10 +194,11 @@ perform these steps in one transaction for each mutation attempt.
    If a reread requires an unprepared spelling, roll back and replan the
    whole transaction. For a fallback candidate that needs a write, start a
    fresh transaction with that attempt's complete set.
-3. Write source rows. The triggers derive their OLD and NEW keys and
-   owners from the rows. A trigger checks that every affected key has its
-   prepared spelling advisory and that keys with ownership changes also
-   have their prepared registry row locks. It refuses an unprepared write
+3. Write source rows. The triggers derive their OLD and NEW keys from the
+   rows with the same normalizer and family-key function as preparation.
+   They derive owners from the source authority. A trigger checks each
+   affected key for its prepared advisory and each ownership change for
+   its prepared registry row lock. It refuses an unprepared write
    before waiting on a spelling advisory or registry row while holding a
    source tuple. It also refuses an inconsistent owner, including an
    unowned seat write that would use a foreign reservation. This is a
@@ -269,7 +298,7 @@ the bridge independently skip an ownership conflict.
 | File and entry point | Enforcement and lock scope |
 | --- | --- |
 | `server/services/principal_service.py::create_principal`, including `server/main.py::_bootstrap_admin` and the principals router | Prepare the canonical key, recheck owner and protected-name policy, then insert the principal, canonical claim, initial credential and applicable audit. Bootstrap logs the typed conflict and creates nothing on refusal. The table-level alias lock goes away. |
-| `server/services/principal_service.py::add_alias`, `remove_alias` and the principals router | Prepare alias and affected owner names, check protected policy and normalized full alias/source, then write. Same-owner adds are idempotent. Retire by owner UUID and normalized full spelling with optional source. A transfer requires the expected owner and a check of every supporting claim. |
+| `server/services/principal_service.py::add_alias`, `remove_alias` and the principals router | Prepare the OLD and NEW alias family keys as applicable and the affected owner names, check protected policy and normalized full alias/source, then write. Same-owner adds are idempotent. Retire by owner UUID and normalized full spelling with optional source. A transfer requires the expected owner and a check of every supporting claim. |
 | `server/services/address_roles.py::assign`, `unassign`, explicit handover and the admin router | Prepare the role and affected holder names. Any assign to a foreign-owned key returns the same typed occupancy conflict for owner, admin, internal and authz-off callers. Permission checks still apply to reaching the operation. For a free key, check reserved routes including the configured owner address, a project with memory, a project alias, a presence key and a login name. Validate verified target UUID and nonchaining policy. Only the `SECURITY DEFINER` handover function can supply the exact role, new holder and expected owner to the trigger for a transfer. Assign and retire update history only on a change. |
 | `server/services/session_registry.py::seat_claim`, including `_lock_session_occupancy`, `_try_insert`, `_try_takeover`, `_retire_session_occupancy`, `_refresh_bound_claim` | Prepare the previous seats to be changed and the selected candidate for this write attempt, plus affected owner names. Recheck `allocation_decision` under locks in every authz and session-key mode. A required candidate's typed conflict ends the attempt. Only an optional preferred or generated candidate may be skipped by that decision. A project/lane fallback never reports the rejected spelling as granted. |
 | `server/services/seat_homes.py::record_grant`, called by `seat_claim` on successful deliberate reseat, refresh of the held seat, fresh insert, and takeover | The `INSERT INTO seat_homes ... ON CONFLICT DO NOTHING` creates a route reservation. The outer claim prepares the granted spelling's sorted route advisory in the first lock phase, before binding, seat and source-row locks. Recheck home eligibility under that advisory on all four paths, including the off-mode insert. The insert validates the held route lock and takes only its downstream row locks. It creates no principal claim or provisional registry row. |
@@ -368,7 +397,9 @@ notifications.
   require an explicit retirement or move first.
 - Alias retirement drops only the selected claim. The former-name listen
   expansion and wake routing cease on retirement of the last routing claim.
-  If a role survives independently, the response must say it still routes.
+  If an independent role or other route survives, the response must say it
+  still routes and identify any change in recipient. For a dotted alias,
+  check the bare fallback when retiring the exact reservation.
   Use returned changed rows for history, audit and invalidation, including
   a role-only retirement. Invalidate relevant caches after commit across
   workers, and fence any authorization or routing decision that would
@@ -403,8 +434,12 @@ Flag a family as mixed when at least one resolved holder and one unresolved
 holder coexist. A NULL-only marker contributes to the NULL count even if
 it blocks mail. Review holder disagreements separately. The output contains private
 routing identifiers. Report categories and counts publicly. The audit uses
-the proposed trim, translation and validation rules and retains the
-intermediate value on invalid rows for review.
+the proposed trim, translation, validation and family-key rules. It retains
+the intermediate value on invalid rows for review and excludes those rows
+from ownership classification. Group dotted aliases by full normalized
+address and count their owners separately from the bare family. A shared
+local part alone is neither an owner conflict nor a normalized duplicate.
+Different owners of the same normalized full address still block cutover.
 
 ```sql
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -442,7 +477,7 @@ WITH constants AS (
     SELECT full_key, count(*) AS owners, min(stamped_id) AS id
     FROM folded WHERE kind = 'canonical' GROUP BY full_key
 ), resolved AS (
-    SELECT f.*, split_part(f.full_key, '@', 1) AS bare,
+    SELECT f.*,
            COALESCE(p.id::text, CASE WHEN c.owners = 1 THEN c.id END) AS owner_id,
            (f.full_key !~ '^[a-z0-9._+:-]+(@[a-z0-9._+:-]+)?$'
                OR (kind IN ('canonical', 'role') AND strpos(f.full_key, '@') > 0))
@@ -456,21 +491,28 @@ WITH constants AS (
     FROM folded f
     LEFT JOIN principals p ON p.id::text = f.stamped_id
     LEFT JOIN canonical_by_key c ON c.full_key = f.holder_key
+), keyed AS (
+    SELECT r.*,
+           CASE WHEN r.invalid THEN NULL
+                WHEN strpos(split_part(r.full_key, '@', 2), '.') > 0 THEN r.full_key
+                ELSE split_part(r.full_key, '@', 1)
+           END COLLATE "C" AS family_key
+    FROM resolved r
 ), families AS (
-    SELECT bare, count(DISTINCT owner_id) AS owner_count,
+    SELECT family_key, count(DISTINCT owner_id) AS owner_count,
            count(*) FILTER (WHERE owner_id IS NULL
                             AND stamped_id IS NULL
                             AND raw_holder IS NULL) AS null_holders,
            count(*) FILTER (WHERE owner_id IS NULL
                             AND (stamped_id IS NOT NULL
                                  OR raw_holder IS NOT NULL)) AS unresolved_holders
-    FROM resolved WHERE NOT invalid GROUP BY bare
+    FROM keyed WHERE NOT invalid GROUP BY family_key
 ), duplicate_rows AS (
     SELECT kind, full_key, source FROM resolved
     WHERE kind IN ('canonical', 'alias', 'role')
     GROUP BY kind, full_key, source HAVING count(*) > 1
 )
-SELECT r.kind, r.ref, r.raw, r.full_key, r.bare, r.raw_holder, r.owner_id,
+SELECT r.kind, r.ref, r.raw, r.full_key, r.family_key, r.raw_holder, r.owner_id,
        r.source, r.host, r.blocked, r.invalid, r.holder_problem,
        r.raw <> r.full_key AS raw_variant,
        d.kind IS NOT NULL AS normalized_duplicate,
@@ -480,12 +522,12 @@ SELECT r.kind, r.ref, r.raw, r.full_key, r.bare, r.raw_holder, r.owner_id,
        COALESCE(f.owner_count > 0 AND f.unresolved_holders > 0, false)
            AS family_mixed_holders,
        count(*) OVER (PARTITION BY r.kind) AS kind_total
-FROM resolved r LEFT JOIN families f USING (bare)
+FROM keyed r LEFT JOIN families f USING (family_key)
 LEFT JOIN duplicate_rows d ON d.kind = r.kind AND d.full_key = r.full_key
                            AND d.source IS NOT DISTINCT FROM r.source
 ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
-         normalized_duplicate DESC, r.bare, r.kind, r.ref;
+         normalized_duplicate DESC, r.family_key, r.kind, r.ref;
 COMMIT;
 ```
 
@@ -502,15 +544,31 @@ constraint is global; compare against the primary inbox namespace when
 checking effective routing.
 
 
-Run `python scripts/spelling-audit.py --json` from the configured server
-checkout. Omit `--json` for the text report. The `routing_impact` section
-probes the raw addresses, normalized variants, bare forms and observed host
-qualifications. It also includes stored open-mail and signal destinations
-in those families. Each probe compares ordinary holder authorization on the
-raw address with authorization on its normalized address under the registry
-projection. The comparison uses the primary inbox namespace for delivery,
-all namespaces for ownership, and excludes the global admin override.
-Inactive principals retain ownership evidence and are ineligible to receive.
+Update the PR 1a inventory and PR 1b routing comparison to these rules
+before using their output to gate PR 2. From the configured server checkout,
+run `python scripts/spelling-audit.py --json`. Omit `--json` for the text
+report. The `routing_impact` section probes raw and normalized addresses,
+bare forms and observed undotted host qualifications for bare families,
+and stored open-mail and signal destinations affected by either exact or
+inherited routes. A dotted alias supplies exact-address probes only. Its
+domain supplies no host qualification for the bare family. Use the same
+family keys for source grouping and proposed resolution. For example, a
+separately owned `admin@example.com` leaves `admin` and its undotted
+host-qualified routes with their existing recipients and without a
+`registry-owner-conflict`. Report routing changes at the dotted address
+itself for PM review.
+
+Compare current authorization on the raw address with proposed authorization
+on the normalized address for ordinary routes. For a configured owner-relay
+principal, compare the existing relay decision on the same raw input on
+both sides. Record eligibility with reason `owner-relay` on both sides when
+the existing branch grants it. Apply registry blockers and foreign-owner
+checks only to ordinary eligibility so they cannot convert that grant to
+`registry-reservation` or a projection refusal. Report registry owners and
+blockers separately from relay eligibility. The comparison uses the
+primary inbox namespace for delivery, all namespaces for ownership, and
+excludes the global admin override. Inactive principals retain ownership
+evidence and are ineligible to receive.
 
 A conflicting or unresolved family reports its blockers pending PM
 disposition. A changed authorization reason can flag an address even when
@@ -529,7 +587,9 @@ fields and cursor keys, including missing values as NULL.
    UUID. Preserve distinct sources and raw values needed for display or
    rollback. Leave live seat IDs, project tuples, mail addresses, credential
    bindings and role history intact unless a separately approved remediation
-   explicitly changes them. Require a private disposition for each blocker.
+   explicitly changes them. Use the amended preflight and require a private
+   disposition for each blocker. The dotted-domain rule requires no client
+   data migration or manual reassignment of either family.
 2. Drain all writers, workers, and operator jobs. Keep a consistent backup
    and record the recovery point. Acquire the migration DDL locks, rerun
    the audit and compare against the approved dispositions. In one
@@ -557,8 +617,13 @@ fields and cursor keys, including missing values as NULL.
    (`server/standby.py`) before allowing promotion. Reject older writers
    while the guards are installed. Compare the resolver and register against
    preflight expectations, refresh routing caches, and check seat heartbeats,
-   role handover and legacy aliases before ending the write outage. Keep
-   rename closed.
+   role handover and legacy aliases. Require both regression checks below
+   for the fleet admin family and owner relay delivery.
+   Establish the baseline on the restore before migration, then repeat
+   against the migrated restore. On cutover, verify the same recipient and
+   relay read evidence against existing destinations before reopening write
+   traffic. Treat a lost fleet recipient or relay read as a cutover failure.
+   Keep rename closed.
 4. Before write traffic resumes, rollback is transaction abort or an ordered
    down migration under the same drain, restoring old triggers,
    grants and schema from the saved definitions. Restore raw rows via the
@@ -586,7 +651,9 @@ runtime role and grants.
 | Inbox authz | off, report, enforce | Ownership and mutation result identical. In enforce, check inbox authorization for A and B. In report, check the expected would-refuse decision. Off retains its existing read semantics. |
 | Authentication and keys | authenticated, unauthenticated legacy where supported; session keys off, on in scope with a bound credential, on out of scope with a machine credential | Authenticated ownership uses the principal UUID. Unknown callers cannot displace an owner. A bound credential also needs the existing slot, nonce and binding proof. |
 | Holder state | A canonical active or inactive, A alias for **each** source including rename, A role, A live seat (fresh, stale, certified dead; host present or NULL), A durable-only seat, A mail-blocked owned seat, NULL-only live/durable claimant, blocked NULL-only marker, A with mixed same-owner claims, free | Preserve all active reservations even when the owner or occupancy is inactive. NULL-only and free have no owner. Existing blocked mail and occupancy rules still apply. |
-| Spelling | exact, ASCII case, edge space/tab/Unicode separator, normalized legacy alias and source, bare versus qualified in both directions, qualified siblings, malformed input | Same bare family arbitrates conflicts. Qualified-only routes remain exact in the absence of a bare route. Malformed input is rejected without side effects. |
+| Spelling | exact, ASCII case, edge space/tab/Unicode separator, normalized legacy alias and source, bare versus undotted host qualification in both directions, host-qualified siblings, dotted suffixes, malformed input | Bare and undotted host qualifications share one owner. Dotted spellings arbitrate by normalized full address. A qualified-only alias grants only its exact route. Malformed input is rejected without side effects. |
+| Dotted alias beside the fleet admin family | A owns `admin` and its undotted host routes. B owns `admin@example.com`. Include existing open mail to both the bare and host-qualified fleet destinations. | Audit and lock preparation use distinct keys. Preflight agrees on the fleet recipients before and after migration, with no owner-conflict blocker. Read the same seeded message IDs from the bare and qualified fleet destinations as A. B can read the exact alias after migration and gains no access to the fleet mail. Exercise an alias upsert and retire under the trigger, and reject a foreign claim to the same normalized full address. |
+| Owner relay delivery | Give a configured non-admin relay its own principal and credential. The configured owner has a separate canonical claim. Seed mail addressed to the owner and an already supported qualified owner destination, plus an unrelated mailbox. | Preflight reports the relay eligible with reason `owner-relay` on both sides and attributes the registry claim to the owner. Through the ordinary authenticated inbox endpoint, use the relay credential and its existing listen set to retrieve the same seeded owner message IDs before and after migration, including the qualified destination. Verify list access to the unrelated mailbox is still refused. |
 
 | B's path | A owns the family | Unowned or free | Same owner or authorized transfer control |
 | --- | --- | --- | --- |
@@ -620,7 +687,8 @@ verify it creates no registry row even before commit. Pause after the
 first writer acquires the spelling advisory or inserts its provisional row. Let the contender reach
 the same key, then commit or roll back the first. Include last-claim removal
 racing with create, opposite input orders on overlapping key sets, disjoint
-key sets that complete independently, and rename discovering an additional
+key sets that complete independently (including a bare name and a dotted
+alias with the same local part and different owners), and rename discovering an additional
 family and retrying. Assert bounded completion, no deadlock, no uncommitted
 success and a single committed owner. Include a failure after side effects
 have been staged and a stale dry-run followed by an apply. Verify direct
@@ -656,6 +724,8 @@ from sources as the final consistency check.
      the per-statement and lock limits.
    - PR 1b evaluates routing through the live inbox authorization entry
      point and adds the routing-impact evidence required by preflight.
+   - Before PR 2 cutover, bring both preflight components into parity
+     with the dotted-domain family rule and the existing relay branch.
 2. Add the registry, trigger coverage and one writer protocol for create,
    aliases, roles, seats and their maintenance paths in one enforcement
    cutover. Install an unconditional server refusal for
@@ -675,7 +745,7 @@ from sources as the final consistency check.
 
 | Question | Recommendation |
 | --- | --- |
-| Can qualified aliases with different owners coexist in one bare family? | Reserve the family to one owner. Keep exact-only routing and review each audit collision. If coexistence is required, design a separate qualified ownership model with a database-checked bare overlap rule before implementing. |
+| Can aliases with the same local part have different owners? | Undotted host qualifications share the bare-family owner. Dotted-domain aliases have an independent owner per normalized full address. Review collisions within each family and effective delivery changes in preflight. |
 | What should a role targeting a project, seat or missing name become? | Require a reviewed mapping to a principal or an explicit retirement. A future project-owned route needs its own ownership and authorization model. |
 | Can a different principal automatically inherit a dead seat? | Require a verified, explicitly authorized seat-only transfer with expected-owner checking and existing mail/nonce guards. Confirm which existing launcher mechanisms qualify. Keep death and no-current-row semantics separate from ownership. |
 | Can an owner move somebody else's alias as a convenience? | Require an explicit transfer with the expected owner and the full set of supporting claims under the spelling locks. Keep configured owner/protected policy as an independent check. |
