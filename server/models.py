@@ -646,14 +646,6 @@ class PrincipalCreate(BaseModel):
         return v
 
 
-class PrincipalRename(BaseModel):
-    new_name: str
-    dry_run: bool
-    keep_alias: bool = True
-
-    _normalize_name = field_validator("new_name", mode="before")(_normalize_principal_name)
-
-
 class PrincipalUpdate(BaseModel):
     is_admin: bool | None = None
     is_key_admin: bool | None = None

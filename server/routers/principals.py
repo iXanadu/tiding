@@ -22,7 +22,6 @@ from server.models import (
     PrincipalKeyTokenResponse,
     PrincipalListResponse,
     PrincipalPersonUpdate,
-    PrincipalRename,
     PrincipalResponse,
     PrincipalUpdate,
     TokenResponse,
@@ -234,22 +233,8 @@ async def deactivate_principal(
 
 
 @router.post("/{name}/rename")
-async def rename_principal(name: str, req: PrincipalRename, caller=Depends(require_admin)):
-    async def authorize(conn):
-        await require_owner_for_protected_name(name, caller, conn=conn)
-        await require_owner_for_protected_name(req.new_name, caller, conn=conn)
-
-    try:
-        return await principal_rename.rename(
-            name.strip().lower(), req.new_name, dry_run=req.dry_run,
-            keep_alias=req.keep_alias, actor=caller, authorize=authorize,
-        )
-    except principal_rename.Conflict as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.code}) from None
-    except principal_rename.PrincipalNotFound:
-        raise HTTPException(status_code=404, detail="Principal not found.") from None
-    except asyncpg.DeadlockDetectedError:
-        raise HTTPException(status_code=409, detail={"code": "rename_retry"}) from None
+async def rename_principal(name: str, caller=Depends(require_admin)):
+    raise HTTPException(status_code=409, detail={"code": principal_rename.RENAME_UNAVAILABLE})
 
 
 async def _key_admin_or_open(request: Request, name: str):
