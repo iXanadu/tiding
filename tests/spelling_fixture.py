@@ -21,6 +21,7 @@ ID_K_UPPER = UUID("00000000-0000-4000-8000-000000000002")
 ID_HOSTLESS = UUID("00000000-0000-4000-8000-000000000003")
 ID_KELVIN = UUID("00000000-0000-4000-8000-000000000004")
 ID_PLUS = UUID("00000000-0000-4000-8000-000000000005")
+ID_EMPTY = UUID("00000000-0000-4000-8000-000000000006")
 
 NS = "fleet"
 PROJECT = "spelling-fixture"
@@ -36,17 +37,23 @@ NEL_ALIAS = "k\u0085edge"
 LINE_SEP_ALIAS = "k\u2028edge"
 PARA_SEP_ALIAS = "k\u2029edge"
 PLUS_CANONICAL = "plus+tag"
+EMPTY_CANONICAL = ""
+EMPTY_ALIAS = ""
+PUNCT_ROLE = "-punct-role"
+LONG_ROLE = "a" * 129
+CASE_SEAT = "casechair"
+GHOST_PAIR_SEAT = "ghostpair"
 
 EXPECTED_COUNTS = {
-    "out_of_grammar": 8,
+    "out_of_grammar": 10,
     "null_holder_families": 1,
-    "unresolved_holder_families": 3,
+    "unresolved_holder_families": 6,
     "mixed_holder_families": 1,
     "multi_owner_families": 1,
     "normalized_duplicate_rows": 7,
     "malformed_seat_rows": 1,
-    "source_policy_rows": 9,
-    "seat_precedence_rows": 2,
+    "source_policy_rows": 11,
+    "seat_precedence_rows": 6,
 }
 
 
@@ -89,10 +96,13 @@ def parity_cases() -> list[tuple[object, str | None, str | None]]:
 
 
 async def install_fixture(conn) -> None:
-    ids = [ID_K, ID_K_UPPER, ID_HOSTLESS, ID_KELVIN, ID_PLUS]
+    ids = [ID_K, ID_K_UPPER, ID_HOSTLESS, ID_KELVIN, ID_PLUS, ID_EMPTY]
     await conn.execute("DELETE FROM seat_claimants WHERE project = $1", PROJECT)
     await conn.execute("DELETE FROM memories WHERE project = $1", PROJECT)
-    await conn.execute("DELETE FROM address_roles WHERE role = 'fixture-role'")
+    await conn.execute(
+        "DELETE FROM address_roles WHERE role = ANY($1::text[])",
+        ["fixture-role", PUNCT_ROLE, LONG_ROLE],
+    )
     await conn.execute(
         "DELETE FROM principal_aliases WHERE principal_id = ANY($1::uuid[])", ids
     )
@@ -105,7 +115,8 @@ async def install_fixture(conn) -> None:
             ($2, 'K', 'agent', true),
             ($3, 'hostless', 'agent', true),
             ($4, $5, 'agent', true),
-            ($6, $7, 'agent', true)
+            ($6, $7, 'agent', true),
+            ($8, $9, 'agent', true)
         """,
         ID_K,
         ID_K_UPPER,
@@ -114,6 +125,8 @@ async def install_fixture(conn) -> None:
         KELVIN,
         ID_PLUS,
         PLUS_CANONICAL,
+        ID_EMPTY,
+        EMPTY_CANONICAL,
     )
     await conn.execute(
         """
@@ -131,7 +144,8 @@ async def install_fixture(conn) -> None:
             ($1, $8, 'newline'),
             ($1, $9, 'nel'),
             ($1, $10, 'line-sep'),
-            ($1, $11, 'para-sep')
+            ($1, $11, 'para-sep'),
+            ($1, $12, 'empty')
         """,
         ID_K,
         ID_K_UPPER,
@@ -144,12 +158,18 @@ async def install_fixture(conn) -> None:
         NEL_ALIAS,
         LINE_SEP_ALIAS,
         PARA_SEP_ALIAS,
+        EMPTY_ALIAS,
     )
     await conn.execute(
         """
         INSERT INTO address_roles (role, holder)
-        VALUES ('fixture-role', 'nobody-holder')
-        """
+        VALUES
+            ('fixture-role', 'nobody-holder'),
+            ($1, 'nobody-holder'),
+            ($2, 'nobody-holder')
+        """,
+        PUNCT_ROLE,
+        LONG_ROLE,
     )
     await conn.execute(
         """
@@ -174,6 +194,13 @@ async def install_fixture(conn) -> None:
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
+            ($1, 'seat/casechair', 'seat', $2, $3, '',
+             jsonb_build_object(
+                 'claimant_principal', 'hostless',
+                 'claimant_principal_id', $4::text
+             )),
+            ($1, 'seat/ghostpair', 'seat', $2, $3, '',
+             jsonb_build_object('claimant_principal', 'ghost-a')),
             ($1, $5, 'seat', $2, $3, '', '{}'::jsonb)
         """,
         NS,
@@ -187,6 +214,24 @@ async def install_fixture(conn) -> None:
         UPDATE seat_claimants
         SET claimant = 'ghost-holder'
         WHERE namespace = $1 AND seat = 'mixchair' AND project = $2
+        """,
+        NS,
+        PROJECT,
+    )
+    await conn.execute(
+        """
+        UPDATE seat_claimants
+        SET claimant = 'HOSTLESS'
+        WHERE namespace = $1 AND seat = 'casechair' AND project = $2
+        """,
+        NS,
+        PROJECT,
+    )
+    await conn.execute(
+        """
+        UPDATE seat_claimants
+        SET claimant = 'ghost-b'
+        WHERE namespace = $1 AND seat = 'ghostpair' AND project = $2
         """,
         NS,
         PROJECT,

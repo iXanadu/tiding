@@ -12,7 +12,10 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from server.models import ALIAS_RE, MAX_ADDR, PRINCIPAL_NAME_RE
+from pydantic import ValidationError
+
+from server.models import AliasCreate, PrincipalCreate, SeatClaimRequest
+from server.services.address_roles import refuse_role_name_spelling
 
 # One checked-in trim/alphabet/grammar set. SQL function body and audit
 # inline expressions are generated from these, not restated.
@@ -337,19 +340,32 @@ async def run_audit(
     return report
 
 
-def source_policy_violation(kind: str, full_key: str | None) -> bool:
-    """True when the folded spelling fails the server's actual name rules."""
-    if not full_key:
-        return False
-    if len(full_key) > MAX_ADDR:
-        return True
-    if kind in ("canonical", "role"):
-        return PRINCIPAL_NAME_RE.fullmatch(full_key) is None
-    if kind == "alias":
-        return ALIAS_RE.fullmatch(full_key) is None
-    if kind in ("live-seat", "durable-seat"):
-        return PRINCIPAL_NAME_RE.fullmatch(full_key.partition("@")[0]) is None
-    return False
+def source_policy_message(kind: str, raw: str | None) -> str | None:
+    """Return the live validator's rejection message, or None if it accepts."""
+    try:
+        if kind == "canonical":
+            PrincipalCreate.model_validate({"name": raw if raw is not None else "", "type": "agent"})
+        elif kind == "alias":
+            AliasCreate.model_validate({"alias": raw if raw is not None else "", "source": "audit"})
+        elif kind == "role":
+            refuse_role_name_spelling(raw if raw is not None else "")
+        elif kind in ("live-seat", "durable-seat", "malformed-seat"):
+            SeatClaimRequest.model_validate({
+                "session_key": "audit",
+                "project": "audit",
+                "preferred_seat": raw,
+            })
+        else:
+            return None
+    except ValidationError as exc:
+        return "; ".join(error["msg"] for error in exc.errors())
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def source_policy_violation(kind: str, raw: str | None) -> bool:
+    return source_policy_message(kind, raw) is not None
 
 
 def summarize_audit(rows) -> dict:
@@ -486,6 +502,7 @@ def _evidence(row) -> dict:
         owner = "unresolved"
     else:
         owner = None
+    message = source_policy_message(kind, row["raw"])
     return {
         "kind": kind,
         "row_ref": row["row_ref"],
@@ -513,7 +530,8 @@ def _evidence(row) -> dict:
         "kind_total": int(row["kind_total"]),
         "hostless": kind in ("live-seat", "durable-seat", "malformed-seat") and host is None,
         "malformed_seat_key": kind == "malformed-seat",
-        "source_policy_violation": source_policy_violation(kind, row["full_key"]),
+        "source_policy_violation": message is not None,
+        "source_policy_message": message,
         "duplicate_seat_route": False,
         "seat_precedence": False,
     }
@@ -571,7 +589,7 @@ def _row_line(item: dict) -> str:
         "normalized_duplicate", "family_owners", "family_null_holders",
         "family_unresolved_holders", "family_mixed_holders", "kind_total",
         "hostless", "malformed_seat_key", "source_policy_violation",
-        "duplicate_seat_route", "seat_precedence",
+        "source_policy_message", "duplicate_seat_route", "seat_precedence",
     )
     return " ".join(
         f"{name}={_format_field(item[name])}" for name in fields if name in item
@@ -597,9 +615,15 @@ def _annotate_seat_collisions(evidence: list[dict]) -> None:
                 item["normalized_duplicate"] = True
                 item["duplicate_seat_route"] = True
     for group in by_raw.values():
-        kinds = {item["kind"] for item in group}
-        owners = {item["owner"] for item in group}
-        if "live-seat" in kinds and "durable-seat" in kinds and len(owners) > 1:
+        lives = [item for item in group if item["kind"] == "live-seat"]
+        durables = [item for item in group if item["kind"] == "durable-seat"]
+        if not lives or not durables:
+            continue
+        if any(
+            live["holder_spelling"] != durable["holder_spelling"]
+            for live in lives
+            for durable in durables
+        ):
             for item in group:
                 item["seat_precedence"] = True
 

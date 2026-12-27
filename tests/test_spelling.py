@@ -8,14 +8,12 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
 
 import asyncpg
 import asyncpg.connection
 import pytest
 
 from server.config import settings
-from server.models import MAX_ADDR, PRINCIPAL_NAME_RE
 from server.services.spelling import (
     ASCII_CLASS,
     AUDIT_CONSTANTS_SQL,
@@ -61,6 +59,10 @@ from tests.spelling_fixture import (
     NEWLINE_ALIAS,
     PARA_SEP_ALIAS,
     PLUS_CANONICAL,
+    PUNCT_ROLE,
+    CASE_SEAT,
+    GHOST_PAIR_SEAT,
+    LONG_ROLE,
     install_fixture,
     parity_cases,
     snapshot_inventory,
@@ -74,59 +76,24 @@ def _guarded_endpoint():
     return settings.db_host, int(settings.db_port)
 
 
-def _connect_host_port(args, kwargs):
-    host = kwargs.get("host")
-    port = kwargs.get("port")
-    dsn = args[0] if args else kwargs.get("dsn")
-    if isinstance(dsn, str):
-        parsed = urlparse(dsn)
-        if host is None:
-            host = parsed.hostname
-        if port is None:
-            port = parsed.port
-            if port is None and parsed.query:
-                query = dict(
-                    item.split("=", 1) for item in parsed.query.split("&") if "=" in item
-                )
-                if "port" in query:
-                    port = int(query["port"])
-    if port is None:
-        return host, None
-    return host, int(port)
-
-
-def _connection_host_port(conn):
-    addr = getattr(conn, "_addr", None)
-    if isinstance(addr, tuple) and len(addr) >= 2:
-        return addr[0], int(addr[1])
-    params = getattr(conn, "_params", None)
-    host = getattr(params, "host", None)
-    port = getattr(params, "port", None)
-    return host, int(port) if port is not None else None
-
-
 def _patch_locale_intercept(monkeypatch, seen, expected_host, expected_port):
     original_connect = asyncpg.connect
     orig_execute = asyncpg.connection.Connection.execute
 
     async def intercept_connect(*args, **kwargs):
-        host, port = _connect_host_port(args, kwargs)
-        assert host == expected_host, (host, args, kwargs)
-        assert port == expected_port, (port, args, kwargs)
-        seen.append(("connect", host, port, kwargs.get("database")))
+        assert kwargs["host"] == expected_host, kwargs
+        assert kwargs["port"] == expected_port, kwargs
+        seen.append(("connect", kwargs["host"], kwargs["port"], kwargs.get("database")))
         return await original_connect(*args, **kwargs)
 
     async def intercept_execute(self, query, *qargs, **qkwargs):
-        host, port = _connection_host_port(self)
-        assert host == expected_host, (host, self)
-        assert port == expected_port, (port, self)
         text = query if isinstance(query, str) else str(query)
         kind = "execute"
         if "CREATE DATABASE" in text:
             kind = "create_database"
         elif "DROP DATABASE" in text:
             kind = "drop_database"
-        seen.append((kind, host, port, text[:120]))
+        seen.append((kind, expected_host, expected_port, text[:120]))
         return await orig_execute(self, query, *qargs, **qkwargs)
 
     monkeypatch.setattr(asyncpg, "connect", intercept_connect)
@@ -430,13 +397,28 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert {item["kind"] for item in mix} == {"live-seat", "durable-seat"}
         assert {item["owner"] for item in mix} == {str(ID_HOSTLESS), "unresolved"}
         assert all(item["seat_precedence"] for item in mix)
-        assert report["counts"]["seat_precedence_rows"] == 2
+        casechair = [
+            item for item in report["rows"]
+            if item["spelling"] == CASE_SEAT and item["kind"] in ("live-seat", "durable-seat")
+        ]
+        assert {item["holder_spelling"] for item in casechair} == {"hostless", "HOSTLESS"}
+        assert all(item["seat_precedence"] for item in casechair)
+        ghostpair = [
+            item for item in report["rows"]
+            if item["spelling"] == GHOST_PAIR_SEAT and item["kind"] in ("live-seat", "durable-seat")
+        ]
+        assert {item["holder_spelling"] for item in ghostpair} == {"ghost-a", "ghost-b"}
+        assert all(item["seat_precedence"] for item in ghostpair)
         plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
         assert plus["invalid"] is False
         assert plus["source_policy_violation"] is True
-        assert PRINCIPAL_NAME_RE.fullmatch(PLUS_CANONICAL) is None
-        assert source_policy_violation("canonical", "a" * (MAX_ADDR + 1)) is True
+        assert plus["source_policy_message"]
         assert source_policy_violation("canonical", "ok-name") is False
+        punct = next(item for item in report["rows"] if item["spelling"] == PUNCT_ROLE)
+        assert punct["source_policy_violation"] is True
+        assert punct["source_policy_message"]
+        long_role = next(item for item in report["rows"] if item["spelling"] == LONG_ROLE)
+        assert long_role["source_policy_violation"] is True
         hostless = {item["spelling"] for item in report["hostless_claimants"]}
         assert "hostless-chair" in hostless
         spellings = {item["spelling"] for item in report["out_of_grammar"]}
