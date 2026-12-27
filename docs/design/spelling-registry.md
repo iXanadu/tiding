@@ -628,11 +628,15 @@ from sources as the final consistency check.
 
 ## Phasing
 
-1. First implementation PR is the read-only audit, pure SQL/Python
-   normalization with parity tests, and a prod-shaped synthetic fixture.
-   Ship the audit as an operator command that requires no schema install.
-   Keep the new normalizer off the request path and rename closed. This PR
-   can stand alone and gives the PM the data needed to approve the next one.
+1. Ship the read-only PM preflight in two PRs. Keep the new normalizer
+   off the request path and rename closed.
+   - PR 1a ships the raw inventory, SQL/Python normalization with parity
+     tests, and a prod-shaped synthetic fixture. The operator command
+     requires no schema install. It reads one repeatable-read, read-only
+     snapshot. `--audit-timeout-ms` bounds the transaction in addition to
+     the per-statement and lock limits.
+   - PR 1b evaluates routing through the live inbox authorization entry
+     point and adds the routing-impact evidence required by preflight.
 2. Add the registry, trigger coverage and one writer protocol for create,
    aliases, roles, seats and their maintenance paths in one enforcement
    cutover. Install an unconditional server refusal for

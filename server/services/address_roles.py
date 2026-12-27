@@ -91,12 +91,18 @@ async def history(role: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def refuse_role_name_spelling(role: str) -> None:
+    """Grammar and length for a role name; occupancy checks stay in `_refuse_role_name`."""
+    from server.services.project_alias import PROJECT_NAME_RE
+    if not PROJECT_NAME_RE.match(role):
+        raise ValueError(f"'{role}' is not a valid role name")
+
+
 async def _refuse_role_name(conn, role: str) -> None:
     """A role name must not already mean something else — otherwise mail
     meant for that thing would be read by the role's holder."""
-    from server.services.project_alias import PROJECT_NAME_RE, _aliases
-    if not PROJECT_NAME_RE.match(role):
-        raise ValueError(f"'{role}' is not a valid role name")
+    from server.services.project_alias import _aliases
+    refuse_role_name_spelling(role)
     reasons = []
     if role == _norm(settings.owner_principal_name):
         reasons.append("it is the owner's address")
