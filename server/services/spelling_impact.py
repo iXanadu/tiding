@@ -22,7 +22,7 @@ _PROJECTED_SEATS_SQL = """
             seat text, project text, host text, claimant text, mail_blocked boolean
         )
     )
-""" + inbox_authz.SEAT_ROUTES_SQL
+""" + inbox_authz.PROJECTED_SEAT_ROUTES_SQL
 
 
 def _family(address):

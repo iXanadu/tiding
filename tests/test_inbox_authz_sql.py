@@ -1,5 +1,6 @@
 """Measure top-level PostgreSQL statements issued by inbox request paths."""
 
+import json
 from contextlib import contextmanager
 from hashlib import sha256
 from uuid import uuid4
@@ -8,7 +9,7 @@ import asyncpg
 import pytest
 
 from server.config import settings
-from server.services import address_roles, project_alias
+from server.services import address_roles, inbox_authz, project_alias
 
 # Counts include asyncpg transaction and pool-reset statements.
 # Release and get use the presence and owner-label behavior from 80baaca.
@@ -244,3 +245,67 @@ async def test_long_poll_authorizes_addresses_once_across_database_rounds(
         assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) == 2
     finally:
         await db_pool.execute("DELETE FROM principals WHERE name = $1", principal)
+
+
+@pytest.mark.asyncio
+async def test_held_addresses_probes_durable_seat_indexes(db_pool, monkeypatch):
+    namespace = settings.primary_namespace
+    name = "plan-reader"
+    project = "plan-fixture"
+    addresses = ["plan-live", "plan-parked"]
+    policy = inbox_authz.Decision("plan-test", {"name": name}, "enforce")
+    async with db_pool.acquire() as conn:
+        txn = conn.transaction()
+        await txn.start()
+        try:
+            await conn.execute(
+                """
+                INSERT INTO seat_claimants (namespace, seat, project, claimant)
+                SELECT $1, 'plan-unrelated-' || n, $2, 'plan-other'
+                FROM generate_series(1, 20000) AS n
+                """,
+                namespace, project,
+            )
+            await conn.execute(
+                """
+                INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+                VALUES ($1, 'seat/plan-live', '', 'seat', 'plan-fixture', $2,
+                        jsonb_build_object('claimant_principal', $3::text))
+                """,
+                namespace, project, name,
+            )
+            await conn.execute(
+                """
+                INSERT INTO seat_claimants (namespace, seat, project, claimant)
+                VALUES ($1, 'plan-parked', $2, $3)
+                """,
+                namespace, project, name,
+            )
+            await conn.execute("ANALYZE seat_claimants")
+            await conn.execute("ANALYZE memories")
+            with record_statements(monkeypatch, exact=True) as statements:
+                assert await inbox_authz.held_addresses(conn, policy, addresses) == set(addresses)
+            [query] = [sql for sql in statements if "FROM seat_claimants h" in sql]
+            args = (namespace, [f"seat/{address}" for address in addresses], name, addresses)
+
+            for mode in ("force_custom_plan", "force_generic_plan"):
+                await conn.execute("SELECT set_config('plan_cache_mode', $1, true)", mode)
+                explain = await conn.prepare("EXPLAIN (FORMAT JSON) " + query)
+                root = json.loads(await explain.fetchval(*args))[0]["Plan"]
+                pending = [root]
+                durable_scans = []
+                while pending:
+                    node = pending.pop()
+                    pending.extend(node.get("Plans", []))
+                    if node.get("Relation Name") == "seat_claimants":
+                        durable_scans.append(node)
+
+                # PostgreSQL can choose a bitmap or a direct index probe.
+                # Assert the access method without freezing the rest of the plan.
+                assert len(durable_scans) == 2, (mode, root)
+                for scan in durable_scans:
+                    assert scan["Node Type"] in ("Index Scan", "Index Only Scan", "Bitmap Heap Scan"), (
+                        mode, scan,
+                    )
+        finally:
+            await txn.rollback()

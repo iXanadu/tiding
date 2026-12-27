@@ -59,15 +59,18 @@ _snapshot_aliases: ContextVar[dict[str, str] | None] = ContextVar(
 )
 
 
-async def _load_aliases(conn) -> dict[str, str]:
-    rows = await conn.fetch("SELECT old_name, new_name FROM project_aliases")
-    return {r["old_name"]: r["new_name"] for r in rows}
+async def _fetch_aliases(conn):
+    return await conn.fetch("SELECT old_name, new_name FROM project_aliases")
+
+
+def _build_alias_map(rows) -> dict[str, str]:
+    return {row["old_name"]: row["new_name"] for row in rows}
 
 
 @asynccontextmanager
 async def snapshot(conn):
     """Use the startup loader on the caller's transaction, isolated from refresh."""
-    token = _snapshot_aliases.set(await _load_aliases(conn))
+    token = _snapshot_aliases.set(_build_alias_map(await _fetch_aliases(conn)))
     try:
         yield
     finally:
@@ -102,7 +105,8 @@ async def refresh(force: bool = False) -> None:
         return
     pool = await get_pool()
     async with pool.acquire() as conn:
-        aliases = await _load_aliases(conn)
+        rows = await _fetch_aliases(conn)
+    aliases = _build_alias_map(rows)
     if aliases != _aliases:
         _aliases = aliases
         _revision += 1

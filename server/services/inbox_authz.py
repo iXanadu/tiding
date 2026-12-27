@@ -231,15 +231,42 @@ def expand_principal_listen_set(principal: dict | None, addresses: list[str]) ->
     return list(dict.fromkeys(addresses + extra))
 
 
-# The live and projected snapshots use one exact-tuple pairing and mail-block rule.
-# Each input provides stored (or projected) seat keys and canonical claimant identity.
-SEAT_ROUTES_SQL = """
+# Both paths apply the same durable mail block to the live claimant. Keep the
+# request-path probes against the indexed source tables so each branch can
+# plan independently. The audit joins its projected inputs instead.
+_MAIL_BLOCKED_SQL = """(COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
+                h.claimant IS DISTINCT FROM {claimant}))"""
+_LIVE_MAIL_BLOCKED_SQL = _MAIL_BLOCKED_SQL.format(claimant="metadata->>'claimant_principal'")
+_PROJECTED_MAIL_BLOCKED_SQL = _MAIL_BLOCKED_SQL.format(claimant="m.claimant")
+_SEAT_TUPLE_SQL = "h.seat = substr(m.key, 6) AND h.project = m.project"
+
+CURRENT_SEAT_ROUTES_SQL = f"""
+        SELECT substr(m.key, 6) AS seat, m.project, metadata->>'host' AS host,
+               metadata->>'provider' AS provider,
+               metadata->>'claimant_principal' AS claimant, true AS active,
+               metadata->>'session_nonce' AS nonce, metadata->>'session_credential_id' AS child_id,
+               {_LIVE_MAIL_BLOCKED_SQL} AS mail_blocked
+        FROM memories m LEFT JOIN seat_claimants h
+          ON h.namespace = m.namespace AND {_SEAT_TUPLE_SQL}
+        WHERE m.namespace = $1 AND m.scope = 'seat'
+          AND (m.key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
+        UNION ALL
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL, h.mail_blocked
+        FROM seat_claimants h
+        WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
+          AND NOT EXISTS (
+              SELECT 1 FROM memories m WHERE m.namespace = h.namespace
+                AND m.scope = 'seat' AND m.key = 'seat/' || h.seat
+                AND m.project = h.project
+          )
+        """
+
+PROJECTED_SEAT_ROUTES_SQL = f"""
     SELECT substr(m.key, 6) AS seat, m.project, m.host, m.provider, m.claimant,
            true AS active, m.nonce, m.child_id,
-           (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
-            h.claimant IS DISTINCT FROM m.claimant)) AS mail_blocked
+           {_PROJECTED_MAIL_BLOCKED_SQL} AS mail_blocked
     FROM live m LEFT JOIN durable h
-      ON h.seat = substr(m.key, 6) AND h.project = m.project
+      ON {_SEAT_TUPLE_SQL}
     UNION ALL
     SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL, h.mail_blocked
     FROM durable h
@@ -247,21 +274,6 @@ SEAT_ROUTES_SQL = """
         SELECT 1 FROM live m WHERE m.key = 'seat/' || h.seat AND m.project = h.project
     )
 """
-
-CURRENT_SEAT_ROUTES_SQL = """
-    WITH live AS (
-        SELECT key, project, metadata->>'host' AS host, metadata->>'provider' AS provider,
-               metadata->>'claimant_principal' AS claimant, metadata->>'session_nonce' AS nonce,
-               metadata->>'session_credential_id' AS child_id
-        FROM memories
-        WHERE namespace = $1 AND scope = 'seat'
-          AND (key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
-    ), durable AS (
-        SELECT seat, project, host, claimant, mail_blocked
-        FROM seat_claimants h WHERE namespace = $1
-          AND (seat = ANY($4::text[]) OR seat IN (SELECT substr(key, 6) FROM live))
-    )
-""" + SEAT_ROUTES_SQL + " AND h.seat = ANY($4::text[])"
 
 
 @dataclass
