@@ -711,14 +711,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   alias onto a spelling a protected principal holds as an alias.
   · Status: OPEN · Root: principal rename · Found: test pass and review
 
-- **ALIAS-LISTEN-PERF-1** *(DEGRADING, review 2026-12-23)* Reading mail
-  under a former principal name works (ALIAS-LISTEN-1), but every
-  authenticated inbox call whose listen set names any address other than
-  the caller's own name now pays one extra indexed lookup of principal
-  aliases, even for principals that were never renamed. Fix: use the alias
-  list already loaded with the token and skip the lookup when it is empty.
-  · Status: OPEN · Root: inbox read scope · Found: source review
-
 - **ASSISTANT-CLASS-2** *(DEGRADING, review 2026-12-23)* A send to a
   personal assistant now reports the relay wake, but the send result can
   still warn that the assistant's last heartbeat is old ("do not expect a

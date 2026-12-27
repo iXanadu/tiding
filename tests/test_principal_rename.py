@@ -561,3 +561,18 @@ async def test_old_listen_set_follows_principal_rename(client, mailbox, monkeypa
         delivered = next(message for message in received["messages"] if message["id"] == reply["id"])
         assert delivered["in_reply_to"] == parent["id"]
         assert delivered["thread_id"] == (parent["thread_id"] or parent["id"])
+
+
+async def test_legacy_listen_alias_still_reads_current_mail(client, mailbox):
+    box = mailbox
+    alias = box.prefix + "legacy"
+    await ps.add_alias(box.old, alias.upper(), "legacy")
+    host = "@example-host"
+    message_id = await send(client, box, "admin", box.old + host)
+
+    response = await client.post("/memory/inbox", headers=box.headers["old"], json={
+        "listen_set": [alias + host], "reader_identity": box.old,
+    })
+
+    assert response.status_code == 200, response.text
+    assert {row["id"] for row in response.json()["messages"]} == {message_id}
