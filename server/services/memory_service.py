@@ -2750,6 +2750,7 @@ async def roster_directory(policy: Decision, team_addresses: list[str]) -> tuple
             PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, SEAT_LIVE_SECONDS,
         )
         seated = set()
+        seated_principal_ids = set()
         for seat in seats:
             metadata = seat["metadata"] or {}
             if isinstance(metadata, str):
@@ -2757,7 +2758,10 @@ async def roster_directory(policy: Decision, team_addresses: list[str]) -> tuple
             if _cert_is_for_this_occupant(seat, exact_nonce=True):
                 if _as_aware(metadata["death_certified_at"]) >= seat["last_used_at"]:
                     continue
-            seated.add(metadata.get("claimant_principal") or seat["key"].removeprefix("seat/"))
+            if claimant_id := metadata.get("claimant_principal_id"):
+                seated_principal_ids.add(claimant_id)
+            else:
+                seated.add(metadata.get("claimant_principal") or seat["key"].removeprefix("seat/"))
 
         candidates = await conn.fetch(
             """
@@ -2765,6 +2769,7 @@ async def roster_directory(policy: Decision, team_addresses: list[str]) -> tuple
             UNION ALL
             SELECT name, 'mailbox', name FROM principals
             WHERE active AND NOT is_admin AND name <> ALL($1::text[])
+              AND id::text <> ALL($3::text[])
             UNION ALL
             SELECT team.address, 'team',
                    COALESCE(role.holder, split_part(team.address, '@', 1))
@@ -2772,7 +2777,7 @@ async def roster_directory(policy: Decision, team_addresses: list[str]) -> tuple
             LEFT JOIN address_roles role ON role.role = split_part(team.address, '@', 1)
             ORDER BY address, kind
             """,
-            sorted(seated | settings.service_sender_names), team_addresses,
+            sorted(seated | settings.service_sender_names), team_addresses, sorted(seated_principal_ids),
         )
         addresses = [row["address"] for row in candidates]
         if policy.mode == "enforce" or is_owner_relay(policy.principal):

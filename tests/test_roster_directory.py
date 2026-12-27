@@ -6,7 +6,7 @@ import pytest_asyncio
 from server.config import settings
 from server.services.mail_signal import issue_signal, lookup_signal, revoke_signal
 from server.services.memory_service import INBOX_NAMESPACE, INBOX_SCOPE
-from server.services.principal_service import create_principal
+from server.services.principal_service import create_principal, get_principal
 
 PREFIX = "directory-test-"
 NAMES = ("hosted", "admin", "sender", "inactive", "seated", "old", "signal", "revoked")
@@ -22,7 +22,10 @@ async def directory_data(db_pool, monkeypatch):
     older = now - timedelta(days=31)
     names = [PREFIX + name for name in NAMES]
     try:
-        _, hosted_token = await create_principal(names[0], type="agent", read_namespaces=[INBOX_NAMESPACE])
+        _, hosted_token = await create_principal(
+            names[0], type="agent", read_namespaces=[INBOX_NAMESPACE],
+            write_namespaces=[INBOX_NAMESPACE],
+        )
         async with db_pool.acquire() as conn:
             await conn.executemany(
                 "INSERT INTO principals (name, type, is_admin, active) VALUES ($1, 'agent', $2, $3)",
@@ -122,3 +125,47 @@ async def test_roster_directory_is_omitted_for_scoped_requests(client, directory
     response = await client.post("/memory/roster", json=filter_)
     assert response.status_code == 200
     assert "directory" not in response.json()
+
+
+@pytest.mark.parametrize("mode", ["off", "report", "enforce"])
+@pytest.mark.parametrize("session_keys", ["off", "on"])
+async def test_claim_stamps_directory_principal(
+    client, db_pool, directory_data, monkeypatch, mode, session_keys,
+):
+    _, _, token = directory_data
+    monkeypatch.setattr(settings, "require_auth", True)
+    monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+    monkeypatch.setattr(settings, "session_keys", session_keys)
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    hosted = PREFIX + "hosted"
+    principal = await get_principal(hosted)
+    headers = {"Authorization": f"Bearer {token}"}
+    project = PREFIX + "project"
+    body = {"project": project, "provider": "codex", "session_key": "test-slot",
+            "session_nonce": "test-process", "preferred_seat": PREFIX + "chair"}
+
+    async def listed_as_mailbox():
+        response = await client.post("/memory/roster", json={}, headers=headers)
+        assert response.status_code == 200, response.text
+        return any(row["address"] == hosted and row["kind"] == "mailbox"
+                   for row in response.json()["directory"])
+
+    assert await listed_as_mailbox()
+    for claim_fields in ({}, {}, {"preferred_seat": PREFIX + "new-chair", "runtime_seat": True}):
+        claim = body | claim_fields
+        response = await client.post("/session/claim", json=claim, headers=headers)
+        if claim.get("runtime_seat") and session_keys == "on":
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"]["code"] == "session_key_reseat_forbidden"
+            continue
+        assert response.status_code == 200, response.text
+        seat = response.json()["seat"]
+        assert seat == claim["preferred_seat"]
+        assert not await listed_as_mailbox()
+        assert await db_pool.fetchval(
+            """SELECT metadata->>'claimant_principal_id' FROM memories
+               WHERE scope = 'seat' AND project = $1 AND key = $2""",
+            project, f"seat/{seat}",
+        ) == principal["id"]
+        if raw_token := response.json().get("raw_token"):
+            headers = {"Authorization": f"Bearer {raw_token}"}
