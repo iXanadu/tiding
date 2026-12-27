@@ -7,10 +7,12 @@ database; production schema does not install it in this phase.
 
 from __future__ import annotations
 
-import json
 import os
 import re
+from collections import defaultdict
 from typing import Any
+
+from server.models import ALIAS_RE, MAX_ADDR, PRINCIPAL_NAME_RE
 
 # One checked-in trim/alphabet/grammar set. SQL function body and audit
 # inline expressions are generated from these, not restated.
@@ -158,7 +160,7 @@ WITH constants AS (
     FROM memories m WHERE m.scope = 'seat' AND m.key NOT LIKE 'seat/%'
     UNION ALL
     SELECT 'durable-seat',
-           jsonb_build_array('seat_claimants', h.namespace, h.project, h.seat)::text,
+           jsonb_build_array(h.namespace, h.project, h.seat)::text,
            h.namespace, h.project, h.seat, h.claimant, NULL, NULL, h.host, h.mail_blocked
     FROM seat_claimants h
 ), folded AS (
@@ -190,17 +192,12 @@ WITH constants AS (
            count(*) FILTER (WHERE owner_id IS NULL
                             AND (stamped_id IS NOT NULL
                                  OR raw_holder IS NOT NULL)) AS unresolved_holders
-    FROM resolved WHERE NOT invalid GROUP BY bare
+    FROM resolved WHERE NOT invalid AND kind <> 'malformed-seat' GROUP BY bare
 ), duplicate_rows AS (
     SELECT kind, full_key, source, NULL::text AS namespace, NULL::text AS project
     FROM resolved
     WHERE kind IN ('canonical', 'alias', 'role')
     GROUP BY kind, full_key, source HAVING count(*) > 1
-    UNION ALL
-    SELECT kind, full_key, NULL::text, namespace, project
-    FROM resolved
-    WHERE kind IN ('live-seat', 'durable-seat') AND NOT invalid
-    GROUP BY kind, namespace, project, full_key HAVING count(*) > 1
 )
 SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
        r.raw_holder, r.stamped_id, r.owner_id, r.source, r.host, r.blocked,
@@ -216,8 +213,6 @@ SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
 FROM resolved r LEFT JOIN families f USING (bare)
 LEFT JOIN duplicate_rows d ON d.kind = r.kind AND d.full_key = r.full_key
                            AND d.source IS NOT DISTINCT FROM r.source
-                           AND d.namespace IS NOT DISTINCT FROM r.namespace
-                           AND d.project IS NOT DISTINCT FROM r.project
 ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
          normalized_duplicate DESC, r.bare, r.kind, r.raw
@@ -342,9 +337,25 @@ async def run_audit(
     return report
 
 
+def source_policy_violation(kind: str, full_key: str | None) -> bool:
+    """True when the folded spelling fails the server's actual name rules."""
+    if not full_key:
+        return False
+    if len(full_key) > MAX_ADDR:
+        return True
+    if kind in ("canonical", "role"):
+        return PRINCIPAL_NAME_RE.fullmatch(full_key) is None
+    if kind == "alias":
+        return ALIAS_RE.fullmatch(full_key) is None
+    if kind in ("live-seat", "durable-seat"):
+        return PRINCIPAL_NAME_RE.fullmatch(full_key.partition("@")[0]) is None
+    return False
+
+
 def summarize_audit(rows) -> dict:
     """Counts and families from the design audit. Spellings and ids only."""
     evidence = [_evidence(row) for row in rows]
+    _annotate_seat_collisions(evidence)
     multi: dict[str, dict] = {}
     mixed: dict[str, dict] = {}
     unresolved: dict[str, dict] = {}
@@ -354,6 +365,8 @@ def summarize_audit(rows) -> dict:
     hostless: list[dict] = []
     out_of_grammar: list[dict] = []
     malformed_seats: list[dict] = []
+    source_policy: list[dict] = []
+    seat_precedence: list[dict] = []
     kind_totals: dict[str, int] = {}
 
     for item in evidence:
@@ -362,13 +375,17 @@ def summarize_audit(rows) -> dict:
             out_of_grammar.append(item)
         if item["kind"] == "malformed-seat":
             malformed_seats.append(item)
+        if item["source_policy_violation"]:
+            source_policy.append(item)
         if item["normalized_duplicate"]:
             duplicates.append(item)
         if item["holder_problem"]:
             holder_problems.append(item)
         if item["hostless"]:
             hostless.append(item)
-        if item["invalid"]:
+        if item["seat_precedence"]:
+            seat_precedence.append(item)
+        if item["invalid"] or item["malformed_seat_key"]:
             continue
         if item["family_owners"] > 1:
             _add_family_row(multi, item, owners=item["family_owners"])
@@ -391,6 +408,8 @@ def summarize_audit(rows) -> dict:
             "holder_problem_rows": len(holder_problems),
             "hostless_claimants": len(hostless),
             "malformed_seat_rows": len(malformed_seats),
+            "source_policy_rows": len(source_policy),
+            "seat_precedence_rows": len(seat_precedence),
             "by_kind": kind_totals,
         },
         "families": {
@@ -403,6 +422,8 @@ def summarize_audit(rows) -> dict:
         "holder_problems": holder_problems,
         "hostless_claimants": hostless,
         "malformed_seats": malformed_seats,
+        "source_policy": source_policy,
+        "seat_precedence": seat_precedence,
         "out_of_grammar": out_of_grammar,
         "rows": evidence,
     }
@@ -431,6 +452,8 @@ def format_audit_text(report: dict) -> str:
         f"  holder_problem_rows: {counts['holder_problem_rows']}",
         f"  hostless_claimants: {counts['hostless_claimants']}",
         f"  malformed_seat_rows: {counts['malformed_seat_rows']}",
+        f"  source_policy_rows: {counts['source_policy_rows']}",
+        f"  seat_precedence_rows: {counts['seat_precedence_rows']}",
     ]
     for kind, total in sorted(counts.get("by_kind", {}).items()):
         lines.append(f"  kind.{kind}: {total}")
@@ -443,6 +466,8 @@ def format_audit_text(report: dict) -> str:
     _emit_row_section(lines, "holder disagreements", report["holder_problems"])
     _emit_row_section(lines, "hostless claimants", report["hostless_claimants"])
     _emit_row_section(lines, "malformed seats", report["malformed_seats"])
+    _emit_row_section(lines, "source-policy violations", report["source_policy"])
+    _emit_row_section(lines, "seat-precedence conflicts", report["seat_precedence"])
     _emit_row_section(lines, "out-of-grammar values", report["out_of_grammar"])
     return "\n".join(lines) + "\n"
 
@@ -488,6 +513,9 @@ def _evidence(row) -> dict:
         "kind_total": int(row["kind_total"]),
         "hostless": kind in ("live-seat", "durable-seat", "malformed-seat") and host is None,
         "malformed_seat_key": kind == "malformed-seat",
+        "source_policy_violation": source_policy_violation(kind, row["full_key"]),
+        "duplicate_seat_route": False,
+        "seat_precedence": False,
     }
 
 
@@ -542,14 +570,58 @@ def _row_line(item: dict) -> str:
         "source", "host", "blocked", "invalid", "holder_problem", "raw_variant",
         "normalized_duplicate", "family_owners", "family_null_holders",
         "family_unresolved_holders", "family_mixed_holders", "kind_total",
-        "hostless", "malformed_seat_key",
+        "hostless", "malformed_seat_key", "source_policy_violation",
+        "duplicate_seat_route", "seat_precedence",
     )
     return " ".join(
         f"{name}={_format_field(item[name])}" for name in fields if name in item
     )
 
 
+_ESCAPE_ORDINALS = (
+    set(range(0x00, 0x20)) | {0x7F} | set(range(0x80, 0xA0)) | {0x2028, 0x2029}
+)
+
+
+def _annotate_seat_collisions(evidence: list[dict]) -> None:
+    by_fold: dict[tuple, list[dict]] = defaultdict(list)
+    by_raw: dict[tuple, list[dict]] = defaultdict(list)
+    for item in evidence:
+        if item["kind"] not in ("live-seat", "durable-seat") or item["invalid"]:
+            continue
+        by_fold[(item["namespace"], item["project"], item["full_key"])].append(item)
+        by_raw[(item["namespace"], item["project"], item["spelling"])].append(item)
+    for group in by_fold.values():
+        if len({item["spelling"] for item in group}) > 1:
+            for item in group:
+                item["normalized_duplicate"] = True
+                item["duplicate_seat_route"] = True
+    for group in by_raw.values():
+        kinds = {item["kind"] for item in group}
+        owners = {item["owner"] for item in group}
+        if "live-seat" in kinds and "durable-seat" in kinds and len(owners) > 1:
+            for item in group:
+                item["seat_precedence"] = True
+
+
 def _format_field(value) -> str:
     if value is None or isinstance(value, (bool, int)):
         return str(value)
-    return json.dumps(str(value), ensure_ascii=False)
+    text = str(value)
+    chars = ['"']
+    for char in text:
+        ordinal = ord(char)
+        if char == '"' or char == "\\":
+            chars.append(f"\\{char}")
+        elif char == "\n":
+            chars.append("\\n")
+        elif char == "\r":
+            chars.append("\\r")
+        elif char == "\t":
+            chars.append("\\t")
+        elif ordinal in _ESCAPE_ORDINALS:
+            chars.append(f"\\u{ordinal:04x}")
+        else:
+            chars.append(char)
+    chars.append('"')
+    return "".join(chars)

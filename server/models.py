@@ -10,8 +10,10 @@ from server.services.display_names import display_address
 # KEY-NAME-NORMALIZE-1: names and aliases are compared after strip and lower
 # only, so they are limited to ASCII; a Unicode lookalike of a protected
 # name would otherwise pass that comparison.
-_PRINCIPAL_NAME_RE = re.compile(r"[a-z0-9._-]+")
-_ALIAS_RE = re.compile(r"[a-z0-9._@+:-]+")
+PRINCIPAL_NAME_RE = re.compile(r"[a-z0-9._-]+")
+ALIAS_RE = re.compile(r"[a-z0-9._@+:-]+")
+_PRINCIPAL_NAME_RE = PRINCIPAL_NAME_RE
+_ALIAS_RE = ALIAS_RE
 
 # Input-size caps (anti-DoS: an oversized value forces a costly embedding on
 # every write; unbounded limits force full scans). Generous for real use.

@@ -20,6 +20,7 @@ ID_K = UUID("00000000-0000-4000-8000-000000000001")
 ID_K_UPPER = UUID("00000000-0000-4000-8000-000000000002")
 ID_HOSTLESS = UUID("00000000-0000-4000-8000-000000000003")
 ID_KELVIN = UUID("00000000-0000-4000-8000-000000000004")
+ID_PLUS = UUID("00000000-0000-4000-8000-000000000005")
 
 NS = "fleet"
 PROJECT = "spelling-fixture"
@@ -31,15 +32,21 @@ HOSTED_BLOCKED_HOST = "box.example.com"
 
 MALFORMED_SEAT_KEY = "not-a-seat-key"
 NEWLINE_ALIAS = "k\nedge"
+NEL_ALIAS = "k\u0085edge"
+LINE_SEP_ALIAS = "k\u2028edge"
+PARA_SEP_ALIAS = "k\u2029edge"
+PLUS_CANONICAL = "plus+tag"
 
 EXPECTED_COUNTS = {
-    "out_of_grammar": 5,
-    "null_holder_families": 2,
+    "out_of_grammar": 8,
+    "null_holder_families": 1,
     "unresolved_holder_families": 3,
     "mixed_holder_families": 1,
     "multi_owner_families": 1,
-    "normalized_duplicate_rows": 6,
+    "normalized_duplicate_rows": 7,
     "malformed_seat_rows": 1,
+    "source_policy_rows": 9,
+    "seat_precedence_rows": 2,
 }
 
 
@@ -82,7 +89,7 @@ def parity_cases() -> list[tuple[object, str | None, str | None]]:
 
 
 async def install_fixture(conn) -> None:
-    ids = [ID_K, ID_K_UPPER, ID_HOSTLESS, ID_KELVIN]
+    ids = [ID_K, ID_K_UPPER, ID_HOSTLESS, ID_KELVIN, ID_PLUS]
     await conn.execute("DELETE FROM seat_claimants WHERE project = $1", PROJECT)
     await conn.execute("DELETE FROM memories WHERE project = $1", PROJECT)
     await conn.execute("DELETE FROM address_roles WHERE role = 'fixture-role'")
@@ -97,13 +104,16 @@ async def install_fixture(conn) -> None:
             ($1, 'k', 'agent', true),
             ($2, 'K', 'agent', true),
             ($3, 'hostless', 'agent', true),
-            ($4, $5, 'agent', true)
+            ($4, $5, 'agent', true),
+            ($6, $7, 'agent', true)
         """,
         ID_K,
         ID_K_UPPER,
         ID_HOSTLESS,
         ID_KELVIN,
         KELVIN,
+        ID_PLUS,
+        PLUS_CANONICAL,
     )
     await conn.execute(
         """
@@ -118,7 +128,10 @@ async def install_fixture(conn) -> None:
             ($1, $5, 'legacy'),
             ($1, $6, 'legacy'),
             ($1, $7, 'legacy'),
-            ($1, $8, 'newline')
+            ($1, $8, 'newline'),
+            ($1, $9, 'nel'),
+            ($1, $10, 'line-sep'),
+            ($1, $11, 'para-sep')
         """,
         ID_K,
         ID_K_UPPER,
@@ -128,6 +141,9 @@ async def install_fixture(conn) -> None:
         LONG_S,
         f"ok@host{KELVIN}.example",
         NEWLINE_ALIAS,
+        NEL_ALIAS,
+        LINE_SEP_ALIAS,
+        PARA_SEP_ALIAS,
     )
     await conn.execute(
         """
@@ -153,6 +169,11 @@ async def install_fixture(conn) -> None:
              )),
             ($1, 'seat/ghost-seat', 'seat', $2, $3, '',
              jsonb_build_object('claimant_principal', 'ghost-holder')),
+            ($1, 'seat/CHAIR', 'seat', $2, $3, '',
+             jsonb_build_object(
+                 'claimant_principal', 'hostless',
+                 'claimant_principal_id', $4::text
+             )),
             ($1, $5, 'seat', $2, $3, '', '{}'::jsonb)
         """,
         NS,
@@ -175,7 +196,6 @@ async def install_fixture(conn) -> None:
         INSERT INTO seat_claimants (namespace, seat, project, claimant, host, mail_blocked)
         VALUES
             ($1, $2, $3, 'hostless', $4, true),
-            ($1, 'CHAIR', $3, 'hostless', NULL, false),
             ($1, 'chair', $3, 'hostless', NULL, false)
         """,
         NS,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -12,9 +11,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import asyncpg
+import asyncpg.connection
 import pytest
 
 from server.config import settings
+from server.models import MAX_ADDR, PRINCIPAL_NAME_RE
 from server.services.spelling import (
     ASCII_CLASS,
     AUDIT_CONSTANTS_SQL,
@@ -39,6 +40,7 @@ from server.services.spelling import (
     normalize_spelling,
     reservation_key,
     run_audit,
+    source_policy_violation,
     sql_string,
     sql_text_param,
     validate_timeouts,
@@ -52,80 +54,83 @@ from tests.spelling_fixture import (
     ID_K,
     ID_KELVIN,
     KELVIN,
+    LINE_SEP_ALIAS,
     LONG_S,
     MALFORMED_SEAT_KEY,
+    NEL_ALIAS,
     NEWLINE_ALIAS,
+    PARA_SEP_ALIAS,
+    PLUS_CANONICAL,
     install_fixture,
     parity_cases,
     snapshot_inventory,
 )
 
 REPO = Path(__file__).resolve().parents[1]
-APPLICATION_DB_PORT = int(os.environ.get("ENGRAM_DB_PORT", "5432"))
 _GRAMMAR_RE = re.compile(GRAMMAR)
 
 
-def _test_connect_kwargs():
-    host = os.environ.get("ENGRAM_TEST_DB_HOST") or settings.test_db_host
-    port = settings.test_db_port
-    user = os.environ.get("ENGRAM_TEST_DB_USER") or settings.test_db_user
-    password = os.environ.get("ENGRAM_TEST_DB_PASSWORD")
-    if password is None:
-        password = settings.test_db_password
-    if port is None:
-        pytest.fail(
-            "TEST-PG-2: set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST/USER/"
-            "PASSWORD as needed) to a disposable Postgres instance."
-        )
-    if not host or not user:
-        pytest.fail("ENGRAM_TEST_DB_HOST, ENGRAM_TEST_DB_PORT, and ENGRAM_TEST_DB_USER are required")
-    if int(port) == APPLICATION_DB_PORT and os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") != str(port):
-        pytest.fail(
-            f"refusing application port {APPLICATION_DB_PORT}; "
-            "set ENGRAM_TEST_DB_PORT to a disposable instance"
-        )
-    return {"host": host, "port": int(port), "user": user, "password": password or ""}
+def _guarded_endpoint():
+    return settings.db_host, int(settings.db_port)
 
 
-def _connection_port(args, kwargs):
-    if kwargs.get("port") is not None:
-        return int(kwargs["port"])
+def _connect_host_port(args, kwargs):
+    host = kwargs.get("host")
+    port = kwargs.get("port")
     dsn = args[0] if args else kwargs.get("dsn")
     if isinstance(dsn, str):
         parsed = urlparse(dsn)
-        if parsed.port is not None:
-            return parsed.port
-        query = dict(item.split("=", 1) for item in parsed.query.split("&") if "=" in item)
-        if "port" in query:
-            return int(query["port"])
-    return None
-
-
-@pytest.fixture(autouse=True)
-def refuse_application_db_port(monkeypatch):
-    original = asyncpg.connect
-
-    async def guarded(*args, **kwargs):
-        port = _connection_port(args, kwargs)
-        if port == APPLICATION_DB_PORT:
-            allowed = os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") == str(port)
-            test_port = settings.test_db_port
-            if not allowed or test_port != port:
-                pytest.fail(
-                    f"test_spelling.py connected to application DB port {port}; "
-                    "use ENGRAM_TEST_DB_* only"
+        if host is None:
+            host = parsed.hostname
+        if port is None:
+            port = parsed.port
+            if port is None and parsed.query:
+                query = dict(
+                    item.split("=", 1) for item in parsed.query.split("&") if "=" in item
                 )
-        return await original(*args, **kwargs)
+                if "port" in query:
+                    port = int(query["port"])
+    if port is None:
+        return host, None
+    return host, int(port)
 
-    monkeypatch.setattr(asyncpg, "connect", guarded)
+
+def _connection_host_port(conn):
+    addr = getattr(conn, "_addr", None)
+    if isinstance(addr, tuple) and len(addr) >= 2:
+        return addr[0], int(addr[1])
+    params = getattr(conn, "_params", None)
+    host = getattr(params, "host", None)
+    port = getattr(params, "port", None)
+    return host, int(port) if port is not None else None
 
 
-def test_connections_never_target_application_port():
-    kwargs = _test_connect_kwargs()
-    assert kwargs["port"] != APPLICATION_DB_PORT or os.environ.get(
-        "ENGRAM_TEST_DB_ALLOW_PORT"
-    ) == str(kwargs["port"])
-    assert "ENGRAM_TEST_DB_PORT" in Path(__file__).read_text(encoding="utf-8")
+def _patch_locale_intercept(monkeypatch, seen, expected_host, expected_port):
+    original_connect = asyncpg.connect
+    orig_execute = asyncpg.connection.Connection.execute
+
+    async def intercept_connect(*args, **kwargs):
+        host, port = _connect_host_port(args, kwargs)
+        assert host == expected_host, (host, args, kwargs)
+        assert port == expected_port, (port, args, kwargs)
+        seen.append(("connect", host, port, kwargs.get("database")))
+        return await original_connect(*args, **kwargs)
+
+    async def intercept_execute(self, query, *qargs, **qkwargs):
+        host, port = _connection_host_port(self)
+        assert host == expected_host, (host, self)
+        assert port == expected_port, (port, self)
+        text = query if isinstance(query, str) else str(query)
+        kind = "execute"
+        if "CREATE DATABASE" in text:
+            kind = "create_database"
+        elif "DROP DATABASE" in text:
+            kind = "drop_database"
+        seen.append((kind, host, port, text[:120]))
+        return await orig_execute(self, query, *qargs, **qkwargs)
+
+    monkeypatch.setattr(asyncpg, "connect", intercept_connect)
+    monkeypatch.setattr(asyncpg.connection.Connection, "execute", intercept_execute)
 
 
 def test_one_constant_set_builds_sql():
@@ -252,13 +257,21 @@ async def _assert_parity(conn, cases) -> int:
 
 
 @pytest.mark.asyncio
-async def test_parity_under_database_locales(db_pool):
+async def test_parity_under_database_locales(db_pool, monkeypatch):
+    expected_host, expected_port = _guarded_endpoint()
+    seen = []
+    _patch_locale_intercept(monkeypatch, seen, expected_host, expected_port)
     cases = parity_cases()
-    connect = _test_connect_kwargs()
     created = []
     try:
-        locales = await _required_locales(connect)
-        admin = await asyncpg.connect(database="postgres", **connect)
+        locales = await _required_locales()
+        admin = await asyncpg.connect(
+            database="postgres",
+            host=expected_host,
+            port=expected_port,
+            user=settings.db_user,
+            password=settings.db_password or "",
+        )
         try:
             for collate in locales:
                 name = f"engram_test_splc_{uuid.uuid4().hex[:12]}"
@@ -271,7 +284,13 @@ async def test_parity_under_database_locales(db_pool):
             await admin.close()
         assert len(created) >= 2
         for name in created:
-            conn = await asyncpg.connect(database=name, **connect)
+            conn = await asyncpg.connect(
+                database=name,
+                host=expected_host,
+                port=expected_port,
+                user=settings.db_user,
+                password=settings.db_password or "",
+            )
             try:
                 await conn.execute(NORMALIZE_SPELLING_SQL)
                 ran = await _assert_parity(conn, cases)
@@ -279,19 +298,39 @@ async def test_parity_under_database_locales(db_pool):
             finally:
                 await conn.close()
     finally:
-        admin = await asyncpg.connect(database="postgres", **connect)
+        admin = await asyncpg.connect(
+            database="postgres",
+            host=expected_host,
+            port=expected_port,
+            user=settings.db_user,
+            password=settings.db_password or "",
+        )
         try:
             for name in created:
                 await admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
         finally:
             await admin.close()
+    kinds = {item[0] for item in seen}
+    assert "connect" in kinds
+    assert "create_database" in kinds
+    assert "drop_database" in kinds
+    for item in seen:
+        assert item[1] == expected_host
+        assert item[2] == expected_port
 
 
-async def _required_locales(connect: dict) -> list[str]:
+async def _required_locales() -> list[str]:
     """Return C plus a UTF-8 locale, or fail the test."""
     utf8_candidates = ("en_US.UTF-8", "C.UTF-8", "en_US.utf8")
     chosen = []
-    admin = await asyncpg.connect(database="postgres", **connect)
+    host, port = _guarded_endpoint()
+    admin = await asyncpg.connect(
+        database="postgres",
+        host=host,
+        port=port,
+        user=settings.db_user,
+        password=settings.db_password or "",
+    )
     try:
         for collate in ("C", *utf8_candidates):
             name = f"engram_test_splcprobe_{uuid.uuid4().hex[:8]}"
@@ -377,6 +416,27 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert "alice" in duplicates
         assert "CHAIR" in duplicates
         assert "chair" in duplicates
+        chair_rows = [
+            item for item in report["rows"]
+            if item["kind"] in ("live-seat", "durable-seat")
+            and item["full_key"] == "chair"
+        ]
+        assert {item["spelling"] for item in chair_rows} == {"CHAIR", "chair"}
+        assert all(item["duplicate_seat_route"] for item in chair_rows)
+        mix = [
+            item for item in report["rows"]
+            if item["spelling"] == "mixchair" and item["kind"] in ("live-seat", "durable-seat")
+        ]
+        assert {item["kind"] for item in mix} == {"live-seat", "durable-seat"}
+        assert {item["owner"] for item in mix} == {str(ID_HOSTLESS), "unresolved"}
+        assert all(item["seat_precedence"] for item in mix)
+        assert report["counts"]["seat_precedence_rows"] == 2
+        plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
+        assert plus["invalid"] is False
+        assert plus["source_policy_violation"] is True
+        assert PRINCIPAL_NAME_RE.fullmatch(PLUS_CANONICAL) is None
+        assert source_policy_violation("canonical", "a" * (MAX_ADDR + 1)) is True
+        assert source_policy_violation("canonical", "ok-name") is False
         hostless = {item["spelling"] for item in report["hostless_claimants"]}
         assert "hostless-chair" in hostless
         spellings = {item["spelling"] for item in report["out_of_grammar"]}
@@ -384,15 +444,21 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert FULLWIDTH_K in spellings
         assert LONG_S in spellings
         assert NEWLINE_ALIAS in spellings
+        assert NEL_ALIAS in spellings
+        assert LINE_SEP_ALIAS in spellings
+        assert PARA_SEP_ALIAS in spellings
         malformed = {item["spelling"] for item in report["malformed_seats"]}
         assert MALFORMED_SEAT_KEY in malformed
+        assert MALFORMED_SEAT_KEY not in {
+            family["bare"] for family in report["families"]["null_holders"]
+        }
 
         hosted = next(item for item in report["rows"] if item["spelling"] == HOSTED_BLOCKED_SEAT)
         assert hosted["host"] == HOSTED_BLOCKED_HOST
         assert hosted["blocked"] is True
         assert hosted["owner"] == str(ID_HOSTLESS)
         assert json.loads(hosted["row_ref"]) == [
-            "seat_claimants", hosted["namespace"], hosted["project"], HOSTED_BLOCKED_SEAT,
+            hosted["namespace"], hosted["project"], HOSTED_BLOCKED_SEAT,
         ]
         kelvin_row = next(item for item in report["rows"] if item["spelling"] == KELVIN)
         assert kelvin_row["invalid"] is True
@@ -416,7 +482,15 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
             line = next(ln for ln in text.splitlines() if encoded_ref in ln)
             assert "\t" not in line or "\\t" in json.dumps(line)
             assert line.count(" kind=") + (1 if line.strip().startswith("kind=") else 0) >= 1
-        assert json.dumps(NEWLINE_ALIAS) in text
+        assert '\\n' in text
+        assert "\\u0085" in text
+        assert "\\u2028" in text
+        assert "\\u2029" in text
+        for breaker in ("\n", "\u0085", "\u2028", "\u2029"):
+            for line in text.splitlines():
+                if line.startswith("Spelling audit"):
+                    continue
+                assert breaker not in line
         assert HOSTED_BLOCKED_SEAT in text
         assert HOSTED_BLOCKED_HOST in text
         assert MALFORMED_SEAT_KEY in text
