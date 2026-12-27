@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 
 from fastapi import HTTPException
+from pydantic import BaseModel
 
 from server.config import settings
 from server.db import get_pool
@@ -76,6 +77,18 @@ async def project_partition(principal: dict | None, scope: str,
     person = row["effective_person"]
     return ProjectPartition(row["name"], person, [person, *row["legacy"]],
                             key.lower() if key else None)
+
+
+def implicit_project_mutation(
+    partition: ProjectPartition | None, request: BaseModel, target_field: str,
+) -> bool:
+    """Classify omitted, self-named and person-named targets uniformly."""
+    if partition is None:
+        return False
+    if target_field not in request.model_fields_set:
+        return True
+    target = getattr(request, target_field)
+    return target is not None and target.lower() in (partition.writer, partition.person)
 
 
 async def lock_project_write(conn, namespace: str, key: str, project: str | None,

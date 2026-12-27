@@ -630,20 +630,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   conflicts ruled on first. Phase 1 adds person partitioning behind a flag.
   Role keying and duplicate reconciliation remain open. Detail: project memory
   backlog/project-silo-1.
-- **SILO-FORGET-1** *(BLOCKS PROJECT-SILO-1 switch-on, found 2026-12-27)*
-  With person mode on, a delete from the Claude bridge removes only the
-  writer's copy. The shared copy survives and is still served, so a deleted
-  key comes back. The bridge always names the writer on forget, and the server
-  treats a named writer as an explicit target, so the twin rule never runs.
-  The same gap is likely on flag-deletion and supersede. Rollback is not a
-  full undo either: the bridge reads across every writer, so shared copies
-  written in person mode stay visible after the flag goes off. Wanted: one rule
-  that decides the mutation targets in person mode, whether the writer is
-  named or implicit, used by forget, flag-deletion and supersede alike, with
-  bridge tests on every harness and a live forget check. Flag is off; the one
-  stray copy was deleted.
-  · Status: OPEN · Root: server/routers/memory.py forget route · Found:
-  person-mode live check
 - **WAKE-COUNT-COVERAGE-1** *(DEGRADING, found 2026-12-25)* The "Woke N"
   line on send counts a recipient as woken when its watch claim has a fresh
   heartbeat, not when a reader is attached. A remote seat whose watcher never
