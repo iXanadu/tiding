@@ -4,8 +4,11 @@ from contextlib import asynccontextmanager
 from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server.auth import PrincipalAuthMiddleware
@@ -33,7 +36,7 @@ from server.services.cleanup_task import (
     seat_sweep_loop,
 )
 from server.standby import StandbyMiddleware, standby_lifespan
-from server.token_format import contains_raw_token
+from server.token_format import contains_raw_token, redact_tokens
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper()),
@@ -84,8 +87,8 @@ class _RedactSignalKey(logging.Filter):
     uvicorn.access records carry the request path (with query) as args[2] of
     (client_addr, method, full_path, http_version, status_code). The key is
     the credential for a login-free route, so it is masked here the same way
-    the request_log middleware masks it. Drop records that would expose a
-    credential elsewhere in the URL.
+    the request_log middleware masks it. Drop URLs containing canonical
+    credentials elsewhere and redact other token-shaped values in place.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -93,10 +96,16 @@ class _RedactSignalKey(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
             redacted = redact_path(args[2])
-            if contains_raw_token(unquote(redacted)):
+            decoded = unquote(redacted)
+            if contains_raw_token(decoded):
                 return False
-            if redacted is not args[2]:
-                record.args = args[:2] + (redacted,) + args[3:]
+            safe_url = redact_tokens(redacted)
+            # Drop a URL if encoding prevents complete redaction in its
+            # original representation.
+            if redact_tokens(decoded) != unquote(safe_url):
+                return False
+            if safe_url != args[2]:
+                record.args = args[:2] + (safe_url,) + args[3:]
         return True
 
 
@@ -304,12 +313,22 @@ from server.request_logging import RequestLogMiddleware  # noqa: E402
 
 app.add_middleware(RequestLogMiddleware)
 
+@app.exception_handler(RequestValidationError)
+async def redact_validation_error(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": redact_tokens(jsonable_encoder(exc.errors()))},
+    )
+
+
 @app.exception_handler(StarletteHTTPException)
 async def report_session_ceiling(request: Request, exc: StarletteHTTPException):
     if isinstance(exc.detail, dict) and exc.detail.get("code") == "session_key_child_ceiling":
         route = request.scope["route"]
         policy = inbox_decision(route.path, getattr(request.state, "principal", None))
         policy.observe_session("session_child_ceiling")
+    if exc.status_code == 422:
+        exc = StarletteHTTPException(422, redact_tokens(exc.detail), exc.headers)
     return await http_exception_handler(request, exc)
 
 

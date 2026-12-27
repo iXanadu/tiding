@@ -23,7 +23,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from server.config import settings
 from server.services.mail_signal import is_signal_path, redact_path
 from server.services.principal_service import get_principal_by_token
-from server.token_format import SESSION_TOKEN_PREFIX
+from server.token_format import SESSION_TOKEN_PREFIX, redact_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -190,7 +190,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         client = request.client.host if request.client else "unknown"
         logger.warning(
             "ADMIN REFUSED ON PUBLIC SURFACE: principal=%s from %s on %s %s",
-            principal.get("name"), client, request.method, redact_path(request.url.path),
+            principal.get("name"), client, request.method, redact_tokens(redact_path(request.url.path)),
         )
         return JSONResponse(
             status_code=403,
@@ -214,7 +214,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=403, content={"detail": {"code": code}})
         logger.warning("OWNER-RELAY refused: principal=%s %s %s",
                        principal.get("name"), request.method,
-                       redact_path(request.url.path))
+                       redact_tokens(redact_path(request.url.path)))
         return JSONResponse(
             status_code=403,
             content={"detail": "This principal relays the owner's mail only: "
@@ -227,7 +227,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         if (request.method, request.url.path) in _SERVICE_SENDER_EXACT:
             return None
         logger.warning("SERVICE-SENDER refused: principal=%s %s %s",
-                       principal["name"], request.method, redact_path(request.url.path))
+                       principal["name"], request.method, redact_tokens(redact_path(request.url.path)))
         return JSONResponse(
             status_code=403, content={"detail": "Route forbidden by the service-sender rule."},
         )
@@ -237,7 +237,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         logger.warning(
             "UNAUTHED REQUEST: %s %s from %s — %s",
             request.method,
-            redact_path(request.url.path),
+            redact_tokens(redact_path(request.url.path)),
             client,
             reason,
         )
@@ -249,6 +249,6 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             detail,
             client,
             request.method,
-            redact_path(request.url.path),
+            redact_tokens(redact_path(request.url.path)),
         )
         return JSONResponse(status_code=401, content={"detail": detail})

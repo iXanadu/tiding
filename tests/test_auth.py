@@ -69,3 +69,28 @@ async def test_correct_token_allows_request(authed_client):
     )
     assert resp.status_code == 200
     assert resp.json()["status"] == "not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["path", "encoded-path", "query"])
+async def test_auth_failure_log_redacts_request_token(authed_client, caplog, placement):
+    token = "engram_" + "fixture-token_123"
+    path = "/missing"
+    params = {}
+    if placement == "path":
+        path += f"/{token}"
+    elif placement == "encoded-path":
+        path += f"/%65{token[1:]}"
+    else:
+        params["value"] = token
+
+    response = await authed_client.get(path, params=params)
+
+    assert response.status_code == 401
+    failures = [
+        record.getMessage() for record in caplog.records
+        if record.name == "server.auth" and record.getMessage().startswith("AUTH FAILED:")
+    ]
+    assert len(failures) == 1
+    expected_path = "/missing" if placement == "query" else "/missing/<redacted>"
+    assert failures[0].endswith(f"on GET {expected_path}")
