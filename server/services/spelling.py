@@ -7,6 +7,7 @@ database; production schema does not install it in this phase.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from typing import Any
@@ -148,8 +149,16 @@ WITH constants AS (
            COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false)
     FROM memories m WHERE m.scope = 'seat' AND m.key LIKE 'seat/%'
     UNION ALL
+    SELECT 'malformed-seat',
+           'memories.id=' || m.id::text,
+           m.namespace, m.project, m.key,
+           m.metadata->>'claimant_principal', m.metadata->>'claimant_principal_id',
+           NULL, m.metadata->>'host',
+           COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false)
+    FROM memories m WHERE m.scope = 'seat' AND m.key NOT LIKE 'seat/%'
+    UNION ALL
     SELECT 'durable-seat',
-           'seat_claimants.key=' || h.namespace || '/' || h.project || '/' || h.seat,
+           jsonb_build_array('seat_claimants', h.namespace, h.project, h.seat)::text,
            h.namespace, h.project, h.seat, h.claimant, NULL, NULL, h.host, h.mail_blocked
     FROM seat_claimants h
 ), folded AS (
@@ -183,9 +192,15 @@ WITH constants AS (
                                  OR raw_holder IS NOT NULL)) AS unresolved_holders
     FROM resolved WHERE NOT invalid GROUP BY bare
 ), duplicate_rows AS (
-    SELECT kind, full_key, source FROM resolved
+    SELECT kind, full_key, source, NULL::text AS namespace, NULL::text AS project
+    FROM resolved
     WHERE kind IN ('canonical', 'alias', 'role')
     GROUP BY kind, full_key, source HAVING count(*) > 1
+    UNION ALL
+    SELECT kind, full_key, NULL::text, namespace, project
+    FROM resolved
+    WHERE kind IN ('live-seat', 'durable-seat') AND NOT invalid
+    GROUP BY kind, namespace, project, full_key HAVING count(*) > 1
 )
 SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
        r.raw_holder, r.stamped_id, r.owner_id, r.source, r.host, r.blocked,
@@ -201,6 +216,8 @@ SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
 FROM resolved r LEFT JOIN families f USING (bare)
 LEFT JOIN duplicate_rows d ON d.kind = r.kind AND d.full_key = r.full_key
                            AND d.source IS NOT DISTINCT FROM r.source
+                           AND d.namespace IS NOT DISTINCT FROM r.namespace
+                           AND d.project IS NOT DISTINCT FROM r.project
 ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
          normalized_duplicate DESC, r.bare, r.kind, r.raw
@@ -208,16 +225,19 @@ ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
 
 
 def audit_fold_values_sql(count: int) -> str:
-    """Push `count` bound values through the audit constants CTE and fold."""
-    values = ", ".join(f"(${i}::text)" for i in range(1, count + 1))
+    """Push `count` (raw, kind) rows through the audit fold and invalid predicate."""
+    values = ", ".join(
+        f"(${i}::text, ${i + count}::text)" for i in range(1, count + 1)
+    )
+    folded = f"({AUDIT_FOLD_RAW})"
     return f"""
     WITH constants AS (
         {AUDIT_CONSTANTS_SQL}
-    ), inputs(raw) AS (
+    ), inputs(raw, kind) AS (
         VALUES {values}
     )
-    SELECT raw, {AUDIT_FOLD_RAW} AS full_key,
-           {grammar_mismatch_sql('(' + AUDIT_FOLD_RAW + ')')} AS grammar_mismatch
+    SELECT raw, kind, {AUDIT_FOLD_RAW} AS full_key,
+           {audit_invalid_sql(full_key=folded, kind="kind")} AS invalid
     FROM inputs CROSS JOIN constants
     """
 
@@ -333,12 +353,15 @@ def summarize_audit(rows) -> dict:
     holder_problems: list[dict] = []
     hostless: list[dict] = []
     out_of_grammar: list[dict] = []
+    malformed_seats: list[dict] = []
     kind_totals: dict[str, int] = {}
 
     for item in evidence:
         kind_totals[item["kind"]] = item["kind_total"]
         if item["invalid"]:
             out_of_grammar.append(item)
+        if item["kind"] == "malformed-seat":
+            malformed_seats.append(item)
         if item["normalized_duplicate"]:
             duplicates.append(item)
         if item["holder_problem"]:
@@ -367,6 +390,7 @@ def summarize_audit(rows) -> dict:
             "normalized_duplicate_rows": len(duplicates),
             "holder_problem_rows": len(holder_problems),
             "hostless_claimants": len(hostless),
+            "malformed_seat_rows": len(malformed_seats),
             "by_kind": kind_totals,
         },
         "families": {
@@ -378,6 +402,7 @@ def summarize_audit(rows) -> dict:
         "normalized_duplicates": duplicates,
         "holder_problems": holder_problems,
         "hostless_claimants": hostless,
+        "malformed_seats": malformed_seats,
         "out_of_grammar": out_of_grammar,
         "rows": evidence,
     }
@@ -405,6 +430,7 @@ def format_audit_text(report: dict) -> str:
         f"  normalized_duplicate_rows: {counts['normalized_duplicate_rows']}",
         f"  holder_problem_rows: {counts['holder_problem_rows']}",
         f"  hostless_claimants: {counts['hostless_claimants']}",
+        f"  malformed_seat_rows: {counts['malformed_seat_rows']}",
     ]
     for kind, total in sorted(counts.get("by_kind", {}).items()):
         lines.append(f"  kind.{kind}: {total}")
@@ -416,6 +442,7 @@ def format_audit_text(report: dict) -> str:
     _emit_row_section(lines, "normalized duplicates", report["normalized_duplicates"])
     _emit_row_section(lines, "holder disagreements", report["holder_problems"])
     _emit_row_section(lines, "hostless claimants", report["hostless_claimants"])
+    _emit_row_section(lines, "malformed seats", report["malformed_seats"])
     _emit_row_section(lines, "out-of-grammar values", report["out_of_grammar"])
     return "\n".join(lines) + "\n"
 
@@ -425,10 +452,8 @@ def _evidence(row) -> dict:
     host = row["host"]
     owner_id = row["owner_id"]
     stamped_id = row["stamped_id"]
-    unresolved = (
-        not row["invalid"]
-        and owner_id is None
-        and (stamped_id is not None or row["raw_holder"] is not None)
+    unresolved = owner_id is None and (
+        stamped_id is not None or row["raw_holder"] is not None
     )
     if owner_id is not None:
         owner = owner_id
@@ -461,7 +486,8 @@ def _evidence(row) -> dict:
         "family_unresolved_holders": int(row["family_unresolved_holders"] or 0),
         "family_mixed_holders": bool(row["family_mixed_holders"]),
         "kind_total": int(row["kind_total"]),
-        "hostless": kind in ("live-seat", "durable-seat") and host is None,
+        "hostless": kind in ("live-seat", "durable-seat", "malformed-seat") and host is None,
+        "malformed_seat_key": kind == "malformed-seat",
     }
 
 
@@ -516,6 +542,14 @@ def _row_line(item: dict) -> str:
         "source", "host", "blocked", "invalid", "holder_problem", "raw_variant",
         "normalized_duplicate", "family_owners", "family_null_holders",
         "family_unresolved_holders", "family_mixed_holders", "kind_total",
-        "hostless",
+        "hostless", "malformed_seat_key",
     )
-    return " ".join(f"{name}={item.get(name)}" for name in fields if name in item)
+    return " ".join(
+        f"{name}={_format_field(item[name])}" for name in fields if name in item
+    )
+
+
+def _format_field(value) -> str:
+    if value is None or isinstance(value, (bool, int)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)

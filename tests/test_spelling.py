@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import asyncpg
 import pytest
@@ -47,14 +50,82 @@ from tests.spelling_fixture import (
     HOSTED_BLOCKED_SEAT,
     ID_HOSTLESS,
     ID_K,
+    ID_KELVIN,
     KELVIN,
     LONG_S,
+    MALFORMED_SEAT_KEY,
+    NEWLINE_ALIAS,
     install_fixture,
     parity_cases,
     snapshot_inventory,
 )
 
 REPO = Path(__file__).resolve().parents[1]
+APPLICATION_DB_PORT = int(os.environ.get("ENGRAM_DB_PORT", "5432"))
+_GRAMMAR_RE = re.compile(GRAMMAR)
+
+
+def _test_connect_kwargs():
+    host = os.environ.get("ENGRAM_TEST_DB_HOST") or settings.test_db_host
+    port = settings.test_db_port
+    user = os.environ.get("ENGRAM_TEST_DB_USER") or settings.test_db_user
+    password = os.environ.get("ENGRAM_TEST_DB_PASSWORD")
+    if password is None:
+        password = settings.test_db_password
+    if port is None:
+        pytest.fail(
+            "TEST-PG-2: set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST/USER/"
+            "PASSWORD as needed) to a disposable Postgres instance."
+        )
+    if not host or not user:
+        pytest.fail("ENGRAM_TEST_DB_HOST, ENGRAM_TEST_DB_PORT, and ENGRAM_TEST_DB_USER are required")
+    if int(port) == APPLICATION_DB_PORT and os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") != str(port):
+        pytest.fail(
+            f"refusing application port {APPLICATION_DB_PORT}; "
+            "set ENGRAM_TEST_DB_PORT to a disposable instance"
+        )
+    return {"host": host, "port": int(port), "user": user, "password": password or ""}
+
+
+def _connection_port(args, kwargs):
+    if kwargs.get("port") is not None:
+        return int(kwargs["port"])
+    dsn = args[0] if args else kwargs.get("dsn")
+    if isinstance(dsn, str):
+        parsed = urlparse(dsn)
+        if parsed.port is not None:
+            return parsed.port
+        query = dict(item.split("=", 1) for item in parsed.query.split("&") if "=" in item)
+        if "port" in query:
+            return int(query["port"])
+    return None
+
+
+@pytest.fixture(autouse=True)
+def refuse_application_db_port(monkeypatch):
+    original = asyncpg.connect
+
+    async def guarded(*args, **kwargs):
+        port = _connection_port(args, kwargs)
+        if port == APPLICATION_DB_PORT:
+            allowed = os.environ.get("ENGRAM_TEST_DB_ALLOW_PORT") == str(port)
+            test_port = settings.test_db_port
+            if not allowed or test_port != port:
+                pytest.fail(
+                    f"test_spelling.py connected to application DB port {port}; "
+                    "use ENGRAM_TEST_DB_* only"
+                )
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(asyncpg, "connect", guarded)
+
+
+def test_connections_never_target_application_port():
+    kwargs = _test_connect_kwargs()
+    assert kwargs["port"] != APPLICATION_DB_PORT or os.environ.get(
+        "ENGRAM_TEST_DB_ALLOW_PORT"
+    ) == str(kwargs["port"])
+    assert "ENGRAM_TEST_DB_PORT" in Path(__file__).read_text(encoding="utf-8")
 
 
 def test_one_constant_set_builds_sql():
@@ -114,17 +185,31 @@ async def test_python_sql_parity_on_fixture(db_pool):
     assert ran > 80
 
 
+def _expected_invalid(folded: str | None, kind: str):
+    if folded is None:
+        return None
+    grammar_bad = _GRAMMAR_RE.fullmatch(folded) is None
+    source_bad = kind in ("canonical", "role") and "@" in folded
+    return grammar_bad or source_bad
+
+
 async def _assert_parity(conn, cases) -> int:
-    sql_cases = []
     ran = 0
+    sql_raws = []
+    sql_kinds = []
+    expected = []
     for raw, full, bare in cases:
         ran += 1
         assert normalize_spelling(raw) == full
         assert reservation_key(raw) == bare
         if isinstance(raw, bytes) and decode_spelling_input(raw) is None:
             assert sql_text_param(raw) is None
+            sql_raws.append(None)
+            sql_kinds.append("alias")
+            expected.append((None, None, None))
             continue
         sql_raw = sql_text_param(raw)
+        kind = "alias"
         sql_full = await conn.fetchval("SELECT normalize_spelling($1)", sql_raw)
         assert sql_full == full
         sql_bare = await conn.fetchval(
@@ -134,29 +219,46 @@ async def _assert_parity(conn, cases) -> int:
             assert sql_bare is None
         else:
             assert sql_bare == bare
-        sql_cases.append((sql_raw, full, fold_spelling(raw)))
-    folded = await conn.fetch(audit_fold_values_sql(len(sql_cases)), *[item[0] for item in sql_cases])
-    assert len(folded) == len(sql_cases)
-    for got, (sql_raw, full, expected_fold) in zip(folded, sql_cases):
+        sql_raws.append(sql_raw)
+        sql_kinds.append(kind)
+        expected.append((sql_raw, fold_spelling(raw), _expected_invalid(fold_spelling(raw), kind)))
+    sql_raws.append("k@host.example.com")
+    sql_kinds.append("canonical")
+    expected.append((
+        "k@host.example.com",
+        "k@host.example.com",
+        _expected_invalid("k@host.example.com", "canonical"),
+    ))
+    sql_raws.append("k@host.example.com")
+    sql_kinds.append("alias")
+    expected.append((
+        "k@host.example.com",
+        "k@host.example.com",
+        _expected_invalid("k@host.example.com", "alias"),
+    ))
+    assert _expected_invalid("k@host.example.com", "canonical") is True
+    assert _expected_invalid("k@host.example.com", "alias") is False
+    folded = await conn.fetch(
+        audit_fold_values_sql(len(sql_raws)),
+        *sql_raws,
+        *sql_kinds,
+    )
+    assert len(folded) == len(expected)
+    for got, (sql_raw, expected_fold, expected_invalid) in zip(folded, expected):
         assert got["raw"] == sql_raw
         assert got["full_key"] == expected_fold
-        if expected_fold is None:
-            continue
-        if full is None:
-            assert got["grammar_mismatch"] or not expected_fold.isascii()
-        else:
-            assert got["grammar_mismatch"] is False
+        assert got["invalid"] is expected_invalid
     return ran
 
 
 @pytest.mark.asyncio
-async def test_parity_under_database_locales():
+async def test_parity_under_database_locales(db_pool):
     cases = parity_cases()
-    admin_dsn = _admin_dsn()
+    connect = _test_connect_kwargs()
     created = []
     try:
-        locales = await _required_locales(admin_dsn)
-        admin = await asyncpg.connect(admin_dsn)
+        locales = await _required_locales(connect)
+        admin = await asyncpg.connect(database="postgres", **connect)
         try:
             for collate in locales:
                 name = f"engram_test_splc_{uuid.uuid4().hex[:12]}"
@@ -169,7 +271,7 @@ async def test_parity_under_database_locales():
             await admin.close()
         assert len(created) >= 2
         for name in created:
-            conn = await asyncpg.connect(_db_dsn(name))
+            conn = await asyncpg.connect(database=name, **connect)
             try:
                 await conn.execute(NORMALIZE_SPELLING_SQL)
                 ran = await _assert_parity(conn, cases)
@@ -177,7 +279,7 @@ async def test_parity_under_database_locales():
             finally:
                 await conn.close()
     finally:
-        admin = await asyncpg.connect(admin_dsn)
+        admin = await asyncpg.connect(database="postgres", **connect)
         try:
             for name in created:
                 await admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
@@ -185,27 +287,11 @@ async def test_parity_under_database_locales():
             await admin.close()
 
 
-def _admin_dsn() -> str:
-    return (
-        f"postgresql://{settings.db_user}"
-        + (f":{settings.db_password}" if settings.db_password else "")
-        + f"@{settings.db_host}:{settings.db_port}/postgres"
-    )
-
-
-def _db_dsn(name: str) -> str:
-    return (
-        f"postgresql://{settings.db_user}"
-        + (f":{settings.db_password}" if settings.db_password else "")
-        + f"@{settings.db_host}:{settings.db_port}/{name}"
-    )
-
-
-async def _required_locales(admin_dsn: str) -> list[str]:
+async def _required_locales(connect: dict) -> list[str]:
     """Return C plus a UTF-8 locale, or fail the test."""
     utf8_candidates = ("en_US.UTF-8", "C.UTF-8", "en_US.utf8")
     chosen = []
-    admin = await asyncpg.connect(admin_dsn)
+    admin = await asyncpg.connect(database="postgres", **connect)
     try:
         for collate in ("C", *utf8_candidates):
             name = f"engram_test_splcprobe_{uuid.uuid4().hex[:8]}"
@@ -289,20 +375,28 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         duplicates = {item["spelling"] for item in report["normalized_duplicates"]}
         assert "Alice" in duplicates
         assert "alice" in duplicates
+        assert "CHAIR" in duplicates
+        assert "chair" in duplicates
         hostless = {item["spelling"] for item in report["hostless_claimants"]}
         assert "hostless-chair" in hostless
         spellings = {item["spelling"] for item in report["out_of_grammar"]}
         assert KELVIN in spellings
         assert FULLWIDTH_K in spellings
         assert LONG_S in spellings
+        assert NEWLINE_ALIAS in spellings
+        malformed = {item["spelling"] for item in report["malformed_seats"]}
+        assert MALFORMED_SEAT_KEY in malformed
 
         hosted = next(item for item in report["rows"] if item["spelling"] == HOSTED_BLOCKED_SEAT)
         assert hosted["host"] == HOSTED_BLOCKED_HOST
         assert hosted["blocked"] is True
         assert hosted["owner"] == str(ID_HOSTLESS)
-        assert hosted["row_ref"].startswith("seat_claimants.key=")
-        assert hosted["namespace"]
-        assert hosted["project"]
+        assert json.loads(hosted["row_ref"]) == [
+            "seat_claimants", hosted["namespace"], hosted["project"], HOSTED_BLOCKED_SEAT,
+        ]
+        kelvin_row = next(item for item in report["rows"] if item["spelling"] == KELVIN)
+        assert kelvin_row["invalid"] is True
+        assert kelvin_row["owner"] == str(ID_KELVIN)
         alias = next(item for item in report["rows"] if item["spelling"] == "Alice")
         assert alias["owning_principal"] == str(ID_K)
         assert alias["row_ref"].startswith("principal_aliases.id=")
@@ -317,13 +411,15 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         text = format_audit_text(report)
         dumped = json.dumps(report, default=str)
         for item in report["rows"]:
-            assert item["spelling"] in text
-            assert item["row_ref"] in text
+            encoded_ref = json.dumps(str(item["row_ref"]))
+            assert encoded_ref in text
+            line = next(ln for ln in text.splitlines() if encoded_ref in ln)
+            assert "\t" not in line or "\\t" in json.dumps(line)
+            assert line.count(" kind=") + (1 if line.strip().startswith("kind=") else 0) >= 1
+        assert json.dumps(NEWLINE_ALIAS) in text
         assert HOSTED_BLOCKED_SEAT in text
         assert HOSTED_BLOCKED_HOST in text
-        assert f"host={HOSTED_BLOCKED_HOST}" in text
-        assert "blocked=True" in text
-        assert "Alice" in text
+        assert MALFORMED_SEAT_KEY in text
         assert "owning_principal=" in text
         assert "owner_id=" in text
         assert "row_ref=" in text

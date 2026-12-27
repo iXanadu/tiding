@@ -29,13 +29,17 @@ USER = "fixture"
 HOSTED_BLOCKED_SEAT = "hosted-blocked"
 HOSTED_BLOCKED_HOST = "box.example.com"
 
+MALFORMED_SEAT_KEY = "not-a-seat-key"
+NEWLINE_ALIAS = "k\nedge"
+
 EXPECTED_COUNTS = {
-    "out_of_grammar": 4,
-    "null_holder_families": 1,
+    "out_of_grammar": 5,
+    "null_holder_families": 2,
     "unresolved_holder_families": 3,
     "mixed_holder_families": 1,
     "multi_owner_families": 1,
-    "normalized_duplicate_rows": 4,
+    "normalized_duplicate_rows": 6,
+    "malformed_seat_rows": 1,
 }
 
 
@@ -113,7 +117,8 @@ async def install_fixture(conn) -> None:
             ($2, $4, 'nbsp'),
             ($1, $5, 'legacy'),
             ($1, $6, 'legacy'),
-            ($1, $7, 'legacy')
+            ($1, $7, 'legacy'),
+            ($1, $8, 'newline')
         """,
         ID_K,
         ID_K_UPPER,
@@ -122,6 +127,7 @@ async def install_fixture(conn) -> None:
         FULLWIDTH_K,
         LONG_S,
         f"ok@host{KELVIN}.example",
+        NEWLINE_ALIAS,
     )
     await conn.execute(
         """
@@ -146,12 +152,14 @@ async def install_fixture(conn) -> None:
                  'claimant_principal_id', $4::text
              )),
             ($1, 'seat/ghost-seat', 'seat', $2, $3, '',
-             jsonb_build_object('claimant_principal', 'ghost-holder'))
+             jsonb_build_object('claimant_principal', 'ghost-holder')),
+            ($1, $5, 'seat', $2, $3, '', '{}'::jsonb)
         """,
         NS,
         USER,
         PROJECT,
         str(ID_HOSTLESS),
+        MALFORMED_SEAT_KEY,
     )
     await conn.execute(
         """
@@ -165,7 +173,10 @@ async def install_fixture(conn) -> None:
     await conn.execute(
         """
         INSERT INTO seat_claimants (namespace, seat, project, claimant, host, mail_blocked)
-        VALUES ($1, $2, $3, 'hostless', $4, true)
+        VALUES
+            ($1, $2, $3, 'hostless', $4, true),
+            ($1, 'CHAIR', $3, 'hostless', NULL, false),
+            ($1, 'chair', $3, 'hostless', NULL, false)
         """,
         NS,
         HOSTED_BLOCKED_SEAT,
