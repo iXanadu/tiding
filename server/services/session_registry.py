@@ -37,6 +37,7 @@ holes this implementation closes.
 import json
 import logging
 from contextlib import AsyncExitStack, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
@@ -313,18 +314,20 @@ _PARKED_REASON_TEXT = {
 }
 
 
-async def _fetch_known_roots(conn) -> set[str]:
+async def _fetch_known_roots(conn, candidates=None) -> set[str]:
     """Every project root the store knows — registered on the claim census
     OR observed via seat rows (the Step-9 audit amendment: registered-only
     would leave a root squattable exactly while its registry row waits for
     the project's next claim). Exempt roles are not roots."""
+    filters = "AND project = ANY($4::text[])" if candidates is not None else ""
+    candidate_params = (candidates,) if candidates is not None else ()
     rows = await conn.fetch(
-        """
+        f"""
         SELECT DISTINCT project FROM memories
         WHERE namespace = $1 AND scope IN ($2, $3)
-          AND project IS NOT NULL
+          AND project IS NOT NULL {filters}
         """,
-        SEAT_NAMESPACE, PROJECT_REGISTRY_SCOPE, SEAT_SCOPE,
+        SEAT_NAMESPACE, PROJECT_REGISTRY_SCOPE, SEAT_SCOPE, *candidate_params,
     )
     return {r["project"] for r in rows} - SEAT_EXEMPT_IDENTITIES
 
@@ -358,6 +361,58 @@ def seat_candidates(project: str, provider: str, preferred: str | None = None):
     yield base
     for n in range(2, MAX_SEAT_ORDINAL + 1):
         yield f"{base}-{n}"
+
+
+@dataclass(frozen=True)
+class _ClaimIntent:
+    preferred: str | None
+    assigned: str | None
+    deliberate: bool
+    lane_notice: str | None
+
+    def candidate_names(self, project: str, provider: str) -> tuple[str, ...]:
+        if self.assigned is not None:
+            return (self.assigned,)
+        return tuple(seat_candidates(project, provider, self.preferred))
+
+
+def _claim_intent(project, provider, preferred, assigned_by, runtime_seat):
+    if assigned_by:
+        if not preferred or is_reserved_lane(preferred, project) or is_reserved_root(preferred, project):
+            raise ValueError("assignment requires a claimable seat")
+        return _ClaimIntent(preferred, preferred, False, None)
+    if not preferred or runtime_seat:
+        return _ClaimIntent(preferred, None, runtime_seat, None)
+    if is_reserved_lane(preferred, project):
+        notice = (
+            f"lane_reserved: {preferred!r} is a lane (immortal mailbox for "
+            f"this project's {provider} sessions), not a claimable seat; "
+            f"allocated an occupant seat instead. Mail to the lane still "
+            f"reaches this session — new bridges listen on the lane and are "
+            f"addressed at their occupant seat."
+        )
+        return _ClaimIntent(None, None, False, notice)
+    if is_reserved_root(preferred, project):
+        notice = (
+            f"root_reserved: {preferred!r} is this project's channel (the "
+            f"immortal root), not a claimable seat; allocated an occupant "
+            f"seat instead. Mail to the channel still reaches this session."
+        )
+        return _ClaimIntent(None, None, False, notice)
+    return _ClaimIntent(preferred, None, False, None)
+
+
+@dataclass(frozen=True)
+class _AllocationDiscovery:
+    known_roots: set[str]
+    breathing: set[str]
+
+
+async def _discover_allocation(conn, candidates, project, nonce):
+    """Read the fallback inventory without taking any write-phase locks."""
+    roots = await _fetch_known_roots(conn, candidates)
+    breathing = await _breathing_at(conn, candidates, project, exclude_nonce=nonce)
+    return _AllocationDiscovery(roots, breathing)
 
 
 def _md(row) -> dict:
@@ -555,7 +610,7 @@ def _cert_is_for_this_occupant(row, *, exact_nonce: bool = False) -> bool:
     return died >= created
 
 
-async def _breathing_at(conn, seats: list[str], project: str,
+async def _breathing_at(conn, seats, project: str,
                         exclude_nonce: str | None = None) -> set[str]:
     """ALLOC-LIVENESS-1: which of these addresses is SOMEONE ELSE breathing at,
     with no clean release behind it? One query for the whole candidate list,
@@ -1198,39 +1253,10 @@ async def seat_claim(
             "warning": None,
         }
 
-    # LANE-1: a preferred name that is a reserved lane cannot be granted —
-    # the string is the immortal mailbox, not a person. This is the
-    # gate-(e) SAFETY NET for a straggler old bridge (whose injected
-    # identity still means "claim this seat"): it gets a working allocated
-    # occupant below plus this explicit notice — degraded-loud, never
-    # silently unseated, never a spawn error. A RUNTIME re-seat onto a lane
-    # is refused outright further down (deliberate choices get errors, not
-    # silent redirects — the ID-2 ruling).
-    assigned_seat = preferred if assigned_by else None
-    if assigned_by:
-        if not preferred or is_reserved_lane(preferred, project) or is_reserved_root(preferred, project):
-            raise ValueError("assignment requires a claimable seat")
-        runtime_seat = False
-    lane_notice = None
-    if preferred and not runtime_seat and is_reserved_lane(preferred, project):
-        lane_notice = (
-            f"lane_reserved: {preferred!r} is a lane (immortal mailbox for "
-            f"this project's {provider} sessions), not a claimable seat; "
-            f"allocated an occupant seat instead. Mail to the lane still "
-            f"reaches this session — new bridges listen on the lane and are "
-            f"addressed at their occupant seat."
-        )
-        preferred = None
-    elif preferred and not runtime_seat and is_reserved_root(preferred,
-                                                             project):
-        # Step 9: the bare project string is the CHANNEL — the immortal
-        # root — never a seat. Same degraded-loud shape as the lane net.
-        lane_notice = (
-            f"root_reserved: {preferred!r} is this project's channel (the "
-            f"immortal root), not a claimable seat; allocated an occupant "
-            f"seat instead. Mail to the channel still reaches this session."
-        )
-        preferred = None
+    intent = _claim_intent(project, provider, preferred, assigned_by, runtime_seat)
+    preferred, assigned_seat, runtime_seat = intent.preferred, intent.assigned, intent.deliberate
+    candidates = intent.candidate_names(project, lane_provider)
+    locks_claim = bool(checking or assigned_seat or protect_bindings)
 
     now = datetime.now(timezone.utc)
     live_cutoff = now - timedelta(seconds=SEAT_LIVE_SECONDS)
@@ -1238,6 +1264,12 @@ async def seat_claim(
 
     pool = await get_pool()
     async with pool.acquire() as conn, AsyncExitStack() as transaction:
+        discovery = None
+        if locks_claim:
+            discovery = await _discover_allocation(
+                conn, candidates, project, session_nonce,
+            )
+
         # Step 8: the project root registers itself on first contact. Every
         # session claims, so this IS the census; claims are heartbeat-
         # throttled, so the upsert is cheap. Best-effort — the registry is
@@ -1258,7 +1290,7 @@ async def seat_claim(
             )
         except Exception:
             pass
-        if checking or assigned_seat or protect_bindings:
+        if locks_claim:
             await transaction.enter_async_context(conn.transaction())
             if protect_bindings:
                 binding_project = project_alias.canonical(project)
@@ -1470,7 +1502,7 @@ async def seat_claim(
 
         # A lane_reserved notice (set above) rides the same warning channel
         # every claim consumer already renders — no new field, degraded-loud.
-        warning = lane_notice
+        warning = intent.lane_notice
         if held_rows:
             held_names = [row["key"].removeprefix("seat/") for row in held_rows]
             if runtime_seat and preferred:
@@ -1826,21 +1858,10 @@ async def seat_claim(
         parked_reason = None
         base = f"{project}-{lane_provider}"
         distinct_preferred = preferred if preferred != base else None
-        # Step 9 (audit amendment): ANY known root — registered on the claim
-        # census OR merely observed via seat rows — is reserved. Registered-
-        # only would leave take_seat("engram") open exactly while engram's
-        # own registry row waits for its next claim (measured registered=
-        # false minutes before this shipped). One fetch per allocation, not
-        # per candidate.
-        known_roots = await _fetch_known_roots(conn)
-        # ALLOC-LIVENESS-1: hoisted and batched, like known_roots above —
-        # one query per allocation, not one per candidate. Materialised
-        # because the generator is bounded (MAX_SEAT_ORDINAL+1) and the
-        # lookup is a single indexed `key = ANY(...)`.
-        candidates = ([assigned_seat] if assigned_seat
-                      else list(seat_candidates(project, lane_provider, preferred)))
-        breathing = await _breathing_at(conn, candidates, project,
-                                        exclude_nonce=session_nonce)
+        if discovery is None:
+            discovery = await _discover_allocation(conn, candidates, project, session_nonce)
+        known_roots = discovery.known_roots
+        breathing = discovery.breathing
         for seat in candidates:
             inherited_warning = None
             # LANE-1 + Step 9: reserved lane AND root strings are never
@@ -1858,6 +1879,12 @@ async def seat_claim(
                         else _PARKED_REASON_TEXT["reserved-lane"]
                 continue
             async with seat_attempt(conn, authz, [seat, *previous_names]) as keep:
+                if locks_claim and _known_root_blocks(
+                    seat, project, await _fetch_known_roots(conn, [seat]), checking, root_projects,
+                ):
+                    if seat == distinct_preferred:
+                        parked_reason = _PARKED_REASON_TEXT["reserved-root"]
+                    continue
                 if checking:
                     reason = await _claim_home_refusal(conn, seat, project, projects)
                     if reason and authz.refuse(reason, seat, site="claim.candidate_home", partial=True):
@@ -1887,6 +1914,15 @@ async def seat_claim(
                 age = ((now - row["last_used_at"]).total_seconds()
                        if row is not None else None)
                 holds_mail = await _address_holds_mail(conn, seat)
+                live_at_address = seat in breathing
+                # A concurrent beat or clean release can change the snapshot.
+                # Reread when presence can affect the candidate's grant.
+                if locks_claim and (
+                    row is None or (seat == distinct_preferred and not runtime_seat)
+                ):
+                    live_at_address = seat in await _breathing_at(
+                        conn, [seat], project, exclude_nonce=session_nonce,
+                    )
                 # Presence only decides at the last rung — don't pay the query
                 # on candidates the earlier rungs already park.
                 presence_fresh = False
@@ -1897,7 +1933,7 @@ async def seat_claim(
                     root=False, lane=False, age=age, holds_mail=holds_mail,
                     presence_fresh=presence_fresh,
                     last_used_at=row["last_used_at"] if row is not None else None,
-                    live_at_address=(seat in breathing),
+                    live_at_address=live_at_address,
                     # SEAT-13: death_certify already stamps this on the seat row
                     # ("a FACT consumers may weigh") and a fresh claim rewrites
                     # metadata without it, so it clears itself on re-occupation.
@@ -1931,7 +1967,7 @@ async def seat_claim(
                     certified = _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
                     if certified:
                         holder_gone = True
-                    elif seat in breathing or d["reason"] == "live-holder":
+                    elif live_at_address or d["reason"] == "live-holder":
                         holder_gone = False
                     elif row is None:
                         holder_gone = True

@@ -1,4 +1,5 @@
 import asyncio
+import asyncio
 import json
 import logging
 import re
@@ -2155,3 +2156,98 @@ async def test_session_refusal_log_omits_generated_value_plus_allowed_char(
     assert value not in text
     assert entropy not in text
     assert "project=<omitted>" in text
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_claim_discovers_candidates_before_project_slot_and_key_locks(
+    harness, monkeypatch, assigned,
+):
+    principal, machine = await harness.create_principal("lock-order")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    preferred = f"{harness.project}-test-2"
+    events = []
+    discover = session_registry._discover_allocation
+    lock_project = session_credentials.lock_project
+    lock_names = session_registry.lock_names
+    lock_principal = session_credentials.lock_principal
+
+    async def record_discovery(conn, candidates, *args, **kwargs):
+        assert not conn.is_in_transaction()
+        result = await discover(conn, candidates, *args, **kwargs)
+        events.append(("discovered", candidates))
+        return result
+
+    async def record_project(conn, project):
+        events.append(("project", project))
+        return await lock_project(conn, project)
+
+    async def record_names(conn, kind, names):
+        if kind == "session":
+            events.append(("slot", tuple(names)))
+        return await lock_names(conn, kind, names)
+
+    async def record_key(conn, *args):
+        events.append(("key", None))
+        return await lock_principal(conn, *args)
+
+    monkeypatch.setattr(session_registry, "_discover_allocation", record_discovery)
+    monkeypatch.setattr(session_credentials, "lock_project", record_project)
+    monkeypatch.setattr(session_registry, "lock_names", record_names)
+    monkeypatch.setattr(session_credentials, "lock_principal", record_key)
+    options = {"assigned_by": "launcher"} if assigned else {}
+    result = await harness.claim(machine, preferred_seat=preferred, **options)
+    assert result.status_code == 200, result.text
+    assert result.json()["seat"] == preferred
+    assert [event[0] for event in events] == ["discovered", "project", "slot", "key"]
+    candidates = events[0][1]
+    assert candidates[0] == preferred
+    if assigned:
+        assert candidates == (preferred,)
+    else:
+        assert f"{harness.project}-test-3" in candidates
+
+
+async def test_claim_discovers_fallbacks_while_mint_holds_project_lock(harness, monkeypatch):
+    principal, machine = await harness.create_principal("mint-race")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    lock_project = session_credentials.lock_project
+    discover = session_registry._discover_allocation
+    mint_locked = asyncio.Event()
+    discovery_done = asyncio.Event()
+    release_mint = asyncio.Event()
+
+    async def hold_mint_lock(conn, project):
+        await lock_project(conn, project)
+        if not mint_locked.is_set():
+            mint_locked.set()
+            await release_mint.wait()
+
+    async def identify_discovery(conn, candidates, *args, **kwargs):
+        snapshot = await discover(conn, candidates, *args, **kwargs)
+        assert not conn.is_in_transaction()
+        assert len(candidates) > 1
+        discovery_done.set()
+        return snapshot
+
+    monkeypatch.setattr(session_credentials, "lock_project", hold_mint_lock)
+    monkeypatch.setattr(session_registry, "_discover_allocation", identify_discovery)
+    issuer = asyncio.create_task(harness.post("credentials", machine, session_nonce="launch"))
+    claimant = None
+    try:
+        await asyncio.wait_for(mint_locked.wait(), timeout=3)
+        claimant = asyncio.create_task(harness.claim(machine, session_nonce="launch"))
+        await asyncio.wait_for(discovery_done.wait(), timeout=3)
+        assert not claimant.done()
+        release_mint.set()
+        minted, claimed = await asyncio.wait_for(asyncio.gather(issuer, claimant), timeout=3)
+        assert minted.status_code == claimed.status_code == 200, (minted.text, claimed.text)
+        assert claimed.json()["seat"]
+        assert claimed.json()["raw_token"] != minted.json()["raw_token"]
+        stale = await harness.row(minted.json()["raw_token"])
+        assert not stale["active"]
+    finally:
+        release_mint.set()
+        for task in (issuer, claimant):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

@@ -9,6 +9,7 @@ shared ack-state, unable to wake each other.
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import pytest
 
@@ -1968,3 +1969,108 @@ async def test_provider_metadata_and_delivery(client, db_pool):
     assert entries[seat]["providers_seen"] == ["unknown"]
     assert {e["address"]: e["provider"] for e in register.json()["entries"]} == {
         original: "claude", seat: "unknown"}
+
+
+@pytest.mark.asyncio
+async def test_candidate_discovery_allows_same_project_release_before_claim_locks(
+    client, db_pool, monkeypatch,
+):
+    from server.config import settings
+    from server.services import session_registry
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    project = f"claim-plan-{uuid4().hex[:8]}"
+    preferred = f"{project}-codex-2"
+    occupied = await session_registry.seat_claim(
+        "departing", project, "codex", session_nonce="old", preferred_seat=preferred,
+    )
+    assert occupied["seat"] == preferred
+    response = await client.post("/memory/presence", json={
+        "identity": preferred, "project": project, "state": "running",
+        "provider": "codex", "session_nonce": "old",
+    })
+    assert response.status_code == 200, response.text
+    found = asyncio.Event()
+    resume = asyncio.Event()
+    discover = session_registry._discover_allocation
+
+    async def pause_after_read(conn, *args, **kwargs):
+        snapshot = await discover(conn, *args, **kwargs)
+        assert not conn.is_in_transaction()
+        assert preferred in snapshot.breathing
+        found.set()
+        await resume.wait()
+        return snapshot
+
+    monkeypatch.setattr(session_registry, "_discover_allocation", pause_after_read)
+    claimant = asyncio.create_task(session_registry.seat_claim(
+        "arriving", project, "codex", session_nonce="new", preferred_seat=preferred,
+    ))
+    try:
+        await asyncio.wait_for(found.wait(), timeout=3)
+        assert await asyncio.wait_for(session_registry.seat_release(
+            "departing", project, evidence="performed", session_nonce="old",
+        ), timeout=3) == preferred
+        resume.set()
+        result = await asyncio.wait_for(claimant, timeout=3)
+        assert result["seat"] == preferred
+        assert result["is_new"]
+        assert await db_pool.fetchval("""
+            SELECT metadata->>'session_nonce' FROM memories
+            WHERE scope = 'seat' AND project = $1 AND key = $2
+        """, project, f"seat/{preferred}") == "new"
+    finally:
+        resume.set()
+        if not claimant.done():
+            claimant.cancel()
+            await asyncio.gather(claimant, return_exceptions=True)
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", project)
+
+
+@pytest.mark.asyncio
+async def test_claim_rechecks_presence_added_after_candidate_discovery(client, db_pool, monkeypatch):
+    from server.config import settings
+    from server.services import session_registry
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    project = f"claim-beat-{uuid4().hex[:8]}"
+    preferred = f"{project}-codex-2"
+    planned = asyncio.Event()
+    resume = asyncio.Event()
+    discover = session_registry._discover_allocation
+
+    async def pause_after_read(conn, *args, **kwargs):
+        snapshot = await discover(conn, *args, **kwargs)
+        assert preferred not in snapshot.breathing
+        planned.set()
+        await resume.wait()
+        return snapshot
+
+    monkeypatch.setattr(session_registry, "_discover_allocation", pause_after_read)
+    claimant = asyncio.create_task(session_registry.seat_claim(
+        "arriving", project, "codex", session_nonce="new", preferred_seat=preferred,
+    ))
+    try:
+        await asyncio.wait_for(planned.wait(), timeout=3)
+        beat = await asyncio.wait_for(client.post("/memory/presence", json={
+            "identity": preferred, "project": project, "state": "running",
+            "provider": "codex", "session_nonce": "earlier",
+        }), timeout=3)
+        assert beat.status_code == 200, beat.text
+        resume.set()
+        result = await asyncio.wait_for(claimant, timeout=3)
+        assert result["seat"] != preferred
+        assert "heartbeating" in result["warning"]
+        assert not await db_pool.fetchval("""
+            SELECT EXISTS (SELECT 1 FROM memories WHERE scope = 'seat' AND key = $1)
+        """, f"seat/{preferred}")
+    finally:
+        resume.set()
+        if not claimant.done():
+            claimant.cancel()
+            await asyncio.gather(claimant, return_exceptions=True)
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $1", project)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", project)
