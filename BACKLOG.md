@@ -701,7 +701,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   Only a partial session-key scope change is affected; keep that in mind
   under SESSION-KEYS-ON-GATE-1. The design passed review on 2026-12-27:
   docs/design/session-binding-model.md, which conforms to
-  docs/design/spelling-registry.md. Next: PR 1 (a read-only census).
+  docs/design/spelling-registry.md. PR 1 (the read-only census, scripts/session-occupancy-census.py) merged 2026-12-27; on prod only 16 rows need a migration decision. Next: PR 2.
   · Status: OPEN (design accepted) · Root: session-key liveness · Found: source check
 
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
