@@ -9,6 +9,7 @@ short-circuited before it could record them.
 The ASGI scope shares request state with auth and the held wait, even
 when they finish in a different task.
 """
+import logging
 import time
 
 from starlette.requests import Request
@@ -25,9 +26,25 @@ from server.write_validation import (
     is_write_request,
 )
 
+logger = logging.getLogger(__name__)
+
+# nginx's status for "client closed the request"; the server did nothing wrong.
+CLIENT_CLOSED_REQUEST = 499
+
 # Client-supplied, so bounded before it reaches the table — an unbounded
 # header is a free write amplifier.
 _MAX_PROVENANCE = 64
+
+
+def log_client_closed_request(request: Request) -> None:
+    """One INFO line, no traceback — a hangup is not a server error."""
+    path = redact_tokens(redact_path(request.url.path))
+    parts = [request.method, path]
+    principal = getattr(request.state, "principal", None)
+    name = principal.get("name") if isinstance(principal, dict) else None
+    if name:
+        parts.append(f"principal={name}")
+    logger.info("client closed request %s", " ".join(parts))
 
 
 def provenance_project(request):

@@ -8,8 +8,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from server.auth import PrincipalAuthMiddleware
 from server.config import settings
@@ -309,9 +310,21 @@ app.add_middleware(
 # never reach a route (a rejected credential, a forged Host header), which an
 # inner middleware would never be handed. It reads request.state when the
 # response has finished, so being outermost costs no principal attribution.
-from server.request_logging import RequestLogMiddleware  # noqa: E402
+from server.request_logging import (  # noqa: E402
+    CLIENT_CLOSED_REQUEST,
+    RequestLogMiddleware,
+    log_client_closed_request,
+)
 
 app.add_middleware(RequestLogMiddleware)
+
+@app.exception_handler(ClientDisconnect)
+async def client_closed_request(request: Request, exc: ClientDisconnect):
+    # CLIENT-DISCONNECT-500-1: one handler for every route. A hangup while
+    # reading the body is not a server error — 499, one INFO line, no traceback.
+    log_client_closed_request(request)
+    return Response(status_code=CLIENT_CLOSED_REQUEST)
+
 
 @app.exception_handler(RequestValidationError)
 async def redact_validation_error(request: Request, exc: RequestValidationError):
