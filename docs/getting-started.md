@@ -70,8 +70,10 @@ Rules of thumb:
   and stored hashed.
   If every admin is later retired, the next start tries to create
   `_bootstrap` again; when the name or the token is already taken it creates
-  nothing and logs the recovery (rename the old row and/or set a new
-  `ENGRAM_API_TOKEN`, then restart).
+  nothing and logs the collision. If the token is already assigned and
+  the name is available, configure an unused `ENGRAM_API_TOKEN` and
+  restart. If the name is already taken, have the database operator
+  restore administrative access. Principal rename is currently unavailable.
 - Tokens live in config outside the repo (`~/.config/…`, env). **Never
   commit a token.**
 
