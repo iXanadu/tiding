@@ -611,14 +611,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
-- **UNSEATED-WAKE-SERVER-1** *(DEGRADING, found 2026-12-26)* The bridge no
-  longer starts a wake watcher while unseated, but the server still grants a
-  watch claim to any session key with namespace write, so an older bridge (or
-  a hand-run watcher) without a granted seat can still hold the project-wide
-  wake. Wanted: the watch-claim route refuses a session key that holds no
-  granted seat, with a clear code.
-  · Status: OPEN · Root: server watch_claim · Found: UNSEATED-HOLDS-WAKE-1 review
-
 - **PROJECT-SILO-1** *(DEGRADING, found 2026-12-24)* Project-scope memory is
   partitioned by harness: user_id is the harness login, so a PM on a
   different harness reads a months-old handoff, and 162 keys (26 of them

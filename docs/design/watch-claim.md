@@ -366,12 +366,16 @@ or no beats. The corpse's next beat reads `displaced` and it exits (the
 existing contract). Catch-up (P4) is unchanged: the successor emits from the
 corpse's `fetched_through`.
 
-**What does not change.** A claimant with no nonce, or a nonce the register
-does not recognize (hand-launched, AB-armed, pre-sweep bridge), falls
-through to the expiry / mute rules exactly as before — nothing that held a
-claim yesterday loses it to this branch. A claimant that IS the occupant can
-never be `held` by a stale watch; it can still be `held` by its own live
-watcher (same nonce), which is the one case that is correct.
+**Seat requirement.** For ordinary seats, a claim must supply a `seat_nonce`
+that matches the current occupancy in the register. A missing or mismatched
+nonce returns `watch_claim_unseated`. The shared `admin` role retains its
+per-host exemption. For ordinary seats, bridges before ad90882 (WATCH-CLAIM-4(b))
+send no `seat_nonce` and are refused, as is a hand-run watcher without
+`ENGRAM_SEAT_NONCE`.
+
+The current occupant can displace a prior occupant's watch immediately. A
+second watch claimant for the same occupant can still receive `held` while
+the incumbent is live.
 
 **Same-key restart.** Covered: the restarted bridge mints a new process nonce,
 re-claims the seat (newest-wins rewrites the row's nonce), spawns a watcher

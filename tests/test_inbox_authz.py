@@ -858,7 +858,8 @@ async def test_watch_wait_checks_write_access_and_rechecks_credentials(secured_i
     client, project, actors = secured_inbox
     seat = await claim(client, actors["holder"], claim_data(project))
     nonce = mint_nonce()
-    await watch_claim(seat, nonce, "bridge", "/tmp/p", [seat])
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", [seat],
+                      seat_nonce=claim_data(project)["session_nonce"])
     data = {"listen_set": [seat], "reader_identity": seat, "watch_nonce": nonce,
             "timeout_seconds": 300}
     path = "/memory/inbox/wait"

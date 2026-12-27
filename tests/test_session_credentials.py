@@ -1603,7 +1603,8 @@ async def test_warm_held_delivery_rechecks_after_revocation(
     data = {"listen_set": [seat], "reader_identity": seat, "timeout_seconds": 5}
     if early:
         nonce = mint_nonce()
-        await watch_claim(seat, nonce, "bridge", "/tmp/example", [seat])
+        await watch_claim(seat, nonce, "bridge", "/tmp/example", [seat],
+                          seat_nonce="epoch-one")
         data["watch_nonce"] = nonce
         headers["X-Watch-Ack"] = "early"
 

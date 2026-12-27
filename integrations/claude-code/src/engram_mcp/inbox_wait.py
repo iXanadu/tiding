@@ -1616,7 +1616,7 @@ class _WatchClaimState:
         Retry wait is the store's ``retry_after_seconds`` (capped at expiry,
         ~150s) so a dead holder is taken over inside one expiry, without
         dropping the FIFO or re-sending the estate-survey. Returns an EXIT_
-        code only for partial; None once we hold OR run unheld.
+        code for a refused claim; None once we hold OR run unheld.
         """
         import asyncio as _a
         while True:
@@ -1650,6 +1650,10 @@ class _WatchClaimState:
                 self.catch_up_after = r.get("catch_up_after")
                 self.seat_granted_at = _parse_ts(r.get("seat_granted_at"))
                 return None
+            if r.get("code") == "watch_claim_unseated":
+                # Use the supervisor's existing slow retry for a claim
+                # whose prerequisites have not been met.
+                return EXIT_PARTIAL_CLAIM
             if v == "partial-refused":
                 print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
                       file=sys.stderr, flush=True)

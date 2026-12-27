@@ -12,6 +12,8 @@ import uuid
 
 import pytest
 
+from server.services.session_registry import seat_claim, seat_release
+
 from server.services.watch_claim import (
     WATCH_EXPIRY_SECONDS,
     mint_nonce,
@@ -26,6 +28,14 @@ def _seat():
     return f"wcx-{uuid.uuid4().hex[:8]}-claude-2"
 
 
+async def _granted_seat():
+    project = f"wcx-{uuid.uuid4().hex[:8]}"
+    seat_nonce = mint_nonce()
+    grant = await seat_claim(session_key=project, project=project, provider="claude",
+                             session_nonce=seat_nonce, host="host")
+    return grant["seat"], seat_nonce
+
+
 def _ls(seat):
     # a realistic listen set: seat, lane, project channel
     lane = seat.rsplit("-", 1)[0]
@@ -35,13 +45,13 @@ def _ls(seat):
 
 @pytest.mark.asyncio
 async def test_claim_grant_and_second_arrival_held(db_pool):
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     n1, n2 = mint_nonce(), mint_nonce()
 
-    r1 = await watch_claim(seat, n1, "bridge", "/tmp/p", _ls(seat))
+    r1 = await watch_claim(seat, n1, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert r1["verdict"] == "granted"
 
-    r2 = await watch_claim(seat, n2, "ab", "/tmp/p", _ls(seat))
+    r2 = await watch_claim(seat, n2, "ab", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert r2["verdict"] == "held"
     # K1: the loser is TOLD to retry on a timer — the contract rides the
     # response, not prose. v1's exit-forever meant mail died with the holder.
@@ -76,10 +86,10 @@ async def test_beat_is_cas_stalled_holder_cannot_refresh_a_stolen_row(db_pool):
     v1's naive `UPDATE last_beat WHERE seat=` would refresh the row B just
     took, leaving BOTH believing they hold — double delivery. The CAS makes
     A's late beat match nothing and come back `displaced`."""
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     na, nb = mint_nonce(), mint_nonce()
 
-    assert (await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat)))["verdict"] == "granted"
+    assert (await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce))["verdict"] == "granted"
 
     # age A's beat past expiry (simulate the stall by rewriting last_beat)
     async with db_pool.acquire() as conn:
@@ -91,7 +101,7 @@ async def test_beat_is_cas_stalled_holder_cannot_refresh_a_stolen_row(db_pool):
             f"watch/{seat}", WATCH_EXPIRY_SECONDS + 30,
         )
 
-    rb = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
+    rb = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert rb["verdict"] == "granted" and rb.get("stolen"), "expiry steal failed"
 
     # A's late beat arrives — it must NOT refresh B's row
@@ -106,21 +116,21 @@ async def test_beat_is_cas_stalled_holder_cannot_refresh_a_stolen_row(db_pool):
 
 @pytest.mark.asyncio
 async def test_live_holder_cannot_be_stolen(db_pool):
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     na = mint_nonce()
-    await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat))
+    await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     await watch_beat(seat, na)  # fresh
 
-    rb = await watch_claim(seat, mint_nonce(), "ab", "/tmp/p", _ls(seat))
+    rb = await watch_claim(seat, mint_nonce(), "ab", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert rb["verdict"] == "held", "a beating holder was stolen from"
 
 
 @pytest.mark.asyncio
 async def test_same_instant_race_has_exactly_one_winner(db_pool):
     """The unique-key branch: N concurrent first claims, one grant."""
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     results = await asyncio.gather(*[
-        watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat))
+        watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
         for _ in range(6)
     ])
     verdicts = [r["verdict"] for r in results]
@@ -132,9 +142,9 @@ async def test_same_instant_race_has_exactly_one_winner(db_pool):
 async def test_release_is_cas_too(db_pool):
     """Releasing a watch someone else now holds would free THEIR claim —
     the same ghost class, on the way out."""
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     na, nb = mint_nonce(), mint_nonce()
-    await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat))
+    await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
 
     # steal after expiry
     async with db_pool.acquire() as conn:
@@ -143,7 +153,7 @@ async def test_release_is_cas_too(db_pool):
                to_jsonb((NOW() - make_interval(secs => $2))::text), false)
                WHERE key = $1""",
             f"watch/{seat}", WATCH_EXPIRY_SECONDS + 30)
-    await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
+    await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
 
     ra = await watch_release(seat, na)
     assert ra["verdict"] == "not-holder", "a displaced process released the successor's claim"
@@ -159,11 +169,11 @@ async def test_status_is_three_valued_and_unheld_is_not_dead(db_pool):
     """K3/I6: unheld is a state, not a verdict. A session may be running
     UNHELD legitimately (store unreachable at arm time); the register just
     never shows it as covered."""
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     assert (await watch_status(seat))["state"] == "unheld"
 
     n = mint_nonce()
-    await watch_claim(seat, n, "agent", "/tmp/p", _ls(seat))
+    await watch_claim(seat, n, "agent", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert (await watch_status(seat))["state"] == "covered"
 
     async with db_pool.acquire() as conn:
@@ -181,23 +191,45 @@ async def test_status_is_three_valued_and_unheld_is_not_dead(db_pool):
 
 @pytest.mark.asyncio
 async def test_endpoints_roundtrip(client, db_pool):
-    seat = _seat()
-    n = mint_nonce()
-    r = await client.post("/session/watch/claim", json={
-        "seat": seat, "nonce": n, "armed_by": "bridge",
+    project = f"roundtrip-{uuid.uuid4().hex[:8]}"
+    seat = f"{project}-codex-2"
+    seat_nonce, watch_nonce = mint_nonce(), mint_nonce()
+    body = {
+        "seat": seat, "nonce": watch_nonce, "armed_by": "bridge",
         "project_dir": "/tmp/p", "listen_set": _ls(seat),
-    })
-    assert r.status_code == 200 and r.json()["verdict"] == "granted"
+        "host": None, "seat_nonce": seat_nonce,
+    }
+    headers = {"X-Engram-Project": project, "X-Engram-Cwd": "/tmp/p"}
 
-    r2 = await client.post("/session/watch/beat", json={"seat": seat, "nonce": n})
+    async def claim_watch():
+        response = await client.post("/session/watch/claim", json=body, headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    refusal = await claim_watch()
+    assert refusal["code"] == "watch_claim_unseated"
+    assert "seat" in refusal["reason"]
+    assert (await watch_status(seat))["state"] == "unheld"
+
+    grant = await seat_claim(session_key=project, project=project, provider="codex",
+                             session_nonce=seat_nonce, host="host", preferred_seat=seat)
+    assert grant["seat"] == seat
+    assert (await claim_watch())["verdict"] == "granted"
+    assert (await claim_watch())["verdict"] == "held"
+
+    r2 = await client.post("/session/watch/beat", json={"seat": seat, "nonce": watch_nonce})
     assert r2.json()["verdict"] == "holder"
 
     r3 = await client.get(f"/session/watch/status?seat={seat}")
     assert r3.json()["state"] == "covered"
 
-    r4 = await client.post("/session/watch/release", json={"seat": seat, "nonce": n})
+    r4 = await client.post("/session/watch/release", json={"seat": seat, "nonce": watch_nonce})
     assert r4.json()["verdict"] == "released"
     assert (await client.get(f"/session/watch/status?seat={seat}")).json()["state"] == "unheld"
+
+    assert (await claim_watch())["verdict"] == "granted"
+    await seat_release(session_key=project, project=project, evidence="performed")
+    assert (await claim_watch())["code"] == "watch_claim_unseated"
 
 
 # ─── step 5: delivery-liveness displacement (K2, the monopoly kill) ─────────
@@ -216,9 +248,9 @@ async def test_a_beating_but_mute_holder_is_displaceable(client, db_pool, renew_
     FETCHES looked exactly like coverage (huddle-fast, DM-deaf), and a naive
     exclusive claim would have LOCKED OUT the working watcher behind it."""
     from server.services.watch_claim import MUTE_GRACE_SECONDS
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     na, nb = mint_nonce(), mint_nonce()
-    assert (await watch_claim(seat, na, "ab", "/tmp/p", _ls(seat)))["verdict"] == "granted"
+    assert (await watch_claim(seat, na, "ab", "/tmp/p", _ls(seat), seat_nonce=seat_nonce))["verdict"] == "granted"
 
     mid = await _send_mail(client, seat)   # …mail arrives…
     # …and outwaits the mute grace with fetched_through never advancing
@@ -240,7 +272,7 @@ async def test_a_beating_but_mute_holder_is_displaceable(client, db_pool, renew_
         assert mid in [m["id"] for m in response.json()["messages"]]
     else:
         await watch_beat(seat, na)
-    rb = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
+    rb = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert rb["verdict"] == "granted" and rb.get("stolen"), (
         "a beating-but-mute holder kept its monopoly — K2 regression: the "
         "working watcher stays locked out behind a healthy-looking corpse"
@@ -254,9 +286,9 @@ async def test_a_holder_that_fetches_is_not_displaceable(client, db_pool):
     proof of delivery — a working holder must never be stolen from."""
     from datetime import datetime, timedelta, timezone
     from server.services.watch_claim import MUTE_GRACE_SECONDS
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     na = mint_nonce()
-    await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat))
+    await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
 
     mid = await _send_mail(client, seat)
     async with db_pool.acquire() as conn:
@@ -268,7 +300,7 @@ async def test_a_holder_that_fetches_is_not_displaceable(client, db_pool):
     now_iso = datetime.now(timezone.utc).isoformat()
     assert (await watch_beat(seat, na, fetched_through=now_iso))["verdict"] == "holder"
 
-    rb = await watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat))
+    rb = await watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert rb["verdict"] == "held", (
         "a DELIVERING holder was stolen from — fetched_through is not being "
         "honored, so every busy watcher is now displaceable"
@@ -282,12 +314,12 @@ async def test_held_retry_after_tracks_holder_expiry_not_flat(db_pool):
     in a flat EXPIRY (150s) and sat uncovered 3.5 minutes over a claim that
     was stealable 8s later. `retry_after_seconds` must be the time until the
     holder is stealable — floored, and never above EXPIRY."""
-    seat = _seat()
+    seat, seat_nonce = await _granted_seat()
     na, nb = mint_nonce(), mint_nonce()
-    assert (await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat)))["verdict"] == "granted"
+    assert (await watch_claim(seat, na, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce))["verdict"] == "granted"
 
     # fresh holder: retry is (close to) the full window, never above it
-    r_fresh = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
+    r_fresh = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert r_fresh["verdict"] == "held"
     assert WATCH_EXPIRY_SECONDS - 10 <= r_fresh["retry_after_seconds"] <= WATCH_EXPIRY_SECONDS
 
@@ -300,7 +332,7 @@ async def test_held_retry_after_tracks_holder_expiry_not_flat(db_pool):
                WHERE key = $1""",
             f"watch/{seat}", WATCH_EXPIRY_SECONDS - 10,
         )
-    r_late = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
+    r_late = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert r_late["verdict"] == "held"
     assert 5 <= r_late["retry_after_seconds"] <= 20, r_late
 
@@ -313,7 +345,7 @@ async def test_held_retry_after_tracks_holder_expiry_not_flat(db_pool):
                WHERE key = $1""",
             f"watch/{seat}", WATCH_EXPIRY_SECONDS + 5,
         )
-    r_steal = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat))
+    r_steal = await watch_claim(seat, nb, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     assert r_steal["verdict"] == "granted" and r_steal.get("stolen")
 
 
@@ -324,9 +356,8 @@ async def test_claim_follows_the_seat_occupants_watcher_displaces_a_corpse_at_on
     the authority on who occupies the name (per-process session_nonce,
     refreshed on every re-claim). The occupant's watcher — the one carrying
     the register's CURRENT nonce — displaces an incumbent watch that does not
-    carry it immediately, beats or no beats. A claimant the register does not
-    recognize as the occupant still waits out the old rules."""
-    from server.services.session_registry import seat_claim
+    carry it immediately, beats or no beats. The register refuses a claimant
+    that cannot identify the current occupant."""
     proj = f"wcfs{uuid.uuid4().hex[:8]}"
     key = f"wcfs-key-{uuid.uuid4().hex[:8]}"
     # Incarnation 1 of a session: seat row nonce n1; its watcher claims with it.
@@ -345,12 +376,12 @@ async def test_claim_follows_the_seat_occupants_watcher_displaces_a_corpse_at_on
     assert ra["verdict"] == "granted"
     await watch_beat(seat, wa)  # the corpse keeps beating (hard-killed bridge, live watcher)
     try:
-        # A stranger (no nonce / wrong nonce) is still held by a beating holder.
+        # A stranger (no nonce / wrong nonce) has no grant for this seat.
         rs = await watch_claim(seat, mint_nonce(), "ab", "/tmp/p", _ls(seat))
-        assert rs["verdict"] == "held"
+        assert rs["code"] == "watch_claim_unseated"
         rs = await watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat),
                                seat_nonce="not-the-occupant")
-        assert rs["verdict"] == "held"
+        assert rs["code"] == "watch_claim_unseated"
         # Incarnation 2: same session restarted (new process nonce) re-claims the
         # seat — SEAT-9 newest-wins rewrites the register's nonce.
         n2 = "n2-" + uuid.uuid4().hex[:6]
@@ -386,9 +417,7 @@ async def test_claim_follows_the_seat_occupants_watcher_displaces_a_corpse_at_on
 @pytest.mark.asyncio
 async def test_status_names_the_holding_sessions_key(db_pool):
     """WORKER-MAIL-CLAIM-KEY-1: status carries the session_key of the register
-    row the claim was armed for; a claim without that row's nonce gives None,
-    never another occupant's key."""
-    from server.services.session_registry import seat_claim
+    row the claim was armed for. A mismatched nonce cannot hold a claim."""
     proj = f"wcsk{uuid.uuid4().hex[:8]}"
     key = f"wcsk-key-{uuid.uuid4().hex[:8]}"
     seat = (await seat_claim(session_key=key, project=proj, provider="codex",
@@ -404,9 +433,10 @@ async def test_status_names_the_holding_sessions_key(db_pool):
 
         await watch_release(seat, w)
         w = mint_nonce()
-        await watch_claim(seat, w, "bridge", "/tmp/p", _ls(seat), seat_nonce="another-process")
-        st = await watch_status(seat)
-        assert st["state"] == "covered" and st["session_key"] is None
+        refused = await watch_claim(seat, w, "bridge", "/tmp/p", _ls(seat),
+                                    seat_nonce="another-process")
+        assert refused["code"] == "watch_claim_unseated"
+        assert (await watch_status(seat))["state"] == "unheld"
     finally:
         await watch_release(seat, w)
 
@@ -424,8 +454,9 @@ async def _age_watch(pool, seat, seconds):
 
 
 async def test_wait_without_nonce_leaves_explicit_beats_in_charge(client):
-    seat, nonce = _seat(), mint_nonce()
-    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    seat, seat_nonce = await _granted_seat()
+    nonce = mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     before = await watch_status(seat)
     response = await client.post("/memory/inbox/wait", json={
         "listen_set": _ls(seat), "reader_identity": seat, "timeout_seconds": 0})
@@ -441,8 +472,9 @@ async def test_wait_without_nonce_leaves_explicit_beats_in_charge(client):
 async def test_wait_renews_on_entry_and_every_refresh(client, db_pool, monkeypatch):
     from server.routers import memory
 
-    seat, nonce = _seat(), mint_nonce()
-    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    seat, seat_nonce = await _granted_seat()
+    nonce = mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     clock = 0
     before_tick = (await watch_status(seat))["last_beat"]
 
@@ -474,13 +506,12 @@ async def test_wait_renews_on_entry_and_every_refresh(client, db_pool, monkeypat
 @pytest.mark.parametrize("loss", ["expired", "released", "stolen"])
 async def test_wait_stops_on_next_tick_after_claim_loss(client, db_pool, monkeypatch, loss):
     from server.routers import memory
-    from server.services.session_registry import seat_claim
 
     occupant, nonce = mint_nonce(), mint_nonce()
     project = "wait" + uuid.uuid4().hex[:8]
-    seat = (await seat_claim(session_key=project, project=project, provider="claude",
-                             session_nonce=occupant, host="h"))["seat"]
-    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    seat_args = dict(session_key=project, project=project, provider="claude", host="h")
+    seat = (await seat_claim(**seat_args, session_nonce=occupant))["seat"]
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat), seat_nonce=occupant)
     clock = 0
     after_loss = None
 
@@ -492,8 +523,10 @@ async def test_wait_stops_on_next_tick_after_claim_loss(client, db_pool, monkeyp
         elif loss == "released":
             await watch_release(seat, nonce)
         else:
+            successor = mint_nonce()
+            assert (await seat_claim(**seat_args, session_nonce=successor))["seat"] == seat
             result = await watch_claim(seat, mint_nonce(), "bridge", "/tmp/p", _ls(seat),
-                                       seat_nonce=occupant)
+                                       seat_nonce=successor)
             assert result["displaced_reason"] == "claim-follows-seat"
         after_loss = await watch_status(seat)
         clock += delay
@@ -520,8 +553,9 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
     from server.main import app
     from server.routers import memory
 
-    seat, nonce = _seat(), mint_nonce()
-    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat))
+    seat, seat_nonce = await _granted_seat()
+    nonce = mint_nonce()
+    await watch_claim(seat, nonce, "bridge", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
     initial = await watch_status(seat)
     incoming = asyncio.Queue()
     incoming.put_nowait({"type": "http.request", "body": json.dumps(_wait_payload(seat, nonce)).encode()})
@@ -569,7 +603,6 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_watch_grant_tracks_seat_incarnation(db_pool):
-    from server.services.session_registry import seat_claim, seat_release
 
     project = f"grant{uuid.uuid4().hex[:8]}"
     args = dict(session_key=project, project=project, provider="codex", host="h")
@@ -584,9 +617,9 @@ async def test_watch_grant_tracks_seat_incarnation(db_pool):
 
     try:
         stranger = await claim(second)
-        assert "seat_granted_at" not in stranger
+        assert stranger["code"] == "watch_claim_unseated"
         grant = await claim(first)
-        assert grant["stolen"]
+        assert grant["verdict"] == "granted"
         start = grant["seat_granted_at"]
         await seat_claim(**args, session_nonce=first)
         await watch_release(seat, watcher)

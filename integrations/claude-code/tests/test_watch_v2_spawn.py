@@ -85,6 +85,29 @@ async def test_claim_state_retries_on_held_and_stops_on_partial():
 
 
 @pytest.mark.asyncio
+async def test_unseated_claim_exits_quietly_on_first_response(capsys):
+    from engram_mcp.inbox_wait import EXIT_PARTIAL_CLAIM
+    from engram_mcp.server import next_watcher_respawn
+
+    class UnseatedClient:
+        calls = 0
+
+        async def watch_claim(self, **kwargs):
+            self.calls += 1
+            assert self.calls == 1
+            return {"verdict": "unseated-refused", "code": "watch_claim_unseated"}
+
+    client = UnseatedClient()
+    state = _WatchClaimState("proj-claude-2")
+    code = await state.acquire(client, "/tmp", ["proj-claude-2"])
+    assert code == EXIT_PARTIAL_CLAIM
+    assert client.calls == 1
+    assert not state.held and not state.unheld_mode
+    assert capsys.readouterr().err == ""
+    assert next_watcher_respawn(code, 0)[0] == 300
+
+
+@pytest.mark.asyncio
 async def test_claim_api_unreachable_runs_unheld_not_dead():
     """K3: the repair crew's case. Claim API down → run UNHELD, and beats
     report holder (emission is legitimate) without ever touching the API."""
