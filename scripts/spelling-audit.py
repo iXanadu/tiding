@@ -70,7 +70,8 @@ def main() -> None:
         sys.exit(exc.exit_code)
     report = asyncio.run(connect_and_audit(*timeouts))
     if args.json:
-        print(json.dumps(report, indent=2, default=str))
+        output = json.dumps(report, ensure_ascii=True, indent=2, default=str)
+        print(output.replace("\x7f", r"\u007f"))
     else:
         sys.stdout.write(format_audit_text(report))
 

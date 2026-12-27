@@ -60,7 +60,6 @@ EXPECTED_COUNTS = {
     "normalized_duplicate_rows": 7,
     "malformed_seat_rows": 1,
     "source_policy_rows": 12,
-    "seat_precedence_rows": 10,
     "ambiguous_live_seat_rows": 2,
 }
 

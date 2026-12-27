@@ -369,7 +369,7 @@ def source_policy_violation(kind: str, raw: str | None) -> bool:
 def summarize_audit(rows) -> dict:
     """Counts and families from the design audit. Spellings and ids only."""
     evidence = [_evidence(row) for row in rows]
-    _annotate_seat_collisions(evidence)
+    live_durable_rows = _annotate_seat_collisions(evidence)
     multi: dict[str, dict] = {}
     mixed: dict[str, dict] = {}
     unresolved: dict[str, dict] = {}
@@ -380,7 +380,6 @@ def summarize_audit(rows) -> dict:
     out_of_grammar: list[dict] = []
     malformed_seats: list[dict] = []
     source_policy: list[dict] = []
-    seat_precedence: list[dict] = []
     ambiguous_live: list[dict] = []
     kind_totals: dict[str, int] = {}
 
@@ -398,8 +397,6 @@ def summarize_audit(rows) -> dict:
             holder_problems.append(item)
         if item["hostless"]:
             hostless.append(item)
-        if item["seat_precedence"]:
-            seat_precedence.append(item)
         if item["ambiguous_live_seat"]:
             ambiguous_live.append(item)
         if item["invalid"] or item["malformed_seat_key"]:
@@ -426,7 +423,7 @@ def summarize_audit(rows) -> dict:
             "hostless_claimants": len(hostless),
             "malformed_seat_rows": len(malformed_seats),
             "source_policy_rows": len(source_policy),
-            "seat_precedence_rows": len(seat_precedence),
+            "live_durable_seat_rows": len(live_durable_rows),
             "ambiguous_live_seat_rows": len(ambiguous_live),
             "by_kind": kind_totals,
         },
@@ -441,7 +438,7 @@ def summarize_audit(rows) -> dict:
         "hostless_claimants": hostless,
         "malformed_seats": malformed_seats,
         "source_policy": source_policy,
-        "seat_precedence": seat_precedence,
+        "live_durable_seats": live_durable_rows,
         "ambiguous_live_seats": ambiguous_live,
         "out_of_grammar": out_of_grammar,
         "rows": evidence,
@@ -473,7 +470,7 @@ def format_audit_text(report: dict) -> str:
         f"  hostless_claimants: {counts['hostless_claimants']}",
         f"  malformed_seat_rows: {counts['malformed_seat_rows']}",
         f"  source_policy_rows: {counts['source_policy_rows']}",
-        f"  seat_precedence_rows: {counts['seat_precedence_rows']}",
+        f"  live_durable_seat_rows: {counts['live_durable_seat_rows']}",
         f"  ambiguous_live_seat_rows: {counts['ambiguous_live_seat_rows']}",
     ]
     for kind, total in sorted(counts.get("by_kind", {}).items()):
@@ -488,7 +485,7 @@ def format_audit_text(report: dict) -> str:
     _emit_row_section(lines, "hostless claimants", report["hostless_claimants"])
     _emit_row_section(lines, "malformed seats", report["malformed_seats"])
     _emit_row_section(lines, "source-policy violations", report["source_policy"])
-    _emit_row_section(lines, "seat-precedence conflicts", report["seat_precedence"])
+    _emit_row_section(lines, "live and durable seat rows", report["live_durable_seats"])
     _emit_row_section(lines, "ambiguous live seats", report.get("ambiguous_live_seats") or [])
     _emit_row_section(lines, "out-of-grammar values", report["out_of_grammar"])
     return "\n".join(lines) + "\n"
@@ -539,7 +536,6 @@ def _evidence(row) -> dict:
         "source_policy_violation": message is not None,
         "source_policy_message": message,
         "duplicate_seat_route": False,
-        "seat_precedence": False,
         "ambiguous_live_seat": False,
     }
 
@@ -596,7 +592,7 @@ def _row_line(item: dict) -> str:
         "normalized_duplicate", "family_owners", "family_null_holders",
         "family_unresolved_holders", "family_mixed_holders", "kind_total",
         "hostless", "malformed_seat_key", "source_policy_violation",
-        "source_policy_message", "duplicate_seat_route", "seat_precedence",
+        "source_policy_message", "duplicate_seat_route",
         "ambiguous_live_seat",
     )
     return " ".join(
@@ -609,38 +605,31 @@ _ESCAPE_ORDINALS = (
 )
 
 
-def _annotate_seat_collisions(evidence: list[dict]) -> None:
+def _annotate_seat_collisions(evidence: list[dict]) -> list[dict]:
+    """Mark seat collisions and return raw rows that share an exact live/durable key."""
     by_fold: dict[tuple, list[dict]] = defaultdict(list)
     by_raw: dict[tuple, list[dict]] = defaultdict(list)
     for item in evidence:
-        if item["kind"] not in ("live-seat", "durable-seat") or item["invalid"]:
+        if item["kind"] not in ("live-seat", "durable-seat"):
             continue
-        by_fold[(item["namespace"], item["project"], item["full_key"])].append(item)
         by_raw[(item["namespace"], item["project"], item["spelling"])].append(item)
+        if not item["invalid"]:
+            by_fold[(item["namespace"], item["project"], item["full_key"])].append(item)
     for group in by_fold.values():
         if len({item["spelling"] for item in group}) > 1:
             for item in group:
                 item["normalized_duplicate"] = True
                 item["duplicate_seat_route"] = True
+    paired_rows = []
+    raw_fields = ("kind", "row_ref", "namespace", "project", "spelling", "holder_spelling", "blocked")
     for group in by_raw.values():
         lives = [item for item in group if item["kind"] == "live-seat"]
-        durables = [item for item in group if item["kind"] == "durable-seat"]
-        if len(lives) > 1:
+        if len(lives) > 1 and not lives[0]["invalid"]:
             for item in lives:
                 item["ambiguous_live_seat"] = True
-        if not lives or not durables:
-            continue
-        # Record the raw conditions of the durable/live join in held_addresses.
-        if any(
-            durable["blocked"] or (
-                durable["holder_spelling"] is not None
-                and durable["holder_spelling"] != live["holder_spelling"]
-            )
-            for live in lives
-            for durable in durables
-        ):
-            for item in group:
-                item["seat_precedence"] = True
+        if lives and any(item["kind"] == "durable-seat" for item in group):
+            paired_rows.extend({field: item[field] for field in raw_fields} for item in group)
+    return paired_rows
 
 
 def _format_field(value) -> str:

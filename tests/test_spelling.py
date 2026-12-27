@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -46,6 +47,7 @@ from server.services.spelling import (
     validate_timeouts,
 )
 from tests.spelling_fixture import (
+    DEL_ALIAS,
     EXPECTED_COUNTS,
     FULLWIDTH_K,
     HOSTED_BLOCKED_HOST,
@@ -374,7 +376,7 @@ async def audit_fixture_conn(db_test_target):
 
 
 @pytest.mark.asyncio
-async def test_audit_fixture_counts_and_read_only(audit_fixture_conn):
+async def test_audit_fixture_counts_and_read_only(audit_fixture_conn, db_test_target):
     conn = audit_fixture_conn
     await install_fixture(conn)
     before = await snapshot_inventory(conn)
@@ -409,40 +411,30 @@ async def test_audit_fixture_counts_and_read_only(audit_fixture_conn):
     ]
     assert {item["kind"] for item in mix} == {"live-seat", "durable-seat"}
     assert {item["owner"] for item in mix} == {str(ID_HOSTLESS), "unresolved"}
-    assert all(item["seat_precedence"] for item in mix)
-    casechair = [
-        item for item in report["rows"]
-        if item["spelling"] == CASE_SEAT and item["kind"] in ("live-seat", "durable-seat")
-    ]
-    assert {item["holder_spelling"] for item in casechair} == {"hostless", "HOSTLESS"}
-    assert all(item["seat_precedence"] for item in casechair)
-    ghostpair = [
-        item for item in report["rows"]
-        if item["spelling"] == GHOST_PAIR_SEAT and item["kind"] in ("live-seat", "durable-seat")
-    ]
-    assert {item["holder_spelling"] for item in ghostpair} == {"ghost-a", "ghost-b"}
-    assert all(item["seat_precedence"] for item in ghostpair)
-    nullcontrol = [
-        item for item in report["rows"]
-        if item["spelling"] == NULL_CONTROL_SEAT and item["kind"] in ("live-seat", "durable-seat")
-    ]
-    assert any(item["kind"] == "durable-seat" and item["holder_spelling"] is None for item in nullcontrol)
-    assert all(not item["seat_precedence"] for item in nullcontrol)
-    nullblocked = [
-        item for item in report["seat_precedence"]
-        if item["spelling"] == NULL_BLOCKED_SEAT
-    ]
-    assert {item["kind"] for item in nullblocked} == {"live-seat", "durable-seat"}
-    durable_block = next(item for item in nullblocked if item["kind"] == "durable-seat")
-    assert durable_block["holder_spelling"] is None
-    assert durable_block["blocked"] is True
+    paired_rows = report["live_durable_seats"]
+    assert report["counts"]["live_durable_seat_rows"] == len(paired_rows)
+    expected_pairs = {
+        "mixchair": ("hostless", "ghost-holder", False),
+        CASE_SEAT: ("hostless", "HOSTLESS", False),
+        GHOST_PAIR_SEAT: ("ghost-a", "ghost-b", False),
+        NULL_CONTROL_SEAT: ("hostless", None, False),
+        NULL_BLOCKED_SEAT: ("hostless", None, True),
+    }
+    for seat, (live_holder, durable_holder, durable_blocked) in expected_pairs.items():
+        pair = [item for item in paired_rows if item["spelling"] == seat]
+        assert len(pair) == 2
+        by_kind = {item["kind"]: item for item in pair}
+        assert by_kind["live-seat"]["holder_spelling"] == live_holder
+        assert by_kind["durable-seat"]["holder_spelling"] == durable_holder
+        assert by_kind["durable-seat"]["blocked"] is durable_blocked
+        assert len({(item["namespace"], item["project"], item["spelling"]) for item in pair}) == 1
+        assert all("seat_precedence" not in item for item in pair)
     twins = [
         item for item in report["rows"]
         if item["spelling"] == TWIN_SEAT and item["kind"] == "live-seat"
     ]
     assert len(twins) == 2
     assert all(item["ambiguous_live_seat"] for item in twins)
-    assert all(not item["seat_precedence"] for item in twins)
     padded = next(item for item in report["rows"] if item["spelling"] == PADDED_ROLE)
     assert padded["source_policy_violation"] is False
     plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
@@ -493,7 +485,32 @@ async def test_audit_fixture_counts_and_read_only(audit_fixture_conn):
     assert blocked["owner"] is None
 
     text = format_audit_text(report)
-    dumped = json.dumps(report, default=str)
+    cli_target = {**db_test_target, "database": await conn.fetchval("SELECT current_database()")}
+    result = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "spelling-audit.py"), "--json"],
+        cwd=REPO,
+        env={
+            **os.environ,
+            "ENGRAM_DB_HOST": cli_target["host"],
+            "ENGRAM_DB_PORT": str(cli_target["port"]),
+            "ENGRAM_DB_USER": cli_target["user"],
+            "ENGRAM_DB_PASSWORD": cli_target["password"] or "",
+            "ENGRAM_DB_NAME": cli_target["database"],
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    dumped = result.stdout
+    decoded = json.loads(dumped)
+    assert any(item["spelling"] == DEL_ALIAS for item in decoded["rows"])
+    assert decoded["live_durable_seats"] == paired_rows
+    assert "seat_precedence" not in decoded
+    for escaped in (r"\u007f", r"\u0085", r"\u2028", r"\u2029"):
+        assert escaped in dumped
+        assert chr(int(escaped[2:], 16)) not in dumped
+    assert "live and durable seat rows" in text
     for item in report["rows"]:
         encoded_ref = json.dumps(str(item["row_ref"]))
         assert encoded_ref in text
