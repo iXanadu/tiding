@@ -677,8 +677,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   The design passed review on 2026-12-27: docs/design/spelling-registry.md.
   PR 1a (the normalizer plus a raw-inventory audit, scripts/spelling-audit.py)
   merged 2026-12-27, and PR 1b (routing impact through the live inbox_authz
-  entry point) the same day. Next: PR 2 (the enforcement cutover).
-  · Status: OPEN (design accepted; PR 2 next) · Root: principal rename · Found: test pass and review
+  entry point) the same day. Its prod preflight led to design amendment 1
+  (a dotted-domain alias is its own family; the owner relay is preserved).
+  Next: PR 1c (move the audit and preflight onto the amended family key),
+  then PR 2 (the enforcement cutover).
+  · Status: OPEN (design amended; PR 1c next) · Root: principal rename · Found: test pass and review
 
 - **INBOX-PLAN-TEST-GENERIC-1** *(DEGRADING, found 2026-12-27)* The inbox
   authz plan test (tests/test_inbox_authz_sql.py) EXPLAINs an outer prepared
