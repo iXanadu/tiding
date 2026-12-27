@@ -1417,3 +1417,23 @@ async def test_o2_from_project_absent_header_serves_none(client):
     })
     msgs = [m for m in r.json()["messages"] if m["to"] == "o2probe-legacy"]
     assert msgs and msgs[0]["from_project"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_in_input", [True, False])
+async def test_validation_response_preserves_error_detail(client, token_in_input):
+    token = "engram_" + "fixture-token_123"
+    value = f"before {token} after" if token_in_input else "before ordinary text after"
+    response = await client.post(
+        "/memory/search",
+        json={"namespace": "test", "query": "sample", "limit": {"label": value}},
+    )
+
+    assert response.status_code == 422
+    expected = "before <redacted> after" if token_in_input else value
+    assert response.json() == {"detail": [{
+        "type": "int_type",
+        "loc": ["body", "limit"],
+        "msg": "Input should be a valid integer",
+        "input": {"label": expected},
+    }]}

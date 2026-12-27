@@ -679,14 +679,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   errors on exempt paths.
   · Status: OPEN · Root: service-sender fence · Found: source review
 
-- **TOKEN-ECHO-1** *(DEGRADING, found 2026-12-22 by a test pass)* A
-  bearer token can be echoed back in two places: a 422 validation error
-  that repeats malformed request input, and the auth-failure log line when
-  a token is put in the request path. Neither is the normal client path.
-  Fix: redact token-shaped values in validation errors and in the logged
-  path.
-  · Status: OPEN · Root: write validation / auth logging · Found: test pass
-
 - **SESSION-KEYS-ON-GATE-1** *(BLOCKING for turning session keys on;
   measured 2026-12-23)* Before adding a machine key to
   `ENGRAM_SESSION_KEYS_SCOPE`, verify that each launcher supplies a unique

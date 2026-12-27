@@ -4,8 +4,11 @@ from contextlib import asynccontextmanager
 from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server.auth import PrincipalAuthMiddleware
@@ -33,7 +36,7 @@ from server.services.cleanup_task import (
     seat_sweep_loop,
 )
 from server.standby import StandbyMiddleware, standby_lifespan
-from server.token_format import contains_raw_token
+from server.token_format import contains_raw_token, redact_tokens
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper()),
@@ -304,12 +307,22 @@ from server.request_logging import RequestLogMiddleware  # noqa: E402
 
 app.add_middleware(RequestLogMiddleware)
 
+@app.exception_handler(RequestValidationError)
+async def redact_validation_error(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": redact_tokens(jsonable_encoder(exc.errors()))},
+    )
+
+
 @app.exception_handler(StarletteHTTPException)
 async def report_session_ceiling(request: Request, exc: StarletteHTTPException):
     if isinstance(exc.detail, dict) and exc.detail.get("code") == "session_key_child_ceiling":
         route = request.scope["route"]
         policy = inbox_decision(route.path, getattr(request.state, "principal", None))
         policy.observe_session("session_child_ceiling")
+    if exc.status_code == 422:
+        exc = StarletteHTTPException(422, redact_tokens(exc.detail), exc.headers)
     return await http_exception_handler(request, exc)
 
 
