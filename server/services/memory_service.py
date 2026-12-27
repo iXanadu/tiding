@@ -41,6 +41,29 @@ INBOX_STALE_AFTER_HOURS = 72
 INBOX_OPEN = "open"
 INBOX_RESOLVED = "resolved"
 INBOX_SUPERSEDED = "superseded"
+INBOX_UNARCHIVED_SQL = "COALESCE((metadata->>'archived')::bool, false) = false"
+
+
+def inbox_open_sql(status_param: str) -> str:
+    """Missing status is open. Preserve the planner's status selectivity."""
+    return f"COALESCE(metadata->>'status' = {status_param}, true)"
+
+
+async def inbox_open_counts_by_address(conn) -> dict[str, int]:
+    """Count exact stored destinations without loading any message content."""
+    rows = await conn.fetch(
+        f"""
+        SELECT user_id, count(*) AS open
+        FROM memories
+        WHERE namespace = $1 AND scope = $2 AND {INBOX_UNARCHIVED_SQL}
+          AND {inbox_open_sql("$3")}
+        GROUP BY user_id
+        """,
+        INBOX_NAMESPACE, INBOX_SCOPE, INBOX_OPEN,
+    )
+    return {row["user_id"]: row["open"] for row in rows}
+
+
 # Marker recorded as resolved_by when the background stale-sweep drains a
 # read-but-unresolved message — distinguishes a policy drain from a human/agent
 # resolve in the audit trail.
@@ -1911,12 +1934,12 @@ async def inbox_list_page(
                       AND scope = $2
                       AND user_id = addr
                       {sender_clause}
-                      AND COALESCE((metadata->>'archived')::bool, false) = false
+                      AND {INBOX_UNARCHIVED_SQL}
                       AND (
                           $7::bool
                           -- Coalescing the text before comparison makes Postgres
                           -- underestimate open mail and sort whole mailboxes.
-                          OR COALESCE(metadata->>'status' = $8, true)
+                          OR {inbox_open_sql("$8")}
                       )
                       AND (
                           NOT $4::bool
