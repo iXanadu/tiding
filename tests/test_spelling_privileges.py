@@ -30,7 +30,10 @@ async def test_registry_guards_under_runtime_grants(db_test_target):
             target = {**target, "database": database}
             runtime_conn = await asyncpg.connect(**target)
             try:
-                await runtime_conn.execute("CREATE EXTENSION vector; CREATE EXTENSION pg_trgm")
+                await runtime_conn.execute("""
+                    CREATE EXTENSION IF NOT EXISTS vector;
+                    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+                """)
                 await runtime_conn.execute(f"GRANT USAGE, CREATE ON SCHEMA public TO {OWNER}")
                 maintenance = await asyncpg.connect(**{
                     **target,
