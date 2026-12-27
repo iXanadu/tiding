@@ -905,6 +905,18 @@ async def test_no_session_key_retries_instead_of_latching(monkeypatch):
 @pytest.mark.parametrize("error", [
     RuntimeError("server exploded"),
     httpx.ConnectError("connection refused"),
+    httpx.HTTPStatusError(
+        "403: session key refused",
+        request=httpx.Request("POST", "/session/claim"),
+        response=httpx.Response(403, json={"detail": {"code": "session_key_binding_mismatch"}}),
+    ),
+    httpx.HTTPStatusError(
+        "403: try again later",
+        request=httpx.Request("POST", "/session/claim"),
+        response=httpx.Response(403, json={"detail": {"code": "claim_retry_later"}}),
+    ),
+    httpx.HTTPStatusError("409: conflict", request=httpx.Request("POST", "/session/claim"),
+                          response=httpx.Response(409)),
     httpx.HTTPStatusError("500: unavailable", request=httpx.Request("POST", "/session/claim"),
                           response=httpx.Response(500)),
 ])
@@ -939,6 +951,73 @@ async def test_persistent_claim_failure_surfaces_once(monkeypatch, error):
         "the bare except used to swallow the reason; the banner must carry it"
     )
     assert srv._seat_claim_health_banner() == "", "once means once"
+
+
+@pytest.mark.parametrize(
+    ("assignment", "detail"),
+    [
+        (None, "Principal 'reader' lacks write access to namespace 'fleet'."),
+        (("proj-codex-2", "launcher"), {"code": "namespace_write_denied"}),
+    ],
+    ids=["desktop", "launcher"],
+)
+async def test_namespace_write_denial_stops_claims_until_explicit_grant(
+    monkeypatch, mock_api, assignment, detail
+):
+    from engram_mcp import client as client_mod
+    from engram_mcp import server as srv
+
+    seat = "proj-codex-2"
+    launcher = srv._LauncherSeat("test-key", seat, "codex", "proj") if assignment else None
+    monkeypatch.setattr(client_mod, "_AUTH_FAILURES", 0)
+    monkeypatch.setattr(srv.session_identity, "ASSIGNMENT", assignment)
+    monkeypatch.setattr(srv.session_identity, "ASSIGNMENT_REFUSAL", None)
+    monkeypatch.setattr(srv.session_identity, "_SESSION_SEAT", None)
+    monkeypatch.setattr(srv.session_identity, "resolve_session_key", lambda: "test-key")
+    monkeypatch.setattr(srv, "_LAUNCHER_SEAT", launcher)
+    monkeypatch.setattr(srv, "_EXIT_NOTICE", {})
+    monkeypatch.setattr(srv, "_SEAT_CLAIMED", False)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_FAILURES", 0)
+    monkeypatch.setattr(srv, "_SEAT_LAST_CLAIM_ERROR", None)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", None)
+    monkeypatch.setattr(srv, "resolve_session_key", lambda: "test-key")
+    monkeypatch.setattr(srv, "compute_identity", lambda _d: (f"{seat}@host", []))
+    monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(srv, "_last_activity_beat", float("-inf"))
+    monkeypatch.setattr(srv, "_HEARTBEAT_EVERY_SECONDS", 0)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_WRITE_DENIED", False)
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"started": False, "proc": None, "fifo": None})
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "on")
+    claim = mock_api.post("/session/claim").respond(403, json={"detail": detail})
+    roster = mock_api.post("/memory/roster").respond(200, json={"status": "ok"})
+    mock_api.post("/memory/presence").respond(403, json={"detail": detail})
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+
+    with patch.object(srv.threading, "Thread") as watcher:
+        for _ in range(4):
+            assert "Roster empty" in await srv.memory_roster()
+        assert roster.call_count == 4
+        assert claim.call_count == 1
+        watcher.assert_not_called()
+
+        status = await memory_status()
+        assert srv._WAKE_UNSEATED_LINE in status
+        assert status.count("HTTP 403: namespace_write_denied") == 1
+
+        # A refused explicit retry makes one request and keeps the latch.
+        assert "namespace_write_denied" in await srv.memory_take_seat(seat)
+        assert claim.call_count == 2
+        assert "Roster empty" in await srv.memory_roster()
+        assert claim.call_count == 2
+        watcher.assert_not_called()
+
+        claim.respond(200, json={"seat": seat})
+        assert "Registered server-side" in await srv.memory_take_seat(seat)
+        assert claim.call_count == 3
+        watcher.assert_called_once()
+        assert srv._WAKE_UNSEATED_LINE not in await memory_status()
+        assert "Roster empty" in await srv.memory_roster()
+        assert claim.call_count == 4
 
 
 async def test_claim_route_404_reprobes_hourly(monkeypatch, mock_api):

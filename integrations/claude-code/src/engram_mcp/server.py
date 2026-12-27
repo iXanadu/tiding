@@ -752,6 +752,7 @@ _SEAT_CLAIM_BANNER_SHOWN = False
 _AUTH_BANNER_SHOWN = False
 _SEAT_CLAIM_REPROBE_SECONDS = 3600
 _SEAT_CLAIM_REPROBE_AT: float | None = None
+_SEAT_CLAIM_WRITE_DENIED = False
 _SEAT_CLAIM_BANNER_AFTER = 3  # consecutive failures before speaking up
 # ID-2: set when the server REFUSED to register this session's runtime seat
 # (name held by another session) and the bridge reverted to the granted seat.
@@ -778,6 +779,24 @@ def _allowlisted_refusal_clause(detail: dict) -> str:
     if isinstance(site, str) and _SAFE_REFUSAL_SITE.fullmatch(site):
         return f"{code} at {site}"
     return code
+
+
+def _permanent_claim_refusal(response: httpx.Response) -> str | None:
+    """Recognize only a namespace write denial as permanent for heartbeats."""
+    if response.status_code != 403:
+        return None
+    try:
+        detail = response.json()["detail"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if isinstance(detail, dict) and detail.get("code") == "namespace_write_denied":
+        return "namespace_write_denied"
+    # The namespace guard currently sends a plain detail string.
+    if isinstance(detail, str) and re.fullmatch(
+        r"Principal '[^'\r\n]+' lacks write access to namespace '[^'\r\n]+'\.", detail
+    ):
+        return "namespace_write_denied"
+    return None
 
 
 def _refuse_assignment(seat: str, detail: dict) -> None:
@@ -846,8 +865,10 @@ async def _refresh_seat_registration(
 ) -> str | None:
     """Claim — and REFRESH — this session's unique inbox address.
 
-    Refresh on every heartbeat unless the route returned 404. Explicit
-    requests bypass the hourly probe interval.
+    Refresh on every heartbeat unless namespace write access was denied or
+    the route is in its hourly 404 probe interval. Explicit requests bypass
+    both gates.
+
     The refresh is the load-bearing part and was missing in the first cut:
 
     A seat row's ``last_used_at`` is its liveness signal. Claiming once meant
@@ -873,7 +894,9 @@ async def _refresh_seat_registration(
     it: a session must never fail to start because the address service is down.
     """
     global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
-    global _SEAT_CLAIM_REPROBE_AT, _BOUND_WATCH_SESSION
+    global _SEAT_CLAIM_REPROBE_AT, _BOUND_WATCH_SESSION, _SEAT_CLAIM_WRITE_DENIED
+    if _SEAT_CLAIM_WRITE_DENIED and requested is None:
+        return
     assignment = session_identity.ASSIGNMENT
     if session_identity.ASSIGNMENT_REFUSAL and requested is None:
         if not assignment or _SEAT_CLAIM_REPROBE_AT is None:
@@ -988,6 +1011,8 @@ async def _refresh_seat_registration(
                 # match certifies.
                 "pid": os.getpid(),
             })
+        if granted:
+            _SEAT_CLAIM_WRITE_DENIED = False
         _SEAT_CLAIMED = True
         _SEAT_CLAIM_REPROBE_AT = None
         _SEAT_CLAIM_FAILURES = 0
@@ -1051,6 +1076,21 @@ async def _refresh_seat_registration(
         if granted:
             _resume_wake_after_grant()
     except Exception as e:
+        permanent_code = (
+            _permanent_claim_refusal(e.response) if isinstance(e, httpx.HTTPStatusError) else None
+        )
+        if permanent_code:
+            if not _SEAT_CLAIM_WRITE_DENIED:
+                _SEAT_CLAIM_WRITE_DENIED = True
+                banner = (
+                    f"⛔ UNSEATED — seat claim refused (HTTP 403: {permanent_code}). "
+                    "Automatic claims are paused. After write access is granted, "
+                    "use memory_take_seat to retry."
+                )
+                _mark_unseated(banner, banner)
+            _SEAT_CLAIM_FAILURES = 0
+            _SEAT_LAST_CLAIM_ERROR = None
+            return
         if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
             try:
                 detail = e.response.json()["detail"]
@@ -2244,7 +2284,7 @@ async def memory_supersede(
 
 async def _take_launched_seat(launcher: _LauncherSeat, name: str, project_dir: str) -> str:
     async with _SEAT_CLAIM_LOCK:
-        if session_identity.ASSIGNMENT_REFUSAL:
+        if session_identity.ASSIGNMENT_REFUSAL and not _SEAT_CLAIM_WRITE_DENIED:
             return session_identity.ASSIGNMENT_REFUSAL
         registered = _EXIT_NOTICE.get("seat")
         seat = (name or "").strip().lower()
