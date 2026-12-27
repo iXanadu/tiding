@@ -35,6 +35,7 @@ from server.models import (
     SeatReleaseRequest,
     SeatReleaseResponse,
 )
+from server.services.mail_signal import redact_path
 from server.services.session_registry import (
     SEAT_NAMESPACE,
     address_register,
@@ -51,6 +52,7 @@ from server.token_format import (
     SESSION_TOKEN_PREFIX,
     SIGNAL_KEY_PREFIX,
     contains_raw_token,
+    redact_tokens,
 )
 from server.write_validation import TokenCheckedRoute
 
@@ -118,8 +120,9 @@ def _request_fields(request: Request) -> list[str]:
 def _log_client_refusal(request: Request, exc: HTTPException) -> None:
     principal = getattr(request.state, "principal", None)
     code = _refusal_code(exc.detail)
+    path = redact_tokens(redact_path(request.url.path))
     parts = [
-        f"{request.method} {request.url.path} {exc.status_code}",
+        f"{request.method} {path} {exc.status_code}",
         f"code={code}",
         f"site={_raise_site(exc)}",
     ]

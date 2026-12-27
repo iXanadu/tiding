@@ -87,8 +87,8 @@ class _RedactSignalKey(logging.Filter):
     uvicorn.access records carry the request path (with query) as args[2] of
     (client_addr, method, full_path, http_version, status_code). The key is
     the credential for a login-free route, so it is masked here the same way
-    the request_log middleware masks it. Drop records that would expose a
-    credential elsewhere in the URL.
+    the request_log middleware masks it. Drop URLs containing canonical
+    credentials elsewhere and redact other token-shaped values in place.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -96,10 +96,16 @@ class _RedactSignalKey(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
             redacted = redact_path(args[2])
-            if contains_raw_token(unquote(redacted)):
+            decoded = unquote(redacted)
+            if contains_raw_token(decoded):
                 return False
-            if redacted is not args[2]:
-                record.args = args[:2] + (redacted,) + args[3:]
+            safe_url = redact_tokens(redacted)
+            # Drop a URL if encoding prevents complete redaction in its
+            # original representation.
+            if redact_tokens(decoded) != unquote(safe_url):
+                return False
+            if safe_url != args[2]:
+                record.args = args[:2] + (safe_url,) + args[3:]
         return True
 
 

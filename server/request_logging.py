@@ -18,7 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from server.config import settings
 from server.services.request_log import record_request, should_log
 from server.services.mail_signal import redact_path
-from server.token_format import contains_raw_token
+from server.token_format import contains_raw_token, redact_tokens
 from server.write_validation import (
     RAW_TOKEN_REFUSAL,
     has_raw_token_query_or_provenance,
@@ -116,7 +116,7 @@ class RequestLogMiddleware:
                 # recorded here. Do not switch this to str(request.url).
                 # WEBPUSH-1: a signal key lives in the path, so it is masked
                 # before it can land in the table.
-                path=log_path,
+                path=redact_tokens(log_path),
                 status=status,
                 duration_ms=duration_ms,
                 # Same header PUBLIC-SURFACE-2 keys on. Set by the edge only,

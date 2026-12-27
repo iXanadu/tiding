@@ -3,9 +3,14 @@ import logging
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
+from starlette.requests import Request
+
+from server.auth import PrincipalAuthMiddleware
 
 from server.config import settings
 from server.main import _RedactSignalKey
+from server.routers.session import _log_client_refusal
 from server.services.mail_signal import generate_key
 from server.services.principal_service import generate_token
 
@@ -140,10 +145,15 @@ async def test_refused_write_leaves_no_token_in_logs_or_database(
         )
 
 
-def test_access_log_suppresses_token_urls(principal_token):
+@pytest.mark.parametrize("url_token", [
+    "<principal>", "%65ngram_session.short-secret.part_2",
+    "engram_session.short-secret%2Epart_2",
+])
+def test_access_log_suppresses_token_urls(principal_token, url_token):
+    url_token = url_token.replace("<principal>", principal_token)
     record = logging.LogRecord(
         "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
-        ("client", "DELETE", "/admin/principals/" + principal_token, "1.1", 422), None,
+        ("client", "DELETE", "/admin/principals/" + url_token, "1.1", 422), None,
     )
     assert not _RedactSignalKey().filter(record)
 
@@ -177,3 +187,59 @@ async def test_raw_token_in_seat_skips_read_log(client, db_pool, principal_token
     })
     assert response.status_code == 401
     assert not await db_pool.fetchval("SELECT 1 FROM request_log WHERE project = $1", project)
+
+
+@pytest.mark.parametrize("prefix", ["engram_", "engram_session.", "sig_"])
+@pytest.mark.parametrize("sink", [
+    "access", "request-row", "admin", "owner-relay", "service-sender",
+    "anonymous", "auth-failed", "session-refusal",
+])
+async def test_log_paths_redact_entire_noncanonical_token(
+    sink, prefix, client, db_pool, caplog, monkeypatch,
+):
+    path_root = f"/missing/{uuid4()}"
+    token = prefix + "short-secret.part_2"
+    path = f"{path_root}/{token}/tail"
+    safe_path = f"{path_root}/<redacted>/tail"
+
+    if sink == "access":
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ("client", "GET", f"{path}?value={token}", "1.1", 404), None,
+        )
+        assert _RedactSignalKey().filter(record)
+        assert record.args[2] == f"{safe_path}?value=<redacted>"
+        return
+
+    if sink == "request-row":
+        assert (await client.get(path)).status_code == 404
+        assert await db_pool.fetchval(
+            "SELECT path FROM request_log WHERE path LIKE $1", f"{path_root}/%",
+        ) == safe_path
+        return
+
+    request = Request({
+        "type": "http", "method": "GET", "path": path,
+        "headers": [(b"x-public", b"yes")],
+    })
+    auth = PrincipalAuthMiddleware(None)
+    principal = {"name": "fixture", "is_admin": True}
+
+    if sink == "admin":
+        monkeypatch.setattr(settings, "public_proxy_header", "x-public")
+        assert auth._refuse_admin_on_public(request, principal).status_code == 403
+    elif sink == "owner-relay":
+        monkeypatch.setattr("server.auth.is_owner_relay", lambda _: True)
+        assert auth._fence_owner_relay(request, principal).status_code == 403
+    elif sink == "service-sender":
+        monkeypatch.setattr(settings, "service_sender_principals", "fixture")
+        assert auth._fence_service_sender(request, principal).status_code == 403
+    elif sink == "anonymous":
+        auth._warn_unauthed(request, "fixture")
+    elif sink == "auth-failed":
+        assert auth._reject(request, "fixture").status_code == 401
+    else:
+        _log_client_refusal(request, HTTPException(403))
+
+    assert safe_path in caplog.text
+    assert token not in caplog.text

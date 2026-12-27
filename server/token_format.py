@@ -13,12 +13,12 @@ _RAW_TOKEN = re.compile(
     r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048](?![A-Za-z0-9_-])"
 )
 
-# At output boundaries, also redact principal-shaped strings that do not
-# match the current generator's exact length or padding.
+# Output redaction also covers malformed credentials. Match the session
+# prefix first because it starts with the principal prefix.
 _TOKEN_SHAPED = re.compile(
-    rf"{_RAW_TOKEN.pattern}|{PRINCIPAL_TOKEN_PREFIX}[A-Za-z0-9_-]+"
+    rf"(?:{re.escape(SESSION_TOKEN_PREFIX)}|{PRINCIPAL_TOKEN_PREFIX}|{SIGNAL_KEY_PREFIX})"
+    r"[A-Za-z0-9_.-]+"
 )
-
 
 def redact_tokens(value: Any) -> Any:
     """Replace token-shaped strings in text or JSON-compatible data."""
