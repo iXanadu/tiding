@@ -128,3 +128,14 @@ redundant person copies so default cross-writer reads serve their writer twins.
 Review the rows marked untouched before declaring the rollback complete.
 Different or missing twins need an operator decision, including missing twins
 with a successful forget in the audit log.
+
+### Person-mode duplicate reconciliation
+
+From `<install-dir>`, using the server's Python environment, run
+`python scripts/silo-dup-report.py --person '<person>'` to review live project
+duplicates across that person's partitions. Add `--json` for machine-readable
+output. The report uses the same winner ordering as person-mode reads and
+excludes per-principal `wip/*` keys. It runs in a read-only transaction. Review
+the differing `decision/*` groups with the owner before archiving older copies.
+The report includes excerpts from those decisions, so handle its output as
+project memory.

@@ -537,3 +537,86 @@ async def test_person_rollback_report(client, db_pool, family, monkeypatch, caps
     got = await memory(client, "get", reader_token, person, key="equal", user_id="*")
     assert got["memory"]["user_id"] == writer
     assert got["memory"]["value"] == "shared decision"
+
+
+async def test_person_duplicate_report(db_pool, family, capsys):
+    script = runpy.run_path(str(
+        Path(__file__).resolve().parents[1] / "scripts" / "silo-dup-report.py"
+    ))
+    person, agents = family
+    writer = agents["grok"][0]
+    sibling = agents["codex"][0]
+    old = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    new = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    decision = "é" * 200 + "beyond the preview"
+    async with db_pool.acquire() as conn:
+        await conn.executemany(
+            """
+            INSERT INTO memories
+                (namespace, scope, project, key, user_id, value, created_at,
+                 written_at, expires_at, metadata)
+            VALUES ('test', 'project', $1, $2, $3, $4, $5, $6, $7, $8)
+            """,
+            [
+                (person, key, partition, value, created, written, expires, metadata)
+                for key, partition, value, created, written, expires, metadata in [
+                    ("note/equal", person, "same", old, new, None, None),
+                    ("note/equal", writer, "same", new, None, None, None),
+                    ("note/changed", writer, "old", old, None, None, None),
+                    ("note/changed", sibling, "new", new, None, None, None),
+                    ("decision/conflict", person, decision, old, new, None, None),
+                    ("decision/conflict", writer, "alternate", old, None, None, None),
+                    ("wip/current", person, "one", old, None, None, None),
+                    ("wip/current", writer, "two", new, None, None, None),
+                    ("single", writer, "live", old, None, None, None),
+                    ("single", person, "expired", old, new, old, None),
+                    ("single", sibling, "hidden", old, new, None, '{"status":"superseded"}'),
+                    ("single", "unrelated", "other person", old, new, None, None),
+                ]
+            ],
+        )
+        snapshot = "SELECT * FROM memories WHERE project = $1 ORDER BY id"
+        before = await conn.fetch(snapshot, person)
+        result = await script["report"](conn, person)
+        after = await conn.fetch(snapshot, person)
+
+    assert len(after) == len(before) == 12
+    assert after == before
+    assert result["summary"] == {
+        "total_groups": 3,
+        "groups_by_prefix": {"decision/": 1, "note/": 2},
+        "identical_groups": 1,
+        "different_groups": 2,
+        "decision_conflicts": 1,
+    }
+    assert {group["key"]: group["winner"] for group in result["groups"]} == {
+        "decision/conflict": person,
+        "note/changed": sibling,
+        "note/equal": person,
+    }
+    equal = next(group for group in result["groups"] if group["key"] == "note/equal")
+    assert equal["identical_values"] is True
+    assert equal["copies"] == [
+        {
+            "user_id": partition,
+            "timestamp": new.isoformat(),
+            "value_length": 4,
+            "value_hash": hashlib.sha256(b"same").hexdigest()[:12],
+        }
+        for partition in (person, writer)
+    ]
+    assert result["decision_conflicts"] == [{
+        "namespace": "test",
+        "project": person,
+        "key": "decision/conflict",
+        "copies": [
+            {"user_id": person, "preview": decision[:200]},
+            {"user_id": writer, "preview": "alternate"},
+        ],
+    }]
+    assert "beyond the preview" not in json.dumps(result)
+    script["print_report"](result)
+    output = capsys.readouterr().out
+    assert "Decision conflicts for owner review" in output
+    assert decision[:200] in output
+    assert "beyond the preview" not in output
