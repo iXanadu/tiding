@@ -635,15 +635,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   seats, and report uncovered ones as "queued, no reader". The heartbeat
   writer for remote seats is being confirmed with the launcher hub. Site:
   memory_service.py, the wake summary near line 3192.
-- **STANDBY-PROBE-1** *(DEGRADING, found 2026-12-19)* Nothing alerts when the
-  read-only standby's SEARCH fails; only its /health is watched, and /health
-  stayed ok through a past multi-day crash loop. Wanted: a periodic
-  authenticated read (search + get) against the standby that alerts on
-  non-200, plus the unit's restart count. The probe script and runbook have
-  shipped (scripts/standby-probe.py, docs/standby.md). Still open, for the
-  operator: create the read-only probe principal, schedule the probe and wire
-  the alert. Detail: project memory backlog/standby-probe-1.
-
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project
