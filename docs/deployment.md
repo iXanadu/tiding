@@ -70,6 +70,21 @@ Run it as a **dedicated non-owner admin principal** whose token lives in a
 mode-600 file read at runtime — never bake the owner's bearer into a
 scheduled job.
 
+## Deploy checklist
+
+- [ ] **Schema changed? Re-roll the standby.** Before deploying, compare the
+  schema creation and migration SQL between the SHA running on the primary
+  and the release SHA:
+
+  ```bash
+  git diff "$running_sha" "$release_sha" -- server/db.py
+  ```
+
+  Set `running_sha` and `release_sha` to those commit IDs. If the SQL changes
+  the schema and you operate a standby, deploy to the primary and let its
+  startup migrations finish before taking a fresh dump. Use the release code
+  on the standby and follow the [standby restore and swap procedure](standby.md#start-and-swap).
+
 ## The one file you configure: `.env`
 
 `install.sh` seeds `.env` from `.env.example`. The three decisions that
