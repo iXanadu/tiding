@@ -41,7 +41,8 @@ def settings_target() -> dict:
     from server.config import settings
 
     error = pg_port_error(
-        settings,
+        settings.test_db_port,
+        configured_port=settings.db_port,
         missing_port=(
             "Set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST, ENGRAM_TEST_DB_USER, "
             "ENGRAM_TEST_DB_PASSWORD as needed) to a disposable Postgres instance."
