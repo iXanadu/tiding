@@ -256,7 +256,8 @@ async def is_principal_credential_active(credential: PrincipalCredential) -> boo
         return await credential_active_on(conn, credential)
 
 
-async def get_principal_by_token(raw_token: str) -> dict | None:
+async def get_principal_by_token(raw_token: str, *, record_usage: bool = True) -> dict | None:
+    """Resolve a credential. Optional route checks can skip usage writes and legacy backfill."""
     pool = await get_pool()
     lookup = _token_lookup(raw_token)
     async with pool.acquire() as conn:
@@ -307,7 +308,7 @@ async def get_principal_by_token(raw_token: str) -> dict | None:
         credential = PrincipalCredential(row["key_id"], row["key_hash"], row["key_kind"])
         if row["key_kind"] == "session" and not await credential_active_on(conn, credential):
             return None
-        if not settings.standby_mode:
+        if record_usage and not settings.standby_mode:
             try:
                 if row["key_lookup"] is None:
                     used = await conn.execute(

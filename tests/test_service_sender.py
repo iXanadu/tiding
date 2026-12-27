@@ -1,4 +1,6 @@
 import json
+import logging
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -96,6 +98,51 @@ async def test_service_sender_leaves_unlisted_and_empty_config_unrestricted(clie
     monkeypatch.setattr(settings, "service_sender_principals", "")
     response = await client.post("/memory/get", headers=listed, json=body)
     assert response.is_success, response.text
+
+
+@pytest.mark.parametrize("require_auth", [False, True], ids=["enrichment", "enforcement"])
+@pytest.mark.parametrize("sender_names", ["", " , ", "svc-test-sender"], ids=["empty", "blank", "configured"])
+async def test_exempt_service_sender_lookup_failure(client, monkeypatch, caplog, require_auth, sender_names):
+    monkeypatch.setattr(settings, "require_auth", require_auth)
+    monkeypatch.setattr(settings, "service_sender_principals", sender_names)
+    token = "example-bearer"
+    lookup = AsyncMock(side_effect=RuntimeError(token))
+    monkeypatch.setattr("server.auth.get_principal_by_token", lookup)
+
+    response = await client.get("/static/dashboard.css", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    warnings = [record.getMessage() for record in caplog.records
+                if record.name == "server.auth" and record.levelno == logging.WARNING]
+    if settings.service_sender_names:
+        lookup.assert_awaited_once_with(token, record_usage=False)
+        assert len(warnings) == 1
+        assert "SERVICE-SENDER lookup failed" in warnings[0]
+        assert token not in warnings[0]
+    else:
+        lookup.assert_not_awaited()
+        assert not warnings
+
+
+async def test_exempt_service_sender_fence_does_not_update_unlisted_key(client, sender, db_pool):
+    name, _, make_principal = sender
+    listed = await make_principal()
+    unlisted = await make_principal("-peer")
+
+    response = await client.get("/static/dashboard.css", headers=listed)
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Route forbidden by the service-sender rule."
+
+    response = await client.get("/static/dashboard.css", headers=unlisted)
+    assert response.status_code == 200
+    async with db_pool.acquire() as conn:
+        last_used = await conn.fetchval(
+            """SELECT k.last_used_at FROM principal_keys k
+               JOIN principals p ON p.id = k.principal_id
+               WHERE p.name = $1 AND k.name = 'default'""",
+            name + "-peer",
+        )
+    assert last_used is None
 
 
 async def test_service_sender_intersects_owner_relay(client, sender, monkeypatch):

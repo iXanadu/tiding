@@ -90,9 +90,14 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
                 if principal is None:
                     return self._reject(request, invalid_token_detail())
                 return await self._accept_principal(request, call_next, principal)
-            if (token and settings.service_sender_principals
-                    and (request.method, path) not in _SERVICE_SENDER_EXACT):
-                principal = await get_principal_by_token(token)
+            if (token and (request.method, path) not in _SERVICE_SENDER_EXACT
+                    and settings.service_sender_names):
+                try:
+                    principal = await get_principal_by_token(token, record_usage=False)
+                except Exception as exc:
+                    logger.warning("SERVICE-SENDER lookup failed on auth-exempt route (%s)",
+                                   type(exc).__name__)
+                    principal = None
                 if principal:
                     refused = self._fence_service_sender(request, principal)
                     if refused is not None:
