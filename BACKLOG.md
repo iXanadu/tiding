@@ -639,8 +639,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   read-only standby's SEARCH fails; only its /health is watched, and /health
   stayed ok through a past multi-day crash loop. Wanted: a periodic
   authenticated read (search + get) against the standby that alerts on
-  non-200, plus the unit's restart count. Detail: project memory
-  backlog/standby-probe-1.
+  non-200, plus the unit's restart count. The probe script and runbook have
+  shipped (scripts/standby-probe.py, docs/standby.md). Still open, for the
+  operator: create the read-only probe principal, schedule the probe and wire
+  the alert. Detail: project memory backlog/standby-probe-1.
 
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
