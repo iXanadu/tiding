@@ -12,7 +12,9 @@ from pathlib import Path
 import asyncpg
 import asyncpg.connection
 import pytest
+import pytest_asyncio
 
+from server.db import SCHEMA_SQL
 from server.services import spelling
 from server.services.spelling import (
     ASCII_CLASS,
@@ -351,168 +353,188 @@ async def test_audit_deadline_cancels_fetch_and_rolls_back(db_pool, monkeypatch)
         assert await conn.fetchval("SELECT 1") == 1
 
 
+@pytest_asyncio.fixture
+async def audit_fixture_conn(db_test_target):
+    """Give the whole-inventory assertions a database containing only their fixture."""
+    name = f"engram_test_spla_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+    try:
+        await admin.execute(f'CREATE DATABASE "{name}"')
+        try:
+            conn = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await conn.execute(SCHEMA_SQL)
+                yield conn
+            finally:
+                await conn.close()
+        finally:
+            await admin.execute(f'DROP DATABASE "{name}"')
+    finally:
+        await admin.close()
+
+
 @pytest.mark.asyncio
-async def test_audit_fixture_counts_and_read_only(db_pool):
-    async with db_pool.acquire() as conn:
-        await install_fixture(conn)
-        before = await snapshot_inventory(conn)
-        report = await run_audit(conn, statement_timeout_ms=60000, lock_timeout_ms=5000)
-        after = await snapshot_inventory(conn)
+async def test_audit_fixture_counts_and_read_only(audit_fixture_conn):
+    conn = audit_fixture_conn
+    await install_fixture(conn)
+    before = await snapshot_inventory(conn)
+    report = await run_audit(conn, statement_timeout_ms=60000, lock_timeout_ms=5000)
+    after = await snapshot_inventory(conn)
 
-        assert before == after
-        for key, expected in EXPECTED_COUNTS.items():
-            assert report["counts"][key] == expected, report["counts"]
-        assert report["transaction"]["isolation"] == "repeatable read"
-        assert report["transaction"]["read_only"] is True
-        assert report["transaction"]["statement_timeout_ms"] > 0
-        assert report["transaction"]["lock_timeout_ms"] > 0
-        assert report["transaction"]["audit_timeout_ms"] > 0
-        assert report["families"]["multi_owner"][0]["bare"] == "k"
-        assert max(family["null_holders"] for family in report["families"]["null_holders"]) >= 1
-        duplicates = {item["spelling"] for item in report["normalized_duplicates"]}
-        assert "Alice" in duplicates
-        assert "alice" in duplicates
-        assert "CHAIR" in duplicates
-        assert "chair" in duplicates
-        chair_rows = [
-            item for item in report["rows"]
-            if item["kind"] in ("live-seat", "durable-seat")
-            and item["full_key"] == "chair"
-        ]
-        assert {item["spelling"] for item in chair_rows} == {"CHAIR", "chair"}
-        assert all(item["duplicate_seat_route"] for item in chair_rows)
-        mix = [
-            item for item in report["rows"]
-            if item["spelling"] == "mixchair" and item["kind"] in ("live-seat", "durable-seat")
-        ]
-        assert {item["kind"] for item in mix} == {"live-seat", "durable-seat"}
-        assert {item["owner"] for item in mix} == {str(ID_HOSTLESS), "unresolved"}
-        assert all(item["seat_precedence"] for item in mix)
-        casechair = [
-            item for item in report["rows"]
-            if item["spelling"] == CASE_SEAT and item["kind"] in ("live-seat", "durable-seat")
-        ]
-        assert {item["holder_spelling"] for item in casechair} == {"hostless", "HOSTLESS"}
-        assert all(item["seat_precedence"] for item in casechair)
-        ghostpair = [
-            item for item in report["rows"]
-            if item["spelling"] == GHOST_PAIR_SEAT and item["kind"] in ("live-seat", "durable-seat")
-        ]
-        assert {item["holder_spelling"] for item in ghostpair} == {"ghost-a", "ghost-b"}
-        assert all(item["seat_precedence"] for item in ghostpair)
-        nullcontrol = [
-            item for item in report["rows"]
-            if item["spelling"] == NULL_CONTROL_SEAT and item["kind"] in ("live-seat", "durable-seat")
-        ]
-        assert any(item["kind"] == "durable-seat" and item["holder_spelling"] is None for item in nullcontrol)
-        assert all(not item["seat_precedence"] for item in nullcontrol)
-        nullblocked = [
-            item for item in report["seat_precedence"]
-            if item["spelling"] == NULL_BLOCKED_SEAT
-        ]
-        assert {item["kind"] for item in nullblocked} == {"live-seat", "durable-seat"}
-        durable_block = next(item for item in nullblocked if item["kind"] == "durable-seat")
-        assert durable_block["holder_spelling"] is None
-        assert durable_block["blocked"] is True
-        twins = [
-            item for item in report["rows"]
-            if item["spelling"] == TWIN_SEAT and item["kind"] == "live-seat"
-        ]
-        assert len(twins) == 2
-        assert all(item["ambiguous_live_seat"] for item in twins)
-        assert all(not item["seat_precedence"] for item in twins)
-        padded = next(item for item in report["rows"] if item["spelling"] == PADDED_ROLE)
-        assert padded["source_policy_violation"] is False
-        plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
-        assert plus["invalid"] is False
-        assert plus["source_policy_violation"] is True
-        assert plus["source_policy_message"]
-        assert source_policy_violation("canonical", "ok-name") is False
-        punct = next(item for item in report["rows"] if item["spelling"] == PUNCT_ROLE)
-        assert punct["source_policy_violation"] is True
-        assert punct["source_policy_message"]
-        long_role = next(item for item in report["rows"] if item["spelling"] == LONG_ROLE)
-        assert long_role["source_policy_violation"] is True
-        hostless = {item["spelling"] for item in report["hostless_claimants"]}
-        assert "hostless-chair" in hostless
-        spellings = {item["spelling"] for item in report["out_of_grammar"]}
-        assert KELVIN in spellings
-        assert FULLWIDTH_K in spellings
-        assert LONG_S in spellings
-        assert NEWLINE_ALIAS in spellings
-        assert NEL_ALIAS in spellings
-        assert LINE_SEP_ALIAS in spellings
-        assert PARA_SEP_ALIAS in spellings
-        malformed = {item["spelling"] for item in report["malformed_seats"]}
-        assert MALFORMED_SEAT_KEY in malformed
-        assert MALFORMED_SEAT_KEY not in {
-            family["bare"] for family in report["families"]["null_holders"]
-        }
+    assert before == after
+    for key, expected in EXPECTED_COUNTS.items():
+        assert report["counts"][key] == expected, report["counts"]
+    assert report["transaction"]["isolation"] == "repeatable read"
+    assert report["transaction"]["read_only"] is True
+    assert report["transaction"]["statement_timeout_ms"] > 0
+    assert report["transaction"]["lock_timeout_ms"] > 0
+    assert report["transaction"]["audit_timeout_ms"] > 0
+    assert report["families"]["multi_owner"][0]["bare"] == "k"
+    assert max(family["null_holders"] for family in report["families"]["null_holders"]) >= 1
+    duplicates = {item["spelling"] for item in report["normalized_duplicates"]}
+    assert "Alice" in duplicates
+    assert "alice" in duplicates
+    assert "CHAIR" in duplicates
+    assert "chair" in duplicates
+    chair_rows = [
+        item for item in report["rows"]
+        if item["kind"] in ("live-seat", "durable-seat")
+        and item["full_key"] == "chair"
+    ]
+    assert {item["spelling"] for item in chair_rows} == {"CHAIR", "chair"}
+    assert all(item["duplicate_seat_route"] for item in chair_rows)
+    mix = [
+        item for item in report["rows"]
+        if item["spelling"] == "mixchair" and item["kind"] in ("live-seat", "durable-seat")
+    ]
+    assert {item["kind"] for item in mix} == {"live-seat", "durable-seat"}
+    assert {item["owner"] for item in mix} == {str(ID_HOSTLESS), "unresolved"}
+    assert all(item["seat_precedence"] for item in mix)
+    casechair = [
+        item for item in report["rows"]
+        if item["spelling"] == CASE_SEAT and item["kind"] in ("live-seat", "durable-seat")
+    ]
+    assert {item["holder_spelling"] for item in casechair} == {"hostless", "HOSTLESS"}
+    assert all(item["seat_precedence"] for item in casechair)
+    ghostpair = [
+        item for item in report["rows"]
+        if item["spelling"] == GHOST_PAIR_SEAT and item["kind"] in ("live-seat", "durable-seat")
+    ]
+    assert {item["holder_spelling"] for item in ghostpair} == {"ghost-a", "ghost-b"}
+    assert all(item["seat_precedence"] for item in ghostpair)
+    nullcontrol = [
+        item for item in report["rows"]
+        if item["spelling"] == NULL_CONTROL_SEAT and item["kind"] in ("live-seat", "durable-seat")
+    ]
+    assert any(item["kind"] == "durable-seat" and item["holder_spelling"] is None for item in nullcontrol)
+    assert all(not item["seat_precedence"] for item in nullcontrol)
+    nullblocked = [
+        item for item in report["seat_precedence"]
+        if item["spelling"] == NULL_BLOCKED_SEAT
+    ]
+    assert {item["kind"] for item in nullblocked} == {"live-seat", "durable-seat"}
+    durable_block = next(item for item in nullblocked if item["kind"] == "durable-seat")
+    assert durable_block["holder_spelling"] is None
+    assert durable_block["blocked"] is True
+    twins = [
+        item for item in report["rows"]
+        if item["spelling"] == TWIN_SEAT and item["kind"] == "live-seat"
+    ]
+    assert len(twins) == 2
+    assert all(item["ambiguous_live_seat"] for item in twins)
+    assert all(not item["seat_precedence"] for item in twins)
+    padded = next(item for item in report["rows"] if item["spelling"] == PADDED_ROLE)
+    assert padded["source_policy_violation"] is False
+    plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
+    assert plus["invalid"] is False
+    assert plus["source_policy_violation"] is True
+    assert plus["source_policy_message"]
+    assert source_policy_violation("canonical", "ok-name") is False
+    punct = next(item for item in report["rows"] if item["spelling"] == PUNCT_ROLE)
+    assert punct["source_policy_violation"] is True
+    assert punct["source_policy_message"]
+    long_role = next(item for item in report["rows"] if item["spelling"] == LONG_ROLE)
+    assert long_role["source_policy_violation"] is True
+    hostless = {item["spelling"] for item in report["hostless_claimants"]}
+    assert "hostless-chair" in hostless
+    spellings = {item["spelling"] for item in report["out_of_grammar"]}
+    assert KELVIN in spellings
+    assert FULLWIDTH_K in spellings
+    assert LONG_S in spellings
+    assert NEWLINE_ALIAS in spellings
+    assert NEL_ALIAS in spellings
+    assert LINE_SEP_ALIAS in spellings
+    assert PARA_SEP_ALIAS in spellings
+    malformed = {item["spelling"] for item in report["malformed_seats"]}
+    assert MALFORMED_SEAT_KEY in malformed
+    assert MALFORMED_SEAT_KEY not in {
+        family["bare"] for family in report["families"]["null_holders"]
+    }
 
-        hosted = next(item for item in report["rows"] if item["spelling"] == HOSTED_BLOCKED_SEAT)
-        assert hosted["host"] == HOSTED_BLOCKED_HOST
-        assert hosted["blocked"] is True
-        assert hosted["owner"] == str(ID_HOSTLESS)
-        assert json.loads(hosted["row_ref"]) == [
-            hosted["namespace"], hosted["project"], HOSTED_BLOCKED_SEAT,
-        ]
-        kelvin_row = next(item for item in report["rows"] if item["spelling"] == KELVIN)
-        assert kelvin_row["invalid"] is True
-        assert kelvin_row["owner"] == str(ID_KELVIN)
-        alias = next(item for item in report["rows"] if item["spelling"] == "Alice")
-        assert alias["owning_principal"] == str(ID_K)
-        assert alias["row_ref"].startswith("principal_aliases.id=")
-        principal = next(item for item in report["rows"] if item["spelling"] == "k" and item["kind"] == "canonical")
-        assert principal["row_ref"].startswith("principals.id=")
-        assert principal["owner"] == str(ID_K)
-        ghost = next(item for item in report["rows"] if item["spelling"] == "ghost-seat" and item["kind"] == "live-seat")
-        assert ghost["owner"] == "unresolved"
-        blocked = next(item for item in report["rows"] if item["spelling"] == "blocked-null" and item["kind"] == "live-seat")
-        assert blocked["owner"] is None
+    hosted = next(item for item in report["rows"] if item["spelling"] == HOSTED_BLOCKED_SEAT)
+    assert hosted["host"] == HOSTED_BLOCKED_HOST
+    assert hosted["blocked"] is True
+    assert hosted["owner"] == str(ID_HOSTLESS)
+    assert json.loads(hosted["row_ref"]) == [
+        hosted["namespace"], hosted["project"], HOSTED_BLOCKED_SEAT,
+    ]
+    kelvin_row = next(item for item in report["rows"] if item["spelling"] == KELVIN)
+    assert kelvin_row["invalid"] is True
+    assert kelvin_row["owner"] == str(ID_KELVIN)
+    alias = next(item for item in report["rows"] if item["spelling"] == "Alice")
+    assert alias["owning_principal"] == str(ID_K)
+    assert alias["row_ref"].startswith("principal_aliases.id=")
+    principal = next(item for item in report["rows"] if item["spelling"] == "k" and item["kind"] == "canonical")
+    assert principal["row_ref"].startswith("principals.id=")
+    assert principal["owner"] == str(ID_K)
+    ghost = next(item for item in report["rows"] if item["spelling"] == "ghost-seat" and item["kind"] == "live-seat")
+    assert ghost["owner"] == "unresolved"
+    blocked = next(item for item in report["rows"] if item["spelling"] == "blocked-null" and item["kind"] == "live-seat")
+    assert blocked["owner"] is None
 
-        text = format_audit_text(report)
-        dumped = json.dumps(report, default=str)
-        for item in report["rows"]:
-            encoded_ref = json.dumps(str(item["row_ref"]))
-            assert encoded_ref in text
-            line = next(ln for ln in text.splitlines() if encoded_ref in ln)
-            assert "\t" not in line or "\\t" in json.dumps(line)
-            assert line.count(" kind=") + (1 if line.strip().startswith("kind=") else 0) >= 1
-        assert '\\n' in text
-        assert "\\u0085" in text
-        assert "\\u2028" in text
-        assert "\\u2029" in text
-        assert "\\u007f" in text
-        assert "\x7f" not in text
-        for breaker in ("\n", "\u0085", "\u2028", "\u2029"):
-            for line in text.splitlines():
-                if line.startswith("Spelling audit"):
-                    continue
-                assert breaker not in line
-        assert HOSTED_BLOCKED_SEAT in text
-        assert HOSTED_BLOCKED_HOST in text
-        assert MALFORMED_SEAT_KEY in text
-        assert "owning_principal=" in text
-        assert "owner_id=" in text
-        assert "row_ref=" in text
-        assert "original memory" not in text
-        assert SENTINEL not in text
-        assert SENTINEL not in dumped
-        assert any(row["value"] == SENTINEL for row in (await conn.fetch("SELECT value FROM memories")))
-        for row in (await conn.fetch("SELECT value FROM memories")):
-            if row["value"]:
-                assert row["value"] not in text
-                assert row["value"] not in dumped
+    text = format_audit_text(report)
+    dumped = json.dumps(report, default=str)
+    for item in report["rows"]:
+        encoded_ref = json.dumps(str(item["row_ref"]))
+        assert encoded_ref in text
+        line = next(ln for ln in text.splitlines() if encoded_ref in ln)
+        assert "\t" not in line or "\\t" in json.dumps(line)
+        assert line.count(" kind=") + (1 if line.strip().startswith("kind=") else 0) >= 1
+    assert '\\n' in text
+    assert "\\u0085" in text
+    assert "\\u2028" in text
+    assert "\\u2029" in text
+    assert "\\u007f" in text
+    assert "\x7f" not in text
+    for breaker in ("\n", "\u0085", "\u2028", "\u2029"):
+        for line in text.splitlines():
+            if line.startswith("Spelling audit"):
+                continue
+            assert breaker not in line
+    assert HOSTED_BLOCKED_SEAT in text
+    assert HOSTED_BLOCKED_HOST in text
+    assert MALFORMED_SEAT_KEY in text
+    assert "owning_principal=" in text
+    assert "owner_id=" in text
+    assert "row_ref=" in text
+    assert "original memory" not in text
+    assert SENTINEL not in text
+    assert SENTINEL not in dumped
+    assert any(row["value"] == SENTINEL for row in (await conn.fetch("SELECT value FROM memories")))
+    for row in (await conn.fetch("SELECT value FROM memories")):
+        if row["value"]:
+            assert row["value"] not in text
+            assert row["value"] not in dumped
 
-        async with conn.transaction(isolation="repeatable_read", readonly=True):
-            await conn.fetch(AUDIT_SQL)
-            iso, read_only = await conn.fetchrow(
-                "SELECT current_setting('transaction_isolation'), "
-                "current_setting('transaction_read_only')"
+    async with conn.transaction(isolation="repeatable_read", readonly=True):
+        await conn.fetch(AUDIT_SQL)
+        iso, read_only = await conn.fetchrow(
+            "SELECT current_setting('transaction_isolation'), "
+            "current_setting('transaction_read_only')"
+        )
+        assert iso == "repeatable read"
+        assert read_only == "on"
+        with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
+            await conn.execute(
+                "INSERT INTO principals (name, type) VALUES ('write-probe', 'agent')"
             )
-            assert iso == "repeatable read"
-            assert read_only == "on"
-            with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
-                await conn.execute(
-                    "INSERT INTO principals (name, type) VALUES ('write-probe', 'agent')"
-                )
