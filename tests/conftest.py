@@ -79,56 +79,9 @@ def _assert_testing_this_checkout() -> None:
 _assert_testing_this_checkout()
 
 
-async def _ensure_test_db_exists() -> None:
-    """Create the test database if missing. Tests are destructive (DELETE
-    fixtures, raw INSERTs) and MUST NOT run against the production DB.
-
-    Connects to the 'postgres' maintenance DB to issue CREATE DATABASE,
-    then installs the pgvector extension on the new DB (asyncpg's
-    register_vector codec fails to introspect the type otherwise).
-    """
-    admin_dsn = (
-        f"postgresql://{settings.db_user}"
-        + (f":{settings.db_password}" if settings.db_password else "")
-        + f"@{settings.db_host}:{settings.db_port}/postgres"
-    )
-    conn = await asyncpg.connect(admin_dsn)
-    try:
-        exists = await conn.fetchval(
-            "SELECT 1 FROM pg_database WHERE datname = $1", TEST_DB_NAME
-        )
-        if not exists:
-            await conn.execute(f'CREATE DATABASE "{TEST_DB_NAME}"')
-    finally:
-        await conn.close()
-
-    # Install pgvector on the test DB before the pool starts handing out
-    # connections (init_connection registers the vector codec on every
-    # connection, which requires the extension to already exist).
-    test_dsn = (
-        f"postgresql://{settings.db_user}"
-        + (f":{settings.db_password}" if settings.db_password else "")
-        + f"@{settings.db_host}:{settings.db_port}/{TEST_DB_NAME}"
-    )
-    conn = await asyncpg.connect(test_dsn)
-    try:
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-    finally:
-        await conn.close()
-
-
-@pytest_asyncio.fixture(scope="session")
-async def services():
-    """Initialize DB pool and embedding client once for the entire test session.
-
-    The fixture creates the selected test DB on first use. Schema and
-    migrations run on connect via init_pool.
-
-    Tests are destructive (``_cleanup_inbox`` etc.) and would obliterate
-    real data if pointed at prod — see lesson/tests-shared-db-destructive.
-    The assertion below is a hard safety rail.
-    """
+@pytest.fixture(scope="session")
+def db_test_target() -> dict:
+    """Resolve the suite's scratch database connection once for each consumer."""
     error = pg_port_error(
         settings,
         missing_port=(
@@ -139,12 +92,58 @@ async def services():
     )
     if error:
         pytest.exit(error, returncode=2)
+    endpoint = {}
+    for field in ("host", "port", "user", "password"):
+        value = getattr(settings, f"test_db_{field}")
+        endpoint[field] = getattr(settings, f"db_{field}") if value is None else value
+    return {**endpoint, "database": TEST_DB_NAME}
+
+
+async def _ensure_test_db_exists(target: dict) -> None:
+    """Create the test database if missing. Tests are destructive (DELETE
+    fixtures, raw INSERTs) and MUST NOT run against the production DB.
+
+    Connects to the 'postgres' maintenance DB to issue CREATE DATABASE,
+    then installs the pgvector extension on the new DB (asyncpg's
+    register_vector codec fails to introspect the type otherwise).
+    """
+    name = target["database"]
+    conn = await asyncpg.connect(**{**target, "database": "postgres"})
+    try:
+        exists = await conn.fetchval(
+            "SELECT 1 FROM pg_database WHERE datname = $1", name
+        )
+        if not exists:
+            await conn.execute(f'CREATE DATABASE "{name}"')
+    finally:
+        await conn.close()
+
+    # Install pgvector on the test DB before the pool starts handing out
+    # connections (init_connection registers the vector codec on every
+    # connection, which requires the extension to already exist).
+    conn = await asyncpg.connect(**target)
+    try:
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    finally:
+        await conn.close()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def services(db_test_target):
+    """Initialize DB pool and embedding client once for the entire test session.
+
+    The fixture creates the selected test DB on first use. Schema and
+    migrations run on connect via init_pool.
+
+    Tests are destructive (``_cleanup_inbox`` etc.) and would obliterate
+    real data if pointed at prod — see lesson/tests-shared-db-destructive.
+    The assertion below is a hard safety rail.
+    """
     # TEST-PG-1: run against the non-archived test instance.
     for field in ("host", "port", "user", "password"):
-        val = getattr(settings, f"test_db_{field}")
-        if val is not None:
-            setattr(settings, f"db_{field}", val)
-    await _ensure_test_db_exists()
+        setattr(settings, f"db_{field}", db_test_target[field])
+    await _ensure_test_db_exists(db_test_target)
     settings.db_name = TEST_DB_NAME
     settings.db_pool_max_size = 2
     assert settings.db_name == TEST_DB_NAME, (

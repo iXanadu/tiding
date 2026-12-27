@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 
-from conftest import services
+from conftest import db_test_target, services
 from server import db
 from server.config import Settings, settings
 
@@ -58,15 +58,15 @@ async def test_database_port(monkeypatch, app_port, override, allowed):
 
     connect = AsyncMock(side_effect=ConnectionError("mock connection"))
     monkeypatch.setattr(asyncpg, "connect", connect)
-    setup = services.__wrapped__()
     if allowed:
+        setup = services.__wrapped__(db_test_target.__wrapped__())
         with pytest.raises(ConnectionError, match="mock connection"):
             await anext(setup)
         connect.assert_awaited_once()
         assert settings.db_port == 5433
     else:
         with pytest.raises(pytest.exit.Exception, match="5433.*5433.*ENGRAM_TEST_DB_ALLOW_PORT"):
-            await anext(setup)
+            db_test_target.__wrapped__()
         connect.assert_not_called()
 
 

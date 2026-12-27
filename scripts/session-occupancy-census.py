@@ -54,12 +54,23 @@ SELECT c.project, c.seat, c.claimant,
            WHERE m.scope = 'inbox'
              AND (m.namespace, m.user_id, coalesce(m.project, h.project)) =
                  (c.namespace, c.seat, c.project)
-             AND lower(btrim(coalesce(m.metadata->>'archived', 'false')))
-                 IN ('false', 'f', 'no', 'n', 'off', 'of', '0')
+             AND CASE WHEN pg_input_is_valid(m.metadata->>'archived', 'boolean') IS NOT FALSE
+                      THEN COALESCE((m.metadata->>'archived')::bool, false) = false
+                      ELSE false END
              AND coalesce(m.metadata->>'status', 'open') = 'open'
        ) AS parked
 FROM seat_claimants c
 WHERE c.namespace = $1
+"""
+
+MALFORMED_MAIL = """
+SELECT m.id, coalesce(m.project, h.project) AS project, m.user_id AS seat, c.claimant
+FROM memories m
+LEFT JOIN seat_homes h ON (h.namespace, h.seat) = (m.namespace, m.user_id)
+LEFT JOIN seat_claimants c ON (c.namespace, c.seat, c.project) =
+    (m.namespace, m.user_id, coalesce(m.project, h.project))
+WHERE m.namespace = $1 AND m.scope = 'inbox'
+  AND NOT pg_input_is_valid(m.metadata->>'archived', 'boolean')
 """
 
 PRESENCE = """
@@ -90,6 +101,7 @@ FROM principal_keys WHERE kind IN ('machine', 'session')
 SNAPSHOT = {
     "seats": SEATS,
     "claimants": CLAIMANTS,
+    "malformed_mail": MALFORMED_MAIL,
     "presence": PRESENCE,
     "death": DEATH,
 }
@@ -328,6 +340,11 @@ def report(snapshot, namespace, policy, alias_overrides=None):
              names.get(name, "unresolved") if name else None,
              "mailbox_fence_only" if row["parked"] else "history_only", categories)
 
+    for row in snapshot["malformed_mail"]:
+        name = row["claimant"]
+        emit("memories", row["id"], row, names.get(name, "unresolved") if name else None,
+             "diagnostic_only", {"malformed_mail_archived"})
+
     for row in snapshot["presence"]:
         place = row["project"], row["seat"]
         categories = {"presence"}
@@ -396,7 +413,7 @@ exact_active_claimed_child exact_inactive_child exact_nonce_death_stamp heartbea
 heartbeat_nonces_without_projection holder_id_resolves holder_id_unresolved_or_conflicting
 holder_name_unresolved legacy_certificate_matches_current_tuple
 legacy_certificate_requires_recovery legacy_death_certificate legacy_death_stamp
-legacy_death_stamp_requires_recovery missing_stored_project name_only_holder_resolves
+legacy_death_stamp_requires_recovery malformed_mail_archived missing_stored_project name_only_holder_resolves
 no_current_slot_recorded nonce_missing orphan_claimed_child out_of_scope_bound_generation
 parent_absent_or_malformed parent_inactive parent_marker_only presence presence_only
 referenced_pending_child shared_nonce_reservation shared_stored_slot superseded_nonces

@@ -1,20 +1,21 @@
 """Exercise the census CLI and queries against the current server schema."""
 
 from collections import Counter
+import contextlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import asyncpg
 import pytest
 import pytest_asyncio
 
-from acceptance._pg_guard import pg_port_error
-from conftest import TEST_DB_NAME, _ensure_test_db_exists
+from conftest import _ensure_test_db_exists, db_test_target
 from server.config import settings
 from server.db import SCHEMA_SQL, _render_migrate_sql
 
@@ -30,31 +31,24 @@ BOB = UUID(int=2)
 PARENT = UUID(int=3)
 INACTIVE_PARENT = UUID(int=4)
 CONFIDENTIAL = "fixture text that must never be reported"
+CONTROL_SEATS = {"lf": "seat\nmarker", "nel": "seat\x85marker",
+                 "ls": "seat\u2028marker", "del": "seat\x7fmarker"}
+BAD_ARCHIVED = "invalid archive flag"
 TABLES = ("memories", "principals", "principal_keys", "seat_claimants",
           "seat_homes", "project_aliases", "audit_log")
 
 
 @pytest_asyncio.fixture(scope="module")
-async def database():
-    assert not (error := pg_port_error(settings, missing_port="Set ENGRAM_TEST_DB_PORT")), error
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        for field in ("host", "port", "user", "password"):
-            value = getattr(settings, f"test_db_{field}")
-            if value is not None:
-                monkeypatch.setattr(settings, f"db_{field}", value)
-        await _ensure_test_db_exists()
-
-        conn = await asyncpg.connect(
-            host=settings.db_host, port=settings.db_port, user=settings.db_user,
-            password=settings.db_password or None, database=TEST_DB_NAME,
-        )
-        try:
-            async with conn.transaction():
-                await conn.execute(SCHEMA_SQL)
-                await conn.execute(_render_migrate_sql())
-            yield conn
-        finally:
-            await conn.close()
+async def database(db_test_target):
+    await _ensure_test_db_exists(db_test_target)
+    conn = await asyncpg.connect(**db_test_target)
+    try:
+        async with conn.transaction():
+            await conn.execute(SCHEMA_SQL)
+            await conn.execute(_render_migrate_sql())
+        yield conn
+    finally:
+        await conn.close()
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -104,6 +98,8 @@ async def evidence(database):
         return str(child_id)
 
     await seat("clean")
+    for label, address in CONTROL_SEATS.items():
+        await seat(label, address=address)
     await seat("stamp", death_certified=True, death_certified_nonce="incarnation",
                death_certified_at="2025-01-01", superseded_nonces=["earlier", "earlier"])
     await seat("stamp-old", nonce=None, death_certified=True)
@@ -142,6 +138,7 @@ async def evidence(database):
     claimants = (
         ("mailed", "current"), ("mailed", "elsewhere"), ("flat", "current"),
         ("unattributed", "current"), ("archived", "current"), ("closed", "current"),
+        ("bad-archive", "current"),
     )
     for address, project in claimants:
         await conn.execute(
@@ -151,10 +148,17 @@ async def evidence(database):
         refs[f"{address}/{project}"] = "seat_claimants", [project, address]
     await conn.execute("INSERT INTO seat_homes (namespace,seat,project) VALUES ($1,'flat','current'), ($1,'mailed','elsewhere')", NS)
     await memory("open-mail", "inbox", "inbox/open", "current", {}, user="mailed")
-    await memory("flat-mail", "inbox", "inbox/flat", None, {}, user="flat")
+    await memory("flat-mail", "inbox", "inbox/flat", None,
+                 {"archived": "\tfAlSe\n"}, user="flat")
     await memory("unknown-mail", "inbox", "inbox/unknown", None, {}, user="unattributed")
     await memory("archived-mail", "inbox", "inbox/archived", "current",
                  {"archived": True}, user="archived")
+    await memory("bad-archive-mail", "inbox", "inbox/bad-archive", "current",
+                 {"archived": BAD_ARCHIVED}, user="bad-archive")
+    await memory("bad-archive-unattributed", "inbox", "inbox/unattributed-archive", None,
+                 {"archived": {"invalid": True}}, user="unattributed")
+    await memory("other-bad-archive-mail", "inbox", "inbox/bad-archive", "current",
+                 {"archived": BAD_ARCHIVED}, user="bad-archive", namespace="other")
     await memory("closed-mail", "inbox", "inbox/closed", "current",
                  {"status": "resolved"}, user="closed")
 
@@ -175,11 +179,16 @@ async def evidence(database):
     return refs
 
 
-def cli(*args):
-    env = os.environ.copy()
-    for key in ("HOST", "PORT", "USER", "PASSWORD", "NAME"):
-        value = TEST_DB_NAME if key == "NAME" else str(getattr(settings, f"db_{key.lower()}"))
-        env[f"TIDING_DB_{key}"] = value
+def cli(target, *args):
+    # The child loads its own settings. Pass the same guarded target as fixture setup.
+    env = {
+        **os.environ,
+        "TIDING_DB_HOST": target["host"],
+        "TIDING_DB_PORT": str(target["port"]),
+        "TIDING_DB_USER": target["user"],
+        "TIDING_DB_PASSWORD": target["password"],
+        "TIDING_DB_NAME": target["database"],
+    }
     return subprocess.run([sys.executable, str(SCRIPT), *args], env=env,
                           capture_output=True, text=True, timeout=20)
 
@@ -207,21 +216,26 @@ def parse_text_rows(output):
     return result
 
 
-async def test_census_categories_and_rows(database, evidence):
+async def test_census_categories_and_rows(database, evidence, db_test_target):
     before = await contents(database)
     opts = ("--namespace", NS, "--session-keys", "on", "--session-keys-scope",
             "alice/host#eligible,alice/host#inactive,alice/host#mismatch,alice/host#pending,"
             "alice/old-host,alice/host#parent-only,alice/host#child-missing")
-    json_run = cli(*opts, "--json")
-    text_run = cli(*opts)
+    json_run = cli(db_test_target, *opts, "--json")
+    text_run = cli(db_test_target, *opts)
     assert json_run.returncode == text_run.returncode == 0, (json_run.stderr, text_run.stderr)
     report = json.loads(json_run.stdout)
     assert CONFIDENTIAL not in json_run.stdout + text_run.stdout
+    assert BAD_ARCHIVED not in json_run.stdout + text_run.stdout
     assert await contents(database) == before
-    assert parse_text_rows(text_run.stdout) == report["rows"]
+    text_rows = parse_text_rows(text_run.stdout)
+    _, _, text_evidence = text_run.stdout.partition("Evidence rows (")
+    assert len(text_evidence.splitlines()[1:]) == len(report["rows"])
+    assert text_rows == report["rows"]
 
     expected = {
         "clean": "held",
+        **dict.fromkeys(CONTROL_SEATS, "held"),
         "stamp": "held",
         "stamp-old": "held",
         "old-seat": "quarantine",
@@ -254,6 +268,9 @@ async def test_census_categories_and_rows(database, evidence):
         "flat/current": "mailbox_fence_only",
         "unattributed/current": "history_only",
         "archived/current": "history_only",
+        "bad-archive/current": "history_only",
+        "bad-archive-mail": "diagnostic_only",
+        "bad-archive-unattributed": "diagnostic_only",
         "closed/current": "history_only",
         "presence-current": "observation_only",
         "presence-only": "observation_only",
@@ -267,7 +284,7 @@ async def test_census_categories_and_rows(database, evidence):
         refs[row["table"], tuple(row["ref"]) if isinstance(row["ref"], list) else row["ref"]]: row
         for row in report["rows"]
     }
-    assert len(report["rows"]) == len(rows) == len(expected) == 39
+    assert len(report["rows"]) == len(rows) == len(expected) == 46
     assert {label: row["disposition"] for label, row in rows.items()} == expected
     assert report["disposition_counts"] == dict(Counter(expected.values()))
     assert all(row["namespace"] == NS for row in rows.values())
@@ -279,6 +296,9 @@ async def test_census_categories_and_rows(database, evidence):
     assert rows["eligible"]["selector_match"] is True
     assert rows["excluded"]["selector_match"] is False
     assert rows["certificate"]["holder"] == str(ALICE)
+    assert rows["bad-archive-mail"]["holder"] == str(ALICE)
+    assert rows["bad-archive-unattributed"]["holder"] is None
+    assert {label: rows[label]["seat"] for label in CONTROL_SEATS} == CONTROL_SEATS
 
     categories = {
         "active_claimed_without_exact_projection": "wrong-key orphan-key",
@@ -289,7 +309,7 @@ async def test_census_categories_and_rows(database, evidence):
         "alias_unresolved": "loop",
         "binding_mismatch_or_holder_unresolved": "mismatch",
         "child_absent_or_malformed": "child-missing",
-        "claimant_only": "mailed/current mailed/elsewhere flat/current unattributed/current archived/current closed/current",
+        "claimant_only": "mailed/current mailed/elsewhere flat/current unattributed/current archived/current closed/current bad-archive/current",
         "claimant_only_parked_by_mail": "mailed/current flat/current",
         "diagnostic_death_certificate": "certificate certificate-legacy",
         "duplicate_held_seat": "old-seat new-seat",
@@ -299,7 +319,7 @@ async def test_census_categories_and_rows(database, evidence):
         "exact_nonce_death_stamp": "stamp",
         "heartbeat_nonces": "presence-current presence-only",
         "heartbeat_nonces_without_projection": "presence-current presence-only",
-        "holder_id_resolves": "clean stamp stamp-old old-seat new-seat extra-slot loop missing-project parked-projection incomplete-slot parent-missing parent-inactive parent-only child-missing inactive mismatch eligible excluded pending",
+        "holder_id_resolves": "clean lf nel ls del stamp stamp-old old-seat new-seat extra-slot loop missing-project parked-projection incomplete-slot parent-missing parent-inactive parent-only child-missing inactive mismatch eligible excluded pending",
         "holder_id_unresolved_or_conflicting": "bad-holder conflict",
         "holder_name_unresolved": "unknown-name",
         "legacy_certificate_matches_current_tuple": "certificate",
@@ -307,6 +327,7 @@ async def test_census_categories_and_rows(database, evidence):
         "legacy_death_certificate": "certificate certificate-legacy",
         "legacy_death_stamp": "stamp stamp-old",
         "legacy_death_stamp_requires_recovery": "stamp-old",
+        "malformed_mail_archived": "bad-archive-mail bad-archive-unattributed",
         "missing_stored_project": "missing-project",
         "name_only_holder_resolves": "name-only",
         "no_current_slot_recorded": "parked-projection incomplete-slot",
@@ -323,11 +344,11 @@ async def test_census_categories_and_rows(database, evidence):
         "shared_stored_slot": "old-seat extra-slot",
         "superseded_nonces": "stamp old-seat new-seat loop",
         "trusted_death_certificate": "",
-        "unbound": "clean stamp stamp-old old-seat new-seat extra-slot loop missing-project parked-projection incomplete-slot name-only unknown unknown-name bad-holder conflict",
+        "unbound": "clean lf nel ls del stamp stamp-old old-seat new-seat extra-slot loop missing-project parked-projection incomplete-slot name-only unknown unknown-name bad-holder conflict",
         "unbounded_nonce_history": "loop missing-project incomplete-slot",
         "unknown_holder": "unknown",
     }
-    assert len(categories) == 45
+    assert len(categories) == 46
     # Assert both inclusion and exclusion for each category, even zero-count categories.
     assert report["counts"] == {category: len(labels.split()) for category, labels in categories.items()}
     for category, labels in categories.items():
@@ -375,15 +396,44 @@ async def test_snapshot_uses_read_only_repeatable_read(database):
             return await database.fetch(sql, *args)
 
     await census.fetch_snapshot(ObserveFetch(), NS, 1234, 987)
-    assert len(checks) == 7
-    assert checks[:4] == list(census.SNAPSHOT.values())
+    assert len(checks) == 8
+    assert checks[:5] == list(census.SNAPSHOT.values())
     assert not database.is_in_transaction()
 
 
 @pytest.mark.parametrize("option", ("--statement-timeout-ms", "--lock-timeout-ms"))
 @pytest.mark.parametrize("timeout", ("0", "-1"))
-def test_rejects_nonpositive_timeouts(option, timeout):
-    result = cli(option, timeout)
+def test_rejects_nonpositive_timeouts(db_test_target, option, timeout):
+    result = cli(db_test_target, option, timeout)
     assert result.returncode == 3
     assert option in result.stderr
     assert result.stdout == ""
+
+
+async def test_census_connections_use_guarded_test_target(monkeypatch):
+    monkeypatch.delenv("ENGRAM_TEST_DB_ALLOW_PORT", raising=False)
+    monkeypatch.setattr(settings, "db_host", "application.invalid")
+    monkeypatch.setattr(settings, "db_port", 5432)
+    monkeypatch.setattr(settings, "test_db_host", "test.invalid")
+    monkeypatch.setattr(settings, "test_db_port", 5433)
+    target = db_test_target.__wrapped__()
+
+    conn = AsyncMock()
+    conn.transaction = MagicMock()
+    connect = AsyncMock(return_value=conn)
+    run = MagicMock()
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    monkeypatch.setattr(subprocess, "run", run)
+    async with contextlib.aclosing(database.__wrapped__(target)) as setup:
+        await anext(setup)
+        cli(target, "--json")
+
+    assert [call.kwargs for call in connect.await_args_list] == [
+        {**target, "database": "postgres"}, target, target,
+    ]
+    assert all((call.kwargs["host"], call.kwargs["port"]) == ("test.invalid", 5433)
+               for call in connect.await_args_list)
+    run.assert_called_once()
+    env = run.call_args.kwargs["env"]
+    assert (env["TIDING_DB_HOST"], int(env["TIDING_DB_PORT"])) == (target["host"], target["port"])
+    assert env["TIDING_DB_NAME"] == target["database"]
