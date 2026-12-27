@@ -905,6 +905,8 @@ async def test_no_session_key_retries_instead_of_latching(monkeypatch):
 @pytest.mark.parametrize("error", [
     RuntimeError("server exploded"),
     httpx.ConnectError("connection refused"),
+    httpx.HTTPStatusError("409: conflict", request=httpx.Request("POST", "/session/claim"),
+                          response=httpx.Response(409)),
     httpx.HTTPStatusError("500: unavailable", request=httpx.Request("POST", "/session/claim"),
                           response=httpx.Response(500)),
 ])
@@ -939,6 +941,54 @@ async def test_persistent_claim_failure_surfaces_once(monkeypatch, error):
         "the bare except used to swallow the reason; the banner must carry it"
     )
     assert srv._seat_claim_health_banner() == "", "once means once"
+
+
+@pytest.mark.parametrize(
+    ("assignment", "detail", "reason"),
+    [
+        (None, "Write access denied", "HTTP 403"),
+        (("proj-codex-2", "launcher"), {"code": "claim_forbidden"}, "HTTP 403, claim_forbidden"),
+    ],
+    ids=["desktop", "launcher"],
+)
+async def test_forbidden_claim_stops_for_process_but_reads_continue(
+    monkeypatch, mock_api, assignment, detail, reason
+):
+    from engram_mcp import client as client_mod
+    from engram_mcp import server as srv
+
+    monkeypatch.setattr(client_mod, "_AUTH_FAILURES", 0)
+    monkeypatch.setattr(srv.session_identity, "ASSIGNMENT", assignment)
+    monkeypatch.setattr(srv.session_identity, "ASSIGNMENT_REFUSAL", None)
+    monkeypatch.setattr(srv, "_SEAT_CLAIMED", False)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_FAILURES", 0)
+    monkeypatch.setattr(srv, "_SEAT_LAST_CLAIM_ERROR", None)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", None)
+    monkeypatch.setattr(srv, "resolve_session_key", lambda: "test-key")
+    monkeypatch.setattr(srv, "compute_identity", lambda _d: ("proj-codex-2@host", []))
+    monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+    monkeypatch.setattr(srv, "_last_activity_beat", float("-inf"))
+    monkeypatch.setattr(srv, "_HEARTBEAT_EVERY_SECONDS", 0)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_FORBIDDEN_REASON", None)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_FORBIDDEN_REPORTED", False)
+    claim = mock_api.post("/session/claim").respond(403, json={"detail": detail})
+    roster = mock_api.post("/memory/roster").respond(200, json={"status": "ok"})
+    if assignment is None:
+        mock_api.post("/memory/presence").respond(403, json={"detail": detail})
+
+    # Successful reads clear credential health failures, but must not
+    # restart the seat claim loop on the next due heartbeat.
+    for _ in range(4):
+        assert "Roster empty" in await srv.memory_roster()
+    assert roster.call_count == 4
+    assert claim.call_count == 1
+
+    await srv._claim_seat(None, requested="proj-codex-2")
+    assert claim.call_count == 1
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    notice = f"seat claim: disabled for this process ({reason})"
+    assert notice in await memory_status()
+    assert notice not in await memory_status()
 
 
 async def test_claim_route_404_reprobes_hourly(monkeypatch, mock_api):

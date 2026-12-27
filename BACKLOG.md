@@ -743,13 +743,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   say which box a goodbye came from. Fix: send the same identity headers.
   · Status: OPEN · Root: bridge exit hook · Found: request log
 
-- **CHAT-CLAIM-NOISE-1** *(DEGRADING, found 2026-12-22)* A read-only
-  desktop chat principal tries to claim a seat about 300 times a day and
-  is refused each time (403). Harmless, but it is log noise and wasted
-  calls. Fix: its bridge runs with the watcher and seat claim off, or the
-  bridge stops retrying a claim the server has refused as forbidden.
-  · Status: OPEN · Root: client config / bridge retry · Found: request log
-
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
   provider: all 63 ordinals (2..64) were parked by the mail guard, 62 of
