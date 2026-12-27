@@ -1265,7 +1265,14 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 f"Fan-out: delivered to {len(corrected)} recipients "
                 f"({', '.join(shown_recipients)}). Each got its own message id."
             )
-        if _settings.assistant_names:
+        assistant_recipients, signaled_recipients = set(), set()
+        try:
+            assistant_recipients, signaled_recipients = await mail_signal.assistant_recipients(
+                recipients, _settings.assistant_names,
+            )
+        except Exception:
+            logger.exception("assistant recipient lookup failed (advisory only)")
+        if assistant_recipients:
             guidance += "\nThe mail relay wakes assistants with live signals on waking mail."
         # Tell the sender NOW if a recipient that expects to be woken is not
         # there. The data has always been one query away at exactly this
@@ -1366,8 +1373,9 @@ async def send_inbox(req: InboxSendRequest, request: Request):
                 # (MSG-8: a busy agent and a dead one are both silent).
                 facts = []
                 if "age_seconds" in info and (
-                    death or info["is_stale"] or info["watcher_alive"] is False
-                    or info.get("farewell_at")
+                    death or info.get("farewell_at")
+                    or (addr not in signaled_recipients
+                        and (info["is_stale"] or info["watcher_alive"] is False))
                 ):
                     hrs = info["age_seconds"] / 3600.0
                     age = f"{hrs:.1f}h" if hrs >= 1 else f"{int(info['age_seconds'])}s"

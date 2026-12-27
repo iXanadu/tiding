@@ -719,15 +719,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   list already loaded with the token and skip the lookup when it is empty.
   · Status: OPEN · Root: inbox read scope · Found: source review
 
-- **ASSISTANT-CLASS-2** *(DEGRADING, review 2026-12-23)* A send to a
-  personal assistant now reports the relay wake, but the send result can
-  still warn that the assistant's last heartbeat is old ("do not expect a
-  reply"), because assistants keep stale presence rows by design. The
-  relay sentence is also added to every send's guidance while the setting
-  is on. Fix: skip the liveness warning for assistants with a live mail
-  signal; add the relay sentence only when an assistant is a recipient.
-  · Status: OPEN · Root: send result advisories · Found: source review
-
 - **SESSION-KEYS-SCOPE-LEFTOVER-1** *(DEGRADING, check 2026-12-24)* With
   session keys on, an occupancy that once had a child key keeps its bound
   marker, so a claim from a session outside the scope gets 409 on it, even
