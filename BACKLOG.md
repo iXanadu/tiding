@@ -679,14 +679,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   requests. Roll out one box at a time and watch the counters.
   · Status: OPEN · Root: session-key rollout · Found: PM pre-flight
 
-- **ROSTER-DIR-CLAIMANT-1** *(DEGRADING, source review 2026-12-23)* The
-  roster directory leaves out principals that hold a live seat, but it
-  learns the seat's principal from the claimant stamp, which is written only
-  when inbox authorization is checking or session keys are on. With both
-  off, a seated principal can also appear as a mailbox. Fix: record the
-  claiming principal on every claim, or derive it another way.
-  · Status: OPEN · Root: roster directory · Found: source review
-
 - **PRINCIPAL-RENAME-2** *(DEGRADING, checks 2026-12-23; do not use the
   rename route again until fixed)* Three edge cases left by
   PRINCIPAL-RENAME-1: a destination hostless seat held by another principal

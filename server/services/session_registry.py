@@ -942,12 +942,14 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
           host: str | None, superseded: list[str] | None = None,
           runtime: bool = False, preferred: str | None = None,
           claimant: str | None = None, inherited_mail_blocked: bool = False,
-          assigned_by: str | None = None, granted_at: str | None = None) -> dict:
+          assigned_by: str | None = None, granted_at: str | None = None,
+          claimant_principal_id: str | None = None) -> dict:
     return {
         "kind": "seat",
         **({"granted_at": granted_at} if granted_at else {}),
         **({"assigned_by": assigned_by} if assigned_by else {}),
         **({"claimant_principal": claimant} if claimant else {}),
+        **({"claimant_principal_id": claimant_principal_id} if claimant_principal_id else {}),
         **({"inherited_mail_blocked": True} if inherited_mail_blocked else {}),
         "session_key": session_key,
         "session_nonce": session_nonce,
@@ -1169,6 +1171,9 @@ async def seat_claim(
     protect_bindings = settings.session_keys == "on"
     keys_enabled = settings.session_keys_enabled_for(principal, session_key)
     binding = keys_enabled and credential is not None
+    # The directory needs the stable principal ID even for claims that do not
+    # attest ownership for inbox authorization.
+    claimant_principal_id = (principal or (authz.principal if authz else None) or {}).get("id")
     if credential is not None and credential.kind == "session" and not keys_enabled:
         raise session_credentials.refusal("session_keys_disabled")
     if keys_enabled:
@@ -1639,7 +1644,8 @@ async def seat_claim(
                                 # 2026-08-18: projalpha-app-grok's moved row lost it).
                                 new_meta = _meta(session_key, session_nonce, provider,
                                                  host, superseded, runtime=True,
-                                                 preferred=preferred, claimant=caller)
+                                                 preferred=preferred, claimant=caller,
+                                                 claimant_principal_id=claimant_principal_id)
                                 blocked = False
                                 report_mail_block = False
                                 if authz and authz.checking:
@@ -1747,6 +1753,7 @@ async def seat_claim(
                                           or (preferred if preferred and preferred != base
                                               else None),
                                           claimant=caller, assigned_by=assigned_by,
+                                          claimant_principal_id=claimant_principal_id,
                                           inherited_mail_blocked=bool(report_mail_block or held_mail_block))
                                 ),
                                 SEAT_NAMESPACE, SEAT_SCOPE,
@@ -1863,7 +1870,8 @@ async def seat_claim(
                 meta = _meta(session_key, session_nonce, provider, host, displaced,
                              runtime=runtime_seat and seat == preferred,
                              preferred=distinct_preferred, assigned_by=assigned_by,
-                             claimant=principal["name"] if binding else (authz.name if checking else None))
+                             claimant=principal["name"] if binding else (authz.name if checking else None),
+                             claimant_principal_id=claimant_principal_id)
 
                 # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
                 # DECISION made by allocation_decision — the same function the
