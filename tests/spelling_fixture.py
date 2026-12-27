@@ -65,16 +65,20 @@ EXPECTED_COUNTS = {
 
 
 def parity_cases() -> list[tuple[object, str | None, str | None]]:
-    """(input, normalized full spelling, bare reservation key)."""
+    """(input, normalized full spelling, family key)."""
     cases: list[tuple[object, str | None, str | None]] = [
         (None, None, None),
         ("", None, None),
         ("   ", None, None),
         ("k", "k", "k"),
         ("K", "k", "k"),
-        ("k@host.example.com", "k@host.example.com", "k"),
-        ("K@HOST.EXAMPLE.COM", "k@host.example.com", "k"),
-        ("Chair@Host.Example.COM", "chair@host.example.com", "chair"),
+        ("K@BOX", "k@box", "k"),
+        ("\tK@BOX.Example.COM\xa0", "k@box.example.com", "k@box.example.com"),
+        ("k@host.example.com", "k@host.example.com", "k@host.example.com"),
+        ("K@HOST.EXAMPLE.COM", "k@host.example.com", "k@host.example.com"),
+        ("Chair@Host.Example.COM", "chair@host.example.com", "chair@host.example.com"),
+        ("Chair@Host", "chair@host", "chair"),
+        ("Chair.Team@Host", "chair.team@host", "chair.team"),
         ("engram-claude-2", "engram-claude-2", "engram-claude-2"),
         ("name_1.2+tag:x-y", "name_1.2+tag:x-y", "name_1.2+tag:x-y"),
         ("chair@", None, None),
@@ -139,6 +143,7 @@ async def install_fixture(conn) -> None:
         """
         INSERT INTO principal_aliases (principal_id, alias, source)
         VALUES
+            ($1, 'k@box', 'bridge'),
             ($1, 'k@host.example.com', 'bridge'),
             ($2, 'K@other.example.com', 'bridge'),
             ($1, 'Alice', 'signal'),

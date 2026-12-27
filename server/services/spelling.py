@@ -31,6 +31,8 @@ UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 LOWERCASE = "abcdefghijklmnopqrstuvwxyz"
 GRAMMAR = r"^[a-z0-9._+:-]+(@[a-z0-9._+:-]+)?$"
 ASCII_CLASS = r"^[[:ascii:]]*$"
+_SPELLING_SEPARATOR = "@"
+_EXACT_HOST_MARKER = "."
 _GRAMMAR_RE = re.compile(GRAMMAR)
 
 DEFAULT_STATEMENT_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_STATEMENT_TIMEOUT_MS", "60000"))
@@ -84,6 +86,21 @@ def audit_invalid_sql(*, full_key: str = "f.full_key", kind: str = "kind") -> st
         f"({grammar_mismatch_sql(full_key)}"
         f" OR ({kind} IN ('canonical', 'role') AND strpos({full_key}, '@') > 0))"
     )
+
+
+def spelling_family_key_sql(full_key: str, *, invalid: str | None = None) -> str:
+    """Project a normalized spelling, with an optional preflight invalid flag."""
+    separator = sql_string(_SPELLING_SEPARATOR)
+    marker = sql_string(_EXACT_HOST_MARKER)
+    invalid_case = f"WHEN {invalid} THEN NULL " if invalid is not None else ""
+    return (
+        f'CASE {invalid_case}'
+        f'WHEN strpos(split_part({full_key}, {separator}, 2), {marker}) > 0 THEN {full_key} '
+        f'ELSE split_part({full_key}, {separator}, 1) END COLLATE "C"'
+    )
+
+
+PREFLIGHT_FAMILY_KEY_SQL = spelling_family_key_sql("r.full_key", invalid="r.invalid")
 
 
 AUDIT_CONSTANTS_SQL = (
@@ -194,22 +211,25 @@ WITH constants AS (
     FROM folded f
     LEFT JOIN principals p ON p.id::text = f.stamped_id
     LEFT JOIN canonical_by_key c ON c.full_key = f.holder_key
+), keyed AS (
+    SELECT r.*, {PREFLIGHT_FAMILY_KEY_SQL} AS family_key
+    FROM resolved r
 ), families AS (
-    SELECT bare, count(DISTINCT owner_id) AS owner_count,
+    SELECT family_key, count(DISTINCT owner_id) AS owner_count,
            count(*) FILTER (WHERE owner_id IS NULL
                             AND stamped_id IS NULL
                             AND raw_holder IS NULL) AS null_holders,
            count(*) FILTER (WHERE owner_id IS NULL
                             AND (stamped_id IS NOT NULL
                                  OR raw_holder IS NOT NULL)) AS unresolved_holders
-    FROM resolved WHERE NOT invalid AND kind <> 'malformed-seat' GROUP BY bare
+    FROM keyed WHERE NOT invalid AND kind <> 'malformed-seat' GROUP BY family_key
 ), duplicate_rows AS (
     SELECT kind, full_key, source, NULL::text AS namespace, NULL::text AS project
     FROM resolved
     WHERE kind IN ('canonical', 'alias', 'role')
     GROUP BY kind, full_key, source HAVING count(*) > 1
 )
-SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
+SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare, r.family_key,
        r.raw_holder, r.stamped_id, r.owner_id, r.source, r.host, r.blocked, r.provider, r.lane,
        r.invalid, r.holder_problem,
        r.raw <> r.full_key AS raw_variant,
@@ -220,17 +240,17 @@ SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
        COALESCE(f.owner_count > 0 AND f.unresolved_holders > 0, false)
            AS family_mixed_holders,
        count(*) OVER (PARTITION BY r.kind) AS kind_total
-FROM resolved r LEFT JOIN families f USING (bare)
+FROM keyed r LEFT JOIN families f USING (family_key)
 LEFT JOIN duplicate_rows d ON d.kind = r.kind AND d.full_key = r.full_key
                            AND d.source IS NOT DISTINCT FROM r.source
 ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
-         normalized_duplicate DESC, r.bare, r.kind, r.raw, r.row_ref
+         normalized_duplicate DESC, r.family_key, r.kind, r.raw, r.row_ref
 """
 
 
 def audit_fold_values_sql(count: int) -> str:
-    """Push `count` (raw, kind) rows through the audit fold and invalid predicate."""
+    """Push `count` (raw, kind) rows through the preflight expressions."""
     values = ", ".join(
         f"(${i}::text, ${i + count}::text)" for i in range(1, count + 1)
     )
@@ -240,10 +260,13 @@ def audit_fold_values_sql(count: int) -> str:
         {AUDIT_CONSTANTS_SQL}
     ), inputs(raw, kind) AS (
         VALUES {values}
+    ), resolved AS (
+        SELECT raw, kind, {AUDIT_FOLD_RAW} AS full_key,
+               {audit_invalid_sql(full_key=folded, kind="kind")} AS invalid
+        FROM inputs CROSS JOIN constants
     )
-    SELECT raw, kind, {AUDIT_FOLD_RAW} AS full_key,
-           {audit_invalid_sql(full_key=folded, kind="kind")} AS invalid
-    FROM inputs CROSS JOIN constants
+    SELECT r.*, {PREFLIGHT_FAMILY_KEY_SQL} AS family_key
+    FROM resolved r
     """
 
 
@@ -265,12 +288,12 @@ def normalize_spelling(value: str | bytes | None) -> str | None:
     return folded
 
 
-def reservation_key(value: str | bytes | None) -> str | None:
-    """Bare family key: split_part(normalize_spelling(value), '@', 1)."""
-    full = normalize_spelling(value)
-    if full is None:
+def spelling_family_key(full_key: str | None) -> str | None:
+    """Return the family key of an already normalized spelling."""
+    if full_key is None:
         return None
-    return full.partition("@")[0]
+    local, _, host = full_key.partition(_SPELLING_SEPARATOR)
+    return full_key if _EXACT_HOST_MARKER in host else local
 
 
 def decode_spelling_input(value: str | bytes | None) -> str | None:
@@ -502,6 +525,7 @@ def format_audit_text(report: dict) -> str:
                 f"  address={_format_field(route['address'])}"
                 f" normalized_address={_format_field(route['normalized_address'])}"
                 f" registry_owners={_json_line(route['registry_owners'])}"
+                f" registry_blockers={_json_line(route['registry_blockers'])}"
                 f" CURRENT={_json_line(route['current'])} PROPOSED={_json_line(route['proposed'])}"
                 f" CHANGED={_json_line(route['changed'])} reason={_format_field(route['reason'])}"
                 f" open_mail={route['open_mail']} signals={_json_line(route['signals'])}"
@@ -537,6 +561,7 @@ def _evidence(row) -> dict:
         "spelling": row["raw"],
         "full_key": row["full_key"],
         "bare": row["bare"],
+        "family_key": row["family_key"],
         "holder_spelling": row["raw_holder"],
         "stamped_id": stamped_id,
         "owner_id": owner_id,
@@ -564,8 +589,8 @@ def _evidence(row) -> dict:
 
 
 def _add_family_row(store: dict, item: dict, *, owners: int | None = None) -> None:
-    family = store.setdefault(item["bare"], {
-        "bare": item["bare"],
+    family = store.setdefault(item["family_key"], {
+        "family_key": item["family_key"],
         "owner_count": item["family_owners"],
         "null_holders": item["family_null_holders"],
         "unresolved_holders": item["family_unresolved_holders"],
@@ -589,7 +614,7 @@ def _emit_families(lines: list[str], title: str, families: list[dict]) -> None:
         return
     for family in families:
         lines.append(
-            f"  {family['bare']} owners={family.get('owner_count')} "
+            f"  {_format_field(family['family_key'])} owners={family.get('owner_count')} "
             f"null_holders={family.get('null_holders')} "
             f"unresolved_holders={family.get('unresolved_holders')} "
             f"mixed={family.get('mixed')}"
@@ -609,7 +634,7 @@ def _emit_row_section(lines: list[str], title: str, rows: list[dict]) -> None:
 
 def _row_line(item: dict) -> str:
     fields = (
-        "kind", "row_ref", "namespace", "project", "spelling", "full_key", "bare",
+        "kind", "row_ref", "namespace", "project", "spelling", "full_key", "bare", "family_key",
         "holder_spelling", "stamped_id", "owner_id", "owner", "owning_principal",
         "source", "host", "blocked", "invalid", "holder_problem", "raw_variant",
         "normalized_duplicate", "family_owners", "family_null_holders",
