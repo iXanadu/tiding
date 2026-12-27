@@ -32,6 +32,7 @@ EXPECTED_COUNTS = {
     "unresolved_holder_families": 3,
     "mixed_holder_families": 1,
     "multi_owner_families": 1,
+    "normalized_duplicate_rows": 4,
 }
 
 

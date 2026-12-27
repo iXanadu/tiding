@@ -14,13 +14,22 @@ import asyncpg
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from server.config import settings
-from server.services.spelling import format_audit_text, run_audit
+from server.services.spelling import (
+    DEFAULT_LOCK_TIMEOUT_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS,
+    format_audit_text,
+    run_audit,
+)
 
 
-async def connect_and_audit() -> dict:
+async def connect_and_audit(statement_timeout_ms: int, lock_timeout_ms: int) -> dict:
     conn = await asyncpg.connect(settings.dsn)
     try:
-        return await run_audit(conn)
+        return await run_audit(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            lock_timeout_ms=lock_timeout_ms,
+        )
     finally:
         await conn.close()
 
@@ -28,8 +37,20 @@ async def connect_and_audit() -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit machine-readable output")
+    parser.add_argument(
+        "--statement-timeout-ms",
+        type=int,
+        default=DEFAULT_STATEMENT_TIMEOUT_MS,
+        help="PostgreSQL statement_timeout for the audit connection (default 60000)",
+    )
+    parser.add_argument(
+        "--lock-timeout-ms",
+        type=int,
+        default=DEFAULT_LOCK_TIMEOUT_MS,
+        help="PostgreSQL lock_timeout for the audit connection (default 5000)",
+    )
     args = parser.parse_args()
-    report = asyncio.run(connect_and_audit())
+    report = asyncio.run(connect_and_audit(args.statement_timeout_ms, args.lock_timeout_ms))
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:

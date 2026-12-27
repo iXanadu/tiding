@@ -7,12 +7,12 @@ database; production schema does not install it in this phase.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
-# Exact trim set from the design audit query's `ws` literal: Unicode WSpace
-# plus the four extra C0 separators Python's str.strip() also removes.
-# Zero-width space (U+200B) and BOM (U+FEFF) are outside this set.
+# One checked-in trim/alphabet/grammar set. SQL function body and audit
+# inline expressions are generated from these, not restated.
 WHITESPACE = (
     "\u0009\u000a\u000b\u000c\u000d\u001c\u001d\u001e\u001f\u0020"
     "\u0085\u00a0\u1680"
@@ -22,29 +22,45 @@ WHITESPACE = (
 UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 LOWERCASE = "abcdefghijklmnopqrstuvwxyz"
 GRAMMAR = r"^[a-z0-9._+:-]+(@[a-z0-9._+:-]+)?$"
+ASCII_CLASS = r"^[[:ascii:]]*$"
 _GRAMMAR_RE = re.compile(GRAMMAR)
 
-# PostgreSQL U& escapes matching the design audit SQL, kept as one literal.
-WHITESPACE_SQL = (
-    r"U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680'"
-    r" || U&'\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A'"
-    r" || U&'\2028\2029\202F\205F\3000'"
-)
+DEFAULT_STATEMENT_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_STATEMENT_TIMEOUT_MS", "60000"))
+DEFAULT_LOCK_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_LOCK_TIMEOUT_MS", "5000"))
 
-# Immutable SQL function body. Installed only inside tests, never by schema.
+
+def sql_unicode_literal(text: str) -> str:
+    """PostgreSQL U&'...' literal for the exact code points in `text`."""
+    return "U&'" + "".join(f"\\{ord(ch):04X}" for ch in text) + "'"
+
+
+WHITESPACE_SQL = sql_unicode_literal(WHITESPACE)
+
+
+def fold_sql(expr: str) -> str:
+    """Audit/normalizer trim+translate, bytewise C collation."""
+    return (
+        f"translate(btrim({expr}, {WHITESPACE_SQL}), "
+        f"'{UPPERCASE}', '{LOWERCASE}') COLLATE \"C\""
+    )
+
+
+# Same expression the audit CTE applies to `raw` / `raw_holder` via `ws`.
+AUDIT_FOLD_RAW = 'translate(btrim(raw, ws), uppercase, lowercase) COLLATE "C"'
+AUDIT_FOLD_HOLDER = (
+    'translate(btrim(raw_holder, ws), uppercase, lowercase) COLLATE "C"'
+)
+PREFLIGHT_FOLD_SQL = f"SELECT {fold_sql('$1')}"
+
 NORMALIZE_SPELLING_BODY = f"""
 SELECT CASE
-    WHEN folded COLLATE "C" ~ '^[[:ascii:]]*$'
+    WHEN folded COLLATE "C" ~ '{ASCII_CLASS}'
      AND folded COLLATE "C" ~ '{GRAMMAR}'
     THEN folded
     ELSE NULL
 END
 FROM (
-    SELECT translate(
-        btrim(value, {WHITESPACE_SQL}),
-        '{UPPERCASE}',
-        '{LOWERCASE}'
-    ) AS folded
+    SELECT {fold_sql('value')} AS folded
 ) s
 """.strip()
 
@@ -61,15 +77,11 @@ AS $normalize_spelling$
 $normalize_spelling$;
 """.strip()
 
-# Design PM-preflight query without BEGIN/COMMIT. The operator command wraps
-# it in REPEATABLE READ READ ONLY. Do not add columns that carry memory values.
-AUDIT_SQL = r"""
+AUDIT_SQL = f"""
 WITH constants AS (
-    SELECT U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680'
-           || U&'\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A'
-           || U&'\2028\2029\202F\205F\3000' AS ws,
-           'ABCDEFGHIJKLMNOPQRSTUVWXYZ' AS uppercase,
-           'abcdefghijklmnopqrstuvwxyz' AS lowercase
+    SELECT {WHITESPACE_SQL} AS ws,
+           '{UPPERCASE}' AS uppercase,
+           '{LOWERCASE}' AS lowercase
 ), source_rows(kind, ref, raw, raw_holder, stamped_id, source, host, blocked) AS (
     SELECT 'canonical', p.id::text, p.name, p.name, p.id::text,
            NULL::text, NULL::text, false FROM principals p
@@ -91,8 +103,8 @@ WITH constants AS (
     FROM seat_claimants h
 ), folded AS (
     SELECT s.*,
-           translate(btrim(raw, ws), uppercase, lowercase) COLLATE "C" AS full_key,
-           translate(btrim(raw_holder, ws), uppercase, lowercase) COLLATE "C" AS holder_key
+           {AUDIT_FOLD_RAW} AS full_key,
+           {AUDIT_FOLD_HOLDER} AS holder_key
     FROM source_rows s CROSS JOIN constants
 ), canonical_by_key AS (
     SELECT full_key, count(*) AS owners, min(stamped_id) AS id
@@ -100,7 +112,7 @@ WITH constants AS (
 ), resolved AS (
     SELECT f.*, split_part(f.full_key, '@', 1) AS bare,
            COALESCE(p.id::text, CASE WHEN c.owners = 1 THEN c.id END) AS owner_id,
-           (f.full_key !~ '^[a-z0-9._+:-]+(@[a-z0-9._+:-]+)?$'
+           (f.full_key !~ '{GRAMMAR}'
                OR (kind IN ('canonical', 'role') AND strpos(f.full_key, '@') > 0))
                AS invalid,
            ((stamped_id IS NOT NULL AND p.id IS NULL)
@@ -126,7 +138,7 @@ WITH constants AS (
     WHERE kind IN ('canonical', 'alias', 'role')
     GROUP BY kind, full_key, source HAVING count(*) > 1
 )
-SELECT r.kind, r.ref, r.raw, r.full_key, r.bare, r.raw_holder, r.owner_id,
+SELECT r.kind, r.raw, r.full_key, r.bare, r.raw_holder,
        r.source, r.host, r.blocked, r.invalid, r.holder_problem,
        r.raw <> r.full_key AS raw_variant,
        d.kind IS NOT NULL AS normalized_duplicate,
@@ -141,13 +153,13 @@ LEFT JOIN duplicate_rows d ON d.kind = r.kind AND d.full_key = r.full_key
                            AND d.source IS NOT DISTINCT FROM r.source
 ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
-         normalized_duplicate DESC, r.bare, r.kind, r.ref
+         normalized_duplicate DESC, r.bare, r.kind, r.raw
 """
 
 
 def fold_spelling(value: str | bytes | None) -> str | None:
     """Trim + ASCII A–Z translate only (the audit/preflight expression)."""
-    text = _as_text(value)
+    text = decode_spelling_input(value)
     if text is None:
         return None
     return text.strip(WHITESPACE).translate(str.maketrans(UPPERCASE, LOWERCASE))
@@ -171,7 +183,8 @@ def reservation_key(value: str | bytes | None) -> str | None:
     return full.partition("@")[0]
 
 
-def _as_text(value: str | bytes | None) -> str | None:
+def decode_spelling_input(value: str | bytes | None) -> str | None:
+    """Accept text, or UTF-8 bytes; refuse undecodable bytes."""
     if value is None:
         return None
     if isinstance(value, str):
@@ -184,60 +197,98 @@ def _as_text(value: str | bytes | None) -> str | None:
     return None
 
 
-async def run_audit(conn: Any) -> dict:
-    """Run the design audit SQL in REPEATABLE READ READ ONLY."""
+def sql_text_param(value: str | bytes | None) -> str | None:
+    """Value to bind as PostgreSQL text: decoded UTF-8, or None if refused."""
+    return decode_spelling_input(value)
+
+
+async def apply_audit_timeouts(
+    conn: Any,
+    *,
+    statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+) -> None:
+    await conn.execute("SELECT set_config('statement_timeout', $1, false)", f"{int(statement_timeout_ms)}ms")
+    await conn.execute("SELECT set_config('lock_timeout', $1, false)", f"{int(lock_timeout_ms)}ms")
+
+
+async def run_audit(
+    conn: Any,
+    *,
+    statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+) -> dict:
+    """Fetch the design audit in REPEATABLE READ READ ONLY, then aggregate."""
+    await apply_audit_timeouts(
+        conn,
+        statement_timeout_ms=statement_timeout_ms,
+        lock_timeout_ms=lock_timeout_ms,
+    )
     async with conn.transaction(isolation="repeatable_read", readonly=True):
-        isolation, read_only = await conn.fetchrow(
+        isolation, read_only, statement_timeout, lock_timeout = await conn.fetchrow(
             "SELECT current_setting('transaction_isolation'), "
-            "current_setting('transaction_read_only')"
+            "current_setting('transaction_read_only'), "
+            "current_setting('statement_timeout'), "
+            "current_setting('lock_timeout')"
         )
-        rows = await conn.fetch(AUDIT_SQL)
-        report = summarize_audit(rows)
-        report["transaction"] = {
-            "isolation": isolation,
-            "read_only": read_only == "on",
-        }
-        return report
+        fetched = await conn.fetch(AUDIT_SQL)
+        rows = [dict(row) for row in fetched]
+    report = summarize_audit(rows)
+    report["transaction"] = {
+        "isolation": isolation,
+        "read_only": read_only == "on",
+        "statement_timeout": statement_timeout,
+        "lock_timeout": lock_timeout,
+    }
+    return report
 
 
 def summarize_audit(rows) -> dict:
     """Counts and families from the design audit. Spellings only, no memory values."""
+    evidence = [_evidence(row) for row in rows]
     multi: dict[str, dict] = {}
     mixed: dict[str, dict] = {}
     unresolved: dict[str, dict] = {}
     nulls: dict[str, dict] = {}
+    duplicates: list[dict] = []
+    holder_problems: list[dict] = []
+    hostless: list[dict] = []
     out_of_grammar: list[dict] = []
     kind_totals: dict[str, int] = {}
 
-    for row in rows:
-        kind = row["kind"]
-        kind_totals[kind] = int(row["kind_total"])
-        spelling = row["raw"]
-        bare = row["bare"]
-        if row["invalid"]:
-            out_of_grammar.append({
-                "kind": kind,
-                "spelling": spelling,
-                "full_key": row["full_key"],
-            })
+    for item in evidence:
+        kind_totals[item["kind"]] = item["kind_total"]
+        if item["invalid"]:
+            out_of_grammar.append(item)
+        if item["normalized_duplicate"]:
+            duplicates.append(item)
+        if item["holder_problem"]:
+            holder_problems.append(item)
+        if item["hostless"]:
+            hostless.append(item)
+        if item["invalid"]:
             continue
-        if int(row["family_owners"] or 0) > 1:
-            _add_spelling(multi, bare, spelling, kind, owners=int(row["family_owners"]))
-        if row["family_mixed_holders"]:
-            _add_spelling(mixed, bare, spelling, kind)
-        if int(row["family_unresolved_holders"] or 0) > 0:
-            _add_spelling(unresolved, bare, spelling, kind)
-        if int(row["family_null_holders"] or 0) > 0:
-            _add_spelling(nulls, bare, spelling, kind)
+        bare = item["bare"]
+        if item["family_owners"] > 1:
+            _add_family_row(multi, item, owners=item["family_owners"])
+        if item["family_mixed_holders"]:
+            _add_family_row(mixed, item)
+        if item["family_unresolved_holders"] > 0:
+            _add_family_row(unresolved, item)
+        if item["family_null_holders"] > 0:
+            _add_family_row(nulls, item)
 
     return {
         "counts": {
-            "rows": len(rows),
+            "rows": len(evidence),
             "out_of_grammar": len(out_of_grammar),
             "null_holder_families": len(nulls),
             "unresolved_holder_families": len(unresolved),
             "mixed_holder_families": len(mixed),
             "multi_owner_families": len(multi),
+            "normalized_duplicate_rows": len(duplicates),
+            "holder_problem_rows": len(holder_problems),
+            "hostless_claimants": len(hostless),
             "by_kind": kind_totals,
         },
         "families": {
@@ -245,8 +296,12 @@ def summarize_audit(rows) -> dict:
             "mixed_holders": _family_list(mixed),
             "unresolved_holders": _family_list(unresolved),
             "null_holders": _family_list(nulls),
-            "out_of_grammar": out_of_grammar,
         },
+        "normalized_duplicates": duplicates,
+        "holder_problems": holder_problems,
+        "hostless_claimants": hostless,
+        "out_of_grammar": out_of_grammar,
+        "rows": evidence,
     }
 
 
@@ -257,7 +312,9 @@ def format_audit_text(report: dict) -> str:
     lines = [
         "Spelling audit"
         + (
-            f" (isolation={txn.get('isolation')}, read_only={txn.get('read_only')})"
+            f" (isolation={txn.get('isolation')}, read_only={txn.get('read_only')}"
+            f", statement_timeout={txn.get('statement_timeout')}"
+            f", lock_timeout={txn.get('lock_timeout')})"
             if txn else ""
         ),
         "counts:",
@@ -267,6 +324,9 @@ def format_audit_text(report: dict) -> str:
         f"  unresolved_holder_families: {counts['unresolved_holder_families']}",
         f"  mixed_holder_families: {counts['mixed_holder_families']}",
         f"  multi_owner_families: {counts['multi_owner_families']}",
+        f"  normalized_duplicate_rows: {counts['normalized_duplicate_rows']}",
+        f"  holder_problem_rows: {counts['holder_problem_rows']}",
+        f"  hostless_claimants: {counts['hostless_claimants']}",
     ]
     for kind, total in sorted(counts.get("by_kind", {}).items()):
         lines.append(f"  kind.{kind}: {total}")
@@ -274,23 +334,60 @@ def format_audit_text(report: dict) -> str:
     _emit_families(lines, "mixed-holder families", families["mixed_holders"])
     _emit_families(lines, "unresolved-holder families", families["unresolved_holders"])
     _emit_families(lines, "null-holder families", families["null_holders"])
-    lines.append(f"out-of-grammar values ({len(families['out_of_grammar'])}):")
-    if not families["out_of_grammar"]:
-        lines.append("  (none)")
-    else:
-        for item in families["out_of_grammar"]:
-            lines.append(f"  {item['kind']}: {item['spelling']}")
+    _emit_row_section(lines, "normalized duplicates", report["normalized_duplicates"])
+    _emit_row_section(lines, "holder disagreements", report["holder_problems"])
+    _emit_row_section(lines, "hostless claimants", report["hostless_claimants"])
+    _emit_row_section(lines, "out-of-grammar values", report["out_of_grammar"])
     return "\n".join(lines) + "\n"
 
 
-def _add_spelling(store: dict, bare: str, spelling: str, kind: str, *, owners: int | None = None) -> dict:
-    item = store.setdefault(bare, {"bare": bare, "spellings": [], "kinds": []})
+def _evidence(row) -> dict:
+    kind = row["kind"]
+    host = row["host"]
+    return {
+        "kind": kind,
+        "spelling": row["raw"],
+        "full_key": row["full_key"],
+        "bare": row["bare"],
+        "holder_spelling": row["raw_holder"],
+        "source": row["source"],
+        "host": host,
+        "blocked": bool(row["blocked"]),
+        "invalid": bool(row["invalid"]),
+        "holder_problem": bool(row["holder_problem"]),
+        "raw_variant": bool(row["raw_variant"]),
+        "normalized_duplicate": bool(row["normalized_duplicate"]),
+        "family_owners": int(row["family_owners"] or 0),
+        "family_null_holders": int(row["family_null_holders"] or 0),
+        "family_unresolved_holders": int(row["family_unresolved_holders"] or 0),
+        "family_mixed_holders": bool(row["family_mixed_holders"]),
+        "kind_total": int(row["kind_total"]),
+        "hostless": kind in ("live-seat", "durable-seat") and host is None,
+    }
+
+
+def _add_family_row(store: dict, item: dict, *, owners: int | None = None) -> None:
+    family = store.setdefault(item["bare"], {
+        "bare": item["bare"],
+        "owner_count": item["family_owners"],
+        "null_holders": item["family_null_holders"],
+        "unresolved_holders": item["family_unresolved_holders"],
+        "mixed": item["family_mixed_holders"],
+        "spellings": [],
+    })
     if owners is not None:
-        item["owner_count"] = owners
-    pair = {"kind": kind, "spelling": spelling}
-    if pair not in item["spellings"]:
-        item["spellings"].append(pair)
-    return item
+        family["owner_count"] = owners
+    pair = {
+        "kind": item["kind"],
+        "spelling": item["spelling"],
+        "full_key": item["full_key"],
+        "holder_spelling": item["holder_spelling"],
+        "host": item["host"],
+        "blocked": item["blocked"],
+        "source": item["source"],
+    }
+    if pair not in family["spellings"]:
+        family["spellings"].append(pair)
 
 
 def _family_list(store: dict) -> list[dict]:
@@ -303,9 +400,39 @@ def _emit_families(lines: list[str], title: str, families: list[dict]) -> None:
         lines.append("  (none)")
         return
     for family in families:
-        spellings = ", ".join(
-            f"{item['kind']}={item['spelling']}" for item in family["spellings"]
+        lines.append(
+            f"  {family['bare']} owners={family.get('owner_count')} "
+            f"null_holders={family.get('null_holders')} "
+            f"unresolved_holders={family.get('unresolved_holders')} "
+            f"mixed={family.get('mixed')}"
         )
-        owners = family.get("owner_count")
-        extra = f" owners={owners}" if owners is not None else ""
-        lines.append(f"  {family['bare']}{extra}: {spellings}")
+        for item in family["spellings"]:
+            lines.append("    " + _row_line(item, kind=item["kind"]))
+
+
+def _emit_row_section(lines: list[str], title: str, rows: list[dict]) -> None:
+    lines.append(f"{title} ({len(rows)}):")
+    if not rows:
+        lines.append("  (none)")
+        return
+    for item in rows:
+        lines.append("  " + _row_line(item, kind=item["kind"]))
+
+
+def _row_line(item: dict, *, kind: str) -> str:
+    parts = [
+        f"kind={kind}",
+        f"spelling={item.get('spelling')}",
+        f"full_key={item.get('full_key')}",
+    ]
+    if item.get("bare") is not None:
+        parts.append(f"bare={item['bare']}")
+    if item.get("holder_spelling") is not None:
+        parts.append(f"holder={item['holder_spelling']}")
+    if item.get("source") is not None:
+        parts.append(f"source={item['source']}")
+    if "host" in item:
+        parts.append(f"host={item['host']}")
+    if "blocked" in item:
+        parts.append(f"blocked={item['blocked']}")
+    return " ".join(parts)
