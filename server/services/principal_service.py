@@ -271,7 +271,21 @@ async def get_principal_by_token(raw_token: str, *, record_usage: bool = True) -
                    k.bound_nonce, k.parent_key_id,
                    parent.name AS parent_key_name,
                    ARRAY(SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names
-                         WHERE name = p.name ORDER BY alias) AS rename_aliases
+                         WHERE name = p.name ORDER BY alias) AS rename_aliases,
+                   ARRAY(
+                       SELECT DISTINCT lower(a.alias)
+                       FROM principal_aliases a
+                       WHERE a.principal_id = p.id
+                         AND NOT EXISTS (
+                             SELECT 1 FROM principals other
+                             WHERE other.name = lower(a.alias) AND other.id <> p.id
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM principal_aliases other
+                             WHERE lower(other.alias) = lower(a.alias)
+                               AND other.principal_id <> p.id
+                         )
+                   ) AS listen_aliases
             FROM (
                 WITH indexed AS (
                     SELECT * FROM principal_keys WHERE token_lookup = $1
@@ -345,6 +359,7 @@ async def get_principal_by_token(raw_token: str, *, record_usage: bool = True) -
         "key_name": row["key_name"],
         "key_kind": row["key_kind"],
         "rename_aliases": row["rename_aliases"],
+        "listen_aliases": row["listen_aliases"],
         **({field: row[field] for field in
             ("bound_project", "bound_session_key", "bound_seat", "parent_key_name",
              "bound_nonce", "parent_key_id", "key_id")}

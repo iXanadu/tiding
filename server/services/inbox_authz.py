@@ -420,17 +420,13 @@ async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expa
     from server.db import get_pool
 
     renamed = expand_principal_listen_set(policy.principal, addresses)
-    if policy.name and addresses:
-        parts = [address.partition("@") for address in addresses]
-        bases = {base for base, _, _ in parts} - {policy.name}
-        if bases:
-            pool = await get_pool()
-            async with pool.acquire() as conn:
-                owners = await principal_addresses(conn, sorted(bases))
-            renamed = list(dict.fromkeys(renamed + [
-                policy.name + sep + host for base, sep, host in parts
-                if owners.get(base) == {policy.name}
-            ]))
+    aliases = (policy.principal or {}).get("listen_aliases")
+    if aliases and addresses:
+        renamed = list(dict.fromkeys(renamed + [
+            policy.name + sep + host
+            for base, sep, host in (address.partition("@") for address in addresses)
+            if base in aliases
+        ]))
     if not policy.checking or not addresses:
         yield renamed, [], None
         return

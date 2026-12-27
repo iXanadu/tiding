@@ -232,12 +232,13 @@ async def test_long_poll_authorizes_addresses_once_across_database_rounds(
         with record_statements(monkeypatch) as statements:
             response = await client.post("/memory/inbox/wait",
                                          headers={"Authorization": f"Bearer {token}"},
-                                         json={"listen_set": [principal],
+                                         json={"listen_set": [principal, f"{principal}-unheld"],
                                                "timeout_seconds": 4.1})
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "timeout"
         assert sum("FROM seat_claimants h" in sql for sql in statements) == 1
-        assert sum("FROM principal_aliases a" in sql for sql in statements) == 1
+        # Count the reservation lookup, excluding the aliases loaded by token auth.
+        assert sum(") names WHERE address = ANY(" in sql for sql in statements) == 1
         # Two listing passes: t=0 and the timeout edge. A connected waiter
         # no longer re-queries every 2 s (PERF-POLL-1).
         assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) == 2

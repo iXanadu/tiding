@@ -131,3 +131,27 @@ def test_enforce_count_only_refusal_counts_without_a_warning(monkeypatch, caplog
     assert inbox_authz.report_snapshot()["counts"] == [
         {"endpoint": "/session/addresses", "reason": "seat_credentials_private", "count": 1},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "aliases, extra",
+    [
+        ([], []),
+        (["former"], ["current@example-host"]),
+    ],
+)
+async def test_inbox_read_scope_uses_loaded_aliases(monkeypatch, aliases, extra):
+    from server import db
+
+    async def reject_lookup():
+        pytest.fail("Alias expansion acquired a database connection")
+
+    monkeypatch.setattr(db, "get_pool", reject_lookup)
+    principal = {"name": "current", "rename_aliases": aliases, "listen_aliases": aliases}
+    policy = inbox_authz.Decision("/memory/inbox", principal, "off")
+    addresses = ["former@example-host", "unrelated"]
+    async with inbox_authz.inbox_read_scope(policy, addresses) as (allowed, refused, conn):
+        assert allowed == addresses + extra
+        assert refused == []
+        assert conn is None
