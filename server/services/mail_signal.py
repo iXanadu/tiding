@@ -213,6 +213,35 @@ async def lookup_signal(raw_key: str) -> dict | None:
 async def waking_assistants(
     conn: Connection, recipients: list[str], sender: str, assistants: list[str],
 ) -> set[str]:
+    return set((await _live_signal_destinations(conn, recipients, assistants, sender)).values())
+
+
+async def assistant_recipients(
+    recipients: list[str], assistants: list[str],
+) -> tuple[set[str], set[str]]:
+    """Return classified recipient addresses and those covered by a live signal."""
+    if not assistants:
+        return set(), set()
+    await address_roles.refresh()
+    bases = {addr: addr.partition("@")[0] for addr in recipients}
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        aliases = await conn.fetch(
+            f"SELECT alias FROM ({PRINCIPAL_RENAME_ALIASES_SQL}) names "
+            "WHERE name = ANY($1::text[]) AND alias = ANY($2::text[])",
+            assistants, list(bases.values()),
+        )
+        signaled = await _live_signal_destinations(conn, list(set(bases.values())), assistants)
+    names = set(assistants) | {row["alias"] for row in aliases}
+    return (
+        {addr for addr, base in bases.items() if (address_roles.holder(base) or base) in names},
+        {addr for addr, base in bases.items() if base in signaled},
+    )
+
+
+async def _live_signal_destinations(
+    conn: Connection, recipients: list[str], assistants: list[str], sender: str | None = None,
+) -> dict[str, str]:
     rows = await conn.fetch(
         f"""
         SELECT s.principal, split_part(s.address, '@', 1) AS mailbox,
@@ -224,18 +253,18 @@ async def waking_assistants(
         assistants,
     )
     destinations = {addr: address_roles.holder(addr) or addr for addr in recipients}
-    woken = set()
+    signaled = {}
     for row in rows:
         principal, mailbox = row["principal"], row["mailbox"]
         mailboxes = {mailbox, *address_roles.roles_held_by(mailbox)}
         if mailbox == principal:
             mailboxes.update(row["aliases"])
-        if sender not in mailboxes and any(
-            addr in mailboxes and holder in {principal, *row["aliases"]}
-            for addr, holder in destinations.items()
-        ):
-            woken.add(principal)
-    return woken
+        if sender not in mailboxes:
+            signaled.update(
+                (addr, principal) for addr, holder in destinations.items()
+                if addr in mailboxes and holder in {principal, *row["aliases"]}
+            )
+    return signaled
 
 
 async def signal_state(address: str, *, principal: str | None = None) -> dict:

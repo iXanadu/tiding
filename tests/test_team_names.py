@@ -243,6 +243,58 @@ async def test_assistant_signal_send_and_reply(client, db_pool, mailboxes, monke
         await db_pool.execute("DELETE FROM mail_signal WHERE address = $1", bot)
 
 
+@pytest.mark.parametrize("route,signal,assistant,warn_bot,warn_peer", [
+    ("direct", "live", True, False, False),
+    ("role", "live", True, False, False),
+    ("reply", "live", True, False, False),
+    ("fanout", "live", True, False, True),
+    ("direct", "revoked", True, True, False),
+    ("direct", "missing", True, True, False),
+    ("direct", "live", False, True, False),
+    ("peer", "live", True, False, True),
+])
+async def test_assistant_send_advisories(
+    client, db_pool, mailboxes, monkeypatch, route, signal, assistant, warn_bot, warn_peer,
+):
+    from server.services.mail_signal import issue_signal, revoke_signal
+
+    names, headers = mailboxes
+    bot, lead, research = (names[label] for label in ("bot", "lead", "research"))
+    monkeypatch.setattr(settings, "assistant_principals", bot if assistant else "")
+    for name in (bot, lead, research):
+        await presence_update(identity=name, project=name, state="running")
+    await db_pool.execute(
+        "UPDATE memories SET last_used_at = NOW() - INTERVAL '1 hour' "
+        "WHERE scope = 'presence' AND user_id = ANY($1::text[])",
+        [bot, lead, research],
+    )
+    target = {"role": lead, "fanout": [bot, research], "peer": research}.get(route, bot)
+    try:
+        if signal != "missing":
+            await issue_signal(bot, bot, None)
+        if signal == "revoked":
+            await revoke_signal(bot)
+
+        payload = {}
+        if route == "reply":
+            parent = await post(client, "send", headers["bot"], to=names["reader"], body="Question")
+            payload["in_reply_to"] = parent["id"]
+        sent = await post(client, "send", headers["reader"], to=target, body="Please reply",
+                          intent="action", **payload)
+
+        assert ("mail relay wakes assistants" in sent["guidance"]) == (assistant and route != "peer")
+        stale_addresses = {
+            warning.split(":", 1)[0] for warning in sent.get("recipient_warnings") or []
+            if "do not expect a reply" in warning
+        }
+        expected = {bot} if warn_bot else set()
+        if warn_peer:
+            expected.add(research)
+        assert stale_addresses == expected
+    finally:
+        await db_pool.execute("DELETE FROM mail_signal WHERE address = $1", bot)
+
+
 async def test_assistant_old_presence_has_no_seat_status(client, db_pool, mailboxes, monkeypatch):
     names, headers = mailboxes
     bot, reader = names["bot"], names["reader"]
