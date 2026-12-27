@@ -683,8 +683,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   NEEDS DESIGN: two attempts on 2026-12-27 failed review, because spelling
   ownership is decided by five writers, each with its own locks and
   normalization. Wanted: one spelling registry enforced by the database.
-  Requirements: project memory backlog/principal-rename-2.
-  · Status: OPEN (needs design) · Root: principal rename · Found: test pass and review
+  The design passed review on 2026-12-27: docs/design/spelling-registry.md.
+  Next: PR 1 (a read-only audit, plus the normalizer kept off the request
+  path), then PR 2 (the enforcement cutover).
+  · Status: OPEN (design accepted; building PR 1) · Root: principal rename · Found: test pass and review
 
 - **SESSION-KEYS-SCOPE-LEFTOVER-1** *(DEGRADING, check 2026-12-24)* With
   session keys on, an occupancy that once had a child key keeps its bound
