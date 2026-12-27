@@ -13,7 +13,7 @@ import asyncpg
 import asyncpg.connection
 import pytest
 
-from server.config import settings
+from server.services import spelling
 from server.services.spelling import (
     ASCII_CLASS,
     AUDIT_CONSTANTS_SQL,
@@ -64,6 +64,7 @@ from tests.spelling_fixture import (
     GHOST_PAIR_SEAT,
     LONG_ROLE,
     NULL_CONTROL_SEAT,
+    NULL_BLOCKED_SEAT,
     PADDED_ROLE,
     SENTINEL,
     TWIN_SEAT,
@@ -74,10 +75,6 @@ from tests.spelling_fixture import (
 
 REPO = Path(__file__).resolve().parents[1]
 _GRAMMAR_RE = re.compile(GRAMMAR)
-
-
-def _guarded_endpoint():
-    return settings.db_host, int(settings.db_port)
 
 
 def _patch_locale_intercept(monkeypatch, seen, expected_host, expected_port):
@@ -228,21 +225,15 @@ async def _assert_parity(conn, cases) -> int:
 
 
 @pytest.mark.asyncio
-async def test_parity_under_database_locales(db_pool, monkeypatch):
-    expected_host, expected_port = _guarded_endpoint()
+async def test_parity_under_database_locales(db_test_target, monkeypatch):
+    expected_host, expected_port = db_test_target["host"], db_test_target["port"]
     seen = []
     _patch_locale_intercept(monkeypatch, seen, expected_host, expected_port)
     cases = parity_cases()
     created = []
     try:
-        locales = await _required_locales()
-        admin = await asyncpg.connect(
-            database="postgres",
-            host=expected_host,
-            port=expected_port,
-            user=settings.db_user,
-            password=settings.db_password or "",
-        )
+        locales = await _required_locales(db_test_target)
+        admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
         try:
             for collate in locales:
                 name = f"engram_test_splc_{uuid.uuid4().hex[:12]}"
@@ -255,13 +246,7 @@ async def test_parity_under_database_locales(db_pool, monkeypatch):
             await admin.close()
         assert len(created) >= 2
         for name in created:
-            conn = await asyncpg.connect(
-                database=name,
-                host=expected_host,
-                port=expected_port,
-                user=settings.db_user,
-                password=settings.db_password or "",
-            )
+            conn = await asyncpg.connect(**{**db_test_target, "database": name})
             try:
                 await conn.execute(NORMALIZE_SPELLING_SQL)
                 ran = await _assert_parity(conn, cases)
@@ -269,13 +254,7 @@ async def test_parity_under_database_locales(db_pool, monkeypatch):
             finally:
                 await conn.close()
     finally:
-        admin = await asyncpg.connect(
-            database="postgres",
-            host=expected_host,
-            port=expected_port,
-            user=settings.db_user,
-            password=settings.db_password or "",
-        )
+        admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
         try:
             for name in created:
                 await admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
@@ -290,18 +269,11 @@ async def test_parity_under_database_locales(db_pool, monkeypatch):
         assert item[2] == expected_port
 
 
-async def _required_locales() -> list[str]:
+async def _required_locales(db_test_target: dict) -> list[str]:
     """Return C plus a UTF-8 locale, or fail the test."""
     utf8_candidates = ("en_US.UTF-8", "C.UTF-8", "en_US.utf8")
     chosen = []
-    host, port = _guarded_endpoint()
-    admin = await asyncpg.connect(
-        database="postgres",
-        host=host,
-        port=port,
-        user=settings.db_user,
-        password=settings.db_password or "",
-    )
+    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
     try:
         for collate in ("C", *utf8_candidates):
             name = f"engram_test_splcprobe_{uuid.uuid4().hex[:8]}"
@@ -341,15 +313,19 @@ async def test_legacy_casefold_rejected_signs():
     assert decode_spelling_input(b"K") == "K"
 
 
-def test_zero_timeout_is_refused():
+@pytest.mark.parametrize("value", [0, -1])
+def test_nonpositive_timeout_is_refused(value):
     with pytest.raises(InvalidAuditTimeout, match="statement_timeout_ms"):
-        validate_timeouts(0, 5000)
+        validate_timeouts(value, 5000, 120000)
     with pytest.raises(InvalidAuditTimeout, match="lock_timeout_ms"):
-        validate_timeouts(60000, 0)
+        validate_timeouts(60000, value, 120000)
+    with pytest.raises(InvalidAuditTimeout, match="audit_timeout_ms"):
+        validate_timeouts(60000, 5000, value)
+
     script = REPO / "scripts" / "spelling-audit.py"
-    for flag in ("--statement-timeout-ms", "--lock-timeout-ms"):
+    for flag in ("--statement-timeout-ms", "--lock-timeout-ms", "--audit-timeout-ms"):
         result = subprocess.run(
-            [sys.executable, str(script), flag, "0"],
+            [sys.executable, str(script), flag, str(value)],
             cwd=REPO,
             capture_output=True,
             text=True,
@@ -362,7 +338,17 @@ def test_zero_timeout_is_refused():
 async def test_audit_zero_timeout_refused_before_fetch(db_pool):
     async with db_pool.acquire() as conn:
         with pytest.raises(InvalidAuditTimeout):
-            await run_audit(conn, statement_timeout_ms=0, lock_timeout_ms=5000)
+            await run_audit(conn, audit_timeout_ms=0)
+
+
+@pytest.mark.asyncio
+async def test_audit_deadline_cancels_fetch_and_rolls_back(db_pool, monkeypatch):
+    monkeypatch.setattr(spelling, "AUDIT_SQL", "SELECT pg_sleep(10)")
+    async with db_pool.acquire() as conn:
+        with pytest.raises(TimeoutError):
+            await run_audit(conn, statement_timeout_ms=2000, audit_timeout_ms=100)
+        assert not conn.is_in_transaction()
+        assert await conn.fetchval("SELECT 1") == 1
 
 
 @pytest.mark.asyncio
@@ -380,6 +366,7 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert report["transaction"]["read_only"] is True
         assert report["transaction"]["statement_timeout_ms"] > 0
         assert report["transaction"]["lock_timeout_ms"] > 0
+        assert report["transaction"]["audit_timeout_ms"] > 0
         assert report["families"]["multi_owner"][0]["bare"] == "k"
         assert max(family["null_holders"] for family in report["families"]["null_holders"]) >= 1
         duplicates = {item["spelling"] for item in report["normalized_duplicates"]}
@@ -419,6 +406,14 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         ]
         assert any(item["kind"] == "durable-seat" and item["holder_spelling"] is None for item in nullcontrol)
         assert all(not item["seat_precedence"] for item in nullcontrol)
+        nullblocked = [
+            item for item in report["seat_precedence"]
+            if item["spelling"] == NULL_BLOCKED_SEAT
+        ]
+        assert {item["kind"] for item in nullblocked} == {"live-seat", "durable-seat"}
+        durable_block = next(item for item in nullblocked if item["kind"] == "durable-seat")
+        assert durable_block["holder_spelling"] is None
+        assert durable_block["blocked"] is True
         twins = [
             item for item in report["rows"]
             if item["spelling"] == TWIN_SEAT and item["kind"] == "live-seat"
@@ -428,21 +423,6 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert all(not item["seat_precedence"] for item in twins)
         padded = next(item for item in report["rows"] if item["spelling"] == PADDED_ROLE)
         assert padded["source_policy_violation"] is False
-        case_live = next(item for item in casechair if item["kind"] == "live-seat")
-        assert case_live["current_eligibility"] == "blocked"
-        assert case_live["proposed_eligibility"] == "held"
-        assert case_live["access_change"] is True
-        mix_live = next(item for item in mix if item["kind"] == "live-seat")
-        assert mix_live["current_eligibility"] == "blocked"
-        assert mix_live["proposed_eligibility"] == "blocked"
-        null_live = next(item for item in nullcontrol if item["kind"] == "live-seat")
-        assert null_live["current_eligibility"] == "held"
-        assert null_live["proposed_eligibility"] == "held"
-        assert report["impact"]["open_mail"]
-        assert report["impact"]["project_roots"]
-        assert report["impact"]["lanes"]
-        assert report["impact"]["signals"]
-        assert any(item["user_id"] == "casechair" for item in report["impact"]["open_mail"])
         plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
         assert plus["invalid"] is False
         assert plus["source_policy_violation"] is True
@@ -502,6 +482,8 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert "\\u0085" in text
         assert "\\u2028" in text
         assert "\\u2029" in text
+        assert "\\u007f" in text
+        assert "\x7f" not in text
         for breaker in ("\n", "\u0085", "\u2028", "\u2029"):
             for line in text.splitlines():
                 if line.startswith("Spelling audit"):

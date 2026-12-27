@@ -38,6 +38,7 @@ NEWLINE_ALIAS = "k\nedge"
 NEL_ALIAS = "k\u0085edge"
 LINE_SEP_ALIAS = "k\u2028edge"
 PARA_SEP_ALIAS = "k\u2029edge"
+DEL_ALIAS = "k\x7fedge"
 PLUS_CANONICAL = "plus+tag"
 EMPTY_CANONICAL = ""
 EMPTY_ALIAS = ""
@@ -46,19 +47,20 @@ LONG_ROLE = "a" * 129
 CASE_SEAT = "casechair"
 GHOST_PAIR_SEAT = "ghostpair"
 NULL_CONTROL_SEAT = "nullcontrol"
+NULL_BLOCKED_SEAT = "nullblocked"
 TWIN_SEAT = "twinseat"
 PADDED_ROLE = " Role-Name "
 
 EXPECTED_COUNTS = {
-    "out_of_grammar": 10,
-    "null_holder_families": 2,
+    "out_of_grammar": 11,
+    "null_holder_families": 3,
     "unresolved_holder_families": 7,
     "mixed_holder_families": 1,
     "multi_owner_families": 1,
     "normalized_duplicate_rows": 7,
     "malformed_seat_rows": 1,
-    "source_policy_rows": 11,
-    "seat_precedence_rows": 6,
+    "source_policy_rows": 12,
+    "seat_precedence_rows": 10,
     "ambiguous_live_seat_rows": 2,
 }
 
@@ -151,7 +153,8 @@ async def install_fixture(conn) -> None:
             ($1, $9, 'nel'),
             ($1, $10, 'line-sep'),
             ($1, $11, 'para-sep'),
-            ($1, $12, 'empty')
+            ($1, $12, 'empty'),
+            ($1, $13, 'del')
         """,
         ID_K,
         ID_K_UPPER,
@@ -165,6 +168,7 @@ async def install_fixture(conn) -> None:
         LINE_SEP_ALIAS,
         PARA_SEP_ALIAS,
         EMPTY_ALIAS,
+        DEL_ALIAS,
     )
     await conn.execute(
         """
@@ -214,6 +218,11 @@ async def install_fixture(conn) -> None:
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
+            ($1, 'seat/nullblocked', 'seat', $2, $3, $6,
+             jsonb_build_object(
+                 'claimant_principal', 'hostless',
+                 'claimant_principal_id', $4::text
+             )),
             ($1, 'seat/twinseat', 'seat', $2, $3, $6,
              jsonb_build_object(
                  'claimant_principal', 'hostless',
@@ -224,9 +233,7 @@ async def install_fixture(conn) -> None:
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
-            ($1, $5, 'seat', $2, $3, $6, '{}'::jsonb),
-            ($1, 'inbox/spelling-mixchair', 'inbox', 'mixchair', $3, $6, '{}'::jsonb),
-            ($1, 'inbox/spelling-casechair', 'inbox', 'casechair', $3, $6, '{}'::jsonb)
+            ($1, $5, 'seat', $2, $3, $6, '{}'::jsonb)
         """,
         NS,
         USER,
@@ -266,11 +273,13 @@ async def install_fixture(conn) -> None:
     await conn.execute(
         """
         UPDATE seat_claimants
-        SET claimant = NULL, mail_blocked = false
-        WHERE namespace = $1 AND seat = 'nullcontrol' AND project = $2
+        SET claimant = NULL, mail_blocked = (seat = $3)
+        WHERE namespace = $1 AND project = $2 AND seat IN ($3, $4)
         """,
         NS,
         PROJECT,
+        NULL_BLOCKED_SEAT,
+        NULL_CONTROL_SEAT,
     )
     await conn.execute(
         """

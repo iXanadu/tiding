@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from server.config import settings
 from server.services.spelling import (
+    DEFAULT_AUDIT_TIMEOUT_MS,
     DEFAULT_LOCK_TIMEOUT_MS,
     DEFAULT_STATEMENT_TIMEOUT_MS,
     InvalidAuditTimeout,
@@ -24,13 +25,16 @@ from server.services.spelling import (
 )
 
 
-async def connect_and_audit(statement_timeout_ms: int, lock_timeout_ms: int) -> dict:
+async def connect_and_audit(
+    statement_timeout_ms: int, lock_timeout_ms: int, audit_timeout_ms: int,
+) -> dict:
     conn = await asyncpg.connect(settings.dsn)
     try:
         return await run_audit(
             conn,
             statement_timeout_ms=statement_timeout_ms,
             lock_timeout_ms=lock_timeout_ms,
+            audit_timeout_ms=audit_timeout_ms,
         )
     finally:
         await conn.close()
@@ -51,13 +55,20 @@ def main() -> None:
         default=DEFAULT_LOCK_TIMEOUT_MS,
         help="PostgreSQL lock_timeout for the audit connection (default 5000)",
     )
+    parser.add_argument(
+        "--audit-timeout-ms",
+        type=int,
+        default=DEFAULT_AUDIT_TIMEOUT_MS,
+        help="client deadline for the whole audit transaction (default 120000)",
+    )
     args = parser.parse_args()
+    timeouts = (args.statement_timeout_ms, args.lock_timeout_ms, args.audit_timeout_ms)
     try:
-        validate_timeouts(args.statement_timeout_ms, args.lock_timeout_ms)
+        validate_timeouts(*timeouts)
     except InvalidAuditTimeout as exc:
         print(exc, file=sys.stderr)
         sys.exit(exc.exit_code)
-    report = asyncio.run(connect_and_audit(args.statement_timeout_ms, args.lock_timeout_ms))
+    report = asyncio.run(connect_and_audit(*timeouts))
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:

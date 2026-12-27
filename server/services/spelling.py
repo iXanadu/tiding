@@ -7,6 +7,7 @@ database; production schema does not install it in this phase.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from collections import defaultdict
@@ -16,13 +17,6 @@ from pydantic import ValidationError
 
 from server.models import AliasCreate, PrincipalCreate, SeatClaimRequest
 from server.services.address_roles import _norm, refuse_role_name_spelling
-from server.services.inbox_authz import (
-    Decision,
-    held_addresses,
-    inherited_mail_blocked,
-    unique_hold_candidate,
-)
-from server.services import seat_homes
 
 # One checked-in trim/alphabet/grammar set. SQL function body and audit
 # inline expressions are generated from these, not restated.
@@ -40,6 +34,9 @@ _GRAMMAR_RE = re.compile(GRAMMAR)
 
 DEFAULT_STATEMENT_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_STATEMENT_TIMEOUT_MS", "60000"))
 DEFAULT_LOCK_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_LOCK_TIMEOUT_MS", "5000"))
+
+
+DEFAULT_AUDIT_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_TIMEOUT_MS", "120000"))
 
 
 class InvalidAuditTimeout(ValueError):
@@ -292,24 +289,16 @@ def sql_text_param(value: str | bytes | None) -> str | None:
     return decode_spelling_input(value)
 
 
-def validate_timeouts(statement_timeout_ms: int, lock_timeout_ms: int) -> None:
+def validate_timeouts(
+    statement_timeout_ms: int, lock_timeout_ms: int, audit_timeout_ms: int,
+) -> None:
     for name, value in (
         ("statement_timeout_ms", statement_timeout_ms),
         ("lock_timeout_ms", lock_timeout_ms),
+        ("audit_timeout_ms", audit_timeout_ms),
     ):
         if int(value) <= 0:
             raise InvalidAuditTimeout(f"{name} must be positive, got {value}")
-
-
-async def apply_audit_timeouts(
-    conn: Any,
-    *,
-    statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
-    lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
-) -> None:
-    validate_timeouts(statement_timeout_ms, lock_timeout_ms)
-    await conn.execute("SELECT set_config('statement_timeout', $1, false)", f"{int(statement_timeout_ms)}ms")
-    await conn.execute("SELECT set_config('lock_timeout', $1, false)", f"{int(lock_timeout_ms)}ms")
 
 
 async def run_audit(
@@ -317,33 +306,34 @@ async def run_audit(
     *,
     statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
     lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    audit_timeout_ms: int = DEFAULT_AUDIT_TIMEOUT_MS,
 ) -> dict:
-    """Fetch the design audit in REPEATABLE READ READ ONLY, then aggregate."""
-    validate_timeouts(statement_timeout_ms, lock_timeout_ms)
-    await apply_audit_timeouts(
-        conn,
-        statement_timeout_ms=statement_timeout_ms,
-        lock_timeout_ms=lock_timeout_ms,
-    )
-    async with conn.transaction(isolation="repeatable_read", readonly=True):
-        isolation, read_only, statement_timeout, lock_timeout = await conn.fetchrow(
-            "SELECT current_setting('transaction_isolation'), "
-            "current_setting('transaction_read_only'), "
-            "current_setting('statement_timeout'), "
-            "current_setting('lock_timeout')"
-        )
-        fetched = await conn.fetch(AUDIT_SQL)
-        raw_rows = list(fetched)
-        rows = [dict(row) for row in raw_rows]
-        report = summarize_audit(rows)
-        await attach_impact_inventory(conn, report)
+    """Fetch the inventory in one bounded REPEATABLE READ READ ONLY snapshot."""
+    validate_timeouts(statement_timeout_ms, lock_timeout_ms, audit_timeout_ms)
+    async with asyncio.timeout(audit_timeout_ms / 1000):
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true)", f"{statement_timeout_ms}ms",
+            )
+            await conn.execute(
+                "SELECT set_config('lock_timeout', $1, true)", f"{lock_timeout_ms}ms",
+            )
+            isolation, read_only, statement_timeout, lock_timeout = await conn.fetchrow(
+                "SELECT current_setting('transaction_isolation'), "
+                "current_setting('transaction_read_only'), "
+                "current_setting('statement_timeout'), "
+                "current_setting('lock_timeout')"
+            )
+            rows = await conn.fetch(AUDIT_SQL)
+    report = summarize_audit(rows)
     report["transaction"] = {
         "isolation": isolation,
         "read_only": read_only == "on",
         "statement_timeout": statement_timeout,
         "lock_timeout": lock_timeout,
-        "statement_timeout_ms": int(statement_timeout_ms),
-        "lock_timeout_ms": int(lock_timeout_ms),
+        "statement_timeout_ms": statement_timeout_ms,
+        "lock_timeout_ms": lock_timeout_ms,
+        "audit_timeout_ms": audit_timeout_ms,
     }
     return report
 
@@ -467,7 +457,8 @@ def format_audit_text(report: dict) -> str:
         + (
             f" (isolation={txn.get('isolation')}, read_only={txn.get('read_only')}"
             f", statement_timeout={txn.get('statement_timeout')}"
-            f", lock_timeout={txn.get('lock_timeout')})"
+            f", lock_timeout={txn['lock_timeout']}"
+            f", audit_timeout_ms={txn['audit_timeout_ms']})"
             if txn else ""
         ),
         "counts:",
@@ -484,7 +475,6 @@ def format_audit_text(report: dict) -> str:
         f"  source_policy_rows: {counts['source_policy_rows']}",
         f"  seat_precedence_rows: {counts['seat_precedence_rows']}",
         f"  ambiguous_live_seat_rows: {counts['ambiguous_live_seat_rows']}",
-        f"  access_change_rows: {counts.get('access_change_rows', 0)}",
     ]
     for kind, total in sorted(counts.get("by_kind", {}).items()):
         lines.append(f"  kind.{kind}: {total}")
@@ -501,27 +491,6 @@ def format_audit_text(report: dict) -> str:
     _emit_row_section(lines, "seat-precedence conflicts", report["seat_precedence"])
     _emit_row_section(lines, "ambiguous live seats", report.get("ambiguous_live_seats") or [])
     _emit_row_section(lines, "out-of-grammar values", report["out_of_grammar"])
-    impact = report.get("impact") or {}
-    lines.append(f"impact access_changes ({len(impact.get('access_changes') or [])}):")
-    if not impact.get("access_changes"):
-        lines.append("  (none)")
-    else:
-        for change in impact["access_changes"]:
-            lines.append(
-                "  "
-                + " ".join(
-                    f"{name}={_format_field(change.get(name))}"
-                    for name in (
-                        "spelling", "kind", "caller", "current_eligibility",
-                        "proposed_eligibility", "current_holders", "proposed_holders",
-                    )
-                    if name in change
-                )
-            )
-    _emit_row_section(lines, "open mail", impact.get("open_mail") or [])
-    _emit_row_section(lines, "project roots", impact.get("project_roots") or [])
-    _emit_row_section(lines, "lanes", impact.get("lanes") or [])
-    _emit_row_section(lines, "signals", impact.get("signals") or [])
     return "\n".join(lines) + "\n"
 
 
@@ -572,11 +541,6 @@ def _evidence(row) -> dict:
         "duplicate_seat_route": False,
         "seat_precedence": False,
         "ambiguous_live_seat": False,
-        "current_eligibility": None,
-        "proposed_eligibility": None,
-        "current_holders": [],
-        "proposed_holders": [],
-        "access_change": False,
     }
 
 
@@ -633,8 +597,7 @@ def _row_line(item: dict) -> str:
         "family_unresolved_holders", "family_mixed_holders", "kind_total",
         "hostless", "malformed_seat_key", "source_policy_violation",
         "source_policy_message", "duplicate_seat_route", "seat_precedence",
-        "ambiguous_live_seat", "current_eligibility", "proposed_eligibility",
-        "access_change",
+        "ambiguous_live_seat",
     )
     return " ".join(
         f"{name}={_format_field(item[name])}" for name in fields if name in item
@@ -667,202 +630,17 @@ def _annotate_seat_collisions(evidence: list[dict]) -> None:
                 item["ambiguous_live_seat"] = True
         if not lives or not durables:
             continue
+        # Record the raw conditions of the durable/live join in held_addresses.
         if any(
-            inherited_mail_blocked(
-                durable["holder_spelling"],
-                live["holder_spelling"],
-                durable["blocked"],
+            durable["blocked"] or (
+                durable["holder_spelling"] is not None
+                and durable["holder_spelling"] != live["holder_spelling"]
             )
-            and durable["holder_spelling"] is not None
             for live in lives
             for durable in durables
         ):
             for item in group:
                 item["seat_precedence"] = True
-
-
-def _fold_claimant(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    return fold_spelling(raw)
-
-
-def _eligibility(row, caller: str) -> str:
-    if row is None:
-        return "ambiguous"
-    if row["claimant"] != caller:
-        return "none"
-    if row["mail_blocked"]:
-        return "blocked"
-    return "held"
-
-
-async def attach_impact_inventory(conn: Any, report: dict) -> None:
-    """Current routing from inbox_authz; proposed from the new fold + the same helpers."""
-    evidence = report["rows"]
-    seat_items = [
-        item for item in evidence
-        if item["kind"] in ("live-seat", "durable-seat") and not item["invalid"]
-    ]
-    callers = sorted({
-        item["spelling"] for item in evidence
-        if item["kind"] == "canonical" and item["spelling"]
-    } | {
-        item["holder_spelling"] for item in seat_items if item["holder_spelling"]
-    })
-    addresses = sorted({
-        address
-        for item in seat_items
-        for address in (
-            item["spelling"],
-            item["full_key"],
-            item["bare"],
-            f"{item['spelling']}@{item['host']}" if item["host"] else None,
-        )
-        if address
-    })
-    current_holds: dict[str, set[str]] = {}
-    for caller in callers:
-        policy = Decision(
-            endpoint="spelling-audit",
-            principal={"name": caller, "is_admin": False},
-            mode="report",
-        )
-        current_holds[caller] = await held_addresses(conn, policy, addresses)
-
-    by_raw: dict[tuple, list[dict]] = defaultdict(list)
-    for item in seat_items:
-        by_raw[(item["namespace"], item["project"], item["spelling"])].append(item)
-
-    access_changes = []
-    for item in seat_items:
-        group = by_raw[(item["namespace"], item["project"], item["spelling"])]
-        lives = [row for row in group if row["kind"] == "live-seat"]
-        durables = [row for row in group if row["kind"] == "durable-seat"]
-        current_rows = []
-        for live in lives:
-            durable = durables[0] if durables else None
-            current_rows.append({
-                "active": True,
-                "claimant": live["holder_spelling"],
-                "mail_blocked": inherited_mail_blocked(
-                    durable["holder_spelling"] if durable else None,
-                    live["holder_spelling"],
-                    durable["blocked"] if durable else False,
-                ),
-                "host": live["host"],
-                "project": live["project"],
-            })
-        if not lives:
-            for durable in durables:
-                current_rows.append({
-                    "active": False,
-                    "claimant": durable["holder_spelling"],
-                    "mail_blocked": bool(durable["blocked"]),
-                    "host": durable["host"],
-                    "project": durable["project"],
-                })
-        proposed_rows = []
-        for live in lives:
-            durable = durables[0] if durables else None
-            proposed_rows.append({
-                "active": True,
-                "claimant": _fold_claimant(live["holder_spelling"]),
-                "mail_blocked": inherited_mail_blocked(
-                    _fold_claimant(durable["holder_spelling"]) if durable else None,
-                    _fold_claimant(live["holder_spelling"]),
-                    durable["blocked"] if durable else False,
-                ),
-                "host": live["host"],
-                "project": live["project"],
-            })
-        if not lives:
-            for durable in durables:
-                proposed_rows.append({
-                    "active": False,
-                    "claimant": _fold_claimant(durable["holder_spelling"]),
-                    "mail_blocked": bool(durable["blocked"]),
-                    "host": durable["host"],
-                    "project": durable["project"],
-                })
-        current_row = unique_hold_candidate(current_rows)
-        proposed_row = unique_hold_candidate(proposed_rows)
-        current_holders = sorted(
-            name for name, held in current_holds.items()
-            if item["spelling"] in held or item["full_key"] in held
-        )
-        proposed_holders = [
-            name for name in callers
-            if _eligibility(proposed_row, _fold_claimant(name)) == "held"
-        ]
-        caller = item["holder_spelling"]
-        if item["ambiguous_live_seat"]:
-            current_el = "ambiguous"
-            proposed_el = "ambiguous"
-        else:
-            current_el = _eligibility(current_row, caller)
-            proposed_el = _eligibility(proposed_row, _fold_claimant(caller))
-        item["current_eligibility"] = current_el
-        item["proposed_eligibility"] = proposed_el
-        item["current_holders"] = current_holders
-        item["proposed_holders"] = sorted(set(proposed_holders))
-        item["access_change"] = (
-            current_el != proposed_el
-            or set(current_holders) != set(proposed_holders)
-        )
-        if item["access_change"]:
-            access_changes.append({
-                "spelling": item["spelling"],
-                "kind": item["kind"],
-                "caller": caller,
-                "current_eligibility": item["current_eligibility"],
-                "proposed_eligibility": item["proposed_eligibility"],
-                "current_holders": item["current_holders"],
-                "proposed_holders": item["proposed_holders"],
-            })
-
-    affected = sorted({
-        item["spelling"] for item in seat_items if item["spelling"]
-    } | {
-        item["bare"] for item in seat_items if item["bare"]
-    } | {
-        item["full_key"] for item in seat_items if item["full_key"]
-    })
-    open_mail = []
-    if affected:
-        mail_rows = await conn.fetch(
-            """
-            SELECT id::text AS id, user_id, key, scope, project
-            FROM memories
-            WHERE scope IN ('inbox', 'wake')
-              AND (
-                    user_id = ANY($1::text[])
-                 OR split_part(user_id, '@', 1) = ANY($1::text[])
-              )
-            ORDER BY user_id, key
-            """,
-            affected,
-        )
-        open_mail = [dict(row) for row in mail_rows]
-    projects = sorted({item["project"] for item in seat_items if item["project"]})
-    lanes = sorted({
-        f"{item['project']}-{seat_homes.lane_provider(item.get('source') or 'unknown')}"
-        for item in seat_items
-        if item["project"]
-    })
-    signals = [
-        item for item in evidence
-        if item["kind"] == "alias" and item["source"] == "signal"
-    ]
-    report["impact"] = {
-        "access_changes": access_changes,
-        "open_mail": open_mail,
-        "project_roots": [{"project": name} for name in projects],
-        "lanes": [{"lane": name} for name in lanes],
-        "signals": signals,
-    }
-    report["counts"]["access_change_rows"] = len(access_changes)
-    report["counts"]["open_mail_rows"] = len(open_mail)
 
 
 def _format_field(value) -> str:

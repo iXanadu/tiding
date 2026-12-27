@@ -231,22 +231,6 @@ def expand_principal_listen_set(principal: dict | None, addresses: list[str]) ->
     return list(dict.fromkeys(addresses + extra))
 
 
-def inherited_mail_blocked(durable_claimant, live_claimant, durable_mail_blocked=False) -> bool:
-    """Durable-vs-live mail block: same predicate as the seat join in `held_addresses`."""
-    return bool(durable_mail_blocked) or (
-        durable_claimant is not None and durable_claimant != live_claimant
-    )
-
-
-def unique_hold_candidate(rows):
-    """The single seat row current routing consults, or None when the set is ambiguous."""
-    active = [row for row in rows if row["active"]]
-    candidates = active or list(rows)
-    if len(candidates) != 1:
-        return None
-    return candidates[0]
-
-
 async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_only=False) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
@@ -267,21 +251,20 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
     roles = {row["role"]: row["holder"] for row in await conn.fetch(
         "SELECT role, holder FROM address_roles WHERE role = ANY($1::text[])", bare,
     )}
-    fetched = await conn.fetch(
+    seats = await conn.fetch(
         """
         SELECT substr(m.key, 6) AS seat, m.project, metadata->>'host' AS host,
                metadata->>'provider' AS provider,
                metadata->>'claimant_principal' AS claimant, true AS active,
                metadata->>'session_nonce' AS nonce, metadata->>'session_credential_id' AS child_id,
-               h.claimant AS durable_claimant,
-               COALESCE(h.mail_blocked, false) AS durable_blocked
+               (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
+                h.claimant IS DISTINCT FROM metadata->>'claimant_principal')) AS mail_blocked
         FROM memories m LEFT JOIN seat_claimants h
           ON h.namespace = m.namespace AND h.seat = substr(m.key, 6) AND h.project = m.project
         WHERE m.namespace = $1 AND m.scope = 'seat'
           AND (m.key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
         UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL,
-               NULL, h.mail_blocked
+        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL, h.mail_blocked
         FROM seat_claimants h
         WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
           AND NOT EXISTS (
@@ -292,16 +275,6 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
         """,
         namespace, [f"seat/{a}" for a in bare], policy.name, bare,
     )
-    seats = []
-    for row in fetched:
-        seat = dict(row)
-        if seat["active"]:
-            seat["mail_blocked"] = inherited_mail_blocked(
-                seat["durable_claimant"], seat["claimant"], seat["durable_blocked"],
-            )
-        else:
-            seat["mail_blocked"] = bool(seat["durable_blocked"])
-        seats.append(seat)
     if bound_only:
         seats = [row for row in seats if row["active"] and row["seat"] == bound_seat
                  and row["project"] == policy.principal["bound_project"]
@@ -364,9 +337,12 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
             if base == policy.name or reserved.get(base, reserved.get(address)) == {policy.name}:
                 holds.add(address)
         elif base in exact_seats:
-            row = unique_hold_candidate(exact_seats[base])
-            if row is None:
+            rows = exact_seats[base]
+            active = [row for row in rows if row["active"]]
+            candidates = active or rows
+            if len(candidates) != 1:
                 continue
+            row = candidates[0]
             if (row["claimant"] == policy.name and not row["mail_blocked"]
                     and (not host or (host == (row["host"] or "").lower()
                                       and (base, row["project"]) not in exact_only))):
