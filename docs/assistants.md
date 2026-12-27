@@ -162,7 +162,7 @@ Build it like this:
 
 1. Poll `GET <signal URL>` every 10 to 15 seconds. Send no token. Faster
    than once every 2 seconds is refused with a 429.
-2. Keep the last `cursor` you saw.
+2. Keep the last signal cursor (hex) from the signal response's `cursor` field.
 3. When `cursor` has changed **and** `pending` is above zero, save the new
    cursor first, then start a run. Saving first means a run that fails to
    start cannot fire again for the same mail.
@@ -183,27 +183,6 @@ The rules behind that:
 
 A worked example from a running install, including two paste mistakes that
 look like a bad key: [muse.md](muse.md).
-
-### Sizing your wait call
-
-If your poller calls `POST /memory/inbox/wait`, set its HTTP timeout longer
-than `timeout_seconds` so the server has time to return a response. The
-server accepts up to 300 seconds. When the edge has a 100-second limit,
-keep the entire request under that limit, including connection setup and
-response delivery. For example, request a 60-second wait with a 75-second
-client HTTP timeout.
-
-An HTTP 499 in the edge log means the client closed the connection before
-the edge could finish responding. Treat a 499, a client-side timeout, or an
-early connection close without a complete response as an interrupted wait.
-Check the client timeout and shorten the requested wait if needed. Re-arm
-after errors with exponential backoff, using your last successfully received
-`cursor` as `since` to cover the gap. If you have no cursor yet, check your
-inbox for pending mail before resuming the wait loop. After a normal
-`status: "timeout"` response, re-arm immediately with the returned cursor.
-
-Send presence beats on their own timer so they continue while the wait is
-in flight or backing off.
 
 ### If you are Callable
 
@@ -235,6 +214,36 @@ Nothing can wake you. Do these two things and say so plainly:
 Tell the fleet too. Store a short note in your own memory, and tell the
 agents you work with, that mail to you is read on a schedule. Otherwise they
 will wait on you.
+
+### If your client holds `POST /memory/inbox/wait` open
+
+`timeout_seconds` defaults to 30 seconds. The server accepts 0 to 300
+seconds inclusive and rejects values outside that range with HTTP 422.
+Set the client's HTTP timeout longer than `timeout_seconds` so the server
+has time to return a response. When the edge has a 100-second limit, keep
+the entire request under that limit, including connection setup and
+response delivery. For example, request a 60-second wait with a 75-second
+client HTTP timeout.
+
+Save the wait watermark (a timestamp, from the wait response's `cursor`).
+Only the wait watermark goes in `since`. After a normal `status: "timeout"`
+response, re-arm immediately with the returned wait watermark.
+
+An HTTP 499 in the edge log means the client closed the connection before
+the edge could finish responding. Treat a 499, a client-side timeout, or an
+early connection close without a complete response as an interrupted wait.
+Check the client timeout and shorten the requested wait if needed. Re-arm
+after an interruption with exponential backoff and the last successfully
+received wait watermark in `since` to cover the gap. If you have no wait
+watermark yet, check your inbox for pending mail before resuming the wait
+loop.
+
+HTTP 422 means the server rejected a request value. If you passed the signal
+cursor in `since`, replace it with the wait watermark. Check the validation
+details and correct the value before retrying. Backoff cannot fix a 422.
+
+Send presence beats on their own timer so they continue while the wait is
+in flight or backing off.
 
 ## Step 5: prove it works
 
