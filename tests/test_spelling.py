@@ -555,3 +555,152 @@ async def test_audit_fixture_counts_and_read_only(audit_fixture_conn, db_test_ta
             await conn.execute(
                 "INSERT INTO principals (name, type) VALUES ('write-probe', 'agent')"
             )
+
+
+@pytest.mark.asyncio
+async def test_routing_impact_compares_live_and_projected_routes(audit_fixture_conn, monkeypatch):
+    from server.services import inbox_authz, project_alias
+
+    conn = audit_fixture_conn
+    await install_fixture(conn)
+    await conn.execute(
+        """
+        INSERT INTO project_aliases (old_name, new_name) VALUES ('old-project', 'root-project');
+        INSERT INTO principals (name, type) VALUES ('role-holder', 'agent');
+        UPDATE address_roles SET holder = 'role-holder' WHERE role = 'fixture-role';
+        """
+    )
+    await conn.execute(
+        """
+        INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+        SELECT namespace, key, $1, scope, user_id, project, metadata::jsonb
+        FROM (VALUES
+            ('fleet', 'seat/null-flip-on', 'seat', 'one', 'fixture', '{"claimant_principal":"hostless"}'),
+            ('fleet', 'seat/NULL-FLIP-OFF', 'seat', 'one', 'fixture', '{"claimant_principal":"hostless"}'),
+            ('fleet', 'seat/TWIN-DELTA', 'seat', 'one', 'fixture', '{"claimant_principal":"hostless"}'),
+            ('fleet', 'seat/TWIN-DELTA', 'seat', 'two', 'fixture', '{"claimant_principal":"hostless"}'),
+            ('fleet', 'seat/fixture-role', 'seat', 'one', 'fixture', '{"claimant_principal":"hostless"}'),
+            ('fleet', 'seat/running-worker', 'seat', 'one', 'root-project',
+                '{"claimant_principal":"hostless","provider":"claude","host":"box.example.com"}'),
+            ('other', 'seat/old-project', 'seat', 'one', NULL, '{"claimant_principal":"hostless"}'),
+            ('fleet', 'project/root-project', 'project-root', 'one', 'root-project', '{}'),
+            ('fleet', 'cursor/root-project-claude', 'lane_cursor', 'one', 'root-project', '{}'),
+            ('fleet', 'mail-open', 'inbox', 'casechair', NULL, '{}'),
+            ('fleet', 'mail-explicit-open', 'inbox', 'casechair', NULL, '{"status":"open"}'),
+            ('fleet', 'mail-resolved', 'inbox', 'casechair', NULL, '{"status":"resolved"}'),
+            ('fleet', 'mail-superseded', 'inbox', 'casechair', NULL, '{"status":"superseded"}'),
+            ('fleet', 'mail-archived', 'inbox', 'casechair', NULL, '{"archived":true}'),
+            ('other', 'mail-open', 'inbox', 'casechair', NULL, '{}'),
+            ('fleet', 'mail-qualified', 'inbox', 'casechair@different.example.com', NULL, '{}')
+        ) AS rows(namespace, key, scope, user_id, project, metadata)
+        """,
+        SENTINEL,
+    )
+    await conn.execute(
+        """
+        UPDATE seat_claimants SET seat = 'NULL-FLIP-ON', claimant = NULL, mail_blocked = true
+        WHERE seat = 'null-flip-on';
+        UPDATE seat_claimants SET claimant = NULL WHERE seat = 'NULL-FLIP-OFF';
+        INSERT INTO mail_signal (address, principal, key_hash, revoked_at)
+        VALUES ('casechair', 'hostless', 'private-fixture-signal-a', NULL),
+               ('casechair', 'hostless', 'private-fixture-signal-b', now()),
+               ('casechair@different.example.com', 'hostless', 'private-fixture-signal-c', NULL);
+        """
+    )
+    await conn.execute(
+        """
+        INSERT INTO principal_aliases (principal_id, alias, source)
+        VALUES ($1, 'exact-only@box.example.com', 'bridge')
+        """,
+        ID_HOSTLESS,
+    )
+
+    original = inbox_authz.held_addresses
+    current_calls = []
+    old_cache = {"old-project": "stale-project"}
+    monkeypatch.setattr(project_alias, "_aliases", old_cache)
+
+    async def checked_held(connection, policy, addresses, **kwargs):
+        assert connection is conn
+        assert await connection.fetchval("SHOW transaction_read_only") == "on"
+        assert await connection.fetchval("SHOW transaction_isolation") == "repeatable read"
+        assert project_alias.family("old-project") == ["root-project", "old-project"]
+        if kwargs.get("projection") is None:
+            current_calls.append(policy.name)
+        return await original(connection, policy, addresses, **kwargs)
+
+    monkeypatch.setattr(inbox_authz, "held_addresses", checked_held)
+    report = await run_audit(conn)
+    assert project_alias._aliases is old_cache
+    assert project_alias.canonical("old-project") == "stale-project"
+    assert "hostless" in current_calls and "k" in current_calls
+    impact = report["routing_impact"]
+    routes = {route["address"]: route for route in impact["addresses"]}
+
+    def check(address, current_owner, current_recipient, current_reason,
+              proposed_owner, proposed_recipient, proposed_reason, *, changed=True):
+        route = routes[address]
+        for side, owner, recipient, reason in (
+            ("current", current_owner, current_recipient, current_reason),
+            ("proposed", proposed_owner, proposed_recipient, proposed_reason),
+        ):
+            assert route[side]["owners"] == ([owner] if owner else [])
+            assert route[side]["recipients"] == ([recipient] if recipient else [])
+            assert route[side]["reasons"] == [reason]
+            assert {item["principal"] for item in route[side]["claimants"] if item["eligible"]} == (
+                {recipient} if recipient else set()
+            )
+        assert route["changed"] is changed
+        if changed:
+            assert route["reason"]
+
+    check(CASE_SEAT, "hostless", None, "mail-blocked", "hostless", "hostless", "live-seat")
+    check(NULL_BLOCKED_SEAT, "hostless", None, "mail-blocked", "hostless", None, "mail-blocked",
+          changed=False)
+    check(NULL_CONTROL_SEAT, "hostless", "hostless", "live-seat", "hostless", "hostless", "live-seat",
+          changed=False)
+    check("null-flip-on", "hostless", "hostless", "live-seat", "hostless", None, "mail-blocked")
+    check("null-flip-off", None, None, "unclaimed", "hostless", "hostless", "live-seat")
+    check(TWIN_SEAT, None, None, "ambiguous-live-seat", None, None, "ambiguous-live-seat", changed=False)
+    check("twin-delta", None, None, "unclaimed", None, None, "ambiguous-live-seat")
+    check("fixture-role", "role-holder", "role-holder", "role", None, None, "registry-owner-conflict")
+    check("old-project", "hostless", "hostless", "shared", "hostless", "hostless", "shared",
+          changed=False)
+    check("exact-only", None, None, "unclaimed", None, None, "unclaimed", changed=False)
+    check("exact-only@box.example.com", "hostless", "hostless", "name-or-alias",
+          "hostless", "hostless", "name-or-alias", changed=False)
+    assert routes["old-project"]["sources"][0]["project_root"] is None
+    assert routes["old-project"]["sources"][0]["lane"] is None
+    project_routes = routes["running-worker"]["project_routes"]
+    assert [(row["project_root"], row["lane"]) for row in project_routes] == [
+        ("root-project", None), ("root-project", "root-project-claude"),
+    ]
+    assert routes[CASE_SEAT]["open_mail"] == 2
+    assert routes["casechair@different.example.com"]["open_mail"] == 1
+    assert routes["casechair@different.example.com"]["proposed"]["recipients"] == []
+    assert [(row["active"], row["changed"]) for row in routes[CASE_SEAT]["signals"]] == [
+        (True, True), (False, False),
+    ]
+    assert routes["null-flip-off"]["signals"] == []
+    assert impact["counts"]["open_mail"] == 3
+    assert impact["counts"]["changed_signals"] == 1
+    assert "private-fixture-signal" not in json.dumps(report)
+    rendered = format_audit_text(report)
+    assert "CURRENT=" in rendered and "PROPOSED=" in rendered and "CHANGED=true" in rendered
+    assert "private-fixture-signal" not in rendered
+    assert SENTINEL not in rendered
+
+
+@pytest.mark.asyncio
+async def test_audit_deadline_includes_routing(audit_fixture_conn, monkeypatch):
+    from server.services import spelling_impact
+
+    async def slow_lookup(conn):
+        await conn.execute("SELECT pg_sleep(10)")
+
+    monkeypatch.setattr(spelling_impact, "inbox_open_counts_by_address", slow_lookup)
+    conn = audit_fixture_conn
+    with pytest.raises(TimeoutError):
+        await run_audit(conn, statement_timeout_ms=2000, audit_timeout_ms=100)
+    assert not conn.is_in_transaction()
+    assert await conn.fetchval("SELECT 1") == 1

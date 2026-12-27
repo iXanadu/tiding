@@ -501,6 +501,25 @@ The query above includes all seat namespaces because the proposed ownership
 constraint is global; compare against the primary inbox namespace when
 checking effective routing.
 
+
+Run `python scripts/spelling-audit.py --json` from the configured server
+checkout. Omit `--json` for the text report. The `routing_impact` section
+probes the raw addresses, normalized variants, bare forms and observed host
+qualifications. It also includes stored open-mail and signal destinations
+in those families. Each probe compares ordinary holder authorization on the
+raw address with authorization on its normalized address under the registry
+projection. The comparison uses the primary inbox namespace for delivery,
+all namespaces for ownership, and excludes the global admin override.
+Inactive principals retain ownership evidence and are ineligible to receive.
+
+A conflicting or unresolved family reports its blockers pending PM
+disposition. A changed authorization reason can flag an address even when
+neither side has an eligible recipient, for example when normalization
+exposes ambiguous seats. Open-mail counts use exact stored destinations.
+Signals show stored registrations and flag changes in the registered
+principal's inbox eligibility. Project and lane evidence reports persisted
+fields and cursor keys, including missing values as NULL.
+
 ### Cutover
 
 1. Rehearse on a disposable prod-shaped restore. Review every multi-owner

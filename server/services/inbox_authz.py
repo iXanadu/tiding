@@ -231,7 +231,51 @@ def expand_principal_listen_set(principal: dict | None, addresses: list[str]) ->
     return list(dict.fromkeys(addresses + extra))
 
 
-async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_only=False) -> set[str]:
+# The live and projected snapshots use one exact-tuple pairing and mail-block rule.
+# Each input provides stored (or projected) seat keys and canonical claimant identity.
+SEAT_ROUTES_SQL = """
+    SELECT substr(m.key, 6) AS seat, m.project, m.host, m.provider, m.claimant,
+           true AS active, m.nonce, m.child_id,
+           (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
+            h.claimant IS DISTINCT FROM m.claimant)) AS mail_blocked
+    FROM live m LEFT JOIN durable h
+      ON h.seat = substr(m.key, 6) AND h.project = m.project
+    UNION ALL
+    SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL, h.mail_blocked
+    FROM durable h
+    WHERE NOT EXISTS (
+        SELECT 1 FROM live m WHERE m.key = 'seat/' || h.seat AND m.project = h.project
+    )
+"""
+
+CURRENT_SEAT_ROUTES_SQL = """
+    WITH live AS (
+        SELECT key, project, metadata->>'host' AS host, metadata->>'provider' AS provider,
+               metadata->>'claimant_principal' AS claimant, metadata->>'session_nonce' AS nonce,
+               metadata->>'session_credential_id' AS child_id
+        FROM memories
+        WHERE namespace = $1 AND scope = 'seat'
+          AND (key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
+    ), durable AS (
+        SELECT seat, project, host, claimant, mail_blocked
+        FROM seat_claimants h WHERE namespace = $1
+          AND (seat = ANY($4::text[]) OR seat IN (SELECT substr(key, 6) FROM live))
+    )
+""" + SEAT_ROUTES_SQL + " AND h.seat = ANY($4::text[])"
+
+
+@dataclass
+class RouteProjection:
+    roles: dict
+    seats: list
+    reservations: dict
+    canonical_name: str | None
+
+
+async def held_addresses(
+    conn, policy: Decision, addresses: list[str], *, bound_only=False, evidence=None,
+    projection: RouteProjection | None = None,
+) -> set[str]:
     """Authorize exactly the addresses the server can associate with this principal."""
     if policy.admin:
         return set(addresses)
@@ -241,38 +285,26 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
 
     if is_owner_relay(policy.principal):
         owner = settings.owner_principal_name.strip().lower()
-        return {a for a in addresses if a.partition("@")[0] == owner}
+        held = {a for a in addresses if a.partition("@")[0] == owner}
+        if evidence is not None:
+            evidence.update({a: ((policy.name,), "owner-relay") for a in held})
+        return held
 
     bound_seat = policy.principal.get("bound_seat") if bound_only else None
     if bound_only and not bound_seat:
         return set()
+    if projection is not None:
+        return await _resolve_routes(
+            conn, policy.name, addresses, projection.roles, projection.seats,
+            bound_only=bound_only, evidence=evidence, projection=projection,
+        )
     namespace = settings.primary_namespace
     bare = list({a.partition("@")[0] for a in addresses})
     roles = {row["role"]: row["holder"] for row in await conn.fetch(
         "SELECT role, holder FROM address_roles WHERE role = ANY($1::text[])", bare,
     )}
     seats = await conn.fetch(
-        """
-        SELECT substr(m.key, 6) AS seat, m.project, metadata->>'host' AS host,
-               metadata->>'provider' AS provider,
-               metadata->>'claimant_principal' AS claimant, true AS active,
-               metadata->>'session_nonce' AS nonce, metadata->>'session_credential_id' AS child_id,
-               (COALESCE(h.mail_blocked, false) OR (h.claimant IS NOT NULL AND
-                h.claimant IS DISTINCT FROM metadata->>'claimant_principal')) AS mail_blocked
-        FROM memories m LEFT JOIN seat_claimants h
-          ON h.namespace = m.namespace AND h.seat = substr(m.key, 6) AND h.project = m.project
-        WHERE m.namespace = $1 AND m.scope = 'seat'
-          AND (m.key = ANY($2::text[]) OR metadata->>'claimant_principal' = $3)
-        UNION ALL
-        SELECT h.seat, h.project, h.host, NULL, h.claimant, false, NULL, NULL, h.mail_blocked
-        FROM seat_claimants h
-        WHERE h.namespace = $1 AND h.seat = ANY($4::text[])
-          AND NOT EXISTS (
-              SELECT 1 FROM memories m WHERE m.namespace = h.namespace
-                AND m.scope = 'seat' AND m.key = 'seat/' || h.seat
-                AND m.project = h.project
-          )
-        """,
+        CURRENT_SEAT_ROUTES_SQL,
         namespace, [f"seat/{a}" for a in bare], policy.name, bare,
     )
     if bound_only:
@@ -280,15 +312,31 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
                  and row["project"] == policy.principal["bound_project"]
                  and row["nonce"] == policy.principal["bound_nonce"]
                  and row["child_id"] == str(policy.principal["key_id"])]
+    return await _resolve_routes(
+        conn, policy.name, addresses, roles, seats, bound_only=bound_only, evidence=evidence,
+    )
+
+
+async def _resolve_routes(
+    conn, name, addresses, roles, seats, *, bound_only=False, evidence=None, projection=None,
+):
+    """One route decision for live inbox checks and projected spelling inputs."""
     families = {seat["project"]: project_alias.family(seat["project"]) for seat in seats
-                if seat["claimant"] == policy.name}
-    words = set(bare).union(addresses, (seat["seat"] for seat in seats))
+                if seat["claimant"] == name}
+    words = {address.partition("@")[0] for address in addresses}
+    words.update(addresses)
+    words.update(seat["seat"] for seat in seats)
     for seat in seats:
-        if seat["claimant"] == policy.name:
+        if seat["claimant"] == name:
             words.update(families[seat["project"]])
             if seat["host"]:
                 words.add(seat["host"].lower())
-    reserved = await principal_addresses(conn, list(words))
+    if projection is None:
+        reserved = await principal_addresses(conn, list(words))
+        canonical_name = name
+    else:
+        reserved = projection.reservations
+        canonical_name = projection.canonical_name
     projects = await seat_homes.known_projects(conn)
     homes = await seat_homes.stored_homes(conn, words - reserved.keys())
 
@@ -296,12 +344,13 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
     shared = set()
     exact_only = set()
     for seat in seats:
-        name = seat["seat"]
+        seat_name = seat["seat"]
         project = seat["project"]
-        if name in reserved or seat_homes.home_refusal(name, project, homes, projects):
+        home_name = seat_name.partition("@")[0] if projection is not None else seat_name
+        if seat_name in reserved or seat_homes.home_refusal(home_name, project, homes, projects):
             continue
-        exact_seats.setdefault(name, []).append(seat)
-        if seat["claimant"] != policy.name:
+        exact_seats.setdefault(seat_name, []).append(seat)
+        if seat["claimant"] != name:
             continue
         host = (seat["host"] or "").lower()
         family = families[project]
@@ -309,7 +358,7 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
             member in reserved or seat_homes.home_refusal(member, project, {}, projects)
             for member in family
         ):
-            exact_only.add((name, project))
+            exact_only.add((seat_name, project))
             continue
         if not seat["active"]:
             continue
@@ -327,28 +376,44 @@ async def held_addresses(conn, policy: Decision, addresses: list[str], *, bound_
     holds = set()
     for address in addresses:
         base, _, host = address.partition("@")
+        seat_key = address if projection is not None and address in exact_seats else base
+        holders, reason = (), "unclaimed"
         if bound_only and base not in exact_seats:
             if address in shared:
-                holds.add(address)
+                holders, reason = (name,), "shared"
         elif base in roles:
-            if roles[base] == policy.name:
-                holds.add(address)
-        elif base == policy.name or base in reserved or address in reserved:
-            if base == policy.name or reserved.get(base, reserved.get(address)) == {policy.name}:
-                holds.add(address)
-        elif base in exact_seats:
-            rows = exact_seats[base]
+            holders, reason = (roles[base],), "role"
+        elif base == canonical_name or base in reserved or address in reserved:
+            holders = {name} if base == canonical_name else reserved.get(base, reserved.get(address))
+            reason = "name-or-alias" if len(holders) == 1 else "ambiguous-name-or-alias"
+        elif seat_key in exact_seats:
+            rows = exact_seats[seat_key]
             active = [row for row in rows if row["active"]]
             candidates = active or rows
             if len(candidates) != 1:
-                continue
-            row = candidates[0]
-            if (row["claimant"] == policy.name and not row["mail_blocked"]
-                    and (not host or (host == (row["host"] or "").lower()
-                                      and (base, row["project"]) not in exact_only))):
-                holds.add(address)
+                reason = "ambiguous-live-seat" if active else "ambiguous-durable-seat"
+            else:
+                row = candidates[0]
+                holders = (row["claimant"],) if row["claimant"] is not None else ()
+                if row["mail_blocked"]:
+                    reason = "mail-blocked"
+                elif not holders:
+                    reason = "unowned-seat"
+                elif host and (
+                    host != (row["host"] or "").lower()
+                    or (seat_key, row["project"]) in exact_only
+                ):
+                    reason = "seat-host-unavailable"
+                else:
+                    reason = "live-seat" if row["active"] else "durable-seat"
         elif address in shared:
+            holders, reason = (name,), "shared"
+        if len(holders) == 1 and name in holders and reason in (
+            "role", "name-or-alias", "live-seat", "durable-seat", "shared",
+        ):
             holds.add(address)
+        if evidence is not None:
+            evidence[address] = (holders, reason)
     return holds
 
 

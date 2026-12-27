@@ -8,6 +8,7 @@ database; production schema does not install it in this phase.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from collections import defaultdict
@@ -133,21 +134,21 @@ AUDIT_SQL = f"""
 WITH constants AS (
     {AUDIT_CONSTANTS_SQL}
 ), source_rows(
-    kind, row_ref, namespace, project, raw, raw_holder, stamped_id, source, host, blocked
+    kind, row_ref, namespace, project, raw, raw_holder, stamped_id, source, host, blocked, provider, lane
 ) AS (
     SELECT 'canonical',
            'principals.id=' || p.id::text,
            NULL::text, NULL::text, p.name, p.name, p.id::text,
-           NULL::text, NULL::text, false FROM principals p
+           NULL::text, NULL::text, false, NULL::text, NULL::text FROM principals p
     UNION ALL
     SELECT 'alias',
            'principal_aliases.id=' || a.id::text,
            NULL, NULL, a.alias, NULL, a.principal_id::text,
-           a.source, NULL, false FROM principal_aliases a
+           a.source, NULL, false, NULL, NULL FROM principal_aliases a
     UNION ALL
     SELECT 'role',
            'address_roles.role=' || r.role,
-           NULL, NULL, r.role, r.holder, NULL, NULL, NULL, false
+           NULL, NULL, r.role, r.holder, NULL, NULL, NULL, false, NULL, NULL
     FROM address_roles r
     UNION ALL
     SELECT 'live-seat',
@@ -155,7 +156,8 @@ WITH constants AS (
            m.namespace, m.project, substr(m.key, 6),
            m.metadata->>'claimant_principal', m.metadata->>'claimant_principal_id',
            NULL, m.metadata->>'host',
-           COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false)
+           COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false),
+           m.metadata->>'provider', m.metadata->>'lane'
     FROM memories m WHERE m.scope = 'seat' AND m.key LIKE 'seat/%'
     UNION ALL
     SELECT 'malformed-seat',
@@ -163,12 +165,13 @@ WITH constants AS (
            m.namespace, m.project, m.key,
            m.metadata->>'claimant_principal', m.metadata->>'claimant_principal_id',
            NULL, m.metadata->>'host',
-           COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false)
+           COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false),
+           m.metadata->>'provider', m.metadata->>'lane'
     FROM memories m WHERE m.scope = 'seat' AND m.key NOT LIKE 'seat/%'
     UNION ALL
     SELECT 'durable-seat',
            jsonb_build_array(h.namespace, h.project, h.seat)::text,
-           h.namespace, h.project, h.seat, h.claimant, NULL, NULL, h.host, h.mail_blocked
+           h.namespace, h.project, h.seat, h.claimant, NULL, NULL, h.host, h.mail_blocked, NULL, NULL
     FROM seat_claimants h
 ), folded AS (
     SELECT s.*,
@@ -207,7 +210,7 @@ WITH constants AS (
     GROUP BY kind, full_key, source HAVING count(*) > 1
 )
 SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
-       r.raw_holder, r.stamped_id, r.owner_id, r.source, r.host, r.blocked,
+       r.raw_holder, r.stamped_id, r.owner_id, r.source, r.host, r.blocked, r.provider, r.lane,
        r.invalid, r.holder_problem,
        r.raw <> r.full_key AS raw_variant,
        d.kind IS NOT NULL AS normalized_duplicate,
@@ -222,7 +225,7 @@ LEFT JOIN duplicate_rows d ON d.kind = r.kind AND d.full_key = r.full_key
                            AND d.source IS NOT DISTINCT FROM r.source
 ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
-         normalized_duplicate DESC, r.bare, r.kind, r.raw
+         normalized_duplicate DESC, r.bare, r.kind, r.raw, r.row_ref
 """
 
 
@@ -309,6 +312,8 @@ async def run_audit(
     audit_timeout_ms: int = DEFAULT_AUDIT_TIMEOUT_MS,
 ) -> dict:
     """Fetch the inventory in one bounded REPEATABLE READ READ ONLY snapshot."""
+    from server.services.spelling_impact import routing_impact
+
     validate_timeouts(statement_timeout_ms, lock_timeout_ms, audit_timeout_ms)
     async with asyncio.timeout(audit_timeout_ms / 1000):
         async with conn.transaction(isolation="repeatable_read", readonly=True):
@@ -325,7 +330,8 @@ async def run_audit(
                 "current_setting('lock_timeout')"
             )
             rows = await conn.fetch(AUDIT_SQL)
-    report = summarize_audit(rows)
+            report = summarize_audit(rows)
+            report["routing_impact"] = await routing_impact(conn, rows)
     report["transaction"] = {
         "isolation": isolation,
         "read_only": read_only == "on",
@@ -488,7 +494,24 @@ def format_audit_text(report: dict) -> str:
     _emit_row_section(lines, "live and durable seat rows", report["live_durable_seats"])
     _emit_row_section(lines, "ambiguous live seats", report.get("ambiguous_live_seats") or [])
     _emit_row_section(lines, "out-of-grammar values", report["out_of_grammar"])
+    if impact := report.get("routing_impact"):
+        lines.append("routing impact " + _json_line(impact["counts"]))
+        lines.append(f"  namespace={_format_field(impact['namespace'])}")
+        for route in impact["addresses"]:
+            lines.append(
+                f"  address={_format_field(route['address'])}"
+                f" normalized_address={_format_field(route['normalized_address'])}"
+                f" registry_owners={_json_line(route['registry_owners'])}"
+                f" CURRENT={_json_line(route['current'])} PROPOSED={_json_line(route['proposed'])}"
+                f" CHANGED={_json_line(route['changed'])} reason={_format_field(route['reason'])}"
+                f" open_mail={route['open_mail']} signals={_json_line(route['signals'])}"
+                f" sources={_json_line(route['sources'])} project_routes={_json_line(route['project_routes'])}"
+            )
     return "\n".join(lines) + "\n"
+
+
+def _json_line(value) -> str:
+    return json.dumps(value, ensure_ascii=True).replace("\x7f", r"\u007f")
 
 
 def _evidence(row) -> dict:

@@ -38,6 +38,8 @@ from __future__ import annotations
 import logging
 import re
 import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 from server.config import settings
 from server.db import get_pool
@@ -52,6 +54,29 @@ CACHE_TTL_SECONDS = 30.0
 _aliases: dict[str, str] = {}
 _loaded_at: float = 0.0
 _revision = 0
+_snapshot_aliases: ContextVar[dict[str, str] | None] = ContextVar(
+    "project_alias_snapshot", default=None,
+)
+
+
+async def _load_aliases(conn) -> dict[str, str]:
+    rows = await conn.fetch("SELECT old_name, new_name FROM project_aliases")
+    return {r["old_name"]: r["new_name"] for r in rows}
+
+
+@asynccontextmanager
+async def snapshot(conn):
+    """Use the startup loader on the caller's transaction, isolated from refresh."""
+    token = _snapshot_aliases.set(await _load_aliases(conn))
+    try:
+        yield
+    finally:
+        _snapshot_aliases.reset(token)
+
+
+def _alias_map() -> dict[str, str]:
+    snapshot = _snapshot_aliases.get()
+    return _aliases if snapshot is None else snapshot
 
 
 def _norm(name: str | None) -> str:
@@ -77,8 +102,7 @@ async def refresh(force: bool = False) -> None:
         return
     pool = await get_pool()
     async with pool.acquire() as conn:
-        rows = await conn.fetch("SELECT old_name, new_name FROM project_aliases")
-    aliases = {r["old_name"]: r["new_name"] for r in rows}
+        aliases = await _load_aliases(conn)
     if aliases != _aliases:
         _aliases = aliases
         _revision += 1
@@ -100,8 +124,9 @@ def canonical(name: str | None) -> str | None:
         return name
     n = _norm(name)
     seen = {n}
-    while n in _aliases:
-        n = _aliases[n]
+    aliases = _alias_map()
+    while n in aliases:
+        n = aliases[n]
         if n in seen:  # a cycle cannot be written by relabel; never spin
             logger.error("PROJECT-ALIAS cycle at %r", n)
             break
@@ -124,7 +149,7 @@ def family(name: str | None) -> list[str]:
     if not name:
         return []
     c = canonical(name)
-    members = [c] + sorted(o for o in _aliases if o != c and canonical(o) == c)
+    members = [c] + sorted(o for o in _alias_map() if o != c and canonical(o) == c)
     return members
 
 
@@ -145,7 +170,7 @@ def canonical_address(addr: str | None) -> str | None:
         return addr
     a = addr.strip().lower()
     base, qual = _split(a)
-    if base in _aliases:
+    if base in _alias_map():
         return canonical(base) + qual
     return a
 
