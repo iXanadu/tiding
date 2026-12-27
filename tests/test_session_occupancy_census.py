@@ -15,7 +15,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-from conftest import _ensure_test_db_exists, db_test_target
+from conftest import _ensure_test_db_exists, resolve_test_db_target
 from server.config import settings
 from server.db import SCHEMA_SQL, _render_migrate_sql
 
@@ -410,13 +410,12 @@ def test_rejects_nonpositive_timeouts(db_test_target, option, timeout):
     assert result.stdout == ""
 
 
-async def test_census_connections_use_guarded_test_target(monkeypatch):
-    monkeypatch.delenv("ENGRAM_TEST_DB_ALLOW_PORT", raising=False)
+async def test_census_connections_use_guarded_test_target(monkeypatch, db_test_target):
     monkeypatch.setattr(settings, "db_host", "application.invalid")
-    monkeypatch.setattr(settings, "db_port", 5432)
     monkeypatch.setattr(settings, "test_db_host", "test.invalid")
-    monkeypatch.setattr(settings, "test_db_port", 5433)
-    target = db_test_target.__wrapped__()
+    test_port = db_test_target["port"]
+    monkeypatch.setattr(settings, "test_db_port", test_port)
+    target = resolve_test_db_target()
 
     conn = AsyncMock()
     conn.transaction = MagicMock()
@@ -431,7 +430,7 @@ async def test_census_connections_use_guarded_test_target(monkeypatch):
     assert [call.kwargs for call in connect.await_args_list] == [
         {**target, "database": "postgres"}, target, target,
     ]
-    assert all((call.kwargs["host"], call.kwargs["port"]) == ("test.invalid", 5433)
+    assert all((call.kwargs["host"], call.kwargs["port"]) == ("test.invalid", test_port)
                for call in connect.await_args_list)
     run.assert_called_once()
     env = run.call_args.kwargs["env"]

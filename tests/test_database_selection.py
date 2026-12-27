@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 
-from conftest import db_test_target, services
+import conftest
+from conftest import resolve_test_db_target
 from server import db
 from server.config import Settings, settings
 
@@ -46,8 +47,10 @@ def test_configured_database_is_refused(monkeypatch):
     (5433, "5433", True),
     (5434, None, True),
 ])
-async def test_database_port(monkeypatch, app_port, override, allowed):
-    monkeypatch.setattr(settings, "db_port", app_port)
+def test_database_port(monkeypatch, app_port, override, allowed):
+    monkeypatch.setattr(conftest, "_CONFIGURED_DB_PORT", app_port)
+    # Simulate services having redirected the mutable port away from the original.
+    monkeypatch.setattr(settings, "db_port", 5434)
     monkeypatch.setattr(settings, "test_db_port", 5433)
     for field in ("host", "user", "password"):
         monkeypatch.setattr(settings, f"test_db_{field}", None)
@@ -56,18 +59,19 @@ async def test_database_port(monkeypatch, app_port, override, allowed):
     else:
         monkeypatch.setenv("ENGRAM_TEST_DB_ALLOW_PORT", override)
 
-    connect = AsyncMock(side_effect=ConnectionError("mock connection"))
-    monkeypatch.setattr(asyncpg, "connect", connect)
     if allowed:
-        setup = services.__wrapped__(db_test_target.__wrapped__())
-        with pytest.raises(ConnectionError, match="mock connection"):
-            await anext(setup)
-        connect.assert_awaited_once()
-        assert settings.db_port == 5433
+        target = resolve_test_db_target()
+        assert target["port"] == 5433
+        for field in ("host", "user", "password"):
+            assert target[field] == getattr(settings, f"db_{field}")
     else:
         with pytest.raises(pytest.exit.Exception, match="5433.*5433.*ENGRAM_TEST_DB_ALLOW_PORT"):
-            db_test_target.__wrapped__()
-        connect.assert_not_called()
+            resolve_test_db_target()
+
+
+async def test_resolves_database_target_after_services_start(services, db_test_target):
+    assert settings.db_port == db_test_target["port"]
+    assert resolve_test_db_target() == db_test_target
 
 
 async def test_primary_pool_max_size(monkeypatch):
@@ -101,7 +105,9 @@ def test_pg_port_guard(monkeypatch, test_port, override, expected_error):
     else:
         monkeypatch.setenv("ENGRAM_TEST_DB_ALLOW_PORT", override)
 
-    error = pg_port_error(target, missing_port="missing port")
+    error = pg_port_error(
+        target.test_db_port, configured_port=target.db_port, missing_port="missing port"
+    )
     if expected_error is None:
         assert error is None
     else:

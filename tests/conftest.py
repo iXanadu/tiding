@@ -21,6 +21,9 @@ from server.config import settings
 from server.db import init_pool, close_pool
 from server.embeddings import init_client, close_client
 
+# The services fixture redirects settings.db_port to the scratch instance.
+_CONFIGURED_DB_PORT = settings.db_port
+
 TEST_DB_NAME = os.environ.get("ENGRAM_TEST_DB_NAME", "engram_test")
 if len(TEST_DB_NAME) > 63 or not re.fullmatch(r"engram_test[a-z0-9_]*", TEST_DB_NAME):
     raise pytest.UsageError(
@@ -79,11 +82,11 @@ def _assert_testing_this_checkout() -> None:
 _assert_testing_this_checkout()
 
 
-@pytest.fixture(scope="session")
-def db_test_target() -> dict:
-    """Resolve the suite's scratch database connection once for each consumer."""
+def resolve_test_db_target() -> dict:
+    """Resolve the suite's scratch database connection against the original port."""
     error = pg_port_error(
-        settings,
+        settings.test_db_port,
+        configured_port=_CONFIGURED_DB_PORT,
         missing_port=(
             "TEST-PG-2: set ENGRAM_TEST_DB_PORT (and ENGRAM_TEST_DB_HOST/USER/"
             "PASSWORD as needed) to a disposable Postgres instance. The suite "
@@ -97,6 +100,11 @@ def db_test_target() -> dict:
         value = getattr(settings, f"test_db_{field}")
         endpoint[field] = getattr(settings, f"db_{field}") if value is None else value
     return {**endpoint, "database": TEST_DB_NAME}
+
+
+@pytest.fixture(scope="session")
+def db_test_target() -> dict:
+    return resolve_test_db_target()
 
 
 async def _ensure_test_db_exists(target: dict) -> None:
