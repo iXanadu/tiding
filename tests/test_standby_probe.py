@@ -88,7 +88,7 @@ class StandbyProbeTests(unittest.TestCase):
 
     def test_ok(self):
         report = json.loads(self.invoke(0, "--url", self.origin, "--namespace", "example", "--json"))
-        partition = {"namespace": "example", "scope": "shared"}
+        partition = {"namespace": "example", "scope": "shared", "user_id": "global"}
         self.assertEqual(self.server.calls, [
             (("GET", "/health"), None, None),
             (("POST", "/memory/search"),

@@ -146,7 +146,7 @@ def probe(origin, token, namespace, timeout, max_lag):
     check("GET", "/health", health)
     if checks[-1]["status"] != "ok":
         return (2 if checks[-1]["status"] == "stale" else 1), checks
-    partition = {"namespace": namespace, "scope": "shared"}
+    partition = {"namespace": namespace, "scope": "shared", "user_id": "global"}
     key = check("POST", "/memory/search", search, {
         **partition, "query": "standby health check", "limit": 1,
     })
