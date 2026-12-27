@@ -151,3 +151,76 @@ restore cycle. During a primary outage, the standby continues serving its
 last copy until `STALE_HARD`. If restores stop, that threshold is the
 credential backstop. After revoking a leaked token, stop the standby service
 until the next restore if minutes matter.
+
+## Probing the standby
+
+Run `scripts/standby-probe.py` from an operator-managed monitoring host. It
+checks health and the restore timestamp, searches for one shared memory in
+the selected namespace, and fetches the returned key. Both memory operations
+use the API's read-only POST routes. Verify that the fixed query
+`standby health check` matches a shared memory in the selected namespace.
+If needed, seed a shared memory with that text on the primary before a
+restore. Probe output contains check timings and health metadata. Use
+`--json` for structured output.
+
+The probe stops at the first failed check. It exits 0 on success, 1 for a
+failed check, 2 when the snapshot exceeds `--max-lag` (26 hours by default),
+and 3 for invalid arguments or an unusable token file. A degraded health
+response within the lag threshold is a failed health check. The probe checks
+health anonymously so it can classify stale snapshots even after the standby
+starts refusing authenticated reads.
+
+### Probe credential
+
+`scripts/issue-principal-key.py` issues named keys for existing principals.
+Their permissions come from the principal. Before issuing a key, an
+administrator must provision a dedicated agent through
+`POST /admin/principals` on the primary. Set `type` to `agent`, `is_admin`
+to `false`, `read_namespaces` to a list containing the selected namespace,
+and `write_namespaces` to an empty list. Issue a key for that principal using
+`ENGRAM_PRINCIPAL`, a dedicated `ENGRAM_IDENTITY` and `ENGRAM_KEY_NAME`, the
+primary's `ENGRAM_API_URL`, and `ENGRAM_ADMIN_TOKEN_FILE`.
+
+The issuer writes a 0600 identity file containing URL and token settings.
+Copy only the `memory_api_token` value into a separate file with mode 0600,
+owned by the probe service user. Supply that file with `--token-file`. Wait
+for a restore containing the principal and its key before enabling the probe.
+Use HTTPS for a remote standby.
+
+### Schedule and alerts
+
+Adapt this systemd example to run the probe every 15 minutes. Replace the
+user and paths with local values and configure the named alert unit to
+notify your monitoring system whenever the probe exits nonzero.
+
+`engram-standby-probe.service`
+
+```ini
+[Unit]
+Description=Check standby memory reads
+OnFailure=engram-standby-probe-alert.service
+
+[Service]
+Type=oneshot
+User=probe-user
+Environment=ENGRAM_STANDBY_API_URL=https://standby.example.org
+ExecStart=/usr/bin/python3 /path/to/engram/scripts/standby-probe.py --token-file /path/to/standby-probe.token
+TimeoutStartSec=45s
+```
+
+`engram-standby-probe.timer`
+
+```ini
+[Unit]
+Description=Schedule standby memory read checks
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable the timer after testing the service and its alert handler. Monitor
+increases in the standby server unit's restart count as a second signal,
+using `systemctl show --property=NRestarts <standby-unit>.service`.
