@@ -123,10 +123,15 @@ async def test_beating_watcher_without_a_claim_reads_unheld(services):
 @pytest.mark.asyncio
 async def test_claimed_watch_reads_covered(services):
     try:
+        await seat_claim(
+            project=PROJECT, provider="cursor",
+            session_key=f"cursor-{PROJECT}-1", preferred_seat=BEATER,
+            session_nonce="n1",
+        )
         await _beating_seat()
         verdict = await watch_claim(
             seat=BEATER, nonce=mint_nonce(), armed_by="bridge",
-            project_dir=f"/tmp/{PROJECT}", listen_set=[BEATER, PROJECT],
+            project_dir=f"/tmp/{PROJECT}", listen_set=[BEATER, PROJECT], seat_nonce="n1",
         )
         assert verdict["verdict"] == "granted", verdict
         e = await _roster_entry(BEATER)
@@ -150,10 +155,15 @@ async def test_claim_gone_silent_reads_expired_not_unheld(services):
     producing.
     """
     try:
+        await seat_claim(
+            project=PROJECT, provider="cursor",
+            session_key=f"cursor-{PROJECT}-1", preferred_seat=BEATER,
+            session_nonce="n1",
+        )
         await _beating_seat()
         await watch_claim(
             seat=BEATER, nonce=mint_nonce(), armed_by="bridge",
-            project_dir=f"/tmp/{PROJECT}", listen_set=[BEATER, PROJECT],
+            project_dir=f"/tmp/{PROJECT}", listen_set=[BEATER, PROJECT], seat_nonce="n1",
         )
         await _age_the_claim(BEATER, WATCH_EXPIRY_SECONDS + 60)
         e = await _roster_entry(BEATER)
@@ -181,7 +191,7 @@ async def test_address_register_carries_the_same_fact(services):
 
         await watch_claim(
             seat=BEATER, nonce=mint_nonce(), armed_by="bridge",
-            project_dir=f"/tmp/{PROJECT}", listen_set=[BEATER, PROJECT],
+            project_dir=f"/tmp/{PROJECT}", listen_set=[BEATER, PROJECT], seat_nonce="n1",
         )
         entries = await address_register(project=PROJECT)
         rows = [e for e in entries if e["address"] == BEATER]

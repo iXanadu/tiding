@@ -170,6 +170,7 @@ async def watch_claim(
       held               — a live holder exists; RE-CLAIM ON A TIMER, do not
                            exit forever (v1's exit-forever meant mail died
                            with whichever process claimed first — kill K1).
+      unseated-refused   — no current seat occupancy matches the seat nonce.
       partial-refused    — your listen_set does not contain the seat you are
                            claiming for. You would hold coverage for an
                            address you cannot hear (F10). Fix the listen set;
@@ -185,9 +186,8 @@ async def watch_claim(
     So a claimant that presents the seat's CURRENT nonce is the occupant's
     watcher, and any incumbent watch that does not carry that nonce serves a
     process the register no longer seats — stealable at once, beats or no
-    beats. A claimant whose nonce does not match the register (older
-    watcher, hand-launched, AB-armed) falls through to the expiry / mute
-    rules unchanged, so nothing that worked before loses its claim here.
+    beats. Shared roles in SEAT_EXEMPT_IDENTITIES do not have seat rows
+    and keep their existing per-host watch behavior.
     """
     seat = (seat or "").strip().lower()
     if not seat:
@@ -210,21 +210,33 @@ async def watch_claim(
                      seat_nonce)
     key = _claim_key(seat, normalized, host)
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         key = await _coalesce_shared_claim_key(conn, seat, key)
         grant = {}
-        if seat_nonce:
-            granted_at = await conn.fetchval(
+        if seat not in SEAT_EXEMPT_IDENTITIES:
+            # The bridge supplies the occupant's nonce, even when the
+            # request has no session credential. Lock the occupancy until
+            # the claim is decided so release/reseat cannot race the grant.
+            occupancy = await conn.fetchrow(
                 """
                 SELECT COALESCE(metadata->>'granted_at', metadata->>'claimed_at')
+                       AS granted_at
                 FROM memories
-                WHERE namespace=$1 AND scope='seat' AND user_id='global'
-                  AND key=$2 AND metadata->>'session_nonce'=$3
+                WHERE namespace=$1 AND scope=$2 AND user_id='global'
+                  AND key=$3 AND metadata->>'session_nonce'=$4
+                  AND NULLIF(metadata->>'session_key', '') IS NOT NULL
+                FOR SHARE
                 """,
-                WATCH_NAMESPACE, f"seat/{seat}", seat_nonce,
+                WATCH_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", seat_nonce,
             )
-            if granted_at:
-                grant["seat_granted_at"] = granted_at
+            if occupancy is None:
+                return {
+                    "verdict": "unseated-refused",
+                    "code": "watch_claim_unseated",
+                    "reason": "Take or be granted a seat before claiming its watch.",
+                }
+            if occupancy["granted_at"]:
+                grant["seat_granted_at"] = occupancy["granted_at"]
         # Try the free-slot insert first; the 5-tuple unique key settles
         # same-instant races (one INSERT wins, the loser falls through).
         inserted = await conn.fetchval(
