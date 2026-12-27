@@ -1530,3 +1530,20 @@ async def test_memory_keys_omits_ownership_outside_project_scope(respx_mock):
     ]))
     result = await memory_keys(prefix="wip/")
     assert "owner" not in result and "partition:" not in result
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_memory_forget_project_sends_authenticated_principal(respx_mock, tmp_path):
+    (tmp_path / ".engram.cfg").write_text("project = demo\n")
+    route = respx_mock.post("/memory/forget").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "key": "decision/demo"})
+    )
+    with patch("engram_mcp.server._get_principal_name", return_value="claude-code"):
+        result = await memory_forget(
+            key="decision/demo", scope="project", project_dir=str(tmp_path),
+        )
+    assert "Deleted memory" in result
+    body = json.loads(route.calls.last.request.content)
+    assert (body["scope"], body["project"], body["user_id"]) == (
+        "project", "demo", "claude-code",
+    )

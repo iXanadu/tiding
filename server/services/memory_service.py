@@ -1230,6 +1230,7 @@ async def memory_supersede(
     scope: str = "project",
     *,
     partition: ProjectPartition | None = None,
+    connection: asyncpg.Connection | None = None,
 ) -> dict | None:
     """Mark ANOTHER writer's project row as superseded — correction, not deletion.
 
@@ -1287,8 +1288,10 @@ async def memory_supersede(
     }
     if replacement_key:
         stamp["superseded_by_key"] = replacement_key.strip()
-    pool = await get_pool()
-    async with pool.acquire() as conn:
+    connection_context = (
+        (await get_pool()).acquire() if connection is None else contextlib.nullcontext(connection)
+    )
+    async with connection_context as conn:
         async with (conn.transaction() if partition else contextlib.nullcontext()):
             targets = [target] if partition is None else await project_mutation_targets(
                 conn, partition, namespaces[0].lower(), key, project,

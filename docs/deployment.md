@@ -101,3 +101,15 @@ genuinely private overlay network (Tailscale/WireGuard) with the explicit
 `ENGRAM_ALLOW_INSECURE_BIND=true` opt-out. The [security
 posture](getting-started.md#️-security-posture--read-this-before-exposing-anything)
 table is the law here.
+
+### Person-mode rollback
+
+Restore the pre-switch `.env` in `<install-dir>` and restart the service so
+`ENGRAM_PROJECT_PARTITION` returns to `principal`. From `<install-dir>`, using
+the server's Python environment, run
+`python scripts/silo-rollback-report.py --since '<person-mode start time in ISO 8601>'`.
+Review the report, then rerun the same command with `--retire` to supersede
+redundant person copies so default cross-writer reads serve their writer twins.
+Review the rows marked untouched before declaring the rollback complete.
+Different or missing twins need an operator decision, including missing twins
+with a successful forget in the audit log.

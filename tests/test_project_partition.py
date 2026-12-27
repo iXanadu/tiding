@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import runpy
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -429,3 +432,108 @@ async def test_principal_mode_lifecycle_respects_explicit_partition(
     row = await physical_status(db_pool, person, key, writer)
     assert (row["status"] if row else None) == retired
     assert (await physical_status(db_pool, person, key, person))["status"] == "live"
+
+
+@pytest.mark.parametrize("writer", HARNESSES)
+@pytest.mark.parametrize("target_kind", ["self", "person", "unnamed"])
+@pytest.mark.parametrize("verb,retired", [
+    ("flag_deletion", "deletion_requested"), ("supersede", "superseded"), ("forget", None),
+])
+async def test_person_mutation_hides_both_copies_from_all_harnesses(
+    client, db_pool, family, writer, target_kind, verb, retired,
+):
+    person, agents = family
+    name, token = agents[writer]
+    key = "decision/harness-mutation"
+    await memory(client, "set", token, person, key=key, value="shared decision")
+    target = {"self": name, "person": person, "unnamed": None}[target_kind]
+    response = await mutate(client, verb, token, person, key, target=target)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "ok"
+    for user_id in (name, person):
+        row = await physical_status(db_pool, person, key, user_id)
+        assert (row["status"] if row else None) == retired
+    for _, reader_token in agents.values():
+        got = await memory(client, "get", reader_token, person, key=key, user_id="*")
+        assert got["memory"] is None
+
+
+@pytest.mark.parametrize("verb,retired", [
+    ("flag_deletion", "deletion_requested"), ("supersede", "superseded"), ("forget", None),
+])
+@pytest.mark.parametrize("admin_override", [False, True])
+async def test_explicit_lifecycle_touches_only_named_row(
+    client, db_pool, family, verb, retired, admin_override,
+):
+    person, agents = family
+    writer, token = agents["grok"]
+    sibling, _ = agents["codex"]
+    key = "decision/explicit-mutation"
+    await memory(client, "set", token, person, key=key, value="shared decision")
+    await seed_project_row(db_pool, person, key, sibling, sibling, "sibling copy")
+    if admin_override:
+        _, token = await principal_service.create_principal(
+            f"admin-{person}", "agent", is_admin=True,
+        )
+    response = await mutate(client, verb, token, person, key, target=sibling)
+    denied = verb == "forget" and not admin_override
+    assert response.status_code == (403 if denied else 200), response.text
+    row = await physical_status(db_pool, person, key, sibling)
+    assert (row["status"] if row else None) == ("live" if denied else retired)
+    for user_id in (person, writer):
+        assert (await physical_status(db_pool, person, key, user_id))["status"] == "live"
+
+
+async def test_person_rollback_report(client, db_pool, family, monkeypatch, capsys):
+    report = runpy.run_path(str(
+        Path(__file__).resolve().parents[1] / "scripts" / "silo-rollback-report.py"
+    ))["report"]
+    person, agents = family
+    writer, token = agents["grok"]
+    since = datetime.now(timezone.utc)
+    for key in ("equal", "different", "missing", "forgotten", "old", "hidden-twin"):
+        await memory(client, "set", token, person, key=key, value="shared decision")
+
+    monkeypatch.setattr(settings, "project_partition", "principal")
+    response = await mutate(client, "forget", token, person, "forgotten", target=writer)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    await db_pool.execute(
+        "DELETE FROM memories WHERE project = $1 AND key = 'missing' AND user_id = $2",
+        person, writer,
+    )
+    await db_pool.execute(
+        "UPDATE memories SET value = 'different' WHERE project = $1 AND key = 'different' AND user_id = $2",
+        person, writer,
+    )
+    await db_pool.execute(
+        "UPDATE memories SET written_at = $2::timestamptz - interval '1 second' WHERE project = $1 AND key = 'old'",
+        person, since,
+    )
+    response = await mutate(client, "supersede", token, person, "hidden-twin", target=writer)
+    assert response.status_code == 200
+    reader_token = agents["claude-code"][1]
+
+    expected = {
+        "equal": "twin present and equal",
+        "different": "twin present and different",
+        "hidden-twin": "twin present and different",
+        "missing": "twin missing",
+        "forgotten": "person row is a forget leftover (twin gone)",
+    }
+    for retire in (False, True):
+        async with db_pool.acquire() as conn:
+            await report(conn, since, retire=retire)
+        rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        rows = [row for row in rows if row["project"] == person]
+        assert {row["key"]: row["twin_state"] for row in rows} == expected
+        for row in rows:
+            key = row["key"]
+            assert datetime.fromisoformat(row["written_at"]) >= since
+            action = "superseded" if key == "equal" else "untouched"
+            assert row.get("action") == (action if retire else None)
+            status = await physical_status(db_pool, person, key, person)
+            assert status["status"] == ("superseded" if retire and key == "equal" else "live")
+
+    got = await memory(client, "get", reader_token, person, key="equal", user_id="*")
+    assert got["memory"]["user_id"] == writer
+    assert got["memory"]["value"] == "shared decision"

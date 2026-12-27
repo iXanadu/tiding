@@ -82,7 +82,7 @@ from server.services.inbox_guidance import (
 from server.services import project_alias
 from server.request_logging import provenance_project
 from server.services.request_log import record_lesson_reads
-from server.services.project_partition import project_partition
+from server.services.project_partition import implicit_project_mutation, project_partition
 from server.services.memory_service import (
     commit_watermark,
     compute_version,
@@ -619,7 +619,7 @@ async def forget_memory(req: MemoryForgetRequest, request: Request):
     check_namespace_access(principal, req.namespace, "write")
     partition = await project_partition(principal, req.scope, req.key)
     user_id = req.user_id
-    implicit_target = partition is not None and "user_id" not in req.model_fields_set
+    implicit_target = implicit_project_mutation(partition, req, "user_id")
     if implicit_target:
         user_id = partition.destination
     try:
@@ -716,7 +716,7 @@ async def flag_deletion(req: MemoryFlagDeletionRequest, request: Request):
     check_namespace_access(principal, req.namespace, "write")
     partition = await project_partition(principal, req.scope, req.key)
     user_id = req.user_id
-    implicit_target = partition is not None and "user_id" not in req.model_fields_set
+    implicit_target = implicit_project_mutation(partition, req, "user_id")
     if implicit_target:
         user_id = partition.destination
     try:
@@ -780,11 +780,11 @@ async def supersede_memory(req: MemorySupersedeRequest, request: Request):
     ns_candidates = [req.namespace]
     partition = await project_partition(principal, req.scope, req.key)
     target_user_id = req.target_user_id
-    if target_user_id is None and (partition is None or "target_user_id" in req.model_fields_set):
+    implicit_target = implicit_project_mutation(partition, req, "target_user_id")
+    if target_user_id is None and not implicit_target:
         raise HTTPException(422, detail=[{
             "type": "missing", "loc": ["body", "target_user_id"], "msg": "Field required",
         }])
-    implicit_target = partition is not None and "target_user_id" not in req.model_fields_set
     if implicit_target:
         target_user_id = partition.destination
     try:
