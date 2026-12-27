@@ -1,9 +1,4 @@
-"""Principal spelling normalizer and read-only audit SQL.
-
-Off the request path: no caller in this package imports these helpers yet.
-The SQL function body is checked in so tests can install it on a disposable
-database; production schema does not install it in this phase.
-"""
+"""Shared normalization and source inventory for spelling cutover rehearsals."""
 
 from __future__ import annotations
 
@@ -15,9 +10,6 @@ from collections import defaultdict
 from typing import Any
 
 from pydantic import ValidationError
-
-from server.models import AliasCreate, PrincipalCreate, SeatClaimRequest
-from server.services.address_roles import _norm, refuse_role_name_spelling
 
 # One checked-in trim/alphabet/grammar set. SQL function body and audit
 # inline expressions are generated from these, not restated.
@@ -145,6 +137,19 @@ SET search_path TO pg_catalog
 AS $normalize_spelling$
 {NORMALIZE_SPELLING_BODY}
 $normalize_spelling$;
+""".strip()
+
+SPELLING_FAMILY_KEY_SQL = f"""
+CREATE OR REPLACE FUNCTION spelling_family_key(value text)
+RETURNS text
+LANGUAGE sql
+STRICT
+IMMUTABLE
+PARALLEL SAFE
+SET search_path TO pg_catalog
+AS $family$
+SELECT {spelling_family_key_sql("value")}
+$family$;
 """.strip()
 
 AUDIT_SQL = f"""
@@ -335,8 +340,6 @@ async def run_audit(
     audit_timeout_ms: int = DEFAULT_AUDIT_TIMEOUT_MS,
 ) -> dict:
     """Fetch the inventory in one bounded REPEATABLE READ READ ONLY snapshot."""
-    from server.services.spelling_impact import routing_impact
-
     validate_timeouts(statement_timeout_ms, lock_timeout_ms, audit_timeout_ms)
     async with asyncio.timeout(audit_timeout_ms / 1000):
         async with conn.transaction(isolation="repeatable_read", readonly=True):
@@ -352,9 +355,7 @@ async def run_audit(
                 "current_setting('statement_timeout'), "
                 "current_setting('lock_timeout')"
             )
-            rows = await conn.fetch(AUDIT_SQL)
-            report = summarize_audit(rows)
-            report["routing_impact"] = await routing_impact(conn, rows)
+            report = await audit_snapshot(conn)
     report["transaction"] = {
         "isolation": isolation,
         "read_only": read_only == "on",
@@ -367,8 +368,21 @@ async def run_audit(
     return report
 
 
+async def audit_snapshot(conn) -> dict:
+    """Use the caller's snapshot, including after the cutover table locks."""
+    from server.services.spelling_impact import routing_impact
+
+    rows = await conn.fetch(AUDIT_SQL)
+    report = summarize_audit(rows)
+    report["routing_impact"] = await routing_impact(conn, rows)
+    return report
+
+
 def source_policy_message(kind: str, raw: str | None) -> str | None:
     """Return the live validator's rejection message, or None if it accepts."""
+    from server.models import AliasCreate, PrincipalCreate, SeatClaimRequest
+    from server.services.address_roles import _norm, refuse_role_name_spelling
+
     try:
         if kind == "canonical":
             PrincipalCreate.model_validate({"name": raw if raw is not None else "", "type": "agent"})

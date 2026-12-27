@@ -281,6 +281,7 @@ async def routing_impact(conn, rows) -> dict:
         result.append({
             "address": address,
             "normalized_address": normal,
+            "family_key": family if normal is not None else None,
             "registry_owners": sorted(owners[family]),
             "registry_blockers": sorted(registry_blockers),
             "current": current,
