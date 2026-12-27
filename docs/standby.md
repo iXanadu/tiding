@@ -97,6 +97,8 @@ Standby mode defaults to off. The following conditions prevent it from starting.
   than five minutes in the future, or the standby settings are invalid.
 
 The operator owns the one-way restore from the primary to the standby.
+For a schema-changing release, let the primary finish migrating before taking
+the dump for the standby and re-rolling the standby on the same release.
 Never restore the standby copy onto the primary.
 Restore only into a separate database and swap by rename. Never restore
 into the live database.
