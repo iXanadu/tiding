@@ -65,13 +65,15 @@ fences.
   for an unshared key makes any existing fence, including a quarantine
   fence, fail on the primary key. A successor insert names its exact
   predecessor through an immutable, unique predecessor FK. Under the
-  phase 3 write locks, verify the predecessor is held by the same
+  phase 4 write locks, verify the predecessor is held by the same
   authorized holder in the same canonical slot and owns both expected
   fences. Transfer shared keys in place by updating their generation FK
-  and insert new-only keys. Require both successor fences before marking
-  the predecessor `superseded`, which invokes the UPDATE branch for the
-  old row. Shared rows stay present throughout handoff. Rollback restores
-  both ownership and fences.
+  and insert new-only keys. The INSERT branch leaves the predecessor row
+  untouched. The protected lifecycle writer issues a separate UPDATE to
+  mark the predecessor `superseded` after the INSERT succeeds and both
+  successor fences are in place. That statement invokes the UPDATE branch
+  without re-entering the trigger from the INSERT branch. Shared rows stay
+  present throughout handoff. Rollback restores ownership and fences.
 - **UPDATE.** Compare OLD and NEW with `IS DISTINCT FROM`. Reject changes
   to the generation ID, holder UUID and predecessor on every UPDATE.
   Freeze the historical namespace, granted seat, stable slot, stored
@@ -88,9 +90,13 @@ fences.
   drained maintenance subject to the historical record and FK rules.
   The trigger never deletes nonce reservations.
 
-At statement completion the generation-owned fence rows are exactly the
-two keys for each currently held generation. The quarantine fences are
-maintained separately under the drain. Keep the fence primary key immediate.
+For successor grants, restrict INSERT with a predecessor to the protected
+lifecycle routine. It executes both statements and verifies retirement of the
+exact predecessor before returning. In the interval between those statements
+the routine holds the affected ownership and fence locks. At transaction
+completion the generation-owned fence rows are exactly the two keys for each
+held generation. The quarantine fences are maintained under the drain. Keep
+the fence primary key immediate.
 Use deferred NO ACTION checks on the fence-to-generation FK for DELETE
 cleanup and on the ownership-to-nonce FK for reservation in the AFTER
 trigger. Initialize those checks deferred so
@@ -257,51 +263,37 @@ keeps any address protected by a held or quarantined fence.
 
 ## Writers and transaction order
 
-Use READ COMMITTED. Lock existing durable ownership and fence rows. The
-fence primary key arbitrates empty-slot and empty-seat claim races. Remove
-the existing session and session-credential project advisory locks from the
-lifecycle paths. Keep seat advisory locks solely to coordinate with mail
-writers, including address parking, inheritance and seat-scoped mail
-authorization. Discover candidate names before taking locks. Acquire all
-needed seat mail locks, sorted and deduplicated by actual lock ID. If a
-later read discovers another required name, restart with the expanded set.
-Where a writer also changes a guarded spelling, complete the preparation
-phase from the [spelling registry](spelling-registry.md#writers-and-transaction-order)
-before acquiring any lifecycle locks below. Once both designs are active,
-all writers that touch the same lifecycle rows use the downstream order
-below, including those that enter through the shared projection path.
+Use READ COMMITTED. The [accepted spelling registry](spelling-registry.md#writers-and-transaction-order)
+governs both designs' shared writers and locks. The table gives its lock
+order with ownership and fence rows inserted after principal and parent-key
+locks and before the credential prelock. The fence primary key arbitrates
+empty-slot and empty-seat races. Remove the existing session and
+session-credential project advisories from the lifecycle paths once fences
+are active. Retain the sibling's scoped rewrite and coordination locks
+where still required.
 
-For a transaction spanning multiple phases, take locks in this order:
+Inventory all keys and row identities before locking, including OLD and
+NEW spellings, predecessor keys, child rows and seat mail addresses. Use
+the registry's protected preparation statement before downstream locks.
+Revalidate from fresh reads under the applicable locks. If the inventory
+expands or changes after waiting, including discovery of another child to
+prelock, roll back and replan. Paths that start downstream finish there.
 
-1. Required seat mail advisory locks.
-2. Revalidated principal rows and machine key rows, sorted within each
-   table by primary key. Use `FOR NO KEY UPDATE` where credential admission
-   or quota requires serialization. Identify child and parent IDs by a
-   preliminary read and revalidate them under the ordered locks.
-3. Resolve candidate fence owners, then lock existing ownership rows in
-   generation ID order and participating fence rows in fence-key order,
-   including quarantine fences. Lock quarantine evidence after its fences
-   during drained maintenance.
-   Include the predecessor's keys for a successor. Refresh the lookup after
-   waiting and restart if the owners or rows to lock changed. Claim and close
-   take write locks. Mint and watcher admission can share-lock held rows and
-   their fences. Unresolved quarantine rows stay fixed during serving.
-4. Seat projections in stable row identity order.
-5. Affected child keys in key ID order. Lock exact referenced child rows
-   before a projection update or delete can fire revocation. Revalidate
-   active credentials, generation, nonce and effective selectors before
-   applying changes.
-6. Claimant history and seat home rows, then presence and watcher rows,
-   then generation death records, lane cursors and inbox rows. Sort
-   identities within each group. Reserve needed history rows before
-   projection DML can upsert them. Append audit records at their triggering
-   operation, with FK checks compatible with phase 2 locks.
+| Phase | Lock class | Acquisition and scope |
+| --- | --- | --- |
+| 1 | Spelling advisories and registry rows | Take sorted spelling advisories for ownership and route keys, then lock registry rows for ownership writes in bytewise order. Hold both through commit. |
+| 2 | Scoped dependencies | Take applicable scoped reference locks for rewrites and route dependencies, then any binding-project and session-slot coordination advisories still required by a sibling writer. A project partition lock, where required, follows spelling and scoped reference preparation and precedes its project rows. |
+| 3 | Principal and parent-key rows | Lock by primary key within each table. Use `FOR NO KEY UPDATE` for principal serialization where credential admission or quota requires it. Identify the child and parent by preliminary read and revalidate under the ordered locks. |
+| 4 | Durable ownership and fence rows | Resolve fence owners. Lock existing ownership rows by generation ID, then participating fence rows by fence key, including both predecessor keys for a successor and any quarantine fences. Claim and close take write locks. Mint and watcher admission can share-lock held rows and fences. Unresolved quarantine stays fixed while serving. Drained maintenance locks quarantine evidence after its fences. |
+| 5 | Credential prelock | Lock affected child keys in key ID order, including every exact child that a seat mutation will revoke. Complete this phase before seat advisories, source tuples or projection DML. Revalidate credential activity, generation, nonce and effective selectors before applying changes. |
+| 6 | Seat advisories | Take required seat advisories sorted and deduplicated by actual lock ID. These coordinate with mail writers on parking, inheritance and seat-scoped mail authorization. |
+| 7 | Source tuples | Lock seat projections in stable row identity order, then claimant history and seat homes, presence and watchers, generation death records, lane cursors and inbox rows. Sort identities within each group. Reserve needed history rows before projection DML can upsert them. Append audit records at the triggering operation with FK checks compatible with phase 3 locks. |
 
-Claim inserts a replacement held row and acquires both fences in phase 3,
-before taking projection or child locks. A successor uses the in-place
-fence handoff described above. Complete validation under the later locks before
-publishing any effects. A failed check rolls back the whole transaction,
-including the fence changes. On a fence primary key conflict, restart
+Claim inserts a replacement held row and acquires both fences in phase 4.
+A successor uses the in-place fence handoff described above. Complete
+validation under the later locks before publishing any effects. A failed
+check rolls back the whole transaction, including fence changes. On a fence
+primary key conflict, restart
 allocation or classify the conflict from a fresh transaction. Never turn a
 conflict into a holder overwrite. For batch close, collect all required
 rows before mutating any of them. Retry PostgreSQL deadlock or serialization
@@ -316,49 +308,53 @@ phases in every Inbox mode. Audit appends run at the triggering operation.
 
 | Writer | Baseline lock or write | Phases and constraints |
 | --- | --- | --- |
-| [`session_credentials.issue`](../../server/services/session_credentials.py) and `prepare_session_mint` | Takes the credential project advisory lock, then locks principal and request key. `prepare_session_mint` can lock seat names and occupancy and advance a stale projection nonce. Pending replacement updates children and writes audit. | 2, 3, 5. Hold the principal lock across quota and pending replacement. `prepare_session_mint` checks the slot fence and its owner in phase 3 even for nonce-less mint. Direct mint writes only pending children and audit. It never reserves occupancy or runs a stale takeover. |
-| `seat_claim`, including assigned grant, legacy claim, runtime reseat and `_refresh_bound_claim` | Takes project or session advisories and can lock the calling child before projection, or acquire seat mail locks during allocation. Refresh writes the seat `last_used_at` and calls `_supersede_presence_exit`. | 1–6 as applicable to every claim mode. Validate the exact active child and nonce before any refresh shortcut. The project-root census upsert can remain an independent observation. |
-| `_try_insert` and `_try_takeover` | `_try_insert` inserts a projection with conflict handling. `_try_takeover` updates a projection under its idle timestamp predicate. | Participate in claim phases 3–4. Require the durable grant and both fences before inserting or replacing the exact projection. Projection vacancy and idle timestamps cannot establish a grant. Any displacement trigger uses rows locked in phases 5–6 by the caller. |
-| `finish_grant` and `_retire_session_occupancy` | Reads open mail, then strips or deletes old projections. Projection DML can fire displacement revocation. `finish_grant` also calls `_supersede_presence_exit`. | Participate in claim phases 4–6 with the caller's locks held. Publish or retire only the validated projections and update their associated history and presence. `finish_grant` may clear predecessor exit observations. Park an exact retired address when open mail requires it. The phase 3 claim transition is the authority for retirement. |
-| [`session_credentials.bind`](../../server/services/session_credentials.py) | Updates seat metadata first, marks the pending child claimed second, then inserts audit. The caller may already hold the child lock. | Runs inside claim with its locks held and participates in phases 3–5. Verify both fences belong to the exact held generation. Recheck holder, projection tuple, parent, child state, expiry and nonce. Update the ownership binding, exact projection and pending child together. A failed child update rolls back the grant. |
-| `death_certify` and `seat_release` | Death locks bound projections, may update the child, upserts a death-scope row keyed by the stable key, stamps the seat, removes presence and reads/updates or inserts a lane cursor. Release deletes projections and then updates presence. | 1–6, with phase 1 covering every affected address and phase 3 covering the exact generations and their fences. Persist a trusted death event by generation. Only that event authorizes death stamps and cursor consequences. Keep diagnostic report IDs out of lane cursors. In phase 6 upsert the cursor shell on the full lane identity and lock it before reading and merging IDs, including when no cursor exists yet. Claim's `_apply_lane_inheritance` takes the same cursor lock before inbox writes and the cursor's applied update. Keep these effects in the lifecycle transaction. |
-| `_supersede_presence_exit` | Voids predecessor exit evidence at the address granted by `finish_grant` or `_refresh_bound_claim`. | Phase 6 with the caller's mail and ownership locks held. Check the exact granted generation and nonce before updating presence. Voiding an observation conveys no close authority. |
-| `_stamp_presence_released` and `_remove_presence_session` | Update JSON on the address row. The stamp checks projection absence and, when available, incarnation evidence. Removal keys by nonce and optionally death time. | Phase 6 with the caller's locks held. Recheck address and nonce before stamping and remove only the named heartbeat. |
-| `sweep_idle_seats` | Selects idle projections and calls `seat_release` with inferred evidence. | 1, 3, 4, and any participating phase 2, 5 or 6 rows, including keys or history touched by projection triggers. Replace the release call with projection-only cleanup. Recheck idle status and exact closed generation under lock, including any current fence on its seat or slot. Skip held, quarantined and unidentified projections. Sweep cannot close ownership, free fences, revoke credentials or advance mail cursors. |
-| [`memory_service`](../../server/services/memory_service.py) `presence_update`, `presence_watcher_beat` and seat heartbeat | `presence_update` updates seat `last_used_at` before locking presence. `presence_watcher_beat` writes presence first and later touches the seat in a separate statement. | 1, 3, 4, 6 for grant-linked writes, and 2 or 5 when revalidating a principal or credential. Move the watcher refresh into one transaction. Match the exact held generation and fences under lock before touching the seat or writing a grant-linked beat. An unfenced observation uses phase 6 alone and cannot touch seat `last_used_at`. Late beats cannot restore closed ownership or refresh a successor. |
-| `presence_farewell` | Can take a seat advisory lock and update presence exit metadata. | 1 and 6 for an observation only. Use phases 2–5 for any principal, credential, occupancy or projection checks that authorize an exact grant-linked stamp. Revalidate the reported incarnation before modifying its presence. Farewell is never a close path and conveys no trusted death authority. |
-| `inbox_autoresolve_dead_seats` | Reads flat-address mail, registry and presence in a repeatable-read transaction, then resolves eligible inbox rows. | 1, 3, 4, 6. Take the mail locks for the affected addresses and recheck eligibility and open status under lock. Refuse to drain an address with a held or quarantine fence, including a slot fence protecting that occupant or a seat fence without a projection. For a flat address, check every project that can protect it. Ignore key-keyed certificates and untrusted stamps. Use only trusted exact-generation events for death decisions and preserve the ordinary mail eligibility filters. |
-| `climb_pass` and `sweep_pass` | Read inbox candidates and an address-register snapshot. Climb moves unhandled asks up one level on death or lane dormancy. Sweep resolves eligible deep chatter on death or epoch expiry. | 1, 3, 4, 6. Lock source and climb destination mail names first, then relevant ownership and seat/slot fences, including all plausible projects for flat addresses. Lock projections and revalidate inbox status, occupant, trusted death and the applicable handled, dormancy or age gates in the same transaction as the write. Restart if the address or lock set changes. A held or quarantined source blocks death-driven climb or drain, even when a projection is missing. Farewell supplies no death authority. Keep the independent lane-dormancy and age paths subject to their existing policy and the same ordered locking. |
-| [`watch_claim`](../../server/services/watch_claim.py), watch beat and watch release | Non-exempt claim uses `FOR SHARE` on the seat projection before inserting or replacing a watcher row. Exempt shared-watch coalescing touches watcher rows directly. | 3, 4, 6 for grant-linked admission, with phases 1, 2 and 5 where mail coordination or credential admission participates. Share-lock the exact held ownership, fences and projection and recheck the nonce before writing the watch row. Exempt paths and watch-only beats or releases can stay in phase 6. |
-| Key issue, rotation, revocation, principal changes and credential janitor | Principal administration locks principal or machine-key rows before child updates. The janitor updates or prunes children in batches. Authentication usage touches a key independently. | 2 and 5 as applicable. A janitor batch can use phase 5 alone with audit. Finish auth usage writes before entering lifecycle operations. Hard principal deletion and bulk parent cleanup run under a maintenance drain. |
-| [`project_partition.lock_project_write`](../../server/services/project_partition.py) and generic memory or admin writers | The project partition helper takes a transaction advisory lock on namespace, key, project and user ID before locking project-scope memory rows. Admin purge and generic expiry can issue broad memory DML. | Outside lifecycle phases. Keep the partition lock solely in project-scope store and mutation transactions, before their memory rows. Exclude ownership, seat, death and lane protocol records from generic mutation, purge and expiry. Finish those transactions before calling a lifecycle writer. |
+| [`session_credentials.issue`](../../server/services/session_credentials.py) and `prepare_session_mint` | Takes the credential project advisory lock, then locks principal and request key. `prepare_session_mint` can lock seat names and occupancy and advance a stale projection nonce. Pending replacement updates children and writes audit. | 3–5. Hold the principal lock across quota and pending replacement. `prepare_session_mint` checks the slot fence and its owner in phase 4 even for nonce-less mint. Direct mint writes only pending children and audit. It never reserves occupancy or runs a stale takeover. |
+| `seat_claim`, including assigned grant, legacy claim, runtime reseat and `_refresh_bound_claim` | Takes project or session advisories and can lock the calling child before projection, or acquire seat mail locks during allocation. Refresh writes the seat `last_used_at` and calls `_supersede_presence_exit`. | 1–7 as applicable to every claim mode. Validate the exact active child and nonce before any refresh shortcut. The project-root census upsert can remain an independent observation. |
+| `_try_insert` and `_try_takeover` | `_try_insert` inserts a projection with conflict handling. `_try_takeover` updates a projection under its idle timestamp predicate. | Validate in phase 4 and write projections in phase 7. Require the durable grant and both fences before inserting or replacing the exact projection. Projection vacancy and idle timestamps cannot establish a grant. Any displacement trigger uses credentials prelocked in phase 5 by the caller. |
+| `finish_grant` and `_retire_session_occupancy` | Reads open mail, then strips or deletes old projections. Projection DML can fire displacement revocation. `finish_grant` also calls `_supersede_presence_exit`. | Write in phase 7 with the caller's locks held, including the phase 5 credential prelock. Publish or retire only the validated projections and update their associated history and presence. `finish_grant` may clear predecessor exit observations. Park an exact retired address when open mail requires it. The phase 4 claim transition is the authority for retirement. |
+| [`session_credentials.bind`](../../server/services/session_credentials.py) | Updates seat metadata first, marks the pending child claimed second, then inserts audit. The caller may already hold the child lock. | Runs inside claim with its locks held and participates in phases 4, 5 and 7. Verify both fences belong to the exact held generation. Recheck holder, projection tuple, parent, child state, expiry and nonce. Update the ownership binding, exact projection and pending child together. A failed child update rolls back the grant. |
+| `death_certify` and `seat_release` | Death locks bound projections, may update the child, upserts a death-scope row keyed by the stable key, stamps the seat, removes presence and reads/updates or inserts a lane cursor. Release deletes projections and then updates presence. | 1–7 as applicable, with phase 6 covering every affected seat advisory and phase 4 covering the exact generations and their fences. Persist a trusted death event by generation. Only that event authorizes death stamps and cursor consequences. Keep diagnostic report IDs out of lane cursors. In phase 7 upsert the cursor shell on the full lane identity and lock it before reading and merging IDs, including when no cursor exists yet. Claim's `_apply_lane_inheritance` takes the same cursor lock before inbox writes and the cursor's applied update. Keep these effects in the lifecycle transaction. |
+| `_supersede_presence_exit` | Voids predecessor exit evidence at the address granted by `finish_grant` or `_refresh_bound_claim`. | Phase 7 with the caller's mail and ownership locks held. Check the exact granted generation and nonce before updating presence. Voiding an observation conveys no close authority. |
+| `_stamp_presence_released` and `_remove_presence_session` | Update JSON on the address row. The stamp checks projection absence and, when available, incarnation evidence. Removal keys by nonce and optionally death time. | Phase 7 with the caller's locks held. Recheck address and nonce before stamping and remove only the named heartbeat. |
+| `sweep_idle_seats` | Selects idle projections and calls `seat_release` with inferred evidence. | 1–7 as applicable, including the exact ownership and fences in phase 4 and any credential prelock in phase 5. Replace the release call with projection-only cleanup. Recheck idle status and exact closed generation under lock, including any current fence on its seat or slot. Skip held, quarantined and unidentified projections. Sweep cannot close ownership, free fences, revoke credentials or advance mail cursors. |
+| [`memory_service`](../../server/services/memory_service.py) `presence_update`, `presence_watcher_beat` and seat heartbeat | `presence_update` updates seat `last_used_at` before locking presence. `presence_watcher_beat` writes presence first and later touches the seat in a separate statement. | 4, 6, 7 for grant-linked writes, and 3 or 5 when revalidating a principal or credential. Move the watcher refresh into one transaction. Match the exact held generation and fences under lock before touching the seat or writing a grant-linked beat. An unfenced observation uses phase 7 alone and cannot touch seat `last_used_at`. Late beats cannot restore closed ownership or refresh a successor. |
+| `presence_farewell` | Can take a seat advisory lock and update presence exit metadata. | 6 and 7 for an observation only. Use phases 3–5 and 7 for any principal, credential, occupancy or projection checks that authorize an exact grant-linked stamp. Revalidate the reported incarnation before modifying its presence. Farewell is never a close path and conveys no trusted death authority. |
+| `inbox_autoresolve_dead_seats` | Reads flat-address mail, registry and presence in a repeatable-read transaction, then resolves eligible inbox rows. | 4, 6, 7. Take the mail locks for affected addresses in phase 6 and recheck eligibility and open status under lock. Refuse to drain an address with a held or quarantine fence, including a slot fence protecting that occupant or a seat fence without a projection. For a flat address, check every project that can protect it. Ignore key-keyed certificates and untrusted stamps. Use only trusted exact-generation events for death decisions and preserve the ordinary mail eligibility filters. |
+| `climb_pass` and `sweep_pass` | Read inbox candidates and an address-register snapshot. Climb moves unhandled asks up one level on death or lane dormancy. Sweep resolves eligible deep chatter on death or epoch expiry. | 4, 6, 7 for mail-only work, with phases 1–7 as applicable for guarded seat changes. Lock ownership and seat/slot fences in phase 4, including all plausible projects for flat addresses. Take source and climb destination seat advisories in phase 6. Lock projections and revalidate inbox status, occupant, trusted death and the applicable handled, dormancy or age gates in the same transaction as the write. Restart if the address or lock set changes. A held or quarantined source blocks death-driven climb or drain, even when a projection is missing. Farewell supplies no death authority. Keep the independent lane-dormancy and age paths subject to their existing policy and the same ordered locking. |
+| [`watch_claim`](../../server/services/watch_claim.py), watch beat and watch release | Non-exempt claim uses `FOR SHARE` on the seat projection before inserting or replacing a watcher row. Exempt shared-watch coalescing touches watcher rows directly. | 4 and 7 for grant-linked admission, with phases 3, 5 and 6 where mail coordination or credential admission participates. Share-lock the exact held ownership, fences and projection and recheck the nonce before writing the watch row. Exempt paths and watch-only beats or releases can stay in phase 7. |
+| Key issue, rotation, revocation, principal changes and credential janitor | Principal administration locks principal or machine-key rows before child updates. The janitor updates or prunes children in batches. Authentication usage touches a key independently. | 3 and 5 as applicable. A janitor batch can use phase 5 alone with audit. Finish auth usage writes before entering lifecycle operations. Hard principal deletion and bulk parent cleanup run under a maintenance drain. |
+| [`project_partition.lock_project_write`](../../server/services/project_partition.py) | The project partition helper locks the namespace, key, project and user ID before project memory rows. | Project data only. Apply phases 1 and 2 where changing a route reservation or scoped reference, then lock the data rows in phase 7. |
+| `admin_service.update_memory` | Can edit the identity and scope of an existing tuple. | Refuse generic edits entering or leaving death or lane scope, or editing rows already in those scopes. For authorized seat edits, inventory OLD and NEW, prepare every affected spelling and take applicable locks in phases 1–7. Recheck the edit under lock. Tags-only seat edits use ordinary phase 7 row locks when the actual edit leaves guarded fields intact. |
+| `memory_service.memory_set` and `memory_service.memory_forget` | Generic upsert or delete can target protocol rows. | Refuse generic writes at seat, death and lane scopes. An authorized internal service path that reaches a guarded seat write takes applicable locks in phases 1–7 and uses the shared trigger, including for an upsert UPDATE or a live-seat DELETE. Generic data writes use applicable route and reference preparation and row locks. |
+| `admin_service.bulk_delete` and `admin_service.cleanup_expired` | Batch predicates can include seat projections and other protocol rows. | Refuse explicit death or lane deletes and exclude those scopes from broad delete and expiry scans. For authorized seat deletes, inventory the planned IDs, OLD seats, owners and affected reservations before locking. Take applicable locks in phases 1–7, then recheck the predicate and guarded identities under row lock. Replan a changed guarded set. The trigger drops the live claim, preserves the durable claimant and applies the exact credential fence. Removing a projection leaves durable occupancy and its fences intact. |
 | [`address_roles.assign`](../../server/services/address_roles.py) and `unassign` | Assignment takes `FOR UPDATE` on the role before upsert and history updates. Unassign deletes the role before updating history. | Outside lifecycle phases. Lock the role before role history. Lifecycle checks may read role mappings without row locks. Roles confer no authority to close and a role transaction never calls ownership or credential mutation. |
-| [Project relabel and reverse](../../server/services/project_alias.py), [seat homes](../../server/services/seat_homes.py), [principal rename](../../server/services/principal_rename.py) | Relabel locks and moves memory rows. Family merge takes a seat advisory lock before moving or deleting projections and updating claimant history. Principal rename takes broad table locks, including roles. | Run relabel, reverse, family merge and broad rename under a writer drain. Resolve aliases before backfill or activation, reject alias changes that collapse distinct held or quarantined fences, and forbid moving a held tuple to a different stored project. Home changes confined to home or history participate in phases 1 and 6. Principal UUIDs stay stable. |
-| [`db.py` startup `INSERT INTO seat_claimants`](../../server/db.py) | Reads marked seat projections, then inserts or updates claimant-history rows in the startup DDL transaction. The transaction later takes relation locks. | Move the claimant import to drained migration with phases 4 and 6. DDL, backfill, restore and bulk repair all require a drain. |
-| `remember_seat_claimant` and `revoke_displaced_session_key` triggers | Projection DML can upsert history and update an exact referenced child. | Write in phases 5–6 with the required locks held by the phase 4 DML caller. Concurrent history upserts for a missing row take the same phase 1 mail lock. Revocation stays tuple-exact. Trigger writes cannot retire ownership. |
-| `audit_session_key_deactivation` and `preserve_sender_binding` triggers | Child deactivation reads principal and parent names and appends an audit row with principal FKs. The sender trigger rewrites `NEW.metadata` from `OLD` on the already locked memory row. | The audit trigger's principal FK key-share checks are compatible with non-key principal row updates in phase 2. Keep name reads ordinary and FK-changing principal maintenance drained. Sender binding takes no additional row locks. Mail mutations participate in phases 1 and 6 where coordination is required. |
+| [Project relabel and reverse](../../server/services/project_alias.py) and [principal rename](../../server/services/principal_rename.py) | Relabel locks and moves memory rows. Principal rename takes broad table locks, including roles. | Follow spelling registry preparation and scoped rewrite locking. Drain for a writer-epoch alias change, fence rekey or durable-only repair. Reject alias changes that collapse distinct held or quarantined fences and forbid moving a held tuple to a different stored project. Principal UUIDs stay stable. |
+| `seat_homes.record_grant` | Inserts a home reservation on a grant or refresh. | The outer claim prepares the granted spelling in phase 1, including a legacy grant with session keys off. Recheck home eligibility under that advisory, then validate the held route lock before taking the phase 7 home row lock. |
+| `seat_homes._merge_family` | Takes a seat advisory before moving or deleting projections and directly updates claimant history. | Seat and home maintenance only. Death and lane rows are outside this operation. Prepare the family, home reservations and owners in phase 1 and take applicable downstream locks through phase 7, including ownership and fences, revoked credentials and seat advisories. Pass the protected merge plan to the shared live-seat trigger, including on a no-op live tuple UPDATE. Recheck the family under lock, refuse conflicting durable UUIDs, preserve the compatible claimant and combine mail blocks. Retain the held-tuple guard and drain for any alias or fence rekey. |
+| [`db.py` startup `INSERT INTO seat_claimants`](../../server/db.py) | Upserts claimant history from marked projections in the startup DDL transaction. | Move the claimant import to drained migration. Projection and history rows are phase 7. DDL, backfill, restore and durable-only repair require a drain. |
+| Shared spelling-registry live-seat trigger | Projects live and durable claimant changes and applies displacement revocation. | Executes at phase 7 DML with preparation and downstream locks already held, including phase 5 for any exact child to revoke and phase 6 for concurrent history upserts. Projection writes cannot retire ownership. |
+| `audit_session_key_deactivation` and `preserve_sender_binding` triggers | Child deactivation reads principal and parent names and appends an audit row with principal FKs. The sender trigger rewrites `NEW.metadata` from `OLD` on the already locked memory row. | The audit trigger's principal FK key-share checks are compatible with non-key principal row updates in phase 3. Keep name reads ordinary and FK-changing principal maintenance drained. Sender binding takes no additional row locks. Mail mutations participate in phases 6 and 7 where coordination is required. |
 
 ### Existing lifecycle triggers
 
-Replace the event declarations for `revoke_displaced_session_key`,
-`remember_seat_claimant` and `audit_session_key_deactivation` with row-level
-`INSERT OR UPDATE OR DELETE` declarations, with no column list and no
-`WHEN` clause. The functions branch on `TG_OP` and classify OLD and NEW
-independently where both exist. The caller still prepares the full lock set
-before issuing source DML.
+The sole replacement for `remember_seat_claimant` is the accepted
+[spelling-registry live-seat trigger](spelling-registry.md#writers-and-transaction-order).
+It classifies OLD and NEW independently and projects claimant changes under
+the registry's preparation and durable claimant rules. Put occupancy logic in
+the single occupancy trigger on this design's ownership table. The shared
+live-seat trigger is the only all-events seat trigger on `memories`.
 
-- `revoke_displaced_session_key` runs AFTER on `memories`. INSERT has no
-  departing binding. On DELETE or UPDATE with departing or changed seat
-  membership, identity or binding, check the exact OLD reference and
-  deactivate only the prelocked child matching the revocation predicate.
-  An UPDATE that preserves the exact binding has no revocation effect.
-- `remember_seat_claimant` is replaced once by the AFTER live-seat
-  projection trigger specified in [Spelling registry, Writers and transaction order](spelling-registry.md#writers-and-transaction-order).
-  Use that same replacement for session-binding lifecycle writes. It
-  checks actual OLD and NEW seat membership and guarded fields, verifies
-  required preparation and projects claimant changes while retaining durable
-  claimant history under the spelling rules. There is no second claimant
-  trigger for this design.
+Move the existing `revoke_displaced_session_key` behavior into that shared
+projection function. INSERT has no departing binding. On DELETE or UPDATE
+with departing or changed seat membership, identity or binding, check the
+exact OLD reference and deactivate only the matching child prelocked in
+phase 5. An UPDATE that preserves the exact binding has no revocation
+effect. The function verifies preparation before projection writes and
+cannot acquire an earlier lock from a source tuple.
+
+Declare `audit_session_key_deactivation` as row-level
+`INSERT OR UPDATE OR DELETE` with no column list or `WHEN` clause.
+
 - `audit_session_key_deactivation` runs BEFORE on `principal_keys`.
   INSERT and DELETE have no active-to-inactive transition. An UPDATE from
   an active session child to inactive sets the deactivation timestamp and
@@ -731,6 +727,7 @@ particular, cover the internal guard with session keys fully off.
 | --- | --- | --- | --- | --- |
 | On | Own exact binding claim, held bound generation with original parent in scope and incumbent nonce | F | F | F |
 | On | Exact-incumbent-nonce refresh, held bound generation with original parent in scope and eligible binding | F | F | F |
+| On | Own legacy claim without binding proof, held bound generation with original parent in scope, including with the incumbent nonce | Refuse | Refuse | Refuse |
 | On | Own legacy claim on the exact held unbound generation, in scope and otherwise eligible | R | R | R |
 | On | Own binding claim, held generation with parent out of scope, fresh nonce / absent | O/O | O/O | O/O |
 | Fully off | Own binding claim, previously bound held generation, fresh nonce / absent | O/O | O/O | O/O |
@@ -797,18 +794,24 @@ Additional assertions for the build:
   departure and maintenance DELETE and compare fences to current held rows
   after each operation. Check the fence owner constraint rejects rows
   with both FKs set or both absent.
-- Exercise each legacy trigger replacement through INSERT, UPDATE and
-  DELETE, including seat membership changes and whole-metadata UPDATEs.
+- Exercise the shared live-seat trigger and credential audit trigger through
+  INSERT, UPDATE and DELETE. Include seat membership changes and
+  whole-metadata UPDATEs for the live-seat trigger.
   Verify the shared spelling-registry trigger projects claimant changes
   once, departure revokes only the exact referenced child, and the
   active-to-inactive child transition emits exactly one deactivation audit.
   An update of unrelated fields and pruning an inactive child must leave
-  revocation and deactivation audit unchanged.
+  revocation and deactivation audit unchanged. Exercise authorized admin
+  scope flips, bulk deletion, expiry and seat-home merges through the same
+  preparation path. Assert refused or excluded protocol scopes leave their
+  records untouched.
 - For a successor with an unchanged seat, verify both existing fence rows
   change owner in place. For a reseat, verify the shared slot fence changes
   owner in place and the old seat fence is freed only after the replacement
-  holds both keys. Race a competing claim on each shared key and inject a
-  failure after the FK update to verify rollback.
+  holds both keys. Verify the writer issues the predecessor UPDATE after
+  the successor INSERT. Refuse a direct successor INSERT outside the
+  protected routine. Race a competing claim on each shared key and inject a
+  failure between those statements to verify rollback.
 - Attempt nonce reuse after close, after quarantine resolution and across
   stored project aliases of one canonical slot. Exercise duplicate evidence
   attached to one reservation, cross-slot nonce reuse and exact refresh.
@@ -844,7 +847,8 @@ Additional assertions for the build:
    identify clients that need an exact close tuple before cutover.
 2. **PR 2** ships the schema, fence, backfill, ordered writers, trusted
    close and its readers as one change. Use the spelling-registry live-seat
-   trigger replacement for claimant projection. Rehearse the backfill
+   trigger for claimant projection and exact-child revocation, and the
+   ownership-table trigger for occupancy. Rehearse the backfill
    against the legacy projections. Keep the existing advisories through the
    drain. Reconcile the final delta and switch all writers and readers together,
    including climb, sweep and inbox autoresolution. Remove the superseded
