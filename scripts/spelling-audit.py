@@ -17,8 +17,10 @@ from server.config import settings
 from server.services.spelling import (
     DEFAULT_LOCK_TIMEOUT_MS,
     DEFAULT_STATEMENT_TIMEOUT_MS,
+    InvalidAuditTimeout,
     format_audit_text,
     run_audit,
+    validate_timeouts,
 )
 
 
@@ -50,6 +52,11 @@ def main() -> None:
         help="PostgreSQL lock_timeout for the audit connection (default 5000)",
     )
     args = parser.parse_args()
+    try:
+        validate_timeouts(args.statement_timeout_ms, args.lock_timeout_ms)
+    except InvalidAuditTimeout as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(exc.exit_code)
     report = asyncio.run(connect_and_audit(args.statement_timeout_ms, args.lock_timeout_ms))
     if args.json:
         print(json.dumps(report, indent=2, default=str))

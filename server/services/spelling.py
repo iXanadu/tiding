@@ -29,28 +29,65 @@ DEFAULT_STATEMENT_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_STATEME
 DEFAULT_LOCK_TIMEOUT_MS = int(os.environ.get("ENGRAM_SPELLING_AUDIT_LOCK_TIMEOUT_MS", "5000"))
 
 
+class InvalidAuditTimeout(ValueError):
+    """Timeouts must be positive. The operator command exits 3."""
+
+    exit_code = 3
+
+
 def sql_unicode_literal(text: str) -> str:
     """PostgreSQL U&'...' literal for the exact code points in `text`."""
     return "U&'" + "".join(f"\\{ord(ch):04X}" for ch in text) + "'"
 
 
+def sql_string(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
 WHITESPACE_SQL = sql_unicode_literal(WHITESPACE)
 
 
-def fold_sql(expr: str) -> str:
-    """Audit/normalizer trim+translate, bytewise C collation."""
+def fold_sql(
+    expr: str,
+    *,
+    ws: str = "ws",
+    uppercase: str = "uppercase",
+    lowercase: str = "lowercase",
+) -> str:
+    """Trim + ASCII A–Z translate, bytewise C collation.
+
+    Default identifiers match the audit constants CTE. Pass SQL literals
+    (WHITESPACE_SQL / quoted alphabet) for the normalizer body.
+    """
     return (
-        f"translate(btrim({expr}, {WHITESPACE_SQL}), "
-        f"'{UPPERCASE}', '{LOWERCASE}') COLLATE \"C\""
+        f"translate(btrim({expr}, {ws}), {uppercase}, {lowercase}) COLLATE \"C\""
     )
 
 
-# Same expression the audit CTE applies to `raw` / `raw_holder` via `ws`.
-AUDIT_FOLD_RAW = 'translate(btrim(raw, ws), uppercase, lowercase) COLLATE "C"'
-AUDIT_FOLD_HOLDER = (
-    'translate(btrim(raw_holder, ws), uppercase, lowercase) COLLATE "C"'
+def grammar_mismatch_sql(expr: str) -> str:
+    return f"{expr} !~ '{GRAMMAR}'"
+
+
+def audit_invalid_sql(*, full_key: str = "f.full_key", kind: str = "kind") -> str:
+    return (
+        f"({grammar_mismatch_sql(full_key)}"
+        f" OR ({kind} IN ('canonical', 'role') AND strpos({full_key}, '@') > 0))"
+    )
+
+
+AUDIT_CONSTANTS_SQL = (
+    f"SELECT {WHITESPACE_SQL} AS ws, "
+    f"{sql_string(UPPERCASE)} AS uppercase, "
+    f"{sql_string(LOWERCASE)} AS lowercase"
 )
-PREFLIGHT_FOLD_SQL = f"SELECT {fold_sql('$1')}"
+AUDIT_FOLD_RAW = fold_sql("raw")
+AUDIT_FOLD_HOLDER = fold_sql("raw_holder")
+LITERAL_FOLD_SQL = fold_sql(
+    "$1",
+    ws=WHITESPACE_SQL,
+    uppercase=sql_string(UPPERCASE),
+    lowercase=sql_string(LOWERCASE),
+)
 
 NORMALIZE_SPELLING_BODY = f"""
 SELECT CASE
@@ -60,7 +97,12 @@ SELECT CASE
     ELSE NULL
 END
 FROM (
-    SELECT {fold_sql('value')} AS folded
+    SELECT {fold_sql(
+        'value',
+        ws=WHITESPACE_SQL,
+        uppercase=sql_string(UPPERCASE),
+        lowercase=sql_string(LOWERCASE),
+    )} AS folded
 ) s
 """.strip()
 
@@ -79,27 +121,36 @@ $normalize_spelling$;
 
 AUDIT_SQL = f"""
 WITH constants AS (
-    SELECT {WHITESPACE_SQL} AS ws,
-           '{UPPERCASE}' AS uppercase,
-           '{LOWERCASE}' AS lowercase
-), source_rows(kind, ref, raw, raw_holder, stamped_id, source, host, blocked) AS (
-    SELECT 'canonical', p.id::text, p.name, p.name, p.id::text,
+    {AUDIT_CONSTANTS_SQL}
+), source_rows(
+    kind, row_ref, namespace, project, raw, raw_holder, stamped_id, source, host, blocked
+) AS (
+    SELECT 'canonical',
+           'principals.id=' || p.id::text,
+           NULL::text, NULL::text, p.name, p.name, p.id::text,
            NULL::text, NULL::text, false FROM principals p
     UNION ALL
-    SELECT 'alias', a.id::text, a.alias, NULL, a.principal_id::text,
+    SELECT 'alias',
+           'principal_aliases.id=' || a.id::text,
+           NULL, NULL, a.alias, NULL, a.principal_id::text,
            a.source, NULL, false FROM principal_aliases a
     UNION ALL
-    SELECT 'role', r.role, r.role, r.holder, NULL, NULL, NULL, false
+    SELECT 'role',
+           'address_roles.role=' || r.role,
+           NULL, NULL, r.role, r.holder, NULL, NULL, NULL, false
     FROM address_roles r
     UNION ALL
-    SELECT 'live-seat', m.id::text, substr(m.key, 6),
+    SELECT 'live-seat',
+           'memories.id=' || m.id::text,
+           m.namespace, m.project, substr(m.key, 6),
            m.metadata->>'claimant_principal', m.metadata->>'claimant_principal_id',
            NULL, m.metadata->>'host',
            COALESCE(m.metadata->>'inherited_mail_blocked' = 'true', false)
     FROM memories m WHERE m.scope = 'seat' AND m.key LIKE 'seat/%'
     UNION ALL
-    SELECT 'durable-seat', jsonb_build_array(h.namespace, h.project, h.seat)::text,
-           h.seat, h.claimant, NULL, NULL, h.host, h.mail_blocked
+    SELECT 'durable-seat',
+           'seat_claimants.key=' || h.namespace || '/' || h.project || '/' || h.seat,
+           h.namespace, h.project, h.seat, h.claimant, NULL, NULL, h.host, h.mail_blocked
     FROM seat_claimants h
 ), folded AS (
     SELECT s.*,
@@ -112,9 +163,7 @@ WITH constants AS (
 ), resolved AS (
     SELECT f.*, split_part(f.full_key, '@', 1) AS bare,
            COALESCE(p.id::text, CASE WHEN c.owners = 1 THEN c.id END) AS owner_id,
-           (f.full_key !~ '{GRAMMAR}'
-               OR (kind IN ('canonical', 'role') AND strpos(f.full_key, '@') > 0))
-               AS invalid,
+           {audit_invalid_sql()} AS invalid,
            ((stamped_id IS NOT NULL AND p.id IS NULL)
                OR (raw_holder IS NOT NULL AND holder_key <> ''
                    AND (c.owners IS DISTINCT FROM 1 OR
@@ -138,8 +187,9 @@ WITH constants AS (
     WHERE kind IN ('canonical', 'alias', 'role')
     GROUP BY kind, full_key, source HAVING count(*) > 1
 )
-SELECT r.kind, r.raw, r.full_key, r.bare, r.raw_holder,
-       r.source, r.host, r.blocked, r.invalid, r.holder_problem,
+SELECT r.kind, r.row_ref, r.namespace, r.project, r.raw, r.full_key, r.bare,
+       r.raw_holder, r.stamped_id, r.owner_id, r.source, r.host, r.blocked,
+       r.invalid, r.holder_problem,
        r.raw <> r.full_key AS raw_variant,
        d.kind IS NOT NULL AS normalized_duplicate,
        COALESCE(f.owner_count, 0) AS family_owners,
@@ -155,6 +205,21 @@ ORDER BY r.invalid DESC, r.holder_problem DESC, family_owners DESC,
          family_mixed_holders DESC, family_unresolved_holders DESC,
          normalized_duplicate DESC, r.bare, r.kind, r.raw
 """
+
+
+def audit_fold_values_sql(count: int) -> str:
+    """Push `count` bound values through the audit constants CTE and fold."""
+    values = ", ".join(f"(${i}::text)" for i in range(1, count + 1))
+    return f"""
+    WITH constants AS (
+        {AUDIT_CONSTANTS_SQL}
+    ), inputs(raw) AS (
+        VALUES {values}
+    )
+    SELECT raw, {AUDIT_FOLD_RAW} AS full_key,
+           {grammar_mismatch_sql('(' + AUDIT_FOLD_RAW + ')')} AS grammar_mismatch
+    FROM inputs CROSS JOIN constants
+    """
 
 
 def fold_spelling(value: str | bytes | None) -> str | None:
@@ -202,12 +267,22 @@ def sql_text_param(value: str | bytes | None) -> str | None:
     return decode_spelling_input(value)
 
 
+def validate_timeouts(statement_timeout_ms: int, lock_timeout_ms: int) -> None:
+    for name, value in (
+        ("statement_timeout_ms", statement_timeout_ms),
+        ("lock_timeout_ms", lock_timeout_ms),
+    ):
+        if int(value) <= 0:
+            raise InvalidAuditTimeout(f"{name} must be positive, got {value}")
+
+
 async def apply_audit_timeouts(
     conn: Any,
     *,
     statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
     lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
 ) -> None:
+    validate_timeouts(statement_timeout_ms, lock_timeout_ms)
     await conn.execute("SELECT set_config('statement_timeout', $1, false)", f"{int(statement_timeout_ms)}ms")
     await conn.execute("SELECT set_config('lock_timeout', $1, false)", f"{int(lock_timeout_ms)}ms")
 
@@ -219,6 +294,7 @@ async def run_audit(
     lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
 ) -> dict:
     """Fetch the design audit in REPEATABLE READ READ ONLY, then aggregate."""
+    validate_timeouts(statement_timeout_ms, lock_timeout_ms)
     await apply_audit_timeouts(
         conn,
         statement_timeout_ms=statement_timeout_ms,
@@ -232,19 +308,22 @@ async def run_audit(
             "current_setting('lock_timeout')"
         )
         fetched = await conn.fetch(AUDIT_SQL)
-        rows = [dict(row) for row in fetched]
+        raw_rows = list(fetched)
+    rows = [dict(row) for row in raw_rows]
     report = summarize_audit(rows)
     report["transaction"] = {
         "isolation": isolation,
         "read_only": read_only == "on",
         "statement_timeout": statement_timeout,
         "lock_timeout": lock_timeout,
+        "statement_timeout_ms": int(statement_timeout_ms),
+        "lock_timeout_ms": int(lock_timeout_ms),
     }
     return report
 
 
 def summarize_audit(rows) -> dict:
-    """Counts and families from the design audit. Spellings only, no memory values."""
+    """Counts and families from the design audit. Spellings and ids only."""
     evidence = [_evidence(row) for row in rows]
     multi: dict[str, dict] = {}
     mixed: dict[str, dict] = {}
@@ -268,7 +347,6 @@ def summarize_audit(rows) -> dict:
             hostless.append(item)
         if item["invalid"]:
             continue
-        bare = item["bare"]
         if item["family_owners"] > 1:
             _add_family_row(multi, item, owners=item["family_owners"])
         if item["family_mixed_holders"]:
@@ -330,6 +408,7 @@ def format_audit_text(report: dict) -> str:
     ]
     for kind, total in sorted(counts.get("by_kind", {}).items()):
         lines.append(f"  kind.{kind}: {total}")
+    _emit_row_section(lines, "rows", report["rows"])
     _emit_families(lines, "multi-owner families", families["multi_owner"])
     _emit_families(lines, "mixed-holder families", families["mixed_holders"])
     _emit_families(lines, "unresolved-holder families", families["unresolved_holders"])
@@ -344,12 +423,32 @@ def format_audit_text(report: dict) -> str:
 def _evidence(row) -> dict:
     kind = row["kind"]
     host = row["host"]
+    owner_id = row["owner_id"]
+    stamped_id = row["stamped_id"]
+    unresolved = (
+        not row["invalid"]
+        and owner_id is None
+        and (stamped_id is not None or row["raw_holder"] is not None)
+    )
+    if owner_id is not None:
+        owner = owner_id
+    elif unresolved:
+        owner = "unresolved"
+    else:
+        owner = None
     return {
         "kind": kind,
+        "row_ref": row["row_ref"],
+        "namespace": row["namespace"],
+        "project": row["project"],
         "spelling": row["raw"],
         "full_key": row["full_key"],
         "bare": row["bare"],
         "holder_spelling": row["raw_holder"],
+        "stamped_id": stamped_id,
+        "owner_id": owner_id,
+        "owner": owner,
+        "owning_principal": stamped_id if kind == "alias" else None,
         "source": row["source"],
         "host": host,
         "blocked": bool(row["blocked"]),
@@ -377,17 +476,8 @@ def _add_family_row(store: dict, item: dict, *, owners: int | None = None) -> No
     })
     if owners is not None:
         family["owner_count"] = owners
-    pair = {
-        "kind": item["kind"],
-        "spelling": item["spelling"],
-        "full_key": item["full_key"],
-        "holder_spelling": item["holder_spelling"],
-        "host": item["host"],
-        "blocked": item["blocked"],
-        "source": item["source"],
-    }
-    if pair not in family["spellings"]:
-        family["spellings"].append(pair)
+    if item not in family["spellings"]:
+        family["spellings"].append(item)
 
 
 def _family_list(store: dict) -> list[dict]:
@@ -407,7 +497,7 @@ def _emit_families(lines: list[str], title: str, families: list[dict]) -> None:
             f"mixed={family.get('mixed')}"
         )
         for item in family["spellings"]:
-            lines.append("    " + _row_line(item, kind=item["kind"]))
+            lines.append("    " + _row_line(item))
 
 
 def _emit_row_section(lines: list[str], title: str, rows: list[dict]) -> None:
@@ -416,23 +506,16 @@ def _emit_row_section(lines: list[str], title: str, rows: list[dict]) -> None:
         lines.append("  (none)")
         return
     for item in rows:
-        lines.append("  " + _row_line(item, kind=item["kind"]))
+        lines.append("  " + _row_line(item))
 
 
-def _row_line(item: dict, *, kind: str) -> str:
-    parts = [
-        f"kind={kind}",
-        f"spelling={item.get('spelling')}",
-        f"full_key={item.get('full_key')}",
-    ]
-    if item.get("bare") is not None:
-        parts.append(f"bare={item['bare']}")
-    if item.get("holder_spelling") is not None:
-        parts.append(f"holder={item['holder_spelling']}")
-    if item.get("source") is not None:
-        parts.append(f"source={item['source']}")
-    if "host" in item:
-        parts.append(f"host={item['host']}")
-    if "blocked" in item:
-        parts.append(f"blocked={item['blocked']}")
-    return " ".join(parts)
+def _row_line(item: dict) -> str:
+    fields = (
+        "kind", "row_ref", "namespace", "project", "spelling", "full_key", "bare",
+        "holder_spelling", "stamped_id", "owner_id", "owner", "owning_principal",
+        "source", "host", "blocked", "invalid", "holder_problem", "raw_variant",
+        "normalized_duplicate", "family_owners", "family_null_holders",
+        "family_unresolved_holders", "family_mixed_holders", "kind_total",
+        "hostless",
+    )
+    return " ".join(f"{name}={item.get(name)}" for name in fields if name in item)

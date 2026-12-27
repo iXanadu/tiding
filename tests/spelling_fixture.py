@@ -26,6 +26,9 @@ PROJECT = "spelling-fixture"
 USER = "fixture"
 
 # Expected audit counts for a database that holds only this fixture.
+HOSTED_BLOCKED_SEAT = "hosted-blocked"
+HOSTED_BLOCKED_HOST = "box.example.com"
+
 EXPECTED_COUNTS = {
     "out_of_grammar": 4,
     "null_holder_families": 1,
@@ -158,6 +161,16 @@ async def install_fixture(conn) -> None:
         """,
         NS,
         PROJECT,
+    )
+    await conn.execute(
+        """
+        INSERT INTO seat_claimants (namespace, seat, project, claimant, host, mail_blocked)
+        VALUES ($1, $2, $3, 'hostless', $4, true)
+        """,
+        NS,
+        HOSTED_BLOCKED_SEAT,
+        PROJECT,
+        HOSTED_BLOCKED_HOST,
     )
 
 
