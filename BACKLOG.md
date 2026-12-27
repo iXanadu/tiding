@@ -670,15 +670,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   need owner standing, and a narrower credential for the rest.
   · Status: OPEN · Root: launcher design · Found: launcher census
 
-- **SVC-SENDER-EXEMPT-LOOKUP-1** *(DEGRADING, review note 2026-12-22)*
-  With `ENGRAM_SERVICE_SENDER_PRINCIPALS` set, a bearer token on an
-  auth-exempt path (dashboard, static files, signal GET) is looked up so a
-  listed service sender is fenced there too. For unlisted callers that adds
-  a database read and a last-used update, and a lookup error fails the
-  request. Fix: look up only when cheap to rule out, or swallow lookup
-  errors on exempt paths.
-  · Status: OPEN · Root: service-sender fence · Found: source review
-
 - **TOKEN-ECHO-1** *(DEGRADING, found 2026-12-22 by a test pass)* A
   bearer token can be echoed back in two places: a 422 validation error
   that repeats malformed request input, and the auth-failure log line when
