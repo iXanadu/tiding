@@ -194,6 +194,16 @@ def auth_is_refused() -> bool:
     return _AUTH_FAILURES >= AUTH_REFUSAL_LIMIT
 
 
+def identity_headers(api_token: str, *, seat: str = "") -> dict[str, str]:
+    """Build headers for a bridge connection or a synchronous exit notice."""
+    headers = {"X-Engram-Machine": socket.gethostname().split(".")[0].lower()}
+    if api_token:
+        headers["Authorization"] = f"Bearer {api_token}"
+    if seat:
+        headers["X-Engram-Seat"] = seat
+    return headers
+
+
 async def _attach_seat(request: httpx.Request) -> None:
     # A watcher can change seats between requests on the same connection.
     seat = (resolve_session_identity(identity_anchor_dir()) or "").partition("@")[0]
@@ -220,9 +230,7 @@ class MemoryClient:
             self.standby_warning = _STANDBY_URL_WARNING
             logging.getLogger(__name__).warning(self.standby_warning)
             standby_url = ""
-        headers = {"X-Engram-Machine": socket.gethostname().split(".")[0].lower()}
-        if api_token:
-            headers["Authorization"] = f"Bearer {api_token}"
+        headers = identity_headers(api_token)
         timeout = 30.0
         if standby_url:
             timeout = httpx.Timeout(30.0, connect=_FALLBACK_CONNECT_TIMEOUT)

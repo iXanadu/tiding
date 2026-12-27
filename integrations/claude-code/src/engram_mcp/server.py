@@ -20,7 +20,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from engram_mcp import identity as session_identity
 from engram_mcp.client import (
-    MemoryClient, PrimaryUnreachable, StandbyReadError, last_server_time_iso, standby_line,
+    MemoryClient, PrimaryUnreachable, StandbyReadError, identity_headers,
+    last_server_time_iso, standby_line,
 )
 from engram_mcp.client import AUTH_REFUSAL_LIMIT, auth_health, auth_is_refused
 from engram_mcp.config import CONFIG_SOURCE, settings
@@ -1395,12 +1396,9 @@ def _post_exit_notice_sync(url: str, token: str, payload: dict) -> bool:
     """Split out so tests can stub the wire. Returns True when posted."""
     try:
         import httpx
-        headers = {"X-Engram-Seat": payload["seat"]}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         r = httpx.post(
             f"{url.rstrip('/')}/session/death", json=payload,
-            headers=headers,
+            headers=identity_headers(token, seat=payload["seat"]),
             timeout=3.0,
         )
         return 200 <= r.status_code < 300
