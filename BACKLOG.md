@@ -631,7 +631,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   dual-written to the writer's own partition) is live since 2026-12-27.
   Rollback: restore the flag, then run `scripts/silo-rollback-report.py`
   (see docs/deployment.md). Left: phase 2, keying working state by role;
-  phase 3, reconciling the duplicate keys that predate phase 1. Detail:
+  phase 3, reconciling the duplicate keys that predate phase 1. The read-only
+  `scripts/silo-dup-report.py` (2026-12-27) found one real conflict, a
+  decision awaiting an owner ruling. It also lists each person-mode write and
+  its own writer twin as a "duplicate"; skip such pairs by design. Detail:
   project memory backlog/project-silo-1.
 - **WAKE-COUNT-COVERAGE-1** *(DEGRADING, found 2026-12-25)* The "Woke N"
   line on send counts a recipient as woken when its watch claim has a fresh
