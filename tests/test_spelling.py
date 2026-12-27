@@ -23,6 +23,7 @@ from server.services.spelling import (
     AUDIT_FOLD_HOLDER,
     AUDIT_FOLD_RAW,
     AUDIT_SQL,
+    PREFLIGHT_FAMILY_KEY_SQL,
     GRAMMAR,
     LOWERCASE,
     NORMALIZE_SPELLING_BODY,
@@ -39,7 +40,8 @@ from server.services.spelling import (
     format_audit_text,
     grammar_mismatch_sql,
     normalize_spelling,
-    reservation_key,
+    spelling_family_key,
+    spelling_family_key_sql,
     run_audit,
     source_policy_violation,
     sql_string,
@@ -116,6 +118,9 @@ def test_one_constant_set_builds_sql():
     assert AUDIT_FOLD_HOLDER in AUDIT_SQL
     assert audit_invalid_sql() in AUDIT_SQL
     assert grammar_mismatch_sql("f.full_key") in AUDIT_SQL
+    assert PREFLIGHT_FAMILY_KEY_SQL in AUDIT_SQL
+    design = (REPO / "docs" / "design" / "spelling-registry.md").read_text()
+    assert " ".join(PREFLIGHT_FAMILY_KEY_SQL.split()) in " ".join(design.split())
     assert GRAMMAR in AUDIT_SQL
     assert GRAMMAR in NORMALIZE_SPELLING_BODY
     assert ASCII_CLASS in NORMALIZE_SPELLING_BODY
@@ -171,61 +176,29 @@ def _expected_invalid(folded: str | None, kind: str):
 
 
 async def _assert_parity(conn, cases) -> int:
-    ran = 0
-    sql_raws = []
-    sql_kinds = []
-    expected = []
-    for raw, full, bare in cases:
-        ran += 1
+    inputs = [(sql_text_param(raw), "alias") for raw, _, _ in cases]
+    inputs.append(("k@host.example.com", "canonical"))
+    sql_raws, sql_kinds = zip(*inputs)
+    preflight = await conn.fetch(audit_fold_values_sql(len(inputs)), *sql_raws, *sql_kinds)
+    assert len(preflight) == len(inputs)
+    for result, (raw, full, family) in zip(preflight, cases):
         assert normalize_spelling(raw) == full
-        assert reservation_key(raw) == bare
-        if isinstance(raw, bytes) and decode_spelling_input(raw) is None:
-            assert sql_text_param(raw) is None
-            sql_raws.append(None)
-            sql_kinds.append("alias")
-            expected.append((None, None, None))
-            continue
-        sql_raw = sql_text_param(raw)
-        kind = "alias"
-        sql_full = await conn.fetchval("SELECT normalize_spelling($1)", sql_raw)
-        assert sql_full == full
-        sql_bare = await conn.fetchval(
-            "SELECT split_part(normalize_spelling($1), '@', 1)", sql_raw
+        assert spelling_family_key(full) == family
+        sql = await conn.fetchrow(
+            f"SELECT full_key, {spelling_family_key_sql('full_key')} AS family_key "
+            "FROM (SELECT normalize_spelling($1) AS full_key) normalized",
+            sql_text_param(raw),
         )
-        if full is None:
-            assert sql_bare is None
-        else:
-            assert sql_bare == bare
-        sql_raws.append(sql_raw)
-        sql_kinds.append(kind)
-        expected.append((sql_raw, fold_spelling(raw), _expected_invalid(fold_spelling(raw), kind)))
-    sql_raws.append("k@host.example.com")
-    sql_kinds.append("canonical")
-    expected.append((
-        "k@host.example.com",
-        "k@host.example.com",
-        _expected_invalid("k@host.example.com", "canonical"),
-    ))
-    sql_raws.append("k@host.example.com")
-    sql_kinds.append("alias")
-    expected.append((
-        "k@host.example.com",
-        "k@host.example.com",
-        _expected_invalid("k@host.example.com", "alias"),
-    ))
-    assert _expected_invalid("k@host.example.com", "canonical") is True
-    assert _expected_invalid("k@host.example.com", "alias") is False
-    folded = await conn.fetch(
-        audit_fold_values_sql(len(sql_raws)),
-        *sql_raws,
-        *sql_kinds,
-    )
-    assert len(folded) == len(expected)
-    for got, (sql_raw, expected_fold, expected_invalid) in zip(folded, expected):
-        assert got["raw"] == sql_raw
-        assert got["full_key"] == expected_fold
-        assert got["invalid"] is expected_invalid
-    return ran
+        assert sql["full_key"] == full
+        assert sql["family_key"] == family
+        folded = fold_spelling(raw)
+        assert result["raw"] == sql_text_param(raw)
+        assert result["full_key"] == folded
+        assert result["invalid"] is _expected_invalid(folded, "alias")
+        assert result["family_key"] == family
+    assert preflight[-1]["invalid"] is True
+    assert preflight[-1]["family_key"] is None
+    return len(cases)
 
 
 @pytest.mark.asyncio
@@ -391,7 +364,7 @@ async def test_audit_fixture_counts_and_read_only(audit_fixture_conn, db_test_ta
     assert report["transaction"]["statement_timeout_ms"] > 0
     assert report["transaction"]["lock_timeout_ms"] > 0
     assert report["transaction"]["audit_timeout_ms"] > 0
-    assert report["families"]["multi_owner"][0]["bare"] == "k"
+    assert report["families"]["multi_owner"][0]["family_key"] == "k"
     assert max(family["null_holders"] for family in report["families"]["null_holders"]) >= 1
     duplicates = {item["spelling"] for item in report["normalized_duplicates"]}
     assert "Alice" in duplicates
@@ -460,7 +433,7 @@ async def test_audit_fixture_counts_and_read_only(audit_fixture_conn, db_test_ta
     malformed = {item["spelling"] for item in report["malformed_seats"]}
     assert MALFORMED_SEAT_KEY in malformed
     assert MALFORMED_SEAT_KEY not in {
-        family["bare"] for family in report["families"]["null_holders"]
+        family["family_key"] for family in report["families"]["null_holders"]
     }
 
     hosted = next(item for item in report["rows"] if item["spelling"] == HOSTED_BLOCKED_SEAT)
@@ -666,7 +639,7 @@ async def test_routing_impact_compares_live_and_projected_routes(audit_fixture_c
     check("fixture-role", "role-holder", "role-holder", "role", None, None, "registry-owner-conflict")
     check("old-project", "hostless", "hostless", "shared", "hostless", "hostless", "shared",
           changed=False)
-    check("exact-only", None, None, "unclaimed", None, None, "unclaimed", changed=False)
+    assert "exact-only" not in routes
     check("exact-only@box.example.com", "hostless", "hostless", "name-or-alias",
           "hostless", "hostless", "name-or-alias", changed=False)
     assert routes["old-project"]["sources"][0]["project_root"] is None
@@ -704,3 +677,103 @@ async def test_audit_deadline_includes_routing(audit_fixture_conn, monkeypatch):
         await run_audit(conn, statement_timeout_ms=2000, audit_timeout_ms=100)
     assert not conn.is_in_transaction()
     assert await conn.fetchval("SELECT 1") == 1
+
+
+@pytest.mark.asyncio
+async def test_dotted_alias_beside_the_fleet_admin_family(audit_fixture_conn):
+    conn = audit_fixture_conn
+    await conn.execute(
+        """
+        INSERT INTO principals (name, type) VALUES ('admin', 'agent'), ('alias-holder', 'agent');
+        INSERT INTO principal_aliases (principal_id, alias, source)
+        SELECT id, 'admin@box', 'bridge' FROM principals WHERE name = 'admin'
+        UNION ALL
+        SELECT id, 'admin@example.com', 'bridge' FROM principals WHERE name = 'alias-holder';
+        INSERT INTO memories (namespace, key, value, scope, user_id)
+        SELECT 'fleet', 'mail-test', '', 'inbox', address
+        FROM unnest(ARRAY['admin', 'admin@box', 'admin@example.com',
+                          'admin@unreserved.example.com']) address;
+        """
+    )
+    report = await run_audit(conn)
+    assert report["counts"]["multi_owner_families"] == 0
+    assert report["counts"]["normalized_duplicate_rows"] == 0
+    assert {row["spelling"]: row["family_key"] for row in report["rows"]} == {
+        "admin": "admin",
+        "admin@box": "admin",
+        "admin@example.com": "admin@example.com",
+        "alias-holder": "alias-holder",
+    }
+
+    routes = {row["address"]: row for row in report["routing_impact"]["addresses"]}
+    for address in ("admin", "admin@box", "admin@unreserved.example.com"):
+        route = routes[address]
+        assert route["open_mail"] == 1
+        assert route["registry_owners"] == ["admin"]
+        assert route["registry_blockers"] == []
+        assert route["current"] == route["proposed"]
+        assert route["proposed"]["recipients"] == ["admin"]
+    exact = routes["admin@example.com"]
+    assert exact["registry_owners"] == ["alias-holder"]
+    assert exact["current"]["recipients"] == ["admin"]
+    assert exact["proposed"]["recipients"] == ["alias-holder"]
+    assert "alias-holder@example.com" not in routes
+
+    await conn.execute("UPDATE principals SET active = false WHERE name = 'alias-holder'")
+    report = await run_audit(conn)
+    exact = next(row for row in report["routing_impact"]["addresses"]
+                 if row["address"] == "admin@example.com")
+    assert exact["registry_owners"] == ["alias-holder"]
+    assert exact["proposed"]["recipients"] == []
+
+
+@pytest.mark.asyncio
+async def test_owner_relay_delivery(audit_fixture_conn, monkeypatch):
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "owner_principal_name", "mail-owner")
+    monkeypatch.setattr(settings, "owner_relay_principals", "relay-agent")
+    conn = audit_fixture_conn
+    await conn.execute(
+        """
+        INSERT INTO principals (name, type)
+        VALUES ('mail-owner', 'agent'), ('relay-agent', 'agent'), ('other-mailbox', 'agent');
+        INSERT INTO principal_aliases (principal_id, alias, source)
+        SELECT id, 'mail-owner@conflict.example.com', 'bridge'
+        FROM principals WHERE name = 'other-mailbox'
+        UNION ALL
+        SELECT id, 'mail-owner@conflict.example.com', 'other'
+        FROM principals WHERE name = 'mail-owner';
+        INSERT INTO memories (namespace, key, value, scope, user_id)
+        SELECT 'fleet', 'mail-test', '', 'inbox', address
+        FROM unnest(ARRAY['mail-owner', 'mail-owner@box.example.com',
+                          'mail-owner@conflict.example.com', 'mail-owner@bad host',
+                          ' mail-owner@box.example.com', 'other-mailbox']) address;
+        """
+    )
+    report = await run_audit(conn)
+    routes = {row["address"]: row for row in report["routing_impact"]["addresses"]}
+    eligible = {"principal": "relay-agent", "eligible": True, "reason": "owner-relay"}
+    for address in ("mail-owner", "mail-owner@box.example.com"):
+        route = routes[address]
+        assert route["open_mail"] == 1
+        assert route["registry_owners"] == ["mail-owner"]
+        assert route["current"] == route["proposed"]
+        assert route["proposed"]["owners"] == ["mail-owner"]
+        assert eligible in route["proposed"]["claimants"]
+
+    for address, blocker in (("mail-owner@conflict.example.com", "registry-owner-conflict"),
+                             ("mail-owner@bad host", "invalid-spelling")):
+        route = routes[address]
+        assert route["open_mail"] == 1
+        assert route["registry_blockers"] == [blocker]
+        assert eligible in route["current"]["claimants"]
+        assert eligible in route["proposed"]["claimants"]
+        assert route["proposed"]["recipients"] == ["relay-agent"]
+    for address in ("other-mailbox", " mail-owner@box.example.com"):
+        for side in ("current", "proposed"):
+            assert "relay-agent" not in routes[address][side]["recipients"]
+
+    assert [family["family_key"] for family in report["families"]["multi_owner"]] == [
+        "mail-owner@conflict.example.com",
+    ]

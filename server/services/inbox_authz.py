@@ -282,6 +282,7 @@ class RouteProjection:
     seats: list
     reservations: dict
     canonical_name: str | None
+    exact_families: set[str]
 
 
 async def held_addresses(
@@ -388,15 +389,17 @@ async def _resolve_routes(
     holds = set()
     for address in addresses:
         base, _, host = address.partition("@")
-        seat_key = address if projection is not None and address in exact_seats else base
+        exact_family = projection is not None and address in projection.exact_families
+        route_base = address if exact_family else base
+        seat_key = address if projection is not None and address in exact_seats else route_base
         holders, reason = (), "unclaimed"
         if bound_only and base not in exact_seats:
             if address in shared:
                 holders, reason = (name,), "shared"
-        elif base in roles:
-            holders, reason = (roles[base],), "role"
-        elif base == canonical_name or base in reserved or address in reserved:
-            holders = {name} if base == canonical_name else reserved.get(base, reserved.get(address))
+        elif route_base in roles:
+            holders, reason = (roles[route_base],), "role"
+        elif route_base == canonical_name or route_base in reserved or address in reserved:
+            holders = {name} if route_base == canonical_name else reserved.get(route_base, reserved.get(address))
             reason = "name-or-alias" if len(holders) == 1 else "ambiguous-name-or-alias"
         elif seat_key in exact_seats:
             rows = exact_seats[seat_key]
@@ -418,7 +421,7 @@ async def _resolve_routes(
                     reason = "seat-host-unavailable"
                 else:
                     reason = "live-seat" if row["active"] else "durable-seat"
-        elif address in shared:
+        elif not exact_family and address in shared:
             holders, reason = (name,), "shared"
         if len(holders) == 1 and name in holders and reason in (
             "role", "name-or-alias", "live-seat", "durable-seat", "shared",
