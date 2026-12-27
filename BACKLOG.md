@@ -683,6 +683,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   day. Next: PR 2 (the enforcement cutover).
   · Status: OPEN (design amended; PR 2 next) · Root: principal rename · Found: test pass and review
 
+- **ALIAS-FOLD-MISROUTE-1** *(DEGRADING, found 2026-12-27)* Inbox routing can
+  deliver mail for an email-style alias to the wrong principal. There is no
+  open mail affected today. Closed by PRINCIPAL-RENAME-2 PR 2. Detail: project
+  memory vuln/alias-domain-fold-misroute. · Status: OPEN · Root: inbox routing · Found: routing-impact preflight
 - **INBOX-PLAN-TEST-GENERIC-1** *(DEGRADING, found 2026-12-27)* The inbox
   authz plan test (tests/test_inbox_authz_sql.py) EXPLAINs an outer prepared
   statement, so it checks the plan with literal binds even under
