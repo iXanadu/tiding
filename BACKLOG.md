@@ -676,10 +676,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   normalization. Wanted: one spelling registry enforced by the database.
   The design passed review on 2026-12-27: docs/design/spelling-registry.md.
   PR 1a (the normalizer plus a raw-inventory audit, scripts/spelling-audit.py)
-  merged 2026-12-27. Next: PR 1b (routing impact through the live inbox_authz
-  entry point), then PR 2 (the enforcement cutover).
-  · Status: OPEN (design accepted; building PR 1b) · Root: principal rename · Found: test pass and review
+  merged 2026-12-27, and PR 1b (routing impact through the live inbox_authz
+  entry point) the same day. Next: PR 2 (the enforcement cutover).
+  · Status: OPEN (design accepted; PR 2 next) · Root: principal rename · Found: test pass and review
 
+- **INBOX-PLAN-TEST-GENERIC-1** *(DEGRADING, found 2026-12-27)* The inbox
+  authz plan test (tests/test_inbox_authz_sql.py) EXPLAINs an outer prepared
+  statement, so it checks the plan with literal binds even under
+  force_generic_plan. It catches the known seq-scan regression, but not one
+  that appears only in the generic plan. Wanted: prepare the underlying SELECT
+  and EXPLAIN EXECUTE it. · Status: OPEN · Root: PRINCIPAL-RENAME-2 PR 1b · Found: runtime review
 - **SESSION-KEYS-SCOPE-LEFTOVER-1** *(DEGRADING, check 2026-12-24)* With
   session keys on, an occupancy that once had a child key keeps its bound
   marker, so a claim from a session outside the scope gets 409 on it, even
