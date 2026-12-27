@@ -699,8 +699,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   ownership checks, and clearing or ignoring it opened cross-principal
   takeovers. Requirements: project memory backlog/session-keys-scope-leftover-1.
   Only a partial session-key scope change is affected; keep that in mind
-  under SESSION-KEYS-ON-GATE-1.
-  · Status: OPEN (needs design) · Root: session-key liveness · Found: source check
+  under SESSION-KEYS-ON-GATE-1. The design passed review on 2026-12-27:
+  docs/design/session-binding-model.md, which conforms to
+  docs/design/spelling-registry.md. Next: PR 1 (a read-only census).
+  · Status: OPEN (design accepted) · Root: session-key liveness · Found: source check
 
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
