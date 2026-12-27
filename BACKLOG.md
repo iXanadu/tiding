@@ -678,7 +678,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the second spelling, so retiring the alias does not stop that mail; and
   the owner (or an internal caller) can still create a principal or move an
   alias onto a spelling a protected principal holds as an alias.
-  · Status: OPEN · Root: principal rename · Found: test pass and review
+  NEEDS DESIGN: two attempts on 2026-12-27 failed review, because spelling
+  ownership is decided by five writers, each with its own locks and
+  normalization. Wanted: one spelling registry enforced by the database.
+  Requirements: project memory backlog/principal-rename-2.
+  · Status: OPEN (needs design) · Root: principal rename · Found: test pass and review
 
 - **SESSION-KEYS-SCOPE-LEFTOVER-1** *(DEGRADING, check 2026-12-24)* With
   session keys on, an occupancy that once had a child key keeps its bound
