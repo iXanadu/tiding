@@ -26,6 +26,8 @@ ID_EMPTY = UUID("00000000-0000-4000-8000-000000000006")
 NS = "fleet"
 PROJECT = "spelling-fixture"
 USER = "fixture"
+USER_TWIN = "fixture-2"
+SENTINEL = "SPELLING-FIXTURE-SENTINEL-VALUE"
 
 # Expected audit counts for a database that holds only this fixture.
 HOSTED_BLOCKED_SEAT = "hosted-blocked"
@@ -43,17 +45,21 @@ PUNCT_ROLE = "-punct-role"
 LONG_ROLE = "a" * 129
 CASE_SEAT = "casechair"
 GHOST_PAIR_SEAT = "ghostpair"
+NULL_CONTROL_SEAT = "nullcontrol"
+TWIN_SEAT = "twinseat"
+PADDED_ROLE = " Role-Name "
 
 EXPECTED_COUNTS = {
     "out_of_grammar": 10,
-    "null_holder_families": 1,
-    "unresolved_holder_families": 6,
+    "null_holder_families": 2,
+    "unresolved_holder_families": 7,
     "mixed_holder_families": 1,
     "multi_owner_families": 1,
     "normalized_duplicate_rows": 7,
     "malformed_seat_rows": 1,
     "source_policy_rows": 11,
     "seat_precedence_rows": 6,
+    "ambiguous_live_seat_rows": 2,
 }
 
 
@@ -101,7 +107,7 @@ async def install_fixture(conn) -> None:
     await conn.execute("DELETE FROM memories WHERE project = $1", PROJECT)
     await conn.execute(
         "DELETE FROM address_roles WHERE role = ANY($1::text[])",
-        ["fixture-role", PUNCT_ROLE, LONG_ROLE],
+        ["fixture-role", PUNCT_ROLE, LONG_ROLE, PADDED_ROLE],
     )
     await conn.execute(
         "DELETE FROM principal_aliases WHERE principal_id = ANY($1::uuid[])", ids
@@ -166,48 +172,69 @@ async def install_fixture(conn) -> None:
         VALUES
             ('fixture-role', 'nobody-holder'),
             ($1, 'nobody-holder'),
-            ($2, 'nobody-holder')
+            ($2, 'nobody-holder'),
+            ($3, 'nobody-holder')
         """,
         PUNCT_ROLE,
         LONG_ROLE,
+        PADDED_ROLE,
     )
     await conn.execute(
         """
         INSERT INTO memories (namespace, key, scope, user_id, project, value, metadata)
         VALUES
-            ($1, 'seat/hostless-chair', 'seat', $2, $3, '',
+            ($1, 'seat/hostless-chair', 'seat', $2, $3, $6,
              jsonb_build_object(
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
-            ($1, 'seat/blocked-null', 'seat', $2, $3, '',
+            ($1, 'seat/blocked-null', 'seat', $2, $3, $6,
              jsonb_build_object('inherited_mail_blocked', 'true')),
-            ($1, 'seat/mixchair', 'seat', $2, $3, '',
+            ($1, 'seat/mixchair', 'seat', $2, $3, $6,
              jsonb_build_object(
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
-            ($1, 'seat/ghost-seat', 'seat', $2, $3, '',
+            ($1, 'seat/ghost-seat', 'seat', $2, $3, $6,
              jsonb_build_object('claimant_principal', 'ghost-holder')),
-            ($1, 'seat/CHAIR', 'seat', $2, $3, '',
+            ($1, 'seat/CHAIR', 'seat', $2, $3, $6,
              jsonb_build_object(
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
-            ($1, 'seat/casechair', 'seat', $2, $3, '',
+            ($1, 'seat/casechair', 'seat', $2, $3, $6,
              jsonb_build_object(
                  'claimant_principal', 'hostless',
                  'claimant_principal_id', $4::text
              )),
-            ($1, 'seat/ghostpair', 'seat', $2, $3, '',
+            ($1, 'seat/ghostpair', 'seat', $2, $3, $6,
              jsonb_build_object('claimant_principal', 'ghost-a')),
-            ($1, $5, 'seat', $2, $3, '', '{}'::jsonb)
+            ($1, 'seat/nullcontrol', 'seat', $2, $3, $6,
+             jsonb_build_object(
+                 'claimant_principal', 'hostless',
+                 'claimant_principal_id', $4::text
+             )),
+            ($1, 'seat/twinseat', 'seat', $2, $3, $6,
+             jsonb_build_object(
+                 'claimant_principal', 'hostless',
+                 'claimant_principal_id', $4::text
+             )),
+            ($1, 'seat/twinseat', 'seat', $7, $3, $6,
+             jsonb_build_object(
+                 'claimant_principal', 'hostless',
+                 'claimant_principal_id', $4::text
+             )),
+            ($1, $5, 'seat', $2, $3, $6, '{}'::jsonb),
+            ($1, 'inbox/spelling-mixchair', 'inbox', 'mixchair', $3, $6, '{}'::jsonb),
+            ($1, 'inbox/spelling-casechair', 'inbox', 'casechair', $3, $6, '{}'::jsonb)
         """,
         NS,
         USER,
         PROJECT,
         str(ID_HOSTLESS),
         MALFORMED_SEAT_KEY,
+        SENTINEL,
+        USER_TWIN,
     )
     await conn.execute(
         """
@@ -232,6 +259,15 @@ async def install_fixture(conn) -> None:
         UPDATE seat_claimants
         SET claimant = 'ghost-b'
         WHERE namespace = $1 AND seat = 'ghostpair' AND project = $2
+        """,
+        NS,
+        PROJECT,
+    )
+    await conn.execute(
+        """
+        UPDATE seat_claimants
+        SET claimant = NULL, mail_blocked = false
+        WHERE namespace = $1 AND seat = 'nullcontrol' AND project = $2
         """,
         NS,
         PROJECT,

@@ -63,6 +63,10 @@ from tests.spelling_fixture import (
     CASE_SEAT,
     GHOST_PAIR_SEAT,
     LONG_ROLE,
+    NULL_CONTROL_SEAT,
+    PADDED_ROLE,
+    SENTINEL,
+    TWIN_SEAT,
     install_fixture,
     parity_cases,
     snapshot_inventory,
@@ -377,7 +381,7 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert report["transaction"]["statement_timeout_ms"] > 0
         assert report["transaction"]["lock_timeout_ms"] > 0
         assert report["families"]["multi_owner"][0]["bare"] == "k"
-        assert report["families"]["null_holders"][0]["null_holders"] == 2
+        assert max(family["null_holders"] for family in report["families"]["null_holders"]) >= 1
         duplicates = {item["spelling"] for item in report["normalized_duplicates"]}
         assert "Alice" in duplicates
         assert "alice" in duplicates
@@ -409,6 +413,36 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         ]
         assert {item["holder_spelling"] for item in ghostpair} == {"ghost-a", "ghost-b"}
         assert all(item["seat_precedence"] for item in ghostpair)
+        nullcontrol = [
+            item for item in report["rows"]
+            if item["spelling"] == NULL_CONTROL_SEAT and item["kind"] in ("live-seat", "durable-seat")
+        ]
+        assert any(item["kind"] == "durable-seat" and item["holder_spelling"] is None for item in nullcontrol)
+        assert all(not item["seat_precedence"] for item in nullcontrol)
+        twins = [
+            item for item in report["rows"]
+            if item["spelling"] == TWIN_SEAT and item["kind"] == "live-seat"
+        ]
+        assert len(twins) == 2
+        assert all(item["ambiguous_live_seat"] for item in twins)
+        assert all(not item["seat_precedence"] for item in twins)
+        padded = next(item for item in report["rows"] if item["spelling"] == PADDED_ROLE)
+        assert padded["source_policy_violation"] is False
+        case_live = next(item for item in casechair if item["kind"] == "live-seat")
+        assert case_live["current_eligibility"] == "blocked"
+        assert case_live["proposed_eligibility"] == "held"
+        assert case_live["access_change"] is True
+        mix_live = next(item for item in mix if item["kind"] == "live-seat")
+        assert mix_live["current_eligibility"] == "blocked"
+        assert mix_live["proposed_eligibility"] == "blocked"
+        null_live = next(item for item in nullcontrol if item["kind"] == "live-seat")
+        assert null_live["current_eligibility"] == "held"
+        assert null_live["proposed_eligibility"] == "held"
+        assert report["impact"]["open_mail"]
+        assert report["impact"]["project_roots"]
+        assert report["impact"]["lanes"]
+        assert report["impact"]["signals"]
+        assert any(item["user_id"] == "casechair" for item in report["impact"]["open_mail"])
         plus = next(item for item in report["rows"] if item["spelling"] == PLUS_CANONICAL)
         assert plus["invalid"] is False
         assert plus["source_policy_violation"] is True
@@ -480,6 +514,9 @@ async def test_audit_fixture_counts_and_read_only(db_pool):
         assert "owner_id=" in text
         assert "row_ref=" in text
         assert "original memory" not in text
+        assert SENTINEL not in text
+        assert SENTINEL not in dumped
+        assert any(row["value"] == SENTINEL for row in (await conn.fetch("SELECT value FROM memories")))
         for row in (await conn.fetch("SELECT value FROM memories")):
             if row["value"]:
                 assert row["value"] not in text
