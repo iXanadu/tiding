@@ -15,10 +15,13 @@ Use a table backed by a unique index. A constraint on any one existing table
 cannot enforce uniqueness across all four producers.
 
 - `spelling_registry(spelling text COLLATE "C" PRIMARY KEY, principal_id uuid
-  NOT NULL REFERENCES principals(id), UNIQUE (spelling, principal_id))` has
-  one row per reserved **bare** spelling. UUIDs survive name changes and
-  deactivation. The primary key is the database's one-owner constraint. The
-  composite key lets a foreign key check an individual claim's owner.
+  REFERENCES principals(id), UNIQUE (spelling, principal_id))` has one
+  committed row per reserved **bare** spelling. UUIDs survive name changes
+  and deactivation. The primary key is the one-owner constraint and the
+  composite key backs the claims FK. A transaction can insert a provisional
+  NULL-owner row to lock a free spelling, including when the intended write
+  creates no ownership claim. By commit, every surviving row must have an
+  owner and a matching claim.
 - `spelling_claims` records a normalized full spelling, kind, stable source
   identity, bare key, and owner UUID. Key it by kind and source identity:
   principal UUID, alias UUID, normalized role key, seat memory ID, or durable
@@ -27,15 +30,16 @@ cannot enforce uniqueness across all four producers.
   deletion. Multiple sources may support the same owner. Canonical aliases get
   a separate unique index on normalized **full** alias and source for the
   existing source-scoped API.
-- The application role cannot edit the registry or its claim projection.
-  Source-table triggers maintain it in the same transaction, including OLD
-  claim removal on delete or key changes. Claims have deterministic source
-  identity and are rebuilt from the new rows, with a reconciliation query that
-  compares both directions. A protected database routine checks that every owned source row has its expected claim,
-  and that every registry row has a claim at commit. Use an immediate composite FK
-  for claim inserts and an explicit remove-old/add-new sequence in the
-  transaction for authorized transfers. Use a deferred constraint trigger for
-  the last-claim invariant so a claim can be replaced during a rename.
+- The application role has no DML privileges on the registry or claims.
+  Dedicated database-owner routines prepare the spelling locks and
+  privilege-separated source triggers maintain the projection in the same
+  transaction, including OLD claim removal on delete or key changes. Each
+  claim has a non-NULL owner and spelling under an immediate composite FK.
+  An authorized transfer removes departing claims, changes the registry
+  owner and adds the replacement claims in that order. A deferred constraint
+  trigger checks final state after registry or claim changes. Any registry
+  row still present must have a non-NULL owner and a matching claim.
+  Reconciliation compares the source rows and projection in both directions.
 - Authority comes from the source records. Store role holder UUIDs and seat
   claimant UUIDs as structured fields with FKs. Treat old names and JSON text
   as compatibility/display data. A seat's server-verified claimant ID is the
@@ -51,9 +55,9 @@ cannot enforce uniqueness across all four producers.
   A qualified legacy seat spelling participates in the same family reservation.
   Project names, provider lanes, machine routes, mail signals, history, source
   labels, and seat homes do not create principal ownership. Keep their existing
-  policies and audit project/route overlaps before enabling rename. Writers of project roots, homes or lane reservations that
-participate in these cross-checks enter the gate before checking or changing
-the corresponding route state.
+  policies and audit project/route overlaps before enabling rename. Coordinate
+  changes to route reservations by the affected spelling, including project
+  membership, presence keys, homes and lanes where consulted by policy.
 
 **Reservation and routing.** Reserve the whole bare family to one owner.
 A qualified-only alias can still be exact-only as a route. Reserving
@@ -84,15 +88,14 @@ equality, validation and ordering.
    by Python's current `str.strip()`. Interior whitespace is invalid,
    including whitespace adjacent to the separator. A zero-width space and a
    byte-order mark are outside this set.
-2. Translate ASCII A–Z to a–z, plus Kelvin sign to `k` to preserve its
-   existing Python lower-to-ASCII result. Use SQL `translate` and Python
-   `str.translate`, with no runtime locale or Unicode database dependency.
-   The accepted routing alphabet after folding is ASCII
+2. Translate ASCII A–Z to a–z with SQL `translate` and Python
+   `str.translate`. After trimming, reject any non-ASCII code point anywhere
+   in the identifier, including the host. The accepted routing alphabet is
    `[a-z0-9._+:-]` with at most one `@` and two nonempty components if
-   qualified. Non-ASCII letters remaining after folding are invalid. Preserve
-   the tighter name, role, and seat validation and length limits at each API.
-   No compatibility decomposition, IDNA conversion, DNS lookup or host
-   shorthand. Keep the host suffix and normalize its case.
+   qualified. Pass raw input to the normalizer before any legacy lowercasing
+   or case folding. Preserve tighter API grammar and length limits. Keep the
+   host suffix and normalize its ASCII case. The normalizer has no locale,
+   Unicode decomposition, IDNA or host-resolution dependency.
 3. Use the full normalized value for alias lookup, upsert, and retire,
    including the source predicate when supplied. A source-agnostic resolve
    returns one principal even when several source rows match. Use the bare projection only
@@ -103,75 +106,119 @@ equality, validation and ordering.
    of trimming a routing key.
 
 CI compares SQL and Python outputs on mixed case, every trim character at
-both edges and beside `@`, empty parts, multiple separators, Kelvin sign,
-non-ASCII letter pairs, malformed bytes at the input boundary, and valid
-host-qualified aliases. Compare the bare projection too. Test under multiple
-database locales. Include vectors for `NULL`, a trim-only string, and the
-literal strings returned to clients. Run the same fixture against the
-preflight expression below. An audited legacy value outside the grammar is
-an exception for remediation; it never disappears from the report.
+both edges and beside `@`, empty parts, multiple separators, non-ASCII
+letter pairs, malformed bytes at the input boundary, and valid host-qualified
+aliases. The fixture includes `K`, `k`, and their qualified variants in the
+`k` family. Include Kelvin sign (`U+212A`), which legacy Python lowercasing
+would put in that family. Fullwidth K (`U+FF2B`) would also join `k`
+under compatibility normalization plus case folding. Long s (`U+017F`)
+would join `s` under Unicode case folding. The new normalizer rejects all
+three, even in a host suffix, and the audit flags their raw rows. Compare
+the bare projection too. Test under multiple database locales. Include
+vectors for `NULL`, a trim-only string, and the literal strings returned to
+clients. Run the same fixture against the preflight expression below. Keep
+every audited legacy value outside the grammar in the remediation report.
 
 ## Writers and transaction order
 
-Use one dedicated transaction-scoped advisory gate for address mutation on
-the primary. Reserve its key for exclusive transaction locks only.
-A global gate is the initial choice: it covers absent keys, multi-key reseats,
-and a rename that reads affected spellings before it knows all of them. It
-also avoids cross-key ordering and retries inside the allocator. Keep external
-I/O, cache refresh, hashing and expensive preparation outside the transaction.
-Use `READ COMMITTED` and re-read state in a statement **after** acquiring the
-gate. A savepoint may undo a rejected seat candidate; the enclosing
-transaction owns the gate until it commits or rolls back.
+Use `READ COMMITTED` for writes. Discover the operation's complete set of
+affected spellings with ordinary reads. Include normalized OLD and NEW bare
+keys, any family the nested seat/durable writes will touch, and the current
+canonical spellings of the owners whose claim sets can change. Then perform
+these steps in one transaction.
 
-The gate is acquired as a separate SQL statement before authorization reads
-that govern mutation, existing advisory locks, row locks, or source DML.
-Keep existing project, session and seat locks for their other obligations.
-Within a transaction that uses them, the order is gate, binding-project
-advisory lock, session-slot advisory lock, principal/parent-key locks required
-for binding, seat advisory locks in sorted flat-name order per attempt, then
-the existing occupancy/key row writes and their trigger writes. Re-read
-occupancy under the locks before granting or taking over. If an existing
-binding branch locks an occupancy or child row to discover an additional seat
-before locking it, discover it first with a plain read under the gate, then
-lock/re-read in the order above. Preserve the session's nonce checks.
+1. Call the protected prepare routine as a separate SQL statement. It visits
+   each distinct spelling in bytewise order. For each, it attempts
+   `INSERT ... (spelling, NULL) ON CONFLICT (spelling) DO NOTHING`, then
+   `SELECT ... FOR UPDATE` on the same key. If a conflicting row disappeared
+   between statements, repeat on that key before advancing. Keep the row
+   locked through commit. The routine records the prepared set in protected,
+   transaction-local state. Only privileged database code can produce that
+   state or change the registry. Use a pinned search path and restrict
+   execution to the intended roles.
+2. Reread the inventory and authorization in fresh statements. Take the
+   applicable downstream locks in the order below, then verify occupancy,
+   expected owners and binding nonces on the transaction's connection.
+   If a reread requires an unprepared spelling, roll back and replan the
+   whole transaction. A candidate attempt can use a savepoint if its keys
+   are already in the prepared set. For an unanticipated fallback
+   candidate, start a fresh transaction with its complete set.
+3. Write source rows. The triggers derive their OLD and NEW keys and
+   owners from the rows. A trigger checks that all affected keys were
+   prepared before reading or changing the projection. It refuses an
+   unprepared write before waiting on a registry row while holding a
+   source tuple. It also refuses an inconsistent owner, including an
+   unowned seat write that would use a foreign reservation. On success
+   it installs or removes the appropriate claims in that transaction.
+   Keep a locked registry row until the operation is finished, even if
+   its last claim is removed temporarily. A protected finish routine
+   removes any prepared rows left without claims. The deferred check
+   rejects leaked provisional rows or a final registry row without a claim.
 
-| File and entry point | Order after the gate and commit behavior |
+Inventory before taking locks. Transactions needing several advisory locks
+or source rows within a lock class use a consistent order. Take spelling
+rows first, then any scoped locks needed for rewrite dependencies, then
+binding-project and session-slot advisories, principal/parent-key rows where
+needed, seat advisories in sorted order, and finally source rows. Paths that
+start downstream must finish there. Keep external I/O, hashing and cache
+refresh outside the transaction. Admin jobs and bulk/direct DML use the
+same preparation and triggers for ownership-sensitive changes.
+
+| File and entry point | Enforcement and lock scope |
 | --- | --- |
-| `server/services/principal_service.py::create_principal`, called by the principals router and `server/main.py::_bootstrap_admin` | Read family owner and applicable protected-name policy, insert principal and its canonical claim, then initial credential and applicable audit. Drop the old table-level alias spelling lock. Bootstrap logs the conflict kind and creates nothing on conflict. |
-| `server/services/principal_service.py::add_alias` and `remove_alias` (HTTP adapters in `server/routers/principals.py`) | Resolve target principal and existing normalized alias/source, check policies, write alias and projection. An exact same-owner add is idempotent. Retire by owner UUID and normalized full spelling, with optional source. Transfer is an explicit operation with the expected current owner and all supporting claims checked. Remove implicit alias reassignment and protected overrides as ways to acquire an occupied spelling, including for internal callers. |
-| `server/services/address_roles.py::assign`, `unassign` (admin assign/retire in `server/routers/admin.py`) | Validate current role, target UUID, nonchaining policy and the family under the gate. Lock current role row if any, then claim/transfer, write role, finish history, insert its new interval for assign. For handover, compare the expected current holder UUID and change owner only if every remaining claim agrees with the successor after replacing the old role claim. Retire ends the interval and releases just the role's claim. A confirmed no-op produces no history. |
-| `server/services/session_registry.py::seat_claim`, including `_lock_session_occupancy`, `_try_insert`, `_try_takeover`, `_retire_session_occupancy`, `_refresh_bound_claim` | Use the seat order above for assigned, continuity, preferred, runtime, generated and fallback candidates, even with inbox authz and session keys off. Read the candidate's registry state before choosing it. Skip a foreign reservation and continue only where the allocation contract permits a fallback; return a typed conflict on a required or deliberate seat. Never return a conflicting name as an unseated fallback. Reuse the same decision in `address_register` for its availability view. |
-| `server/db.py::remember_seat_claimant` and new projection triggers | The seat writer already owns the gate. PostgreSQL holds the seat tuple before the AFTER trigger runs. The trigger verifies the gate without waiting, then validates/projects the live and durable claims as part of the write. Cover scope/key/project/namespace moves, claimant/host/marker updates and deletion, including old source identities. A skipped or unchanged update must not clear a durable owner. The trigger is a final database check even if the allocator passes the wrong candidate. |
-| `server/services/session_registry.py::death_certify`, `seat_release`, `climb_pass`, `sweep_pass`, `sweep_idle_seats`, and `prepare_session_mint` | Same seat order before row mutations, including claimant-aware farewell in `memory_service.py::presence_farewell` and credential revocation via `server/db.py::revoke_displaced_session_key`. Mint enters the gate at the outer transaction in `server/services/session_credentials.py::issue`, before project/slot locks. Deletion of occupancy alone leaves its durable claim. Transactional rehome/reassignment must account for both claim sources. |
-| `server/services/seat_homes.py::_prepare_name` / `_merge_family`, `change_home`, and startup backfill in `server/db.py::init_pool` | Gate before seat advisory and home, occupancy and durable rows. Merges combine only compatible claims and retain blocked inheritance. Startup migration uses the separate sequence below. Any domain operation touching multiple families uses one gate and one transaction or independent transactions per family. |
-| `server/services/principal_rename.py::rename` / `_apply`, authorized by `server/routers/principals.py::rename_principal` | Gate before protected-target check and plan; replace the existing SHARE ROW EXCLUSIVE table locks. Apply canonical and alias changes, role/history changes, claimant/name compatibility fields, grants, memory and signal rewrites, then audit in one transaction. Dry-run uses a read-only repeatable-read snapshot. Apply always replans. |
-| Non-claim mutations that touch the same rows | Before reopening rename, acquire the same gate for every write transaction that can touch these rows, including ordinary memory/grant writes in `server/services/memory_service.py`, `server/services/admin_service.py` edits/deletes/expiry, `project_alias.py::relabel` / `reverse`, `mail_signal.py::issue_signal` / `revoke_signal` / `lookup_signal`, and principal/key changes in `principal_service.py` and `session_credentials.py`. Inventory their SQL, maintenance scripts, admin jobs and standby promotion. In particular, a path that starts with a credential lock or a memory row cannot later join the protocol. |
+| `server/services/principal_service.py::create_principal`, including `server/main.py::_bootstrap_admin` and the principals router | Prepare the canonical key, recheck owner and protected-name policy, then insert the principal, canonical claim, initial credential and applicable audit. Bootstrap logs the typed conflict and creates nothing on refusal. The table-level alias lock goes away. |
+| `server/services/principal_service.py::add_alias`, `remove_alias` and the principals router | Prepare alias and affected owner names, check protected policy and normalized full alias/source, then write. Same-owner adds are idempotent. Retire by owner UUID and normalized full spelling with optional source. A transfer requires the expected owner and a check of every supporting claim. |
+| `server/services/address_roles.py::assign`, `unassign` and the admin router | Prepare the role and affected holder names. Validate verified target UUID and nonchaining policy. First assignment checks reserved routes even when the registry has no owner, including the configured owner address, a project with memory, a project alias, a presence key and a login name. After locking the current role row, handover checks the expected holder and all surviving claims. Assign and retire update history only on a change. |
+| `server/services/session_registry.py::seat_claim`, including `_lock_session_occupancy`, `_try_insert`, `_try_takeover`, `_retire_session_occupancy`, `_refresh_bound_claim` | Prepare all previous and candidate seats affected by an attempt, plus affected owner names. Recheck under locks in every authz and session-key mode. A launcher-assigned, required or deliberately requested seat returns a typed conflict on a foreign owner. Only an optional preferred or generated candidate can be skipped where the allocation contract explicitly permits another candidate. A project/lane fallback never reports the rejected spelling as granted. Use the same ownership predicate for the register's availability view. |
+| `server/db.py::remember_seat_claimant` and source projection triggers | The live-seat writer prepares the keys before DML. The AFTER trigger verifies the prepared keys before touching a durable row. Project live and durable changes in the same transaction. Cover scope/key/project/namespace moves, claimant/host/marker updates and deletion with OLD and NEW identities. Preserve durable ownership on no-op, NULL claimant or mail-block-only changes. A narrow heartbeat or death stamp that changes neither routing nor claim fields leaves the projection alone. |
+| `server/services/session_registry.py::death_certify`, `seat_release`, `climb_pass`, `sweep_pass`, `sweep_idle_seats`, `prepare_session_mint` and `server/services/session_credentials.py::issue` | Any removal or change of live or durable claims prepares its spelling set in the outer transaction, before the project/slot and credential locks. Pure liveness updates are exempt from preparation. Revocation via `server/db.py::revoke_displaced_session_key` follows the existing key order after preparation. Deleting occupancy alone leaves the durable claim. |
+| `server/services/seat_homes.py::_prepare_name`, `_merge_family`, `change_home` | Prepare affected home and seat spellings before the seat advisory and home, live and durable row changes. Merges keep compatible claims and blocked inheritance. |
+| `server/db.py::init_pool` and boot SQL | Move the `INSERT INTO seat_claimants ... ON CONFLICT DO UPDATE` mail-block backfill, `CREATE OR REPLACE FUNCTION` and trigger installation for `remember_seat_claimant`, and `LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE` with its legacy key backfill to versioned, drained maintenance. Boot checks the schema version and opens the pool under runtime grants. Runtime bootstrap still uses the principal-create path. |
+| `server/services/inbox_authz.py::lock_names` and `seat_attempt` | These are sorted, kind-scoped transaction advisories for seat, session and credential coordination. The helper touches no source or registry row. Callers that later write a guarded source prepare the spelling set first. |
+| `server/services/memory_service.py::inbox_send` and presence paths | Send's `lock_names(conn, "seat", ...)` protects recipient-seat coordination and writes inbox rows, which are outside the registry. `presence_farewell` takes the seat advisory when checking, reads the guarded seat without locking its tuple and writes only presence metadata. A watcher beat that updates seat `last_used_at` touches a seat row but changes no claim or route fields. Creation, deletion and relabel of a presence reservation coordinate on the affected spelling before source changes. |
+| `server/services/mail_signal.py` | Issue/revoke use `mail-signal/{address}` advisories and mutate signal rows only. Poll lookup updates counters and reads principal state, without changing a guarded row. Rename and signal issue/revoke coordinate on affected address/principal references before the exact-address advisory or signal row locks. |
+| `server/services/project_partition.py::lock_project_write` and `project_mutation_targets` | The advisory keys one namespace/key/project/user tuple and the target query locks project-scope memory rows. Neither changes a registry claim. Coordinate changes in project membership consulted by route policy before this advisory, using the affected project spelling. |
+| `server/services/principal_rename.py::rename` / `_apply` and the principals router | Inventory the old and new canonicals, alias keys, affected roles and live/durable seat families, and route spellings used in conflict checks or rewritten by the operation. Prepare all in sorted order before locking source rows. Replan after locking, abort and retry on a changed lock set, then reauthorize and apply canonical, alias, role/history, claimant, grant, memory and signal changes and audit atomically. Dry-run remains a read-only repeatable-read snapshot. |
 
-Each source trigger must refuse a sensitive mutation without a held exclusive
-transaction gate. The assertion happens before locking another row and has
-no advisory-lock acquisition in it. For tables swept by rename, install the
-same assertion at statement entry for *all* writes, including narrow updates
-and bulk deletes, and grant sensitive DML only to the coordinated application
-and maintenance roles. Keep schema owner credentials separate. Enforce this
-contract for SQL operators as well as services. Multi-statement write jobs
-enter the gate once at the outermost transaction. The migration runs with
-writers drained before taking DDL locks. Restrict startup schema work to that
-maintenance path once enforcement is enabled.
+Claim writers lock their owners' current canonical keys and recheck those
+names after preparation. That lets rename detect new claim families added
+before it locked the old canonical. A writer adding an unseen family after
+that point waits for the old canonical and replans against the committed
+name. First role assignment and competing project or presence reservation
+changes serialize on the route key. A free key still requires the policy
+checks.
 
-**Why it serializes.** Two participating writer transactions cannot simultaneously
-hold downstream locks because they acquire the same exclusive gate first.
-Ordinary reads take no row locks. Any path taking a lock that a participating
-writer can wait on either enters the same gate first or must be shown unable
-to wait back on the writer; otherwise it belongs in the gated set. DDL, table
-locks and operator writes follow the maintenance protocol. An unauthorized
-source statement fails the assertion; a trigger cannot wait for the gate
-while holding an occupancy row. The next writer sees committed state only
-after acquiring the gate, even if waiting for an absent spelling. The PK
-and owner FK additionally reject an inconsistent projection. A failed write,
-trigger, or audit rolls back the entire transaction, including role history,
-credentials, and notifications. Measure transaction/lock wait time and seat
-heartbeat latency on a prod-shaped restore before reopening rename. The gate
-is intentionally broad; narrowing it needs a fresh lock proof.
+For mutable text references that rename still moves outside the claim
+projection, coordinate only the values the rename reads or rewrites. Use
+scoped transaction locks on the old and new reference values, including
+absent destinations, for namespace, grants, memory owner/custodian and
+signal routing changes. Take them in deterministic order after spelling
+preparation and before downstream locks. Recheck reference predicates and
+write authorization under those locks. Writers introducing, removing or
+relabeling those references use the same scoped locks on their affected
+values. Content-only memory edits and signal poll counters use ordinary row
+locks. Historical references stay historical. Include admin edits/expiry,
+project relabel/reverse, jobs and standby promotion when establishing the
+scoped protocol. Credential-only mutations take their regular parent/key
+locks without entering the spelling protocol or seeking any earlier lock
+afterward.
+
+**Why it serializes.** For a committed key, the registry row lock makes the
+second writer wait before either writer can make competing source changes.
+For a free key, the primary key's unique index arbitrates the provisional
+inserts. A second insert on the same key waits for the first transaction.
+If the first commits with a claim, the contender locks that row and sees its
+owner in a fresh statement. If the first rolls back or removes the
+provisional row, the contender can create and lock its own row. The
+insert/lock loop handles deletion between the two statements. Different
+owners cannot commit claims for the same spelling because the composite FK
+requires both to reference the unique registry row with their own UUID.
+Transfers and final-claim removal hold the same key lock through commit.
+Disjoint spelling sets need no common spelling lock. Every wait on a
+spelling happens during sorted preparation, before downstream locks, and
+triggers can use only the already-held set. A rollback discards source and
+projection changes together with history, credentials, audit and
+notifications.
 
 ## Lifecycle rules
 
@@ -191,7 +238,7 @@ is intentionally broad; narrowing it needs a fresh lock proof.
   the same UUID. Certified death and release are evidence about presence.
   When the existing seat-only handoff policy explicitly permits transfer,
   revalidate authorization, expected old owner, all live and durable seat
-  claims on the family and inheritance conditions under the gate. Update
+  claims on the family and inheritance conditions under the prepared spelling locks. Update
   them atomically, or leave prior mail blocked and retain its reservation.
   A mailbox held by non-seat claims cannot move through seat allocation.
 - Refuse a normalized self-rename. Consume the destination rename alias
@@ -227,19 +274,20 @@ Only a live UUID stamp can distinguish some older authenticated mode-off
 rows from unstamped legacy rows. Historical holders may have changed
 names, and role targets may be project or seat routes. An inactive principal
 still owns its spellings. A parked seat may have only its durable row. Treat
-all of these as cases to measure. The audit query was exercised against 13 synthetic source rows on test
-Postgres. It found one two-owner family, two same-source variant rows, one
-malformed spelling and one unresolved role holder. A hostless live/durable
-pair resolved to one owner, and the NULL-only blocked marker had zero owners.
-Actual production counts and dispositions belong in the PM's private
-preflight record.
+all of these as cases to measure. On test Postgres the ASCII-only audit
+reported the contested `k` family and the same-source ASCII variants.
+It marked the Kelvin sign, fullwidth K and long s fixture rows invalid,
+including Kelvin sign in a host suffix. A hostless
+live/durable pair resolved to one owner, and the NULL-only blocked marker
+had zero owners. Keep production counts and dispositions in the PM's
+private preflight record.
 
 Run the following as a read-only operator before scheduling any changes. It
 uses only the current schema. Review all flagged families along with
 per-kind counts, hostless and NULL claimants. The output contains private
-routing identifiers; report categories and counts publicly. The normalization
-expression here is the body of the proposed SQL function, inlined for the
-pre-migration audit.
+routing identifiers. Report categories and counts publicly. The audit uses
+the proposed trim, translation and validation rules and retains the
+intermediate value on invalid rows for review.
 
 ```sql
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -247,8 +295,8 @@ WITH constants AS (
     SELECT U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680'
            || U&'\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A'
            || U&'\2028\2029\202F\205F\3000' AS ws,
-           U&'ABCDEFGHIJKLMNOPQRSTUVWXYZ\212A' AS uppercase,
-           'abcdefghijklmnopqrstuvwxyzk' AS lowercase
+           'ABCDEFGHIJKLMNOPQRSTUVWXYZ' AS uppercase,
+           'abcdefghijklmnopqrstuvwxyz' AS lowercase
 ), source_rows(kind, ref, raw, raw_holder, stamped_id, source, host, blocked) AS (
     SELECT 'canonical', p.id::text, p.name, p.name, p.id::text,
            NULL::text, NULL::text, false FROM principals p
@@ -336,14 +384,16 @@ checking effective routing.
    bindings and role history intact unless a separately approved remediation
    explicitly changes them. Require a private disposition for each blocker.
 2. Drain all writers, workers, and operator jobs. Keep a consistent backup
-   and record the recovery point. Acquire the gate, then migration DDL locks,
-   re-run the audit, and compare against the approved dispositions. In one
+   and record the recovery point. Acquire the migration DDL locks, rerun
+   the audit and compare against the approved dispositions. In one
    transaction install the normalizer, registry, claims, structured owner
    columns and normalized indexes; backfill and validate both projection
    directions and all FKs; install trigger and privilege guards. Include the
-   behavior of the existing `remember_seat_claimant` backfill in the
-   reconciliation. An unresolved conflict or a changed disposition aborts
-   the transaction. Use the same migration for empty installations.
+   boot maintenance listed in the writer inventory. Validate that the
+   mail-block backfill retains any existing owner and that boot no longer
+   replaces the guarded trigger or takes the key migration's table locks.
+   An unresolved conflict or a changed disposition aborts the transaction.
+   Use the same migration path for empty installations.
 3. Keep raw values stable where possible and stage read-path changes with
    the normalized keys. Bring up only compatible application versions,
    including startup/bootstrap, jobs and the standby projection
@@ -353,7 +403,7 @@ checking effective routing.
    role handover and legacy aliases before ending the write outage. Keep
    rename closed.
 4. Before write traffic resumes, rollback is transaction abort or an ordered
-   down migration under the same drain and gate, restoring old triggers,
+   down migration under the same drain, restoring old triggers,
    grants and schema from the saved definitions. Restore raw rows via the
    recorded row IDs for approved consolidations. After new writes, retain
    the guard and prefer a forward fix with the compatible writer binary.
@@ -383,9 +433,11 @@ in every mode.
 | --- | --- | --- | --- |
 | Principal create, bootstrap | Conflict even for a protected alias, held role or hostless seat. Bootstrap emits reason without creating credentials. | Create subject to ordinary constraints. | Existing canonical conflicts; bootstrap still recognizes an existing active admin. |
 | Add alias, internal add/reassign | Conflict across all sources. No exact raw or normalized variant changes A's owner. | Add, preserving source. | Same normalized full spelling/source is idempotent for the same owner. Additional sources add provenance. Explicit transfer requires every surviving claim to agree. |
-| Role assign | Conflict or existing authorization refusal. | Assign to verified UUID if role policy allows. | Repeated same holder returns unchanged. First assignment still obeys reserved route policy. |
+| Role assign | Conflict or existing authorization refusal. | Refuse the configured owner address, project with memory, project alias, presence key or login name. Otherwise assign only to a verified UUID subject to role policy. | Repeated same holder returns unchanged. First assignment still obeys reserved route policy. |
 | Role handover and retire | Stale expected holder fails. A compound claim prevents transfer to B. Unauthorized retirement leaves A's role and history intact. | No-current-role retirement is a no-op. First assign follows assign policy. | Authorized role-only handover changes one owner and one history interval; B receives open role mail and A loses role access. Authorized role-only retire reports a change and invalidates. |
-| Seat claim, required launcher assignment, runtime reseat, continuity/renewal, preferred and generated candidates, fallback, trigger-only guarded insert/update | Decline contender's candidate or refuse an exact grant; A's durable ownership and binding survive. Project/lane fallback never reports the conflicting spelling as granted. Death alone does not transfer ownership. | Verified claimant can reserve if seat rules allow. NULL claimant can use only a legacy unowned path; blocked state still blocks mail. A trigger-only write checks the same invariant. | Same-owner renew/reseat preserves bindings and source claims. Explicit seat-only handoff follows the documented mail and slot policy. Bound-credential cases also test the incumbent nonce and revocation behavior. |
+| Required, launcher-assigned or deliberate seat claim, including deliberate runtime reseat | Typed conflict with no fallback. A's binding and durable ownership survive, including after death. | Verified claimant can reserve subject to the existing seat rules. A NULL claimant can use only a legacy unowned path. | Same-owner renew/reseat preserves claims and bindings. Test incumbent nonce and revocation with bound credentials. |
+| Optional preferred/generated seat and fallback | Skip the candidate only when the contract permits another candidate. A project/lane fallback never reports the conflicting spelling as granted. | Verified claimant can reserve subject to the existing seat rules. | Same-owner candidates still obey binding and occupancy rules. |
+| Guarded seat insert/update, continuity/renewal and explicit handoff | Refuse a conflicting source write and preserve the durable owner. | NULL claimant creates no ownership. Blocked state still blocks mail. | Same-owner continuity preserves claims and bindings. Explicit seat-only handoff follows the documented mail and slot policy. |
 | Rename apply, dry-run, keep and drop alias | Conflict with no changes to either principal, mail, grants, signal, audit or roles. Dry-run and apply agree with no intervening writes. | Destination can become canonical. Old-name routes follow the validated retirement plan. | Promote own rename alias; reject self-rename and own seat destination as above. Rename onto own role, away, then round-trip with both alias settings; assert role closed on vacating, exact history counts, and expected old-name mail/listen behavior. |
 | Alias retire, and seat release/death/merge | Another owner's claim cannot be retired via B's path. | Missing source returns unchanged or not found as appropriate. | Authorized retire only removes its own source. Last alias stops alias routing; a surviving independent claim remains reported. Seat maintenance preserves durable owner and mail blocking unless the explicit transfer is authorized. |
 
@@ -397,12 +449,17 @@ authorized release/transfer, assert the outcome of the corresponding serial
 order. With same-owner additions, keep both valid sources. Include races with
 key rotation, seat release/trigger, role-only retire, and the ordinary memory
 and signal write paths that intersect rename. Pause after the first writer
-takes the gate, let the second reach its gate, then commit or roll back the
-first. Assert bounded completion, no deadlock, no uncommitted success and a
-single committed owner. Include a failure after side effects have been staged
-and a stale dry-run followed by an apply. Verify guarded direct DML refusal
-without the gate and constraint refusal for an inconsistent source write
-with the gate. Compare row counts, audit and role intervals, credentials,
+locks the spelling or inserts its provisional row. Let the contender reach
+the same key, then commit or roll back the first. Include last-claim removal
+racing with create, opposite input orders on overlapping key sets, disjoint
+key sets that complete independently, and rename discovering an additional
+family and retrying. Assert bounded completion, no deadlock, no uncommitted
+success and a single committed owner. Include a failure after side effects
+have been staged and a stale dry-run followed by an apply. Verify direct
+registry DML is denied to the application, guarded source DML without
+preparation is refused, and a prepared inconsistent source write also fails.
+Exercise startup under runtime grants and the drained boot migration twice.
+Compare row counts, audit and role intervals, credentials,
 effective inbox reads, notifications and mail inheritance on success and
 failure. Use separate processes for cache tests and rebuild the projection
 from sources as the final consistency check.
@@ -418,10 +475,11 @@ from sources as the final consistency check.
    aliases, roles, seats and their maintenance paths in one enforcement
    cutover. Keep rename closed. A partially routed registry may run in
    shadow for comparison, with no path treating it as authoritative.
-3. Complete the rename-wide writer inventory and guard enforcement, test
-   read paths and all races on a prod-shaped restore, then seek the PM's
-   approval to reopen rename. Clear the backlog entry when the acceptance
-   tests pass and reopening is approved.
+3. Implement rename inventory, sorted locking and revalidation. Test scoped
+   rewrite races, concurrent unrelated memory writes, and read paths on a
+   prod-shaped restore. Measure lock waits and seat renewal latency, then
+   seek the PM's approval to reopen rename. Clear the backlog entry when
+   the acceptance tests pass and reopening is approved.
 
 ## Decisions for the PM and owner
 
@@ -430,7 +488,6 @@ from sources as the final consistency check.
 | Can qualified aliases with different owners coexist in one bare family? | Reserve the family to one owner. Keep exact-only routing and review each audit collision. If coexistence is required, design a separate qualified ownership model with a database-checked bare overlap rule before implementing. |
 | What should a role targeting a project, seat or missing name become? | Require a reviewed mapping to a principal or an explicit retirement. A future project-owned route needs its own ownership and authorization model. |
 | Can a different principal automatically inherit a dead seat? | Require a verified, explicitly authorized seat-only transfer with expected-owner checking and existing mail/nonce guards. Confirm which existing launcher mechanisms qualify. Keep death and no-current-row semantics separate from ownership. |
-| Can an owner move somebody else's alias as a convenience? | Require an explicit transfer with the expected owner and the full set of supporting claims under the gate. Keep configured owner/protected policy as an independent check. |
+| Can an owner move somebody else's alias as a convenience? | Require an explicit transfer with the expected owner and the full set of supporting claims under the spelling locks. Keep configured owner/protected policy as an independent check. |
 | May an old spelling still route after rename or alias retire? | Preserve deliberately independent claims and enumerate them in the plan/result. Close the departing self-named role when vacating the canonical name. Require an explicit choice on independent seat or alias continuity. |
 | What about legacy values outside the routing grammar and contested rows? | Stop cutover on unresolved values, preserve the raw evidence, and obtain per-family disposition. Never choose a winner from recency, source order, or row order. |
-| Is the global gate acceptable? | Require throughput, gate wait, and renewal latency measurements on the restore before cutover and before reopening rename. Keep rename closed if the broad write fence is too expensive. |
