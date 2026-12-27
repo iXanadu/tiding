@@ -694,8 +694,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   after a death certificate. Turning session keys fully off restores
   newest-nonce-wins, so the documented rollback is unaffected; a partial
   scope change is not. Fix: clear the bound marker on death or release, or
-  when the occupancy leaves the scope.
-  · Status: OPEN · Root: session-key liveness · Found: source check
+  when the occupancy leaves the scope. NEEDS DESIGN: four attempts on
+  2026-12-27 failed review, because the bound marker is an input to the
+  ownership checks, and clearing or ignoring it opened cross-principal
+  takeovers. Requirements: project memory backlog/session-keys-scope-leftover-1.
+  Only a partial session-key scope change is affected; keep that in mind
+  under SESSION-KEYS-ON-GATE-1.
+  · Status: OPEN (needs design) · Root: session-key liveness · Found: source check
 
 - **SEAT-EXHAUST-1** *(DEGRADING, measured 2026-11-20; reported by a peer
   PM)* `class:absence-vs-failure` A project ran out of seat numbers for one
