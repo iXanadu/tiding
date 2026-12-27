@@ -737,12 +737,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   when the occupancy leaves the scope.
   · Status: OPEN · Root: session-key liveness · Found: source check
 
-- **BRIDGE-EXIT-MACHINE-1** *(DEGRADING, found 2026-12-22)* The bridge's
-  exit notice (`POST /session/death`) sends only the seat header, not the
-  machine header the other bridge calls send, so the request log cannot
-  say which box a goodbye came from. Fix: send the same identity headers.
-  · Status: OPEN · Root: bridge exit hook · Found: request log
-
 - **CHAT-CLAIM-NOISE-1** *(DEGRADING, found 2026-12-22)* A read-only
   desktop chat principal tries to claim a seat about 300 times a day and
   is refused each time (403). Harmless, but it is log noise and wasted

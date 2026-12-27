@@ -11,6 +11,7 @@ never raises.
 
 import pytest
 
+from engram_mcp import client as client_mod
 from engram_mcp import server as srv
 
 
@@ -124,7 +125,31 @@ def test_pid_guard_missing_pid_is_failsafe_skip(captured, monkeypatch):
     assert captured == []
 
 
-def test_exit_notice_seat_header(mock_api):
+def test_exit_notice_uses_granted_seat_and_normalized_machine(mock_api, monkeypatch):
+    monkeypatch.setattr(client_mod.socket, "gethostname", lambda: "Worker-Host.example")
+    monkeypatch.setattr(client_mod, "resolve_session_identity", lambda _: "other-seat@worker-host")
     route = mock_api.post("/session/death").respond(200)
+
     assert srv._post_exit_notice_sync("http://localhost:8920", "", {"seat": "worker-1"})
-    assert route.calls.last.request.headers["X-Engram-Seat"] == "worker-1"
+    headers = route.calls.last.request.headers
+    assert headers["X-Engram-Seat"] == "worker-1"
+    assert headers["X-Engram-Machine"] == "worker-host"
+    assert "Authorization" not in headers
+
+
+@pytest.mark.asyncio
+async def test_exit_notice_matches_regular_bridge_identity_headers(mock_api, monkeypatch):
+    monkeypatch.setattr(client_mod, "resolve_session_identity", lambda _: "worker-1@worker-host")
+    regular = mock_api.get("/health").respond(200, json={})
+    exit_notice = mock_api.post("/session/death").respond(200)
+    url = "http://localhost:8920"
+    token = "engram_test"
+    client = client_mod.MemoryClient(url, token)
+    try:
+        await client.health()
+        assert srv._post_exit_notice_sync(url, token, {"seat": "worker-1"})
+    finally:
+        await client.close()
+
+    for header in ("X-Engram-Seat", "X-Engram-Machine", "Authorization"):
+        assert exit_notice.calls.last.request.headers[header] == regular.calls.last.request.headers[header]
