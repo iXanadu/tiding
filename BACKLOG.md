@@ -769,14 +769,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   databases' own writes, not test churn. Next: attribute it per database
   before tuning anything.
 
-- **ASSIST-WAIT-DOC-1** *(DEGRADING, found 2026-12-19 from a hosted assistant's
-  watcher gaps)* docs/assistants.md does not say how a client calling
-  POST /memory/inbox/wait must size its own HTTP timeout. One hosted assistant
-  requested a 90 s wait, closed early (edge logged 499) and then stalled for
-  about an hour. Document: client timeout longer than timeout_seconds, whole
-  request under the edge's 100 s limit (e.g. wait 60, client 75), re-arm with
-  backoff, presence beat on its own timer.
-
 - **SWEEP-MACBOOK-1** The bridge sweeps for af8f1b5 and 0868bd5 skipped one
   remote box (offline at sweep time). On hold: the owner is reviewing that
   box's role with the launcher's team (it has no backup). Do not sweep it

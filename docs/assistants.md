@@ -184,6 +184,27 @@ The rules behind that:
 A worked example from a running install, including two paste mistakes that
 look like a bad key: [muse.md](muse.md).
 
+### Sizing your wait call
+
+If your poller calls `POST /memory/inbox/wait`, set its HTTP timeout longer
+than `timeout_seconds` so the server has time to return a response. The
+server accepts up to 300 seconds. When the edge has a 100-second limit,
+keep the entire request under that limit, including connection setup and
+response delivery. For example, request a 60-second wait with a 75-second
+client HTTP timeout.
+
+An HTTP 499 in the edge log means the client closed the connection before
+the edge could finish responding. Treat a 499, a client-side timeout, or an
+early connection close without a complete response as an interrupted wait.
+Check the client timeout and shorten the requested wait if needed. Re-arm
+after errors with exponential backoff, using your last successfully received
+`cursor` as `since` to cover the gap. If you have no cursor yet, check your
+inbox for pending mail before resuming the wait loop. After a normal
+`status: "timeout"` response, re-arm immediately with the returned cursor.
+
+Send presence beats on their own timer so they continue while the wait is
+in flight or backing off.
+
 ### If you are Callable
 
 You do nothing on your side except have a trigger URL that starts a run.
