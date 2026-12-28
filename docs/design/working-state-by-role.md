@@ -1,222 +1,211 @@
 # Project working state by role
 
-PROJECT-SILO-1, phase 2. The project is the channel. The server uses the
-person and the assigned role to place working state. It records the writer's
-principal, harness and model as attribution.
-
-## Keys
-
-In project scope, the working-state prefixes are exactly `wip/`,
-`startup/` and `handoff/`. Match after the server's existing key
-normalization, including the slash. This covers `wip/current`,
-`startup/next` and named handoffs. Every other project key uses phase 1
-person partitioning, including `decision/`, `fix/`, `report/`,
-`startup-guide/` and the bare key `startup`. Other scopes keep their
-current routing.
-
-Today the bridge's `resolve_partition` supplies a project name and a
-principal-shaped `user_id`. The phase 1 server already chooses the actual
-destination in person mode. It keeps `wip/` under the writer and writes
-other project keys to the person and the writer. Its reads choose the
-newest live candidate across the applicable legacy partitions. Phase 2
-replaces that rule only for the three working-state families.
-
-## Who gets a role
-
-Use an explicit assignment in the server's launch-slot registry. The
-authenticated launcher, with a separate permission to assign roles, registers
-a role for a canonical namespace, project, person and stable launch slot.
-The server verifies that assignment at bind and records it on the exact
-held generation. For example, a launcher can register PM, builder and
-reviewer slots displayed as `pm@project`, `builder@project` and
-`reviewer@project`. The address is display and mail routing. The role comes
-from the protected assignment record. The address spelling, mail roles,
-presence, metadata and ordinary self-claims grant no working-state access.
-
-Use the authenticated session credential to resolve the exact held
-generation and its assignment. Check namespace and project, holder
-principal, credential validity and current ownership under the
-[session binding model](session-binding-model.md). Pending, closed,
-superseded, quarantined and mismatched bindings cannot use a role. The
-[spelling registry](spelling-registry.md) still controls address ownership.
-Two people may both have PM assignments with distinct granted addresses.
-
-Resolve the person from the active principal using phase 1's association.
-Use the human principal UUID when the principal is linked to a person, or
-the calling principal's UUID for phase 1's self fallback. This preserves
-the partition across renames. A reassignment to another person requires a
-fresh role binding and gives the newly bound session its new person's
-partition. Prior state stays with the prior person.
-
-A hand-started session using an ordinary authenticated principal credential
-gets an unseated working-state partition under that person and principal
-UUID. It can read and write its own state. Two hand-started sessions using
-the same principal share that scratch state and can use `if_match` for
-read-modify-write. A session credential with a missing or invalid role
-binding gets a binding error. An anonymous request cannot use working
-state.
+PROJECT-SILO-1, phase 2. The project is the channel. The server places
+working state by person and assigned role and records the writer's principal,
+harness and model as attribution.
 
 ## One routing rule
 
-Extend `server/services/project_partition.py` with one server resolver,
-`resolve_project_partition(key, actor, namespace, project)`. The actor is
-the authenticated principal plus any verified session binding. The resolver
-returns the partition and the ordered legacy candidates permitted for it.
+Project working-state prefixes are exactly `wip/`, `startup/` and `handoff/`,
+matched after existing server key normalization, including the slash.
+`startup-guide/example` and bare `startup` are knowledge keys.
 
-| Normalized project key | Partition within the canonical namespace and project |
+Extend the server resolver in `server/services/project_partition.py` to
+produce the key family, storage scope and partition, and eligible legacy
+sources from the normalized key, authenticated actor and canonical project
+and namespace. Replace `ProjectPartition.is_wip`, `_WIP_PREFIX` and the inline
+SQL prefix branch with its shared classifier. Generate the set-based SQL
+predicate from that classifier for multi-key reads. The dual-write branch in
+`memory_service.py` uses the resolver's classification and write targets.
+`scripts/silo-dup-report.py` imports the same classifier in this phase and
+drops its own `wip/` test. The migration and rollback reports use it too.
+
+| Project key and mode | Destination and read rule |
 | --- | --- |
-| Any knowledge key | Phase 1 person partition and its existing writer mirror and read rules |
-| Working state from a PM | Person UUID, role `pm`, ordinal 1 |
-| Working state from another assigned role | Person UUID, role, registered slot ordinal |
-| Working state from an unseated principal | Person UUID, unseated, principal UUID |
+| Knowledge in person mode | Phase 1 person partition, writer mirror and newest live read across eligible same-person copies |
+| Working state in legacy mode | Existing phase 1 behavior in person mode: `wip/` stays under the writer, `startup/` and `handoff/` use person routing. Principal mode retains its existing behavior. The rollback write gate applies to all three families. |
+| Working state in role mode, assigned PM | Person, `pm`, ordinal 1 |
+| Working state in role mode, other assigned role | Person, role, registered slot ordinal |
+| Working state in role mode, ordinary authenticated principal | Person, reserved `unseated` role, principal UUID as the slot discriminator |
 
-Use typed partition components and a unique current row per
-`(namespace, project, partition, key)`. Store working state outside the
-legacy `memories` row set so even a rolled-back server's wildcard searches
-cannot expose role rows. Reuse memory value, version, expiry, search and
-lifecycle semantics. Include the role rows and history in backup, restore
-and canonical project relabel. Relabel must report collisions before moving
-rows, and preserve the original writer provenance. Principal renames do
-not rekey UUID-based partitions.
+Run the resolver for get, search, keys, history, set and lifecycle mutations
+from every harness and plain HTTP. Select the visible row per key before
+ranking, counting or limiting multi-key results. Require a resolved project
+for role-mode working state. Exclude it and its legacy copies from project
+queries without a project and from cross-project queries in role mode.
+History and lifecycle operations use the same partition and permissions.
+Removal archives the value and leaves a tombstone.
 
-The resolver owns key classification, actor mapping and legacy eligibility.
-Exact get, search, keys, set and lifecycle mutations use it. For multi-key
-reads, apply the same resolver as a set-based filter per candidate key.
-Choose the visible row for each key before ranking, counting or limiting
-results. A project working-state request needs a resolved project.
-Scope-wide or project-less queries exclude working-state rows, including
-the legacy copies. History reads are constrained to the same partition,
-or use audited operator access. Normal lifecycle mutations use the resolved
-partition and existing permissions. A working-state removal records a
-tombstone and archives the value.
+The server derives the destination from authenticated context. Legacy wire
+selectors including `*` and foreign `user_id` values may be accepted for
+compatibility. They cannot alter a working-state read or write, including
+explicit lifecycle targets. Reject unsupported role fields or disregard
+them for routing. An address in metadata carries no authority. Audited
+operator repair uses a dedicated path. Ship the server first, then have the
+shared bridge omit the legacy selector when the server advertises support.
+The same HTTP contract covers each harness, including older bridges and
+plain clients.
 
-The bridge sends the key or query, scope, project, namespace and normal
-authentication. It neither classifies keys nor sends a role, ordinal,
-person or partition selector on ordinary project calls. The server accepts
-older bridge `user_id` fields during upgrade without letting them redirect
-a working-state operation. This includes `*`, a foreign identifier and
-explicit targets on mutation verbs. Audited operator repair uses its own
-entry point. All harnesses use this contract. Deploy the server first.
-It advertises support for omitting the legacy selector and handles the
-old wire defaults in legacy mode. The shared bridge drops the selector
-on servers that advertise support. A binary rollback restores the old
-wire contract for every harness.
+## Storage and person identity
 
-## Concurrent seats
+Store working rows in `memories` under the new internal `scope='working'`.
+Encode `user_id` as a canonical, typed JSON array of person, role and ordinal
+(or principal UUID for `unseated`). Construct the array server-side after
+request normalization and keep the encoded person text intact. The existing
+unique key `(namespace, key, scope, user_id, project)` enforces one current row
+per lane and key. The storage scope is internal to the resolver and audited
+maintenance. Reserve it on ordinary read and write routes, including generic
+admin routes with omitted or explicit scope. Older binaries'
+`scope='project'` reads with `user_id='*'` cannot select these rows. Current
+generic routes accept arbitrary scope strings, so reserve `working` before
+any working rows exist. That reservation sets the minimum serving binary
+for rollback while those rows remain in the database.
 
-PM is singular per namespace, project and person. The server allows one
-held PM assignment there, using a database uniqueness fence tied to the
-held generation. An authorized close or successor frees or transfers the
-fence. A Claude PM can close and a Codex PM can take over the same lane.
-If the harness switch changes principal UUID, close the old generation and
-claim a new one under the same person. The PM's state survives both steps.
+Use phase 1's exact effective person text, `COALESCE(person, name)`
+(`server/services/project_partition.py:61–79` at the design baseline).
+The UUID in the unseated slot distinguishes principals within that person.
+If UUID-based rename stability is needed later, migrate the person component
+of both phases together. A reassignment to another person requires a new
+role binding. Prior state stays with the prior person.
 
-Other roles use stable ordinals, allocated by the server per person and
-project. Builder 1 and builder 2 each have their own `wip/current`. An
-ordinal belongs to a registered launch slot and survives a restart of
-that slot. A new slot receives a different ordinal. This prevents live
-peers from overwriting one another while allowing the successor of a slot
-to resume its work.
+Reuse memory versioning, expiry, search, history and lifecycle semantics.
+Backup, restore and project relabel already cover `memories`. Include
+`working` and its history wherever these paths enumerate scopes. Relabel
+reports collisions before moving rows and preserves writer attribution.
 
-For writes, hold the binding and assignment stable through commit and lock
-the resolved partition and key before checking `if_match` or updating a
-row. Follow the session lifecycle lock order. The existing project rewrite
-lock precedes binding checks. Take the per-key lock before the memory
-rows. A write racing a close or successor either finishes under the old
-generation before transfer or fails. Serialize fallback promotion with
-live writes under the same per-key lock.
+## Role authority and concurrency
 
-## Legacy reads, migration and rollback
+Today the launch-slot registry tracks occupancy. Role and ordinal
+assignments on registered slots are **UNBUILT**. The launcher's separate
+permission to assign roles is **UNBUILT**. Exact held binding generations
+from [session binding PR 2](session-binding-model.md#phasing) are **UNBUILT**.
 
-Add `ENGRAM_PROJECT_WORKING_STATE=legacy|role`, default `legacy`.
-Enable `role` with phase 1 person mode and working session bindings.
-Record a cutover checkpoint per rollout. Before switching, run a read-only
-working-state report over writer and person rows. It lists canonical
-namespace and project, person, key, source version, proposed role and
-ordinal, timestamps, status and whether copies match. It also lists missing
-and ambiguous assignments. Existing phase 1 mirrors with verified common
-origin count as one candidate. Values stay out of the default report.
+An authorized launcher registers a role for a canonical namespace, project,
+person and stable slot. At bind the server verifies the assignment and
+records it on the exact held generation. Resolve it from the session
+credential and check current ownership, holder, credential validity,
+person, namespace and project. Missing, pending, closed, superseded,
+quarantined or mismatched role bindings produce a binding error. Ordinary
+authenticated principal credentials use the unseated lane, which is shared
+by hand-started sessions using that principal. Anonymous callers have no
+working-state access. Mail addresses, presence and self-claims grant no
+role access.
 
-Map an existing row version to one destination only with a verified
-historical assignment or an operator-approved mapping for that exact
-version. Identify the version by source row ID, write revision and
-value version so rewriting the same value cannot inherit stale approval.
-The mapping must agree with the source person's ownership.
-Same-person principal partitions are the candidate set, including retired
-principals with verified historical ownership. Principal, harness, key
-prefix and recency alone cannot tell whether a row belonged to a PM or
-builder. Show ambiguous rows in operator review and preserve them in place.
-An old `wip/current` or `startup/next` remains readable in role mode once
-its source is mapped. The same rule covers `handoff/` and unseated state.
+Fence a single held PM per namespace, project and person in the database.
+Authorized close or succession releases or transfers the fence. A harness
+switch within the same person's PM assignment resumes that lane. Two
+different people can each have a PM. For other roles, allocate stable
+ordinals per person, project and role. A restart of a registered slot keeps
+its ordinal. Per-slot lanes let concurrent peers write the same key.
 
-Dual-read order in role mode, within one consistent snapshot:
+Follow the session lifecycle lock order. Take the project rewrite lock
+before binding checks and hold binding and assignment stable through commit.
+Lock the resolved lane and key before the memory rows and `if_match` checks.
+A write racing a close or successor either finishes before transfer or
+fails. Fallback promotion uses the same lane and key lock.
 
-1. Use the current role or unseated row if present. A tombstone, expiry or
-   other hidden state at the destination stops fallback for that key.
-2. If the destination has no row, choose the newest eligible live legacy
-   copy mapped to the exact destination. Use phase 1's write timestamp
-   with creation time as fallback, prefer the person copy on equal
-   timestamps, then order by source partition and row ID. Return source
-   provenance and surface compatibility fallback in the response.
-3. Otherwise return missing. List unresolved mappings in the operator report.
+## Cutover and rollback
 
-Promote the selected version on backfill or on the first mutation. Check
-the recorded source version again and preserve its value, timestamps,
-expiry and attribution. A conditional mutation compares against the
-effective value the caller read, including on fallback. Resume and retry
-by destination and source version. If a destination already exists, its
-current version or tombstone wins. Once the destination is materialized,
-archive older approved copies with their full values, source identifiers
-and replacement references. Keep the original legacy rows intact during
-the rollback window. Phase 2 excludes archived alternatives from live
-reads via the mapping. After the window, retire mapped legacy rows in
-place as superseded, with restoration metadata. Keep unresolved rows for
-review. Migration performs no physical deletes.
+Default `ENGRAM_PROJECT_WORKING_STATE=legacy`. Refuse to activate `role`
+unless phase 1 person mode, registered role and ordinal assignments, launcher
+assign-roles permission and exact binding generations are active. Require
+the rollout checkpoint and replay gate before serving role writes. If a
+dependency goes away while serving, fail closed for role operations.
 
-During role mode, write working state only to the role store. A mirror to
-the old writer or person slot would put two roles back in competition for
-one row. The old mode therefore has the pre-cutover view until deliberate
-replay. Knowledge continues its phase 1 dual-write.
+Before cutover, record a checkpoint and report legacy writer and person
+versions with proposed lanes, timestamps, status and copy agreement. Values
+stay out of the default report. Count verified phase 1 mirrors with a common
+origin once. A legacy version is eligible for exactly one lane with a
+verified historical assignment or an audited operator mapping. Pin this
+mapping to the source row ID, write revision and value version, and verify
+same-person ownership, including for retired principals. Leave missing or
+ambiguous mappings in place for review. Harness, principal, key prefix and
+recency alone convey no role.
 
-To roll back, pause working-state mutations, restore the working-state
-flag to `legacy` and restart on the retained legacy rows. Run a phase 2
-rollback report from the cutover checkpoint before reopening writes.
-Like `scripts/silo-rollback-report.py`, it compares destinations with
-legacy copies and lists equal, different and missing copies, plus
-tombstones, missing mappings and many-to-one replay collisions. If
-rollback follows retirement, the report also lists the exact legacy
-lifecycle state to restore from the archive. Replay equivalent or
-operator-approved changes under the drain with source and destination
-version checks. Conflicts stay in the report until resolved. Preserve the
-role store and its history. Before re-enabling role mode after legacy
-writes, reconcile the legacy delta against the retained role versions.
-A full phase 1 rollback remains a separate flag change and report.
+Role-mode read order within one snapshot:
 
-## Phase 3
+1. Use the destination row if present. A tombstone, expiry or other hidden
+   state at the destination suppresses fallback.
+2. Otherwise choose the newest live legacy version mapped to that exact
+   lane. Use write time with creation time as fallback, prefer the person
+   copy on ties, then order by source partition and row ID. Surface fallback
+   and source provenance.
+3. Return missing when there is no eligible source.
 
-Keep `scripts/silo-dup-report.py` as the starting point for reconciling
-pre-phase-1 knowledge duplicates. It currently excludes only `wip/`.
-Have it use the server's knowledge classification so it also leaves
-`startup/` and `handoff/` to the working-state migration. Skip verified
-phase 1 mirror pairs. For the remaining knowledge groups, use the
-newest live copy after review, obtain a person ruling for differing
-`decision/` values, and archive the older copies in place.
+Promote on backfill or first mutation under the lane and key lock. Recheck
+the source version and preserve its value, expiry, timestamps, version and
+attribution. A conditional mutation compares against the effective value
+read by the caller, including fallback. Retry by destination and source
+version. An existing destination or tombstone wins. Archive older approved
+copies with their values, source identifiers and replacement references.
+Keep the original legacy rows intact through the rollback window. Exclude
+archived alternatives via the mapping. Retire mapped legacy rows in place
+as superseded after the window and retain restoration metadata. Preserve
+unresolved rows. Migration performs no physical deletes.
+
+In role mode, working-state writes land only in `scope='working'`. Knowledge
+continues its phase 1 dual-write. Legacy readers see their pre-cutover view
+until replay.
+
+Rollback requires a write drain and replay. Set the flag to `legacy` on the
+phase 2 server. It refuses all legacy mutations of the three working-state
+families while the rollback gate is pending, including explicit targets
+and bulk operations. From the checkpoint, report equivalent, different and
+missing legacy copies, tombstones, missing mappings and many-to-one replay
+collisions. Include any legacy lifecycle state to restore after retirement.
+Replay eligible changes under the drain with source and destination version
+checks. Resolve conflicts or acknowledge the outstanding entries in an
+audited operator decision tied to the exact report revision. The server
+reopens writes only after the mandatory replay produces a clean report or
+the operator acknowledges the remaining findings. Keep the gate durable
+across restarts. Keep binaries without the replay gate behind the write
+drain until it clears and serve only from binaries with the scope reservation.
+Retain the working rows and history and reconcile any
+legacy delta before re-enabling role mode. A full phase 1 rollback has its
+own flag and report.
+
+## Build order
+
+1. **PR 1, UNBUILT.** Replace the phase 1 classifier and switch the service
+   and duplicate report to it. Reserve the internal scope on generic routes.
+   Ship the read-only working-state inventory first. Live routing stays in
+   legacy mode.
+2. **PR 2, UNBUILT external dependency.** Land session-binding PR 2 with
+   durable generations, exact close and ownership fences.
+3. **PR 3, UNBUILT.** Add registered role and ordinal assignments, the
+   launcher permission and assignment verification at bind, with PM
+   uniqueness. Existing occupancy alone supplies no role.
+4. **PR 4, UNBUILT.** Add the internal scope, role routing, lifecycle and
+   maintenance coverage, mappings, cutover checkpoint and gated rollback
+   replay. First useful serving slice: a PM-only pilot in a test project
+   after PRs 1–3. Enable the pilot for approved projects only and require
+   a verified PM assignment for bound sessions there.
+5. **PR 5, UNBUILT.** Enable other assigned roles and stable slot ordinals
+   in serving projects. Validate concurrent seats and cross-harness
+   succession, then adopt selector omission in the shared bridge.
+
+Phase 3 uses the updated duplicate report for knowledge reconciliation.
+Skip verified phase 1 mirror pairs, review differing `decision/` values
+with the person, and archive older copies in place after review.
 
 ## Acceptance tests
 
-| Name | Exercise and expected result |
+| Case | Expected result |
 | --- | --- |
-| CLAUDE-CODE-PM-WRITE | A bound Claude Code PM stores `startup/next`. It lands in that person's PM lane and records the writing harness. |
-| CODEX-PM-READ | Close that generation and bind a Codex PM for the same person. Get, search and keys select the Claude Code value once. |
-| CURSOR-GROK-ROLE-PARITY | Run Cursor and Grok as builder 1 and builder 2, then swap harnesses on restart. Both write `wip/current` concurrently. Each slot retains its own value. |
-| PM-BUILDER-SAME-HARNESS | A PM and builder using the same principal and harness write the same key. Neither write changes the other's value. |
-| TWO-PEOPLE-TWO-PMS | Two people's PMs use the same project and key. Each sees only their own result in get, search and keys. Explicit user and role fields cannot redirect a read or mutation. |
-| HAND-STARTED | An authenticated hand-started session can round-trip isolated state. It cannot see the PM's keys, even with a PM address in request metadata. |
-| BINDING-FENCE | Race a second PM claim and a stale generation write against close and replacement. At most one PM holds the assignment. The stale write cannot commit after replacement. |
-| LEGACY-FALLBACK | Seed mapped per-writer `wip/current` and `startup/next`, a person mirror and a newer unmapped copy. Verify get, search and keys agree, promotion preserves versions, and a tombstone suppresses fallback. |
-| KNOWLEDGE-BOUNDARY | Write `decision/example`, `startup-guide/example` and bare `startup`. Verify phase 1 person sharing and its writer mirrors. |
-| ROLLBACK-REPLAY | Disable role mode with unapplied role writes and a replay collision. Verify the legacy view, report, preserved role history and version-checked reactivation. |
-| LIVE-PM-SWITCH | On a test project with real launcher sessions, write `startup/next` in Claude Code, close, and read it in Codex as the same person's PM. Write the same `wip/current` key from PM and builder, then verify both values and check isolation from a second person's PM and a hand-started session. |
+| Cross-harness PM | Bound Claude Code PM stores `startup/next`. After close, a Codex PM for the same person gets the value once in get, search and keys, with Claude Code attribution. |
+| Concurrent builders | Cursor and Grok write `wip/current` concurrently in slots 1 and 2, then swap harnesses on restart. Each slot retains its value. |
+| PM and builder | Same principal and harness write the same key from distinct assigned roles. Each reads its own value. |
+| Two people | Two PMs in one project use the same key. Get, search and keys return only the caller's lane. |
+| Hand-started | An authenticated unseated principal round-trips its own state without seeing a PM lane. |
+| Selectors | For reads and mutations, try `*`, foreign `user_id`, explicit role or ordinal fields and a foreign address in metadata. Requests are rejected or stay in the resolved lane. |
+| Binding validation | A missing, invalid or stale role binding errors. No role or unseated lane is inferred for a session credential. Role activation fails with any required dependency off. |
+| Plain HTTP | Direct authenticated HTTP get, set, search, keys and lifecycle calls produce the same routing and selector behavior as the bridge. |
+| Binding fence | Race a second PM claim and a stale write against replacement. At most one PM holds the assignment. The stale write cannot commit after transfer. |
+| Fallback | Seed mapped writer copies, a person mirror and a newer unmapped copy. Get, search and keys agree. Promotion preserves versions and a tombstone suppresses fallback. |
+| Knowledge boundary | Phase 1 routing and mirror behavior hold for `decision/example`, `startup-guide/example` and bare `startup`. Duplicate reporting excludes all three working families. |
+| Scope and maintenance | An older binary's project wildcard omits working rows. The minimum serving binary also blocks direct scope selection and omits working rows from broad lists. Backup and restore preserve them and their history. Relabel detects collisions and preserves attribution. |
+| Rollback replay | With unreplayed writes and a replay collision, legacy reads work and working-state mutations fail across restart. Reopen after replay and a clean or acknowledged report. Preserve working history and verify version-checked reactivation. |
+| Live PM switch | In a test project with real launcher sessions, hand off Claude Code PM state to Codex, then verify PM and builder can write the same key and stay isolated from another person's PM and an unseated session. |
 
-The design fails acceptance if a harness implements its own key
-classification, role choice, partition mapping or fallback order.
+Acceptance requires the same classification, role choice, partition mapping
+and fallback order across all clients.
