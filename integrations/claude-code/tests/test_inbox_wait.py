@@ -1071,7 +1071,7 @@ async def test_watch_beat_reports_fifo_observation(respx_mock, monkeypatch, read
         await client.close()
 
 
-@pytest.mark.parametrize("server", ["old", "new", "invalid", "unavailable"])
+@pytest.mark.parametrize("server", ["old", "old_text", "new", "invalid", "invalid_echo", "unavailable"])
 @respx.mock(base_url="http://localhost:8920")
 async def test_watch_beat_compatibility_keeps_delivering(respx_mock, monkeypatch, capsys, server):
     def beat(request):
@@ -1079,6 +1079,12 @@ async def test_watch_beat_compatibility_keeps_delivering(respx_mock, monkeypatch
         if server == "old" and "reader_attached" in payload:
             return httpx.Response(422, json={"detail": [{
                 "loc": ["body", "reader_attached"], "type": "extra_forbidden",
+            }]})
+        if server == "old_text" and "reader_observed_at" in payload:
+            return httpx.Response(422, json={"detail": "unexpected field reader_observed_at"})
+        if server == "invalid_echo":
+            return httpx.Response(422, json={"detail": [{
+                "loc": ["body", "seat"], "type": "value_error", "input": payload,
             }]})
         if server == "invalid":
             return httpx.Response(422, json={"detail": "invalid seat"})
@@ -1108,11 +1114,14 @@ async def test_watch_beat_compatibility_keeps_delivering(respx_mock, monkeypatch
 
     rc = await _run(_Args(include_existing=True, follow=True, claim=True, poll_interval=45))
     assert rc == iw.EXIT_AUTH_FAILED
-    assert [json.loads(line)["id"] for line in capsys.readouterr().out.splitlines()] == [
+    captured = capsys.readouterr()
+    if server in ("invalid", "invalid_echo", "unavailable"):
+        assert "watch beat failed" in captured.err
+    assert [json.loads(line)["id"] for line in captured.out.splitlines()] == [
         "inbox/1", "wake/2",
     ]
     payloads = [json.loads(call.request.content) for call in beats.calls]
-    if server in ("old", "invalid"):
+    if server in ("old", "old_text"):
         assert len(payloads) >= 3
         assert payloads[0].pop("reader_attached") is True
         assert iw._parse_ts(payloads[0].pop("reader_observed_at")) is not None
@@ -1124,6 +1133,74 @@ async def test_watch_beat_compatibility_keeps_delivering(respx_mock, monkeypatch
         assert all(p["reader_attached"] is True and iw._parse_ts(p["reader_observed_at"])
                    for p in payloads)
     assert payloads[-1]["fetched_through"] == _msg(1)["created_at"]
+
+
+@pytest.mark.parametrize("payload", [
+    {"messages": [_msg(1)]},
+    {"wakes": [{"id": "wake/1"}]},
+])
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_epipe_displacement_stops_watcher(respx_mock, monkeypatch, payload):
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda _: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    monkeypatch.setattr(iw, "_ACTIVE_CLAIM", None)
+    writes = []
+
+    def broken_write(line):
+        writes.append(json.loads(line)["id"])
+        raise BrokenPipeError()
+
+    def unexpected_reattach(*args, **kwargs):
+        pytest.fail("displaced watcher tried to reattach")
+
+    monkeypatch.setattr(iw, "_write_line", broken_write)
+    monkeypatch.setattr(iw, "_reattach_fifo", unexpected_reattach)
+    claim = respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    release = respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    beats = respx_mock.post("/session/watch/beat").mock(side_effect=[
+        httpx.Response(200, json={"verdict": "holder"}),
+        httpx.Response(200, json={"verdict": "displaced"}),
+    ])
+    wait = respx_mock.post("/memory/inbox/wait").respond(
+        200, headers={"X-Watch-Status": "renewed"},
+        json={"watch_status": "renewed", **payload},
+    )
+
+    assert await _run(_Args(include_existing=True, follow=True, claim=True)) == iw.EXIT_DISPLACED
+    assert writes == [next(iter(payload.values()))[0]["id"]]
+    assert [json.loads(call.request.content)["reader_attached"] for call in beats.calls] == [
+        True, False,
+    ]
+    assert claim.call_count == wait.call_count == 1
+    assert release.call_count == 0
+
+
+async def test_failed_reader_beat_retries_before_regular_interval(monkeypatch):
+    now = 100.0
+
+    async def beat(*args, **kwargs):
+        nonlocal now
+        now += 2
+        if now == 102.0:
+            raise httpx.ConnectError("unreachable")
+        return {"verdict": "holder"}
+
+    monkeypatch.setattr(iw, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    state = iw._WatchClaimState("seat")
+    state.held = True
+    client = SimpleNamespace(watch_beat=beat)
+    assert await state.beat(client, reader_attached=True) == "unknown"
+    assert not state.reader_beat_due()
+    now = state.next_reader_beat
+    assert 102.0 < now < 102.0 + iw.WATCH_READER_BEAT_SECONDS
+    assert state.reader_beat_due()
+    assert await state.beat(client, reader_attached=True) == "holder"
+    assert state.next_reader_beat == now + iw.WATCH_READER_BEAT_SECONDS
 
 
 @pytest.mark.parametrize("fallback", [404, 405, "timeout"])

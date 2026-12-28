@@ -129,6 +129,7 @@ HELD_WAIT_TIMEOUT_SECONDS = 300.0
 # Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
 WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
 WATCH_READER_BEAT_SECONDS = 60.0  # inside the server's 150s reader freshness window
+WATCH_READER_BEAT_RETRY_SECONDS = 10.0
 WATCH_DETACH_BEAT_TIMEOUT_SECONDS = 0.9
 # server WATCHER_STALE_AFTER_SECONDS = 300; keep ≥3× slack.
 WATCHER_PRESENCE_EVERY_SECONDS = 100.0
@@ -237,7 +238,11 @@ async def _ingest_wait_payload(
 
 
 class WatchDisplaced(Exception):
-    """Watch claim lost while a held wait was in flight."""
+    """Watch claim lost while the watcher was running."""
+
+
+class WatchDisplacedOnDetach(WatchDisplaced):
+    """Another watcher holds the seat while this watcher has no reader."""
 
 
 async def _check_watch_beat(client, claim_state):
@@ -1675,15 +1680,18 @@ class _WatchClaimState:
     def reader_beat_due(self) -> bool:
         return self.held and _fifo_mode() and time.monotonic() >= self.next_reader_beat
 
-    async def report_reader_detached(self, client) -> str:
+    async def report_reader_detached(self, client) -> None:
         """Report a known detach before reattach, within one timeout budget."""
         if not self.held:
-            return "unknown"
+            return
         try:
             async with asyncio.timeout(WATCH_DETACH_BEAT_TIMEOUT_SECONDS):
-                return await self.beat(client, reader_attached=False)
+                if await self.beat(client, reader_attached=False) == "displaced":
+                    self.log_displacement()
+                    self.drop_hold()
+                    raise WatchDisplacedOnDetach()
         except TimeoutError:
-            return "unknown"
+            pass
         finally:
             # Publish a fresh observation immediately after reattachment.
             self.next_reader_beat = 0.0
@@ -1692,7 +1700,6 @@ class _WatchClaimState:
         """Return holder, displaced, or unknown. Only displacement gates delivery."""
         if self.unheld_mode:
             return "holder"  # no claim to defend; emission legitimate (K3)
-        self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_SECONDS
         try:
             if reader_attached is None:
                 readers = count_fifo_readers(_FIFO_PATH)
@@ -1704,17 +1711,20 @@ class _WatchClaimState:
                 reader_observed_at=observed_at,
             )
         except Exception:
+            self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_RETRY_SECONDS
             if not self._beat_failed:
                 self._beat_failed = True
                 print("inbox-wait: watch beat failed — coverage unconfirmed",
                       file=sys.stderr, flush=True)
             return "unknown"
         if r.get("verdict") == "holder":
+            self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_SECONDS
             self.reported_through = self.fetched_through
             if self._beat_failed:
                 self._beat_failed = False
                 print("inbox-wait: watch beat recovered", file=sys.stderr, flush=True)
             return "holder"
+        self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_RETRY_SECONDS
         return "displaced" if r.get("verdict") == "displaced" else "unknown"
 
     @staticmethod
@@ -1962,11 +1972,15 @@ async def _run(args) -> int:
                     await emit_estate_survey_if_due(
                         reg.get("entries") or [], anchor_project,
                         fifo_path=getattr(args, "fifo", "") or None, client=client)
+                except WatchDisplacedOnDetach:
+                    raise
                 except Exception as se:
                     print(f"inbox-wait: estate survey skipped ({se})",
                           file=sys.stderr, flush=True)
                 if digest_hits and not args.follow:
                     return 0  # one-shot: the digest IS the wake
+            except WatchDisplacedOnDetach:
+                raise
             except Exception as e:  # seeding failure is non-fatal — start clean
                 if _auth_error_code(e):
                     print(_AUTH_FAIL_MSG.format(code=_auth_error_code(e)), file=sys.stderr, flush=True)
@@ -2069,10 +2083,8 @@ async def _run(args) -> int:
                 if _fifo_mode():
                     _maybe_sweep_fifo_orphans(_FIFO_PATH)
                     if not _fifo_has_reader(_FIFO_PATH):
-                        if claim_state is not None and claim_state.held:
-                            if await claim_state.report_reader_detached(client) == "displaced":
-                                claim_state.log_displacement()
-                                raise WatchDisplaced()
+                        if claim_state is not None:
+                            await claim_state.report_reader_detached(client)
                         _reattach_fifo(reason="no reader on the FIFO (probe)")
                 # Wait renewals never report reader observations or delivery.
                 # Only a successful
@@ -2090,6 +2102,8 @@ async def _run(args) -> int:
                     project_dir=args.project_dir or None,
                     watched=watched,
                 )
+            except WatchDisplacedOnDetach:
+                raise
             except WatchDisplaced:
                 if _orphaned():
                     return EXIT_DISPLACED
@@ -2167,6 +2181,8 @@ async def _run(args) -> int:
             # poll interval so a pre-slice-1 server is not hammered.
             if used_fallback or not args.follow:
                 await _sleep_unless_orphaned(args.poll_interval)
+    except WatchDisplacedOnDetach:
+        return EXIT_DISPLACED
     except (KeyboardInterrupt, SystemExit):
         raise  # signal paths gasp in main(), where the reason is known
     except Exception as e:

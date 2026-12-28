@@ -119,7 +119,7 @@ async def test_epipe_reports_detach_before_reattaching(
             events.append("false beat")
             if response == "slow fallback":
                 await asyncio.sleep(0.2)
-                return httpx.Response(422, json={"detail": "unexpected fields"})
+                return httpx.Response(422, json={"detail": "unexpected field reader_attached"})
         else:
             events.append("legacy retry")
             await asyncio.sleep(10)

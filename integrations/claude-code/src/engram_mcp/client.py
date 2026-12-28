@@ -134,6 +134,28 @@ def _record_primary_response(resp: httpx.Response, path: str) -> None:
         _note_auth_ok()
 
 
+def _watch_reader_fields_refused(response: httpx.Response) -> bool:
+    if response.status_code != 422:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    detail = body.get("detail") if isinstance(body, dict) else None
+    errors = detail if isinstance(detail, list) else [detail]
+    for error in errors:
+        if isinstance(error, dict):
+            loc = error.get("loc")
+            if isinstance(loc, list) and loc and loc[-1] in (
+                "reader_attached", "reader_observed_at",
+            ):
+                return True
+            error = error.get("msg") or error.get("message")
+        if isinstance(error, str) and re.search(r"\b(reader_attached|reader_observed_at)\b", error):
+            return True
+    return False
+
+
 def _decode_response(resp: httpx.Response, *, primary_path: str | None,
                      content: bytearray | None = None) -> dict:
     try:
@@ -802,7 +824,7 @@ class MemoryClient:
                     "reader_observed_at": reader_observed_at,
                 }, headers=headers, retry_read=retry_read)
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 422:
+                if not _watch_reader_fields_refused(exc.response):
                     raise
                 # Older servers reject extra fields. This client stays bound
                 # to one primary for the life of the watcher.
