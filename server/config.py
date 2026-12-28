@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlencode
 
-from pydantic import PositiveInt
+from pydantic import PositiveInt, model_validator
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger("engram.config")
@@ -228,9 +228,21 @@ class Settings(BaseSettings):
 
     # SEAT-ACT-CHECK-1: unattended, read-only detection of a different
     # principal acting on a seat via watch/presence. 0 disables the loop.
-    # The notify address is operator config (never inferred from a seat name).
+    # Empty notify means no send. A mailbox must include "@".
     seat_act_check_interval_seconds: int = 900
-    seat_act_check_notify: str = "admin"
+    seat_act_check_notify: str = ""
+
+    @model_validator(mode="after")
+    def refuse_unqualified_seat_act_notify(self):
+        raw = (self.seat_act_check_notify or "").strip()
+        if raw and "@" not in raw:
+            logger.warning(
+                "ENGRAM_SEAT_ACT_CHECK_NOTIFY refused (needs a mailbox with @): %r",
+                raw,
+            )
+            raw = ""
+        self.seat_act_check_notify = raw
+        return self
 
     # LANE-1 (docs/design/immortal-addresses.md): reserve lane strings —
     # `<project>-<provider>` — so the seat allocator never mints an occupant

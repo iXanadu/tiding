@@ -78,15 +78,23 @@ def _clip(value):
     return value.strip()[:_MAX_PROVENANCE] or None
 
 
-def set_resolved_seat(request, seat: str | None) -> None:
-    """Record the seat this route actually resolved.
+def set_resolved_seat(
+    request,
+    seat: str | None,
+    *,
+    claimant_principal_id: str | None = None,
+) -> None:
+    """Stamp evidence from a seat row this route actually loaded.
 
-    Request logging prefers this over the client-supplied x-engram-seat
-    header. A route must never set a seat it did not resolve.
+    Refusals and no-match lookups must not call this. A route never logs a
+    seat it did not resolve.
     """
-    if not seat:
+    safe = _safe_seat(seat)
+    if not safe:
         return
-    request.state.resolved_seat = seat
+    request.state.resolved_seat = safe
+    request.state.seat_source = "resolved"
+    request.state.seat_claimant_principal_id = claimant_principal_id
 
 
 def _safe_seat(value: str | None) -> str | None:
@@ -99,14 +107,37 @@ def _safe_seat(value: str | None) -> str | None:
     return _clip(redacted)
 
 
-def _logged_seat(request, principal, header_seat: str | None) -> str | None:
+def _logged_seat_fields(request, principal, header_seat: str | None) -> dict:
     resolved = getattr(request.state, "resolved_seat", None)
     if resolved is not None:
-        return _safe_seat(resolved)
+        return {
+            "seat": _safe_seat(resolved),
+            "seat_source": "resolved",
+            "seat_claimant_principal_id": getattr(
+                request.state, "seat_claimant_principal_id", None,
+            ),
+        }
     child = principal and principal.get("key_kind") == "session"
-    if child:
-        return principal.get("bound_seat")
-    return _safe_seat(header_seat)
+    # Session keys log the bound seat, never a client-supplied header
+    # (same rule as bound_project).
+    if child and principal.get("bound_seat"):
+        return {
+            "seat": _safe_seat(principal.get("bound_seat")),
+            "seat_source": "header",
+            "seat_claimant_principal_id": None,
+        }
+    header = _safe_seat(header_seat)
+    if header:
+        return {
+            "seat": header,
+            "seat_source": "header",
+            "seat_claimant_principal_id": None,
+        }
+    return {
+        "seat": None,
+        "seat_source": None,
+        "seat_claimant_principal_id": None,
+    }
 
 
 class RequestLogMiddleware:
@@ -196,6 +227,7 @@ class RequestLogMiddleware:
                 finish()
                 duration_ms = int((finished - started) * 1000)
                 principal = getattr(request.state, "principal", None)
+                seat_fields = _logged_seat_fields(request, principal, seat)
                 await record_request(
                     principal=(principal or {}).get("name") if principal else None,
                     principal_key=getattr(request.state, "principal_key", None),
@@ -227,5 +259,9 @@ class RequestLogMiddleware:
                         if principal and principal.get("key_kind") == "session"
                         else _clip(project)
                     ),
-                    seat=_logged_seat(request, principal, seat),
+                    actor_principal_id=(principal or {}).get("id") if principal else None,
+                    actor_is_admin=(
+                        bool(principal.get("is_admin")) if principal else None
+                    ),
+                    **seat_fields,
                 )

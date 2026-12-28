@@ -406,6 +406,10 @@ ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS project TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS principal_key TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_claimant_principal_id UUID;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN;
 CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at);
 DO $$

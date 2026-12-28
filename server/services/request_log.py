@@ -43,6 +43,10 @@ async def record_request(
     machine: str | None = None,
     project: str | None = None,
     seat: str | None = None,
+    seat_source: str | None = None,
+    seat_claimant_principal_id: str | None = None,
+    actor_principal_id: str | None = None,
+    actor_is_admin: bool | None = None,
 ) -> None:
     """Write one request row. Never raises — observability must not be able to
     fail a request that otherwise succeeded."""
@@ -53,11 +57,16 @@ async def record_request(
                 """
                 INSERT INTO request_log
                     (principal, auth_source, method, path, status, duration_ms,
-                     via_public, machine, project, principal_key, seat)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     via_public, machine, project, principal_key, seat,
+                     seat_source, seat_claimant_principal_id, actor_principal_id,
+                     actor_is_admin)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                        $12, $13, $14, $15)
                 """,
                 principal, auth_source, method, path, status, duration_ms,
                 via_public, machine, project, principal_key, seat,
+                seat_source, seat_claimant_principal_id, actor_principal_id,
+                actor_is_admin,
             )
     except Exception:
         # Deliberately swallowed and logged, not re-raised. A failure to

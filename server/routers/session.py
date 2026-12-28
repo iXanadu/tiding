@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from server.config import settings
-from server.request_logging import set_resolved_seat
 from server.services.inbox_authz import decision, session_report
+from server.services.seat_act_check import stamp_seat_act_evidence
 from server.services import project_alias, role_mail, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal
 from server.models import (
@@ -482,7 +482,7 @@ class WatchBeatRequest(_BM):
 
 @router.post("/watch/claim")
 async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
-    set_resolved_seat(request, req.seat)
+    await stamp_seat_act_evidence(request, req.seat)
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
     await session_report(decision("/session/watch/claim", principal), request,
@@ -500,7 +500,7 @@ async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
 
 @router.post("/watch/beat")
 async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
-    set_resolved_seat(request, req.seat)
+    await stamp_seat_act_evidence(request, req.seat)
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
     await session_report(decision("/session/watch/beat", principal), request,
@@ -517,7 +517,7 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
 
 @router.post("/watch/release")
 async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
-    set_resolved_seat(request, req.seat)
+    await stamp_seat_act_evidence(request, req.seat)
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
     await session_report(decision("/session/watch/release", principal), request,
@@ -531,7 +531,7 @@ async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
 
 @router.get("/watch/status")
 async def watch_status_endpoint(seat: str, request: Request):
-    set_resolved_seat(request, seat)
+    await stamp_seat_act_evidence(request, seat)
     check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "read")
     try:
         # WATCH-ADMIN-SEAT-1: a shared role's coverage is per box; every
