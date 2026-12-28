@@ -1203,6 +1203,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
+- **HUB-OWN-PRINCIPAL-1** *(owner decision, January; admin 2026-12-28)* The
+  launcher acts on the seats it launches (claim, close, death certificate,
+  status) under the owner's admin principal, because seats claimed with
+  session keys off record no launcher binding. Debt: one admin token can act
+  on every seat. DESIGN (option B): the launcher holds its own principal
+  with a narrow "manages seats it launched" grant; session keys bind each
+  launch to the launcher's key (session_parent_key_id), so the admin
+  fallback in the seat-route rule can be removed. Found: SESSION-WATCH-
+  ISOLATION-1 freeze review.
+
 - **ROLE-SUCCESSOR-MAIL-1** ★ *(owner GO 2026-12-28 10:22 AM ET: "If we're
   gonna fix this we're gonna fix it." No copy, no patch.)* A successor in a
   role (for example a new PM on another model) cannot read mail sent to or
