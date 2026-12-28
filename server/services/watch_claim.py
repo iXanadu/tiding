@@ -222,7 +222,8 @@ async def watch_claim(
             occupancy = await conn.fetchrow(
                 """
                 SELECT COALESCE(metadata->>'granted_at', metadata->>'claimed_at')
-                       AS granted_at
+                       AS granted_at,
+                       metadata->>'claimant_principal_id' AS claimant_id
                 FROM memories
                 WHERE namespace=$1 AND scope=$2 AND user_id='global'
                   AND key=$3 AND metadata->>'session_nonce'=$4
@@ -237,6 +238,8 @@ async def watch_claim(
                     "code": "watch_claim_unseated",
                     "reason": "Take or be granted a seat before claiming its watch.",
                 }
+            from server.request_logging import report_observed_seat
+            report_observed_seat(seat, occupancy["claimant_id"])
             if occupancy["granted_at"]:
                 grant["seat_granted_at"] = occupancy["granted_at"]
         # Try the free-slot insert first; the 5-tuple unique key settles

@@ -242,15 +242,17 @@ usable when the response is HTTP 200 and `checks.postgres` and
 `checks.embeddings` are both `true`. `status: degraded` flags an issue for the
 operator. This response is usable even with the missing role-mail index.
 `checks.seat_act_check` is informational only (it never changes `status` or
-usable). Watch and presence routes record actor/claimant principal ids on
-`request_log` when they actually load a seat row; the scanner compares those
-logged columns only, with a two-minute id-order lag. A hit is
+usable). Watch and presence operations record actor/claimant principal ids on
+`request_log` from the seat row they already loaded; the scanner compares those
+logged columns only, rescanning an overlapping window (`created_at` from
+frontier minus 10 minutes to now minus 2 minutes) and deduping on id. A hit is
 `seat_source=resolved` and a non-admin actor id that is not the recorded
 claimant. Everything else is blind (header-only, no seat, same principal,
 missing evidence). Same-principal traffic is invisible because seats of one
 provider share a principal. Interval `0` disables the loop (`enabled: false`).
 Notify is off until `ENGRAM_SEAT_ACT_CHECK_NOTIFY` is a mailbox with `@`
-(`notify_configured`).
+(`notify_configured`). `evidence_columns` is false until the request_log
+columns exist.
 
 ```json
 {"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}}

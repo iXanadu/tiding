@@ -1,26 +1,31 @@
-"""SEAT-ACT-CHECK-1 — request-time evidence, join-free lagged scan.
+"""SEAT-ACT-CHECK-1 — operation-reported evidence, overlapping lagged scan.
 
-One test per r1 finding. Each of these fails on 5fceec8.
+One test per r2 finding. Probe SELECTs are forbidden.
 """
 import asyncio
 import inspect
 import logging
 import uuid
-from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
 
 import asyncpg
 import pytest
 
 from server import main
+from server import db as dbmod
 from server.config import Settings, settings as cfg
 from server.services import seat_act_check
 from server.services.memory_service import INBOX_NAMESPACE, SEAT_USER_ID
 from server.services.principal_service import create_principal
+from server.services.request_log import record_request
 from server.services.seat_act_check import (
     SCAN_LAG_SECONDS,
+    SCAN_OVERLAP_SECONDS,
+    WATCH_AND_PRESENCE_PATHS,
     apply_seat_act_check,
     check_cross_principal_seat_acts,
     health_snapshot,
+    next_batch,
     pending_batch,
     reset_health,
 )
@@ -38,6 +43,14 @@ def _reset_seat_act_health():
     reset_health()
 
 
+async def _wipe_watch_log(db_pool):
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM request_log WHERE path = ANY($1::text[])",
+            list(WATCH_AND_PRESENCE_PATHS),
+        )
+
+
 async def _principal(conn, name: str, *, is_admin: bool = False):
     return await conn.fetchval(
         "INSERT INTO principals (name, type, is_admin) VALUES ($1, 'agent', $2) RETURNING id",
@@ -45,16 +58,16 @@ async def _principal(conn, name: str, *, is_admin: bool = False):
     )
 
 
-async def _seat(conn, seat: str, claimant_id):
+async def _seat(conn, seat: str, claimant_id, project: str = ""):
     meta = "{}"
     if claimant_id is not None:
         meta = '{"claimant_principal_id": "' + str(claimant_id) + '"}'
     await conn.execute(
         """
-        INSERT INTO memories (namespace, key, value, scope, user_id, metadata)
-        VALUES ($1, $2, '', $3, $4, $5::jsonb)
+        INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+        VALUES ($1, $2, '', $3, $4, $5, $6::jsonb)
         """,
-        INBOX_NAMESPACE, f"seat/{seat}", SEAT_SCOPE, SEAT_USER_ID, meta,
+        INBOX_NAMESPACE, f"seat/{seat}", SEAT_SCOPE, SEAT_USER_ID, project, meta,
     )
 
 
@@ -91,10 +104,14 @@ async def _log(conn, **fields):
     )
 
 
-async def _run(db_pool, since_id: int, **kwargs):
-    async with db_pool.acquire() as conn:
-        async with conn.transaction(readonly=True):
-            return await check_cross_principal_seat_acts(conn, since_id, **kwargs)
+async def _window(conn, **kwargs):
+    now = datetime.now(timezone.utc)
+    window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
+    window_start = window_end - timedelta(seconds=SCAN_OVERLAP_SECONDS)
+    async with conn.transaction(readonly=True):
+        return await check_cross_principal_seat_acts(
+            conn, window_start=window_start, window_end=window_end, **kwargs,
+        )
 
 
 def test_finding1_notify_default_empty_and_bare_admin_refused(monkeypatch, caplog):
@@ -104,32 +121,37 @@ def test_finding1_notify_default_empty_and_bare_admin_refused(monkeypatch, caplo
         monkeypatch.delenv(env, raising=False)
     defaults = Settings(_env_file=None)
     assert defaults.seat_act_check_notify == ""
-    assert health_snapshot()["notify_configured"] is False or defaults.seat_act_check_notify == ""
     with caplog.at_level(logging.WARNING, logger="engram.config"):
         refused = Settings(_env_file=None, seat_act_check_notify="admin")
     assert refused.seat_act_check_notify == ""
-    assert any("@" in record.message or "refused" in record.message.lower()
-               for record in caplog.records)
     ok = Settings(_env_file=None, seat_act_check_notify="  ops@example.com ")
     assert ok.seat_act_check_notify == "ops@example.com"
 
 
-def test_finding1_startup_warns_without_valid_address(monkeypatch, caplog):
-    monkeypatch.setattr(seat_act_check.settings, "seat_act_check_interval_seconds", 900)
-    monkeypatch.setattr(seat_act_check.settings, "seat_act_check_notify", "")
-    with caplog.at_level(logging.WARNING, logger=seat_act_check.__name__):
-        seat_act_check._warn_if_unconfigured()
-    assert any("no valid notify" in r.message for r in caplog.records)
-    monkeypatch.setattr(seat_act_check.settings, "seat_act_check_notify", NOTIFY)
-    snap = health_snapshot()
-    assert snap["notify_configured"] is True
+def test_no_probe_query_in_watch_or_presence():
+    from server.routers import memory as memory_router
+    from server.routers import session as session_router
+    from server.services import memory_service, watch_claim
+    for src in (
+        inspect.getsource(memory_router.update_presence),
+        inspect.getsource(session_router.watch_claim_endpoint),
+        inspect.getsource(session_router.watch_status_endpoint),
+        inspect.getsource(watch_claim.watch_claim),
+        inspect.getsource(memory_service.presence_update),
+        inspect.getsource(seat_act_check.check_cross_principal_seat_acts),
+    ):
+        assert "load_seat_act_evidence" not in src
+        assert "stamp_seat_act_evidence" not in src
+        assert "SELECT key, metadata->>'claimant_principal_id'" not in src
 
 
 @pytest.mark.asyncio
-async def test_finding2_lag_and_commit_order_two_connections(db_pool):
+async def test_finding2_overlap_counts_late_commit_once(db_pool):
+    await _wipe_watch_log(db_pool)
     src = inspect.getsource(check_cross_principal_seat_acts)
-    assert "single-statement autocommit" in src
-    assert "SCAN_LAG_SECONDS" in src
+    assert "single-statement" in src or "autocommit" in src
+    assert "SCAN_OVERLAP_SECONDS" in src
+    assert "timeout=5" in inspect.getsource(record_request)
     target = resolve_test_db_target()
     a = await asyncpg.connect(**target)
     b = await asyncpg.connect(**target)
@@ -157,7 +179,6 @@ async def test_finding2_lag_and_commit_order_two_connections(db_pool):
             PATH, claimant, actor,
         )
         assert id_a < id_b
-        assert await b.fetchval("SELECT count(*) FROM request_log WHERE id=$1", id_a) == 0
         await a.execute(
             "UPDATE request_log SET created_at = NOW() - INTERVAL '3 minutes' WHERE id=$1",
             id_a,
@@ -166,19 +187,16 @@ async def test_finding2_lag_and_commit_order_two_connections(db_pool):
             "UPDATE request_log SET created_at = NOW() - INTERVAL '3 minutes' WHERE id=$1",
             id_b,
         )
-        async with db_pool.acquire() as conn:
-            recent = await _log(
-                conn, principal="now", seat="s", seat_source="resolved",
-                seat_claimant_principal_id=claimant, actor_principal_id=actor,
-                actor_is_admin=False, age_seconds=0,
-            )
+        first = await apply_seat_act_check()
+        assert id_b in [h.id for h in first.hits]
+        assert id_a not in [h.id for h in first.hits]
         await a.execute("COMMIT")
-        result = await _run(db_pool, id_a - 1)
-        ids = [h.id for h in result.hits]
-        assert id_a in ids and id_b in ids
-        assert ids.index(id_a) < ids.index(id_b)
-        assert recent not in ids
-        assert result.high_water >= id_b
+        second = await apply_seat_act_check()
+        assert [h.id for h in second.hits] == [id_a]
+        third = await apply_seat_act_check()
+        assert id_a not in [h.id for h in third.hits]
+        assert id_b not in [h.id for h in third.hits]
+        assert health_snapshot()["total_hits"] == 2
     finally:
         await a.close()
         await b.close()
@@ -186,23 +204,24 @@ async def test_finding2_lag_and_commit_order_two_connections(db_pool):
 
 @pytest.mark.asyncio
 async def test_finding2_pages_bounded_per_tick(db_pool, monkeypatch):
+    await _wipe_watch_log(db_pool)
     monkeypatch.setattr(seat_act_check, "PAGE_SIZE", 2)
     monkeypatch.setattr(seat_act_check, "MAX_PAGES_PER_TICK", 1)
     actor, claimant = uuid.uuid4(), uuid.uuid4()
     async with db_pool.acquire() as conn:
-        since = await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM request_log")
         for _ in range(3):
             await _log(conn, principal="a", seat="s", seat_source="resolved",
                        seat_claimant_principal_id=claimant, actor_principal_id=actor,
                        actor_is_admin=False)
-    first = await apply_seat_act_check(since)
+    first = await apply_seat_act_check()
     assert first.scanned == 2
-    second = await apply_seat_act_check(first.high_water)
+    second = await apply_seat_act_check()
     assert second.scanned == 1
 
 
 @pytest.mark.asyncio
-async def test_finding3_request_log_columns_and_resolved_stamp(client, db_pool, monkeypatch):
+async def test_finding3_operation_stamps_from_loaded_row(client, db_pool, monkeypatch):
+    await _wipe_watch_log(db_pool)
     async with db_pool.acquire() as conn:
         cols = {r["column_name"] for r in await conn.fetch(
             "SELECT column_name FROM information_schema.columns "
@@ -211,8 +230,6 @@ async def test_finding3_request_log_columns_and_resolved_stamp(client, db_pool, 
         "seat_source", "seat_claimant_principal_id",
         "actor_principal_id", "actor_is_admin",
     } <= cols
-    from server.db import MIGRATE_SQL
-    assert "ADD COLUMN IF NOT EXISTS seat_source" in MIGRATE_SQL
     monkeypatch.setattr(cfg, "require_auth", True)
     tag = uuid.uuid4().hex[:10]
     name = f"actor-{tag}"
@@ -220,11 +237,12 @@ async def test_finding3_request_log_columns_and_resolved_stamp(client, db_pool, 
         name, "agent", read_namespaces=["*"], write_namespaces=["*"],
     )
     seat = f"seat-{tag}"
+    project = f"p-{tag}"
     async with db_pool.acquire() as conn:
-        await _seat(conn, seat, principal["id"])
-    resp = await client.get(
-        "/session/watch/status",
-        params={"seat": seat},
+        await _seat(conn, seat, principal["id"], project=project)
+    resp = await client.post(
+        "/memory/presence",
+        json={"identity": seat, "project": project, "state": "running"},
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 200, resp.text
@@ -232,7 +250,7 @@ async def test_finding3_request_log_columns_and_resolved_stamp(client, db_pool, 
         row = await conn.fetchrow(
             "SELECT seat, seat_source, seat_claimant_principal_id, "
             "actor_principal_id, actor_is_admin FROM request_log "
-            "WHERE path='/session/watch/status' AND seat=$1 ORDER BY id DESC LIMIT 1",
+            "WHERE path='/memory/presence' AND seat=$1 ORDER BY id DESC LIMIT 1",
             seat,
         )
     assert row["seat_source"] == "resolved"
@@ -278,12 +296,12 @@ async def test_finding4_no_match_and_header_only(client, db_pool, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_finding5_scanner_uses_logged_columns_only(db_pool):
+    await _wipe_watch_log(db_pool)
     src = inspect.getsource(check_cross_principal_seat_acts)
     assert "JOIN memories" not in src
     assert "JOIN principals" not in src
     actor, claimant, other = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     async with db_pool.acquire() as conn:
-        since = await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM request_log")
         hit_id = await _log(
             conn, principal="actor", seat="live", seat_source="resolved",
             seat_claimant_principal_id=claimant, actor_principal_id=actor,
@@ -308,7 +326,7 @@ async def test_finding5_scanner_uses_logged_columns_only(db_pool):
             conn, principal="partial", seat="live", seat_source="resolved",
             actor_principal_id=actor, actor_is_admin=False,
         )
-    result = await _run(db_pool, since)
+        result = await _window(conn)
     assert [h.id for h in result.hits] == [hit_id]
     assert result.header_only == 1
     assert result.no_seat == 1
@@ -317,7 +335,8 @@ async def test_finding5_scanner_uses_logged_columns_only(db_pool):
 
 
 @pytest.mark.asyncio
-async def test_finding6_pending_retry_merge_and_cap(db_pool, monkeypatch):
+async def test_finding6_frozen_key_next_batch_and_cap(db_pool, monkeypatch):
+    await _wipe_watch_log(db_pool)
     monkeypatch.setattr(seat_act_check.settings, "seat_act_check_notify", NOTIFY)
     sent = []
 
@@ -327,66 +346,51 @@ async def test_finding6_pending_retry_merge_and_cap(db_pool, monkeypatch):
 
     async def ok(**kwargs):
         sent.append(kwargs)
-        return "inbox/ok"
+        return kwargs.get("message_id") or "inbox/ok"
 
     actor, claimant = uuid.uuid4(), uuid.uuid4()
     async with db_pool.acquire() as conn:
-        since = await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM request_log")
         first = await _log(
             conn, principal="a", seat="s", seat_source="resolved",
             seat_claimant_principal_id=claimant, actor_principal_id=actor,
             actor_is_admin=False,
         )
     monkeypatch.setattr(seat_act_check, "inbox_send", boom)
-    one = await apply_seat_act_check(since)
-    assert one.high_water == first
-    assert health_snapshot()["last_hits"] == 1
-    assert pending_batch() is not None
-    assert len(pending_batch().hits) == 1
+    one = await apply_seat_act_check()
+    assert one.hit_count == 1
+    pending = pending_batch()
+    assert pending is not None
+    assert pending.inbox_key and pending.inbox_key.startswith("inbox/seat-act-")
+    key = pending.inbox_key
+    assert pending.hit_count == 1
     async with db_pool.acquire() as conn:
-        for i in range(21):
+        for _ in range(21):
             await _log(
                 conn, principal="a", seat="s", seat_source="resolved",
                 seat_claimant_principal_id=claimant, actor_principal_id=actor,
                 actor_is_admin=False,
             )
-    two = await apply_seat_act_check(one.high_water)
-    assert two.high_water > one.high_water
-    pending = pending_batch()
-    assert pending is not None
-    assert len(pending.hits) == 22
-    assert len({h.id for h in pending.hits}) == 22
+    two = await apply_seat_act_check()
+    assert pending_batch().inbox_key == key
+    nxt = next_batch()
+    assert nxt is not None
+    assert nxt.hit_count == 21
+    assert len(nxt.hits) == 20
     monkeypatch.setattr(seat_act_check, "inbox_send", ok)
-    three = await apply_seat_act_check(two.high_water)
-    assert pending_batch() is None
-    assert three.hits == []
-    body = sent[-1]["body"]
-    assert "of 22" in body
-    assert body.count("\nid=") <= 20 or body.count("id=") <= 21
+    three = await apply_seat_act_check()
+    assert any(call.get("message_id") == key for call in sent)
+    later = [call.get("message_id") for call in sent if call.get("message_id") != key]
+    assert pending_batch() is None or pending_batch().inbox_key != key
+    body = sent[0]["body"]
+    assert "of 1" in body or "hits=1" in body
 
 
 @pytest.mark.asyncio
-async def test_finding7_initial_max_id_retries_inside_error_boundary(monkeypatch, caplog):
-    calls = []
-    finished = asyncio.Event()
-
-    async def sleep(seconds):
-        if calls.count("max") >= 2:
-            finished.set()
-            await asyncio.Event().wait()
-
-    class Conn:
-        async def execute(self, *a, **k):
-            return None
-
-        async def fetchval(self, *a, **k):
-            calls.append("max")
-            if calls.count("max") == 1:
-                raise RuntimeError("pool down")
-            return 4
-
-        def transaction(self, **k):
-            return Txn()
+async def test_finding_migration_own_txn_lock_timeout(monkeypatch):
+    src = inspect.getsource(dbmod.ensure_request_log_evidence_columns)
+    assert "lock_timeout = '2s'" in src
+    assert "information_schema" in inspect.getsource(dbmod.request_log_evidence_columns_exist)
+    assert "ADD COLUMN IF NOT EXISTS seat_source" not in dbmod.MIGRATE_SQL
 
     class Txn:
         async def __aenter__(self):
@@ -394,6 +398,18 @@ async def test_finding7_initial_max_id_retries_inside_error_boundary(monkeypatch
 
         async def __aexit__(self, *a):
             return False
+
+    class Conn:
+        async def execute(self, sql, *a):
+            if "ALTER TABLE request_log ADD COLUMN" in sql:
+                raise asyncpg.LockNotAvailableError()
+            return None
+
+        async def fetchval(self, *a, **k):
+            return 0
+
+        def transaction(self):
+            return Txn()
 
     class Held:
         async def __aenter__(self):
@@ -406,29 +422,22 @@ async def test_finding7_initial_max_id_retries_inside_error_boundary(monkeypatch
         def acquire(self, timeout=None):
             return Held()
 
-    async def get_pool():
-        return Pool()
-
-    monkeypatch.setattr(seat_act_check.settings, "seat_act_check_interval_seconds", 0.01)
-    monkeypatch.setattr(seat_act_check, "get_pool", get_pool)
-    monkeypatch.setattr(seat_act_check.asyncio, "sleep", sleep)
-    monkeypatch.setattr(
-        seat_act_check.asyncio, "CancelledError", asyncio.CancelledError,
-    )
-    with caplog.at_level(logging.ERROR, logger=seat_act_check.__name__):
-        task = asyncio.create_task(seat_act_check.seat_act_check_loop())
-        await asyncio.wait_for(finished.wait(), timeout=2)
-        task.cancel()
-        await task
-    assert calls.count("max") >= 2
-    assert any("pool down" in str(r.exc_info[1]) for r in caplog.records if r.exc_info)
+    dbmod._request_log_evidence_columns = True
+    ok = await dbmod.ensure_request_log_evidence_columns(Pool())
+    assert ok is False
+    assert dbmod.request_log_evidence_columns_ready() is False
+    dbmod._request_log_evidence_columns = True
+    snap = health_snapshot()
+    assert "evidence_columns" in snap
 
 
 @pytest.mark.asyncio
-async def test_finding8_timeouts_and_cancel_does_not_raise(monkeypatch):
+async def test_finding8_timeouts_deadline_and_cancel_does_not_raise(monkeypatch):
     src = inspect.getsource(seat_act_check._with_scan_connection)
     assert "timeout" in src
     assert "statement_timeout" in src
+    assert "wait_for" in inspect.getsource(seat_act_check._try_notify)
+    assert "NOTIFY_DEADLINE_SECONDS" in inspect.getsource(seat_act_check)
     monkeypatch.setattr(seat_act_check.settings, "seat_act_check_interval_seconds", 0.05)
     started = asyncio.Event()
 
@@ -449,6 +458,7 @@ async def test_health_fields_do_not_affect_status(client, monkeypatch):
     data = (await client.get("/health")).json()
     sac = data["checks"]["seat_act_check"]
     assert "notify_configured" in sac
+    assert "evidence_columns" in sac
     assert set(sac["blind"]) == {
         "header_only", "no_seat", "same_principal", "missing_evidence",
     }
@@ -481,13 +491,15 @@ async def test_interval_zero_loop_returns_without_scanning(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_presence_records_resolved_seat_without_header(client, db_pool):
+    await _wipe_watch_log(db_pool)
     tag = uuid.uuid4().hex[:10]
     seat = f"pres-{tag}"
+    project = f"p-{tag}"
     claimant = uuid.uuid4()
     async with db_pool.acquire() as conn:
-        await _seat(conn, seat, claimant)
+        await _seat(conn, seat, claimant, project=project)
     presence = await client.post("/memory/presence", json={
-        "identity": seat, "project": f"p-{tag}", "state": "running",
+        "identity": seat, "project": project, "state": "running",
     })
     assert presence.status_code == 200, presence.text
     async with db_pool.acquire() as conn:

@@ -12,6 +12,69 @@ logger = logging.getLogger(__name__)
 
 pool: asyncpg.Pool | None = None
 _role_mail_backlog_task: asyncio.Task[None] | None = None
+_request_log_evidence_columns = False
+
+REQUEST_LOG_EVIDENCE_COLUMNS = (
+    "seat_source",
+    "seat_claimant_principal_id",
+    "actor_principal_id",
+    "actor_is_admin",
+)
+
+
+def request_log_evidence_columns_ready() -> bool:
+    return _request_log_evidence_columns
+
+
+async def request_log_evidence_columns_exist(conn) -> bool:
+    n = await conn.fetchval(
+        """
+        SELECT COUNT(*) FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'request_log'
+          AND column_name = ANY($1::text[])
+        """,
+        list(REQUEST_LOG_EVIDENCE_COLUMNS),
+    )
+    return int(n or 0) == len(REQUEST_LOG_EVIDENCE_COLUMNS)
+
+
+async def ensure_request_log_evidence_columns(target_pool) -> bool:
+    """Add request_log evidence columns in their own lock_timeout transaction.
+
+    Skip the ALTER when the columns already exist. A lock timeout is logged
+    and startup continues; the next boot retries.
+    """
+    global _request_log_evidence_columns
+    try:
+        async with target_pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '2s'")
+                if await request_log_evidence_columns_exist(conn):
+                    _request_log_evidence_columns = True
+                    return True
+                await conn.execute("ALTER TABLE request_log ADD COLUMN seat_source TEXT")
+                await conn.execute(
+                    "ALTER TABLE request_log ADD COLUMN seat_claimant_principal_id UUID"
+                )
+                await conn.execute(
+                    "ALTER TABLE request_log ADD COLUMN actor_principal_id UUID"
+                )
+                await conn.execute(
+                    "ALTER TABLE request_log ADD COLUMN actor_is_admin BOOLEAN"
+                )
+        _request_log_evidence_columns = True
+        return True
+    except asyncpg.LockNotAvailableError:
+        logger.warning(
+            "request_log evidence columns ALTER skipped (lock timeout); "
+            "retry next boot"
+        )
+        _request_log_evidence_columns = False
+        return False
+    except Exception:
+        logger.exception("request_log evidence columns ALTER failed; retry next boot")
+        _request_log_evidence_columns = False
+        return False
 
 
 class StandbyPool:
@@ -406,10 +469,6 @@ ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS project TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS principal_key TEXT;
-ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT;
-ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_claimant_principal_id UUID;
-ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID;
-ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN;
 CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at);
 DO $$
@@ -815,6 +874,7 @@ async def init_pool() -> asyncpg.Pool:
         async with primary_pool.acquire() as conn, conn.transaction():
             await conn.execute(SCHEMA_SQL)
             await conn.execute(_render_migrate_sql())
+        await ensure_request_log_evidence_columns(primary_pool)
         try:
             async with primary_pool.acquire() as conn, conn.transaction():
                 await conn.execute("SET LOCAL lock_timeout = '250ms'")

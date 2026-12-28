@@ -77,7 +77,6 @@ from server.services.identity import (
     validate_listen_set,
 )
 from server.services.session_registry import SEAT_SCOPE, unknown_root_advisories
-from server.services.seat_act_check import stamp_seat_act_evidence
 from server.services.inbox_guidance import (
     ack_guidance,
     archive_guidance,
@@ -2119,7 +2118,6 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
     # own liveness — a participant the roster could only show as deaf.
     principal = get_current_principal(request)
     check_namespace_access(principal, INBOX_NAMESPACE, "read")
-    await stamp_seat_act_evidence(request, req.identity)
     try:
         if req.farewell:
             # The watcher OBSERVED the session's process exit. Checked before

@@ -2,26 +2,21 @@
 
 Until SESSION-WATCH-ISOLATION-1 ships, /session/watch/* and /memory/presence
 can be called by a principal that is not the seat's recorded claimant. The
-ROUTE records evidence when the request happens; this module's scanner only
-compares logged columns. It is not a fix. Never infer a provider from a seat
-name.
+OPERATION reports evidence from the seat row it already loaded; this module's
+scanner only compares logged columns. It is not a fix. Never infer a provider
+from a seat name.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from server.config import settings
-from server.db import get_pool
-from server.request_logging import set_resolved_seat
-from server.services.memory_service import (
-    INBOX_NAMESPACE,
-    SEAT_USER_ID,
-    inbox_send,
-)
-from server.services.session_registry import SEAT_SCOPE
+from server.db import get_pool, request_log_evidence_columns_ready
+from server.services.memory_service import inbox_send
 
 logger = logging.getLogger(__name__)
 
@@ -34,15 +29,18 @@ WATCH_AND_PRESENCE_PATHS = (
 )
 
 SYSTEM_SENDER = "system:seat-act-check"
-# request_log rows are single-statement autocommit inserts, so a lower id
-# cannot commit more than SCAN_LAG_SECONDS late. The scanner therefore only
-# reads rows older than this lag, in id order.
+# request_log inserts are one statement under statement_timeout (5s), so no
+# writer lives longer than SCAN_OVERLAP_SECONDS. Each tick therefore rescans
+# created_at from (last_frontier - overlap) to (now - lag) and dedupes on id.
 SCAN_LAG_SECONDS = 120
+SCAN_OVERLAP_SECONDS = 600
 PAGE_SIZE = 1000
 MAX_PAGES_PER_TICK = 8
 ACQUIRE_TIMEOUT_SECONDS = 5
 STATEMENT_TIMEOUT_MS = 5000
 NOTIFY_HIT_LIMIT = 20
+NOTIFY_DEADLINE_SECONDS = 10
+NOTIFY_ATTEMPTS_PER_TICK = 2
 
 
 @dataclass
@@ -77,12 +75,16 @@ class SeatActHit:
 @dataclass
 class SeatActCheckResult:
     hits: list[SeatActHit] = field(default_factory=list)
+    hit_count: int = 0
     scanned: int = 0
     no_seat: int = 0
     header_only: int = 0
     same_principal: int = 0
     missing_evidence: int = 0
-    high_water: int = 0
+    inbox_key: str | None = None
+    window_end: datetime | None = None
+    last_id: int = 0
+    observed: list[tuple[int, datetime]] = field(default_factory=list)
 
 
 _health: dict = {
@@ -97,6 +99,10 @@ _health: dict = {
     },
 }
 _pending: SeatActCheckResult | None = None
+_next_batch: SeatActCheckResult | None = None
+_frontier: datetime | None = None
+_seen_ids: dict[int, datetime] = {}
+_batch_seq = 0
 
 
 def notify_configured(address: str | None = None) -> bool:
@@ -113,13 +119,14 @@ def health_snapshot() -> dict:
         "interval_seconds": interval,
         "blind": dict(_health["blind"]),
         "notify_configured": notify_configured(),
+        "evidence_columns": request_log_evidence_columns_ready(),
         "enabled": interval > 0,
     }
 
 
 def reset_health() -> None:
     """Test helper — process-global counters otherwise leak across cases."""
-    global _pending
+    global _pending, _next_batch, _frontier, _batch_seq
     _health["last_run_at"] = None
     _health["last_hits"] = 0
     _health["total_hits"] = 0
@@ -127,43 +134,18 @@ def reset_health() -> None:
         "header_only": 0, "no_seat": 0, "same_principal": 0, "missing_evidence": 0,
     }
     _pending = None
+    _next_batch = None
+    _frontier = None
+    _seen_ids.clear()
+    _batch_seq = 0
 
 
 def pending_batch() -> SeatActCheckResult | None:
     return _pending
 
 
-async def load_seat_act_evidence(seat: str | None) -> tuple[str, str | None] | None:
-    """Load the seat row the route named. None if it does not exist."""
-    name = (seat or "").strip()
-    if not name:
-        return None
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT key, metadata->>'claimant_principal_id' AS claimant_id
-            FROM memories
-            WHERE namespace = $1 AND scope = $2 AND user_id = $3
-              AND key = $4
-            LIMIT 1
-            """,
-            INBOX_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, f"seat/{name}",
-        )
-    if row is None:
-        return None
-    canonical = row["key"].removeprefix("seat/")
-    claimant = row["claimant_id"] or None
-    return canonical, claimant
-
-
-async def stamp_seat_act_evidence(request, seat: str | None) -> None:
-    """Record resolved-seat evidence only when a seat row was loaded."""
-    found = await load_seat_act_evidence(seat)
-    if found is None:
-        return
-    canonical, claimant_id = found
-    set_resolved_seat(request, canonical, claimant_principal_id=claimant_id)
+def next_batch() -> SeatActCheckResult | None:
+    return _next_batch
 
 
 def _classify(row) -> str:
@@ -186,63 +168,74 @@ def _classify(row) -> str:
     return "missing_evidence"
 
 
+def _hit_from_row(row) -> SeatActHit:
+    return SeatActHit(
+        id=row["id"],
+        created_at=row["created_at"],
+        path=row["path"],
+        principal=row["principal"],
+        seat=row["seat"],
+        claimant=str(row["seat_claimant_principal_id"]),
+        status=row["status"],
+        actor_principal_id=(
+            str(row["actor_principal_id"])
+            if row["actor_principal_id"] is not None else None
+        ),
+        seat_claimant_principal_id=(
+            str(row["seat_claimant_principal_id"])
+            if row["seat_claimant_principal_id"] is not None else None
+        ),
+    )
+
+
 async def check_cross_principal_seat_acts(
     conn,
-    since_id: int,
     *,
+    window_start: datetime,
+    window_end: datetime,
+    after_id: int = 0,
+    seen_ids: set[int] | None = None,
     page_size: int | None = None,
 ) -> SeatActCheckResult:
     """Compare logged actor vs logged claimant. No join to live seat rows.
 
-    Assumption: request_log rows are single-statement autocommit inserts, so a
-    lower id cannot commit more than SCAN_LAG_SECONDS late.
+    Assumption: the request_log insert is one autocommit statement under
+    statement_timeout, so no writer lives longer than SCAN_OVERLAP_SECONDS.
     """
-    result = SeatActCheckResult(high_water=since_id)
+    result = SeatActCheckResult(window_end=window_end)
     if page_size is None:
         page_size = PAGE_SIZE
+    skip = list(seen_ids or ())
     rows = await conn.fetch(
         """
         SELECT id, created_at, path, principal, seat, status,
                seat_source, seat_claimant_principal_id, actor_principal_id,
                actor_is_admin
         FROM request_log
-        WHERE id > $1
-          AND created_at < NOW() - make_interval(secs => $2)
-          AND path = ANY($3::text[])
+        WHERE created_at >= $1
+          AND created_at < $2
+          AND id > $3
+          AND NOT (id = ANY($4::bigint[]))
+          AND path = ANY($5::text[])
         ORDER BY id
-        LIMIT $4
+        LIMIT $6
         """,
-        since_id,
-        SCAN_LAG_SECONDS,
+        window_start,
+        window_end,
+        after_id,
+        skip,
         list(WATCH_AND_PRESENCE_PATHS),
         page_size,
     )
     result.scanned = len(rows)
     if rows:
-        result.high_water = rows[-1]["id"]
+        result.last_id = rows[-1]["id"]
+        result.observed = [(row["id"], row["created_at"]) for row in rows]
     hits: list[SeatActHit] = []
     for row in rows:
         kind = _classify(row)
         if kind == "hit":
-            hits.append(
-                SeatActHit(
-                    id=row["id"],
-                    created_at=row["created_at"],
-                    path=row["path"],
-                    principal=row["principal"],
-                    seat=row["seat"],
-                    claimant=str(row["seat_claimant_principal_id"]),
-                    status=row["status"],
-                    actor_principal_id=(
-                        str(row["actor_principal_id"])
-                        if row["actor_principal_id"] is not None else None
-                    ),
-                    seat_claimant_principal_id=(
-                        str(row["seat_claimant_principal_id"])
-                        if row["seat_claimant_principal_id"] is not None else None
-                    ),
-                )
-            )
+            hits.append(_hit_from_row(row))
         elif kind == "header_only":
             result.header_only += 1
         elif kind == "no_seat":
@@ -252,18 +245,14 @@ async def check_cross_principal_seat_acts(
         elif kind == "missing_evidence":
             result.missing_evidence += 1
     result.hits = hits
+    result.hit_count = len(hits)
     return result
-
-
-async def max_request_log_id(conn) -> int:
-    value = await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM request_log")
-    return int(value or 0)
 
 
 def _record_health(result: SeatActCheckResult) -> None:
     _health["last_run_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    _health["last_hits"] = len(result.hits)
-    _health["total_hits"] = int(_health["total_hits"]) + len(result.hits)
+    _health["last_hits"] = result.hit_count
+    _health["total_hits"] = int(_health["total_hits"]) + result.hit_count
     _health["blind"] = {
         "header_only": result.header_only,
         "no_seat": result.no_seat,
@@ -272,41 +261,60 @@ def _record_health(result: SeatActCheckResult) -> None:
     }
 
 
-def _merge_pending(new: SeatActCheckResult) -> None:
-    global _pending
-    if _pending is None:
-        _pending = SeatActCheckResult(
-            hits=list(new.hits),
+def _freeze(result: SeatActCheckResult) -> SeatActCheckResult:
+    global _batch_seq
+    samples = list(result.hits[:NOTIFY_HIT_LIMIT])
+    _batch_seq += 1
+    first = samples[0].id if samples else 0
+    digest = hashlib.sha256(f"{first}:{_batch_seq}".encode()).hexdigest()[:16]
+    return SeatActCheckResult(
+        hits=samples,
+        hit_count=result.hit_count,
+        scanned=result.scanned,
+        no_seat=result.no_seat,
+        header_only=result.header_only,
+        same_principal=result.same_principal,
+        missing_evidence=result.missing_evidence,
+        inbox_key=f"inbox/seat-act-{digest}",
+        window_end=result.window_end,
+    )
+
+
+def _accumulate_next(new: SeatActCheckResult) -> None:
+    global _next_batch
+    if new.hit_count <= 0 and not new.hits:
+        return
+    if _next_batch is None:
+        _next_batch = SeatActCheckResult(
+            hits=list(new.hits[:NOTIFY_HIT_LIMIT]),
+            hit_count=new.hit_count,
             scanned=new.scanned,
             no_seat=new.no_seat,
             header_only=new.header_only,
             same_principal=new.same_principal,
             missing_evidence=new.missing_evidence,
-            high_water=new.high_water,
         )
         return
-    seen = {hit.id for hit in _pending.hits}
-    for hit in new.hits:
-        if hit.id not in seen:
-            _pending.hits.append(hit)
-            seen.add(hit.id)
-    _pending.scanned += new.scanned
-    _pending.no_seat += new.no_seat
-    _pending.header_only += new.header_only
-    _pending.same_principal += new.same_principal
-    _pending.missing_evidence += new.missing_evidence
-    _pending.high_water = max(_pending.high_water, new.high_water)
+    room = NOTIFY_HIT_LIMIT - len(_next_batch.hits)
+    if room > 0:
+        _next_batch.hits.extend(new.hits[:room])
+    _next_batch.hit_count += new.hit_count
+    _next_batch.scanned += new.scanned
+    _next_batch.no_seat += new.no_seat
+    _next_batch.header_only += new.header_only
+    _next_batch.same_principal += new.same_principal
+    _next_batch.missing_evidence += new.missing_evidence
 
 
 def _hit_body(result: SeatActCheckResult) -> str:
-    total = len(result.hits)
+    total = result.hit_count or len(result.hits)
     lines = [
         f"hits={total} scanned={result.scanned}",
         "blind: "
         f"header_only={result.header_only} no_seat={result.no_seat} "
         f"same_principal={result.same_principal} "
         f"missing_evidence={result.missing_evidence}",
-        f"showing={min(total, NOTIFY_HIT_LIMIT)} of {total}",
+        f"showing={min(len(result.hits), NOTIFY_HIT_LIMIT)} of {total}",
         "",
     ]
     for hit in result.hits[:NOTIFY_HIT_LIMIT]:
@@ -322,11 +330,11 @@ def _hit_body(result: SeatActCheckResult) -> str:
 
 
 async def notify_hits(result: SeatActCheckResult) -> str | None:
-    """One inbox message per batch, via the existing inbox_send path."""
+    """One inbox message per frozen batch; insert is idempotent on inbox_key."""
     if not notify_configured() or not result.hits:
         return None
     to = settings.seat_act_check_notify.strip()
-    n = len(result.hits)
+    n = result.hit_count or len(result.hits)
     return await inbox_send(
         to=to,
         body=_hit_body(result),
@@ -334,7 +342,20 @@ async def notify_hits(result: SeatActCheckResult) -> str | None:
         from_=SYSTEM_SENDER,
         from_principal=SYSTEM_SENDER,
         intent="action",
+        message_id=result.inbox_key,
     )
+
+
+async def _try_notify(batch: SeatActCheckResult) -> bool:
+    for _ in range(NOTIFY_ATTEMPTS_PER_TICK):
+        try:
+            await asyncio.wait_for(
+                notify_hits(batch), timeout=NOTIFY_DEADLINE_SECONDS,
+            )
+            return True
+        except Exception:
+            logger.exception("Seat-act check notify failed")
+    return False
 
 
 async def _with_scan_connection(handler):
@@ -345,11 +366,19 @@ async def _with_scan_connection(handler):
             return await handler(conn)
 
 
-async def _scan_pages(since_id: int) -> SeatActCheckResult:
-    combined = SeatActCheckResult(high_water=since_id)
+async def _scan_pages(window_start: datetime, window_end: datetime) -> SeatActCheckResult:
+    combined = SeatActCheckResult(window_end=window_end)
+    after_id = 0
+    seen = set(_seen_ids)
 
     async def page(conn):
-        return await check_cross_principal_seat_acts(conn, combined.high_water)
+        return await check_cross_principal_seat_acts(
+            conn,
+            window_start=window_start,
+            window_end=window_end,
+            after_id=after_id,
+            seen_ids=seen,
+        )
 
     for _ in range(MAX_PAGES_PER_TICK):
         chunk = await _with_scan_connection(page)
@@ -359,36 +388,48 @@ async def _scan_pages(since_id: int) -> SeatActCheckResult:
         combined.same_principal += chunk.same_principal
         combined.missing_evidence += chunk.missing_evidence
         combined.hits.extend(chunk.hits)
-        if chunk.high_water > combined.high_water:
-            combined.high_water = chunk.high_water
+        combined.observed.extend(chunk.observed)
+        if chunk.scanned == 0:
+            break
+        after_id = chunk.last_id
         if chunk.scanned < PAGE_SIZE:
             break
+    combined.hit_count = len(combined.hits)
     return combined
 
 
-async def _retry_pending() -> None:
-    global _pending
-    if _pending is None or not _pending.hits:
-        return
-    await notify_hits(_pending)
-    _pending = None
-
-
-async def apply_seat_act_check(since_id: int) -> SeatActCheckResult:
-    global _pending
-    try:
-        await _retry_pending()
-    except Exception:
-        logger.exception("Seat-act check notify retry failed")
-    result = await _scan_pages(since_id)
+async def apply_seat_act_check() -> SeatActCheckResult:
+    global _pending, _next_batch, _frontier
+    if not request_log_evidence_columns_ready():
+        return SeatActCheckResult()
+    if _pending is not None:
+        if await _try_notify(_pending):
+            _pending = None
+            if _next_batch is not None and _next_batch.hit_count:
+                _pending = _freeze(_next_batch)
+                _next_batch = None
+    now = datetime.now(timezone.utc)
+    window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
+    if _frontier is None:
+        window_start = window_end - timedelta(seconds=SCAN_OVERLAP_SECONDS)
+    else:
+        window_start = _frontier - timedelta(seconds=SCAN_OVERLAP_SECONDS)
+    stale = [i for i, ts in _seen_ids.items() if ts < window_start]
+    for i in stale:
+        del _seen_ids[i]
+    result = await _scan_pages(window_start, window_end)
+    for row_id, created_at in result.observed:
+        _seen_ids[row_id] = created_at
+    _frontier = window_end
     _record_health(result)
     if notify_configured() and result.hits:
-        _merge_pending(result)
-        try:
-            await notify_hits(_pending)
-            _pending = None
-        except Exception:
-            logger.exception("Seat-act check notify failed; will retry")
+        frozen = _freeze(result)
+        if _pending is None:
+            _pending = frozen
+            if await _try_notify(_pending):
+                _pending = None
+        else:
+            _accumulate_next(frozen)
     return result
 
 
@@ -401,12 +442,11 @@ def _warn_if_unconfigured() -> None:
 
 
 async def seat_act_check_loop() -> None:
-    """High-water is in-memory. Interval 0 disables. Failures are logged."""
+    """Frontier is in-memory. Interval 0 disables. Failures are logged."""
     if settings.seat_act_check_interval_seconds <= 0:
         logger.info("Seat-act check disabled (interval_seconds=0)")
         return
     _warn_if_unconfigured()
-    high_water = None
     try:
         while True:
             interval = settings.seat_act_check_interval_seconds
@@ -414,17 +454,7 @@ async def seat_act_check_loop() -> None:
                 logger.info("Seat-act check disabled (interval_seconds=0)")
                 return
             try:
-                if high_water is None:
-                    async def read_max(conn):
-                        return await max_request_log_id(conn)
-                    high_water = await _with_scan_connection(read_max)
-                    logger.info(
-                        "Seat-act check started (interval=%ss, from id=%s)",
-                        interval, high_water,
-                    )
-                else:
-                    result = await apply_seat_act_check(high_water)
-                    high_water = result.high_water
+                await apply_seat_act_check()
             except asyncio.CancelledError:
                 logger.info("Seat-act check cancelled")
                 return
@@ -438,3 +468,4 @@ async def seat_act_check_loop() -> None:
     except asyncio.CancelledError:
         logger.info("Seat-act check cancelled")
         return
+

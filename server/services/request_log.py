@@ -53,6 +53,8 @@ async def record_request(
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
+            # One autocommit INSERT; timeout bounds the writer so it cannot
+            # outlive the seat-act overlap window (SCAN_OVERLAP_SECONDS).
             await conn.execute(
                 """
                 INSERT INTO request_log
@@ -67,6 +69,7 @@ async def record_request(
                 via_public, machine, project, principal_key, seat,
                 seat_source, seat_claimant_principal_id, actor_principal_id,
                 actor_is_admin,
+                timeout=5,
             )
     except Exception:
         # Deliberately swallowed and logged, not re-raised. A failure to
