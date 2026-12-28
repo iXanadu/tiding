@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from enum import Enum
 
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -9,7 +10,56 @@ from pydantic import BaseModel
 from server.config import settings
 from server.db import get_pool
 
-_WIP_PREFIX = "wip/"
+WORKING_SCOPE = "working"
+
+
+class KeyFamily(Enum):
+    WIP = "wip/"
+    STARTUP = "startup/"
+    HANDOFF = "handoff/"
+    KNOWLEDGE = None
+
+
+WORKING_FAMILIES = tuple(family for family in KeyFamily if family.value is not None)
+
+# Phase 1 routes only wip/ to the writer. Startup and handoff are classified
+# as working state for inventory and cutover, and use person routing today.
+LEGACY_WRITER_FAMILY = KeyFamily.WIP
+
+
+def classify_project_key(key: str | None) -> KeyFamily:
+    normalized = (key or "").lower()
+    return next(
+        (family for family in WORKING_FAMILIES if normalized.startswith(family.value)),
+        KeyFamily.KNOWLEDGE,
+    )
+
+
+def working_key_predicate(
+    key_column: str = "key", *, families: tuple[KeyFamily, ...] = WORKING_FAMILIES,
+    normalize: bool = True,
+) -> str:
+    """Build SQL for a trusted column expression and the classifier's prefixes."""
+    # C case folding covers the ASCII prefixes independent of database locale.
+    key = f'lower({key_column} COLLATE "C")' if normalize else key_column
+    checks = " OR ".join(f"starts_with({key}, '{family.value}')" for family in families)
+    return f"COALESCE(({checks}), FALSE)"
+
+
+def reject_working_scope(scope: str | None) -> None:
+    if (scope or "").lower() == WORKING_SCOPE:
+        raise HTTPException(400, f"Scope '{WORKING_SCOPE}' is reserved for internal use.")
+
+
+# Use the same person expression in the authenticated resolver and reports.
+EFFECTIVE_PERSON_SQL = "COALESCE(person, name)"
+
+
+def person_partitions_sql(person_expr: str) -> str:
+    """Writer names for an effective person, including retired principals."""
+    return f"SELECT name FROM principals WHERE {EFFECTIVE_PERSON_SQL} = {person_expr}"
+
+
 LIVE_PROJECT_ROW = """(expires_at IS NULL OR expires_at > NOW())
     AND COALESCE(metadata->>'status', '') NOT IN ('superseded', 'deletion_requested')"""
 
@@ -19,31 +69,33 @@ def newest_project_row(preferred: str) -> str:
     return f"COALESCE(written_at, created_at) DESC, user_id = {preferred}::text DESC, user_id"
 
 
-
 @dataclass(frozen=True)
 class ProjectPartition:
     writer: str
     person: str
     readers: list[str]
-    key: str | None
+    family: KeyFamily
 
     @property
-    def is_wip(self) -> bool:
-        return self.key is not None and self.key.startswith(_WIP_PREFIX)
+    def writer_only(self) -> bool:
+        return self.family is LEGACY_WRITER_FAMILY
 
     @property
     def destination(self) -> str:
-        return self.writer if self.is_wip else self.person
+        return self.writer if self.writer_only else self.person
 
     @property
     def write_partitions(self) -> list[str]:
-        if self.is_wip or self.person == self.writer:
+        if self.writer_only or self.person == self.writer:
             return [self.destination]
         return [self.person, self.writer]
 
     def predicate(self, readers_param: str, writer_param: str) -> str:
-        """Apply the same WIP rule to exact and multi-key queries."""
-        return f"""CASE WHEN starts_with(key, '{_WIP_PREFIX}')
+        """Apply phase 1 routing over stored keys, which CRUD already normalizes."""
+        # Keep the existing routing even for non-normalized keys inserted by
+        # maintenance tools. Exact lookups already normalize before matching.
+        writer_key = working_key_predicate(families=(LEGACY_WRITER_FAMILY,), normalize=False)
+        return f"""CASE WHEN {writer_key}
                         THEN user_id = {writer_param}::text
                         ELSE user_id = ANY({readers_param}::text[])
                    END"""
@@ -59,15 +111,14 @@ async def project_partition(principal: dict | None, scope: str,
     pool = await get_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
+            f"""
             WITH subject AS (
-                SELECT name, COALESCE(person, name) AS effective_person
+                SELECT name, {EFFECTIVE_PERSON_SQL} AS effective_person
                 FROM principals WHERE id = $1 AND active
             )
             SELECT subject.*,
-                   ARRAY(SELECT name FROM principals
-                         WHERE COALESCE(person, name) = subject.effective_person
-                           AND name <> subject.effective_person) AS legacy
+                   ARRAY({person_partitions_sql("subject.effective_person")}
+                         AND name <> subject.effective_person) AS legacy
             FROM subject
             """,
             principal["id"],
@@ -76,7 +127,7 @@ async def project_partition(principal: dict | None, scope: str,
         raise HTTPException(401, "Project memory requires an active principal.")
     person = row["effective_person"]
     return ProjectPartition(row["name"], person, [person, *row["legacy"]],
-                            key.lower() if key else None)
+                            classify_project_key(key))
 
 
 def implicit_project_mutation(

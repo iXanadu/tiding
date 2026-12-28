@@ -53,6 +53,9 @@ async def databases(tmp_path, monkeypatch):
             INSERT INTO memories(namespace, key, value, embedding)
             VALUES ('test', 'inbox/old', E'line\\nnext', array_fill(1::real, ARRAY[768])),
                    ('test', 'other', 'plain', NULL);
+            INSERT INTO memories(namespace, key, scope, user_id, project, value, owner, metadata)
+            VALUES ('test', 'wip/current', 'working', '["writer","pm",1]', 'example',
+                    'working value', 'author', '{"status":"superseded"}');
             WITH p AS (INSERT INTO principals(name, type) VALUES ('old', 'agent') RETURNING id)
             INSERT INTO principal_aliases(principal_id, alias, source) SELECT id, 'old', 'test' FROM p;
         """)
@@ -123,7 +126,10 @@ async def test_backup_manifest(databases, tmp_path, outcome):
 
     assert backup.returncode == 0
     dump = Path(stdout.decode().splitlines()[-1])
-    restore = await asyncio.create_subprocess_exec("pg_restore", "--no-comments", "-e", "-d", target, dump)
+    restore = await asyncio.create_subprocess_exec(
+        "/bin/bash", SCRIPT.with_name("restore-db.sh"), "--env-file", tmp_path / "env",
+        "--file", dump, "--into", target,
+    )
     assert await restore.wait() == 0
     restored = await asyncpg.connect(database=target)
     try:
@@ -135,6 +141,13 @@ async def test_backup_manifest(databases, tmp_path, outcome):
                    (SELECT count(*) FROM principal_aliases) AS principal_aliases
             FROM memories
         """)
+        working = await restored.fetchrow("""
+            SELECT value, user_id, project, owner, metadata->>'status' AS status
+            FROM memories WHERE scope = 'working' AND key = 'wip/current'
+        """)
+        assert tuple(working) == (
+            "working value", '["writer","pm",1]', "example", "author", "superseded",
+        )
     finally:
         await restored.close()
     lines = dump.with_suffix(".manifest").read_text().splitlines()

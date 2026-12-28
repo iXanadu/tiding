@@ -41,6 +41,7 @@ from server.services.memory_service import (
     estate_transfer,
 )
 from server.services.principal_service import get_principal
+from server.services.project_partition import reject_working_scope
 from server.services import inbox_authz, mail_signal, seat_homes
 from server.services import address_roles, project_alias
 from server.services.admin_service import (
@@ -100,6 +101,7 @@ async def list_memories_endpoint(
     value_max_length: int = Query(200, ge=1, le=10000),
     _caller=Depends(admin_or_open),
 ):
+    reject_working_scope(scope)
     ns_list = [ns.strip() for ns in namespace.split(",") if ns.strip()] if namespace else None
     logger.debug(f"LIST ns={ns_list} scope={scope} prefix={key_prefix} search={search}")
     try:
@@ -138,6 +140,8 @@ async def update_memory_endpoint(
     req: MemoryUpdateRequest,
     _caller=Depends(admin_or_open),
 ):
+    reject_working_scope(req.scope)
+    reject_working_scope(req.new_scope)
     logger.debug(f"UPDATE ns={req.namespace} key={req.key} scope={req.scope}")
     # A non-admin principal that reaches this surface (enrichment mode) must
     # hold write access to BOTH the source namespace and any move target —
@@ -215,6 +219,7 @@ async def bulk_delete_endpoint(
     req: BulkDeleteRequest,
     _caller=Depends(admin_or_open),
 ):
+    reject_working_scope(req.scope)
     logger.debug(
         f"BULK DELETE ns={req.namespace} prefix={req.key_prefix} dry_run={req.dry_run}"
     )
@@ -378,6 +383,7 @@ async def deletion_queue_reject_endpoint(
     req: DeletionRejectRequest,
     _caller=Depends(admin_or_open),
 ):
+    reject_working_scope(req.scope)
     try:
         row = await deletion_queue_reject(
             namespace=req.namespace,

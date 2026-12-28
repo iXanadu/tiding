@@ -419,6 +419,7 @@ class MemoryFlagDeletionRequest(_ProjectAliasedRequest):
     """
     namespace: str
     key: str
+    # Only public data scopes are eligible for generic deletion requests.
     scope: str = Field(default="project", pattern="^(project|shared|user|machine)$")
     user_id: str = Field(default="default", max_length=MAX_ADDR)
     project: str | None = Field(default=None, max_length=MAX_ADDR)
@@ -1809,6 +1810,7 @@ class ProjectRelabelReverseRequest(BaseModel):
 
 class ProjectRename(BaseModel):
     from_project: str
+    scope: str = "project"
     key: str
     new_key: str
     user_id: str | None = None

@@ -230,3 +230,51 @@ async def test_a_persons_address_is_never_aliased(client, db_pool, names):
     finally:
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM principals WHERE name = $1", a)
+
+
+@pytest.mark.asyncio
+async def test_relabel_and_reverse_include_internal_working_scope(client, db_pool, names):
+    source, _, _, target = names
+    lane = '["writer","pm",1]'
+    await db_pool.execute(
+        """
+        INSERT INTO memories(namespace, scope, project, key, user_id, value, owner)
+        VALUES ('test', 'working', $1, 'wip/current', $3, 'source working', 'author-a'),
+               ('test', 'working', $2, 'wip/current', $3, 'target working', 'author-b'),
+               ('test', 'project', $1, 'wip/current', $3, 'legacy', 'author-a')
+        """,
+        source, target, lane,
+    )
+    dry = await _relabel(client, [source], target, dry_run=True)
+    assert dry["moved"] == {source: 2}
+    assert dry["renamed"] == [{
+        "from_project": source, "key": "wip/current",
+        "new_key": f"archive/{source}/wip/current", "user_id": lane, "scope": "working",
+    }]
+    assert await db_pool.fetchval("SELECT count(*) FROM memories WHERE project=$1", source) == 2
+    real = await _relabel(client, [source], target, dry_run=False)
+    assert real["renamed"] == dry["renamed"]
+
+    async def rows():
+        return {
+            tuple(row) for row in await db_pool.fetch(
+                "SELECT project, scope, key, user_id, value, owner FROM memories WHERE project IN ($1, $2)",
+                source, target,
+            )
+        }
+
+    assert await rows() == {
+        (target, "working", f"archive/{source}/wip/current", lane, "source working", "author-a"),
+        (target, "working", "wip/current", lane, "target working", "author-b"),
+        (target, "project", "wip/current", lane, "legacy", "author-a"),
+    }
+    reverse = await client.post("/admin/projects/relabel/reverse", json={
+        "source": source, "target": target,
+    })
+    assert reverse.status_code == 200, reverse.text
+    assert reverse.json()["restored"] == 2
+    assert await rows() == {
+        (source, "working", "wip/current", lane, "source working", "author-a"),
+        (target, "working", "wip/current", lane, "target working", "author-b"),
+        (source, "project", "wip/current", lane, "legacy", "author-a"),
+    }
