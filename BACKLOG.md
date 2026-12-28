@@ -692,12 +692,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   deliver mail for an email-style alias to the wrong principal. There is no
   open mail affected today. Closed by PRINCIPAL-RENAME-2 PR 2. Detail: project
   memory vuln/alias-domain-fold-misroute. · Status: OPEN · Root: inbox routing · Found: routing-impact preflight
-- **INBOX-PLAN-TEST-GENERIC-1** *(DEGRADING, found 2026-12-27)* The inbox
-  authz plan test (tests/test_inbox_authz_sql.py) EXPLAINs an outer prepared
-  statement, so it checks the plan with literal binds even under
-  force_generic_plan. It catches the known seq-scan regression, but not one
-  that appears only in the generic plan. Wanted: prepare the underlying SELECT
-  and EXPLAIN EXECUTE it. · Status: OPEN · Root: PRINCIPAL-RENAME-2 PR 1b · Found: runtime review
 - **SESSION-KEYS-SCOPE-LEFTOVER-1** *(DEGRADING, check 2026-12-24)* With
   session keys on, an occupancy that once had a child key keeps its bound
   marker, so a claim from a session outside the scope gets 409 on it, even
