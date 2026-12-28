@@ -611,6 +611,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **SEAT-AUTHZ-MODES-1** Seat-route authorization is only safe in
+  `inbox_authz_mode=enforce`; `report` and `off` still let one principal act
+  on another's seat. Production runs enforce. Fix: make seat authorization
+  independent of the inbox mode (always enforced), keep report/off for mail
+  only. Found: SESSION-WATCH-ISOLATION-1 review.
+- **PROC-PROBE-1** The bridge's process-identity probe has separate `ps`
+  fallbacks for arming and death checks; a sandbox that denies `ps` fails 4
+  bridge tests, and mixing backends could misread a live process as
+  replaced. Fix: one harness-neutral probe with a stable representation.
+
 - **SESSION-WATCH-ISOLATION-1** *(measured 2026-12-28)* DEGRADING
   (security). Some session routes do not fully isolate one principal from
   another. Exposure is internal only, and it blocks opening those routes on
