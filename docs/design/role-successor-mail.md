@@ -372,8 +372,13 @@ leave an invalid index behind. Inspect the startup warning and the
 `role_mail_indexes` object in `/health`. An operator must explicitly
 drop an invalid index concurrently before rerunning the script.
 History remains available if either index is missing or invalid.
-PostgreSQL then chooses a slower plan. Health reports degraded and sets
-`checks.role_mail_indexes` to false. Startup and mail access continue.
+PostgreSQL then chooses a slower plan. The primary reports degraded
+health and sets `checks.role_mail_indexes` to false. Startup and mail
+access continue. Standby reports the same index details and check using
+read-only catalog queries against the replica. Standby does not serve
+role history, so this check is informational there. Standby readiness
+continues to depend on its regular database, embedding, and freshness
+checks.
 
 ## Acceptance tests after design PASS
 

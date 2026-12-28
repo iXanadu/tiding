@@ -84,20 +84,22 @@ async def health():
         pool = await get_pool()
         async with pool.acquire() as conn:
             await conn.fetchval("SELECT 1")
-            if not settings.standby_mode:
-                role_indexes = await role_mail_index_status(conn)
+            role_indexes = await role_mail_index_status(conn)
         checks["postgres"] = True
     except Exception:
         if settings.standby_mode:
             raise
 
-    if not settings.standby_mode:
-        checks["role_mail_indexes"] = role_indexes is not None and all(
-            status == "valid" for status in role_indexes.values()
-        )
+    checks["role_mail_indexes"] = role_indexes is not None and all(
+        status == "valid" for status in role_indexes.values()
+    )
     checks["embeddings"] = await check_embeddings()
 
-    ok = all(checks.values())
+    # Standby reports its replica's indexes for operators, but only the
+    # primary serves role history and includes these indexes in readiness.
+    ok = checks["postgres"] and checks["embeddings"] and (
+        settings.standby_mode or checks["role_mail_indexes"]
+    )
     return {
         "status": "ok" if ok else "degraded",
         "checks": checks,
