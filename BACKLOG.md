@@ -1140,17 +1140,22 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
-- **ROLE-SUCCESSOR-MAIL-1** *(owner requirement 2026-12-28)* NEEDS-DECISION.
-  A successor in a role (for example a new PM on another model) cannot read
-  mail sent to or from its dead predecessor's seat. Today a dead seat's
-  address is readable only by its claimant principal, so access follows the
-  harness, not the role. Measured: get by id gives 403 inbox_party_required;
-  a listing refuses the address. Proposal: a read-only "role-successor" route
-  keyed by (project, server-assigned role), for a certified-dead predecessor
-  only, covering received and sent mail. Home: PROJECT-SILO-1 phase 2 PR 3
-  (role assignment). A launcher-asserted interim is possible. Awaits the
-  owner's go via admin.
-  · Status: OPEN (NEEDS-DECISION) · Root: seat-keyed mail authz · Found: owner
+- **ROLE-SUCCESSOR-MAIL-1** ★ *(owner GO 2026-12-28 10:22 AM ET: "If we're
+  gonna fix this we're gonna fix it." No copy, no patch.)* A successor in a
+  role (for example a new PM on another model) cannot read mail sent to or
+  from its dead predecessor's seat: access follows the harness principal,
+  not the role. Measured: get by id gives 403 inbox_party_required, and a
+  listing refuses the address.
+  FIX: server-assigned roles, set by an authorized launcher at grant and
+  keyed by (namespace, canonical project, person, role), never by model,
+  harness, provider or box. A role successor gets read-only, searchable,
+  dated history of its certified-dead predecessors' received and sent mail,
+  marked with the seat it was said to. It never arrives as unread mail or
+  as wakes. Same role and project only.
+  The app half belongs to the launcher integration, using the same key.
+  Design first, in parallel with PRINCIPAL-RENAME-2 2c. Open debate for the
+  owner: resolve/archive rights over predecessor mail.
+  · Status: IN-PROGRESS (design) · Root: seat-keyed mail authz · Found: owner
 
 - **GROUP-WAKE-1** *(measured 2026-09-25; owner chose **A** on 2026-10-07:
   "likely important once everything else is stable" — build after the
