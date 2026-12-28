@@ -23,6 +23,8 @@ import asyncpg
 import httpx
 import pytest
 
+from scripts.health_usable import health_usable
+
 from ._pg_guard import pg_port_error
 from .driver import ACCEPT_TOKEN
 
@@ -131,7 +133,7 @@ def accept_server():
             )
         try:
             r = httpx.get(f"{url}/health", timeout=2)
-            if r.status_code == 200 and r.json().get("status") == "ok":
+            if health_usable(r.status_code, r.json()):
                 break
         except Exception as e:  # noqa: BLE001 — boot poll
             last_err = e

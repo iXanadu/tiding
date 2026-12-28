@@ -134,3 +134,23 @@ def test_shell_health_probe_requires_direct_http_200(health_endpoint):
     assert requests == ["/health"]
     assert result.returncode == 1
     assert result.stdout.strip() == "HTTP 302"
+
+
+@pytest.mark.parametrize("payload,exit_code", [(DEGRADED, 0), (EMBEDDINGS_DOWN, 1)])
+def test_container_healthcheck_uses_shared_probe(health_endpoint, payload, exit_code):
+    url, replies, requests = health_endpoint
+    replies.append((200, payload))
+    dockerfile = (SCRIPTS.parent / "Dockerfile").read_text()
+    healthcheck = dockerfile.split("HEALTHCHECK ", 1)[1].splitlines()[1].strip()
+    python, script, endpoint = json.loads(healthcheck.removeprefix("CMD "))
+    assert (python, script, endpoint) == (
+        "python", "/app/scripts/health_usable.py", "http://127.0.0.1:8920/health",
+    )
+    assert f"COPY scripts/health_usable.py {script}" in dockerfile
+    assert "!scripts/health_usable.py" in (SCRIPTS.parent / ".dockerignore").read_text().splitlines()
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / Path(script).name), url + "/health"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert requests == ["/health"]
+    assert result.returncode == exit_code
