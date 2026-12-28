@@ -152,7 +152,7 @@ async def _no_farewell(monkeypatch, run):
 
 
 @pytest.mark.asyncio
-async def test_junk_lstart_never_farewells_on_primary_or_reask(monkeypatch):
+async def test_junk_lstart_never_farewells_on_primary(monkeypatch):
     junk_primary = [
         "  1 Wed Aug 13 14:52:42 202\n",
         "  1 this is not a timestamp\n",
@@ -163,41 +163,13 @@ async def test_junk_lstart_never_farewells_on_primary_or_reask(monkeypatch):
         assert identity.probe(1234) is identity.UNKNOWN
         assert ok is False and c.farewells == []
 
-    stable = _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", "")
-    for legacy_out in ("Wed Aug 13 14:52:42 202\n", "this is not a timestamp\n"):
-        monkeypatch.setattr(
-            identity.subprocess, "run",
-            _ps_run(stable, _ps(0, legacy_out, "")),
-        )
-        assert identity.probe(1234, stored="Wed Aug 13 10:52:42 2026") is identity.UNKNOWN
-        c = _Client()
-        ok = await iw._observe_exit_then_farewell(
-            c, (1234, "Wed Aug 13 10:52:42 2026"), "proj-claude-2@host",
-            "/tmp/proj", window=0.04, poll=0.005)
-        assert ok is False and c.farewells == []
-
-
 @pytest.mark.asyncio
-async def test_out_of_range_clock_never_farewells_on_primary_or_reask(monkeypatch):
+async def test_out_of_range_clock_never_farewells_on_primary(monkeypatch):
     ok, c = await _no_farewell(
         monkeypatch,
         lambda *a, **k: _ps(0, "  1 Wed Aug 13 99:99:99 2026\n", ""),
     )
     assert identity.probe(1234) is identity.UNKNOWN
-    assert ok is False and c.farewells == []
-
-    monkeypatch.setattr(
-        identity.subprocess, "run",
-        _ps_run(
-            _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", ""),
-            _ps(0, "Wed Aug 13 99:99:99 2026\n", ""),
-        ),
-    )
-    assert identity.probe(1234, stored="Wed Aug 13 10:52:42 2026") is identity.UNKNOWN
-    c = _Client()
-    ok = await iw._observe_exit_then_farewell(
-        c, (1234, "Wed Aug 13 10:52:42 2026"), "proj-claude-2@host",
-        "/tmp/proj", window=0.04, poll=0.005)
     assert ok is False and c.farewells == []
 
 
@@ -216,52 +188,55 @@ async def test_unicode_decode_error_is_unknown(monkeypatch):
     assert ok is False and c.farewells == []
 
 
-async def _legacy_observer(monkeypatch, stored, legacy_stdout, stable=None):
+def _c40e4f0_legacy_token(stdout: str) -> str | None:
+    parts = stdout.split()
+    if not parts:
+        return None
+    return " ".join(parts[:5])
+
+
+# Locale renderings used in this file. Historical tokens are join(split()[:5]).
+_LEGACY_PARITY_ROWS = (
+    ("Wed Aug 13 14:52:42 2026", "Wed Aug  13 14:52:42 2026\n"),
+    ("Wed Aug 13 14:52:42 2026", "Wed Aug 13 14:52:42 2026 extra field\n"),
+    ("lördag 5 december 2026 07:00:04", "lördag  5 december 2026 07:00:04 CET\n"),
+    ("Sa. 5 Dez 2026 07.00.04", "Sa. 5 Dez 2026 07.00.04 MEZ\n"),
+    ("Wed Aug 13 10:52:42 2026", "Fri Aug 15 05:00:00 2026\n"),
+)
+
+
+@pytest.mark.asyncio
+async def test_double_spaced_c_percent_c_is_same_as_historical_token(monkeypatch):
+    stored = "Wed Aug 13 14:52:42 2026"
     monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
     monkeypatch.setattr(
         identity.subprocess, "run",
         _ps_run(
-            stable or _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", ""),
-            _ps(0, legacy_stdout, ""),
+            _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", ""),
+            _ps(0, "Wed Aug  13 14:52:42 2026\n", ""),
         ),
     )
+    assert identity.process_is_gone(1234, stored) is False
     c = _Client()
     ok = await iw._observe_exit_then_farewell(
         c, (1234, stored), "proj-claude-2@host", "/tmp/proj",
-        window=2.0 if identity.process_is_gone(1234, stored) else 0.05,
-        poll=0.01 if identity.process_is_gone(1234, stored) else 0.005)
-    return ok, c
+        window=0.05, poll=0.005)
+    assert ok is False and c.farewells == []
 
 
-@pytest.mark.asyncio
-async def test_sv_FI_reuse_farewells_once(monkeypatch):
-    stored = "lördag  5 december 2026 07:00:04"
-    ok, c = await _legacy_observer(
-        monkeypatch, stored, "lördag  6 december 2026 08:11:04\n")
-    assert ok is True
-    assert len(c.farewells) == 1
-
-
-@pytest.mark.asyncio
-async def test_dotted_clock_reuse_farewells_once(monkeypatch):
-    stored = "Sa. 5 Dez 2026 07.00.04"
-    ok, c = await _legacy_observer(
-        monkeypatch, stored, "Sa. 6 Dez 2026 08.11.04\n")
-    assert ok is True
-    assert len(c.farewells) == 1
-
-
-@pytest.mark.asyncio
-async def test_legacy_same_locale_junk_is_unknown(monkeypatch):
-    stored = "lördag  5 december 2026 07:00:04"
-    for legacy_out in (
-        "lördag  5 december 202 07:00:04\n",
-        "this is not a timestamp\n",
-        "lördag  5 december 2026 99:99:99\n",
-    ):
-        ok, c = await _legacy_observer(monkeypatch, stored, legacy_out)
-        assert identity.probe(1234, stored=stored) is identity.UNKNOWN
-        assert ok is False and c.farewells == []
+def test_legacy_parity_matches_c40e4f0_join_of_first_five(monkeypatch):
+    stable = _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", "")
+    for stored, stdout in _LEGACY_PARITY_ROWS:
+        monkeypatch.setattr(
+            identity.subprocess, "run",
+            _ps_run(stable, _ps(0, stdout, "")),
+        )
+        token = _c40e4f0_legacy_token(stdout)
+        assert token is not None
+        result = identity.probe(1234, stored=stored)
+        assert isinstance(result, identity.Same)
+        assert result.legacy_token == token
+        assert identity.process_is_gone(1234, stored) is (token != stored)
 
 
 @pytest.mark.asyncio

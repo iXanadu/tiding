@@ -886,7 +886,6 @@ def test_lstart_validator_is_thread_local_and_stable():
     before = locale.setlocale(locale.LC_TIME)
     good = "Wed Aug 13 14:52:42 2026"
     bad = "Wed Aug 13 99:99:99 2026"
-    sv = "lördag  5 december 2026 07:00:04"
     results = []
     barrier = threading.Barrier(8)
 
@@ -894,10 +893,6 @@ def test_lstart_validator_is_thread_local_and_stable():
         barrier.wait()
         results.append(identity._valid_lstart(good, pinned=True))
         results.append(identity._valid_lstart(bad, pinned=True))
-        results.append(identity._shape_signature(good) == identity._shape_signature(
-            "Fri Aug 15 05:00:00 2026"))
-        results.append(identity._shape_signature(sv) == identity._shape_signature(
-            "lördag  6 december 2026 08:11:04"))
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for thread in threads:
@@ -905,7 +900,7 @@ def test_lstart_validator_is_thread_local_and_stable():
     for thread in threads:
         thread.join()
     assert locale.setlocale(locale.LC_TIME) == before
-    assert results == [True, False, True, True] * 8
+    assert results == [True, False] * 8
 
 
 # --- A discarded declaration must not be silent (2026-08-02) -------------

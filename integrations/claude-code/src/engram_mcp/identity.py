@@ -413,7 +413,6 @@ _PINNED_LSTART = re.compile(
     r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
     r"+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$"
 )
-_CLOCK_GROUP = re.compile(r"(?<!\d)(\d{1,2})([:.])(\d{2})\2(\d{2})(?!\d)")
 
 
 def _clock_in_range(hour: int, minute: int, second: int) -> bool:
@@ -431,43 +430,6 @@ def _valid_lstart(value: str, *, pinned: bool = True) -> bool:
         return False
     day, hour, minute, second, year = (int(match.group(i)) for i in (3, 4, 5, 6, 7))
     return 1 <= day <= 31 and _clock_in_range(hour, minute, second) and _year_in_range(year)
-
-
-def _shape_token(token: str) -> str:
-    """Digit runs D1/DN, letter runs A, other characters literal."""
-    pieces: list[str] = []
-    index = 0
-    while index < len(token):
-        char = token[index]
-        if char.isdigit():
-            end = index
-            while end < len(token) and token[end].isdigit():
-                end += 1
-            width = end - index
-            pieces.append("D1" if width <= 2 else f"D{width}")
-            index = end
-        elif char.isalpha():
-            end = index
-            while end < len(token) and token[end].isalpha():
-                end += 1
-            pieces.append("A")
-            index = end
-        else:
-            pieces.append(char)
-            index += 1
-    return "".join(pieces)
-
-
-def _shape_signature(value: str) -> str:
-    return " ".join(_shape_token(token) for token in value.split())
-
-
-def _clocks_in_range(value: str) -> bool:
-    for match in _CLOCK_GROUP.finditer(value):
-        hour, minute, second = (int(match.group(i)) for i in (1, 3, 4))
-        if not _clock_in_range(hour, minute, second):
-            return False
-    return True
 
 
 def _classify_ps(out) -> Same | Absent | Unknown:
@@ -500,23 +462,19 @@ def _classify_ps(out) -> Same | Absent | Unknown:
 
 
 def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
-    """Compare an unpinned ``lstart`` row to the stored token's own shape."""
+    """c40e4f0 comparison: ``' '.join(stdout.split()[:5])`` versus stored.
+
+    Gates: exit 0, empty stderr, and at least five fields. Then equal is Same
+    and not equal is reuse. No shape, regex, or clock check on this path.
+    """
     stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
     stderr = out.stderr if getattr(out, "stderr", None) is not None else ""
-    if out.returncode != 0:
+    if out.returncode != 0 or stderr != "":
         return UNKNOWN
-    if stderr != "":
+    parts = stdout.split()
+    if len(parts) < 5:
         return UNKNOWN
-    lines = [line for line in stdout.splitlines() if line.strip()]
-    if len(lines) != 1:
-        return UNKNOWN
-    token = lines[0].strip()
-    if token == stored:
-        return Same(ppid=0, token=token, legacy_token=token)
-    if _shape_signature(token) != _shape_signature(stored):
-        return UNKNOWN
-    if not _clocks_in_range(token):
-        return UNKNOWN
+    token = " ".join(parts[:5])
     return Same(ppid=0, token=token, legacy_token=token)
 
 
@@ -530,8 +488,9 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     Unknown never yields replaced, gone, or farewell.
 
     When ``stored`` is set and the stable token differs, the unpinned ``lstart``
-    re-ask is Same only if it is byte-equal to the stored token, and reuse
-    only if the shape signatures match and every clock-like group is in range.
+    re-ask uses c40e4f0's ``' '.join(split()[:5])`` compare: equal is Same,
+    not equal is reuse. Failed gates (nonzero exit, stderr, short stdout) are
+    Unknown.
     """
     try:
         return _probe(pid, stored)
