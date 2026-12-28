@@ -148,10 +148,9 @@ async def terminate(process):
 
 
 class App:
-    def __init__(self, db, port, directory):
+    def __init__(self, db, port, directory, seats_dir):
         self.directory = directory
-        self.seats_dir = directory / "seats"
-        self.seats_dir.mkdir(mode=0o700)
+        self.seats_dir = seats_dir
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.token = "engram_" + secrets.token_urlsafe(32)
@@ -645,7 +644,9 @@ async def run(args, report):
         report.update(baseline=git("rev-parse", BASELINE), candidate=candidate_ref)
         name = await stack.enter_async_context(database())
         port = free_port(args.port)
-        app = App(name, port, directory)
+        seats_dir = directory / "seats"
+        seats_dir.mkdir(mode=0o700)
+        app = App(name, port, directory, seats_dir)
         stack.push_async_callback(app.close)
         report.update(port=port, scratch_database=name, phase="baseline_boot")
         print("Booting baseline", file=sys.stderr, flush=True)
