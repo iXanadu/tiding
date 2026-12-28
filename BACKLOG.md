@@ -1536,8 +1536,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   remaining bridge traffic is sessions still on pre-2a bridges.
   SLICE 3 (2026-12-15): a held wait carrying the watcher's nonce renews its
   watch claim, so in-hold watch beats drop from 7 to 0 per 300 s hold.
-  Left: the heavy integration's half (its own ledger), a re-measure once
-  every session runs a current bridge.
+  RE-MEASURE 2026-12-28 (all bridges current): 67,428/day, −58% vs baseline;
+  80% still NOT met. Engram's remainder: the signal relay's ~12 s poll
+  (~7k/day) and bridge presence (~12k/day) → SLICE 4 IN-PROGRESS (signal
+  hold + presence renewed by the held wait). Detail in project memory
+  `backlog/perf-poll-1-remeasure-2026-12-28`. Left after 4: the heavy
+  integration's half (its own ledger).
   Cross-project: (c) needs the integration owner's half. ORDER:
   (a)+(b), then (c). The REMOTE-AGENT-1(i) skip that gated this was fixed
   2026-12-11; keep the commit watermark when (a) replaces the 2 s loop.
