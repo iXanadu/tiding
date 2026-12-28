@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 """Validate an owner-reviewed mapping of legacy grants and envelopes.
 
-The JSON manifest contains occupancies with id, project, person, role, seat,
-session_key, nonce, granted_at, certificate_id, certificate_revision and
-evidence_ref. Include host to validate qualified deliveries. Optional
-messages list objects with row_id, direction and evidence_ref. IDs are durable database IDs. Each reference must identify the
-trusted launcher record or owner's explicit mapping. Apply requires approval
-of the exact manifest digest. The default only validates and reports counts.
+Use role-mail-approval-page.py to review the JSON manifest. Apply requires
+an owner decision record bound to the exact manifest. The default validates
+the recorded evidence and reports the manifest hash and row outcomes.
 """
 
 import argparse
 import asyncio
 from datetime import datetime
-from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -22,6 +18,7 @@ import asyncpg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.role_mail_manifest import load_approval, load_manifest
 from server.config import settings
 from server.services import project_alias, session_credentials
 from server.services.audit_service import write_audit
@@ -110,7 +107,7 @@ async def validate(conn, entry):
     return occupancy, namespace, project, grant, death, certificate["metadata"]
 
 
-async def apply_entry(conn, entry, checked, digest, operator, approval):
+async def apply_entry(conn, entry, checked, digest, operator, approval, decision):
     occupancy, namespace, project, grant, death, certificate = checked
     args = (
         occupancy, namespace, project, entry["person"], entry["role"], entry["seat"],
@@ -152,6 +149,7 @@ async def apply_entry(conn, entry, checked, digest, operator, approval):
     if inserted or added:
         await write_audit(conn, "role_mail.backfill", None, {
             "operator": operator, "approval": approval, "manifest_sha256": digest,
+            "approval_decision": decision,
             "project": project, "occupancy": str(occupancy), "role": entry["role"],
             "evidence": entry["evidence_ref"], "envelopes_added": added,
             "envelope_evidence": [message["evidence_ref"] for message in entry.get("messages", [])],
@@ -159,52 +157,74 @@ async def apply_entry(conn, entry, checked, digest, operator, approval):
 
 
 async def run(args):
-    raw = args.manifest.read_bytes()
-    digest = sha256(raw).hexdigest()
-    if contains_raw_token(raw.decode()) or any(
-        contains_raw_token(value) for value in (args.operator, args.approval) if value
-    ):
-        raise SystemExit("Use evidence references without credential material.")
-    entries = json.loads(raw)
-    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
-        raise SystemExit("The manifest must be a JSON list of occupancy objects.")
-    if args.apply and (args.apply != digest or not args.approval or not args.operator):
-        raise SystemExit("Apply requires the exact manifest digest, owner approval reference and operator.")
+    try:
+        manifest = load_manifest(args.manifest)
+        approval = None
+        if args.apply is not None:
+            if args.apply != manifest.digest or not args.approval or not (args.operator or "").strip():
+                raise ValueError("Apply requires the exact manifest digest, owner approval record and operator.")
+            if contains_raw_token(args.operator):
+                raise ValueError("Use operator attribution without credential material.")
+            approval = load_approval(args.approval, manifest)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    outcomes = {}
+    selected = []
+    for entry in manifest.entries:
+        if approval is not None and entry.decision not in approval.yes:
+            outcomes[entry.number] = {"entry": entry.number, "status": "not_approved"}
+        elif entry.data.get("certificate_id") is None:
+            outcomes[entry.number] = {"entry": entry.number, "status": "certificate_required"}
+        else:
+            selected.append(entry)
+
+    if selected:
+        outcomes.update(await backfill(selected, manifest.digest, args.operator, approval))
+    results = [outcomes[entry.number] for entry in manifest.entries]
+    print(json.dumps({"manifest_sha256": manifest.digest, "results": results}, indent=2))
+    return int(any(item["status"] in ("invalid", "certificate_required") for item in results))
+
+
+async def backfill(entries, digest, operator, approval):
     conn = await asyncpg.connect(
         host=settings.db_host, port=settings.db_port, user=settings.db_user,
         password=settings.db_password, database=settings.db_name,
     )
-    outcomes = []
+    outcomes = {}
     try:
-        async with conn.transaction(readonly=not args.apply):
-            if args.apply:
+        async with conn.transaction(readonly=approval is None):
+            if approval is not None:
                 await project_alias.lock_role_project_rewrite(conn)
             async with project_alias.snapshot(conn):
-                if args.apply:
-                    for project in sorted({project_alias.canonical(entry["project"]) for entry in entries}):
+                if approval is not None:
+                    for project in sorted({project_alias.canonical(entry.data["project"]) for entry in entries}):
                         await session_credentials.lock_project(conn, project)
-                    await lock_names(conn, "seat", [entry["seat"] for entry in entries])
-                for index, entry in enumerate(entries, 1):
+                    await lock_names(conn, "seat", [entry.data["seat"] for entry in entries])
+                for entry in entries:
                     try:
                         async with conn.transaction():
-                            checked = await validate(conn, entry)
-                            if args.apply:
-                                await apply_entry(conn, entry, checked, digest, args.operator, args.approval)
+                            checked = await validate(conn, entry.data)
+                            if approval is not None:
+                                await apply_entry(
+                                    conn, entry.data, checked, digest, operator, approval.reference, entry.decision,
+                                )
                     except (KeyError, TypeError, ValueError):
-                        outcomes.append({"entry": index, "status": "invalid"})
+                        outcomes[entry.number] = {"entry": entry.number, "status": "invalid"}
                     else:
-                        outcomes.append({"id": entry["id"], "status": "applied" if args.apply else "eligible"})
+                        outcomes[entry.number] = {
+                            "id": entry.data["id"], "status": "applied" if approval is not None else "eligible",
+                        }
     finally:
         await conn.close()
-    print(json.dumps({"manifest_sha256": digest, "results": outcomes}, indent=2))
-    return int(any(item["status"] == "invalid" for item in outcomes))
+    return outcomes
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--apply", metavar="APPROVED_MANIFEST_SHA256")
-    parser.add_argument("--approval", help="Owner approval reference")
+    parser.add_argument("--approval", type=Path, metavar="APPROVAL_JSON", help="Recorded owner decisions")
     parser.add_argument("--operator", help="Operator attribution for the audit")
     return asyncio.run(run(parser.parse_args()))
 

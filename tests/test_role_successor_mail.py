@@ -443,7 +443,8 @@ async def test_certification_after_release_attaches_to_durable_occupancy(client,
     assert result.status_code == 200
     assert len(result.json()["items"]) == 1
 
-async def test_legacy_history_requires_approved_backfill(client, setup, db_pool, tmp_path):
+@pytest.mark.parametrize("certified", [True, False], ids=["certified-group", "flagged-row"])
+async def test_legacy_history_requires_approved_backfill(client, setup, db_pool, tmp_path, certified):
     _, parent = await setup.principal("legacy")
     fields = {"project": setup.project, "session_key": "legacy", "session_nonce": uuid4().hex}
     claim = await post(client, "/session/claim", parent, provider="example", **fields)
@@ -474,7 +475,7 @@ async def test_legacy_history_requires_approved_backfill(client, setup, db_pool,
         "id": str(uuid4()), "project": setup.project, "seat": seat, "session_key": fields["session_key"],
         "nonce": fields["session_nonce"], "person": f"{setup.project}-example-person", "role": "pm",
         "granted_at": grant_time.isoformat(), "certificate_id": certificate,
-        "certificate_revision": died_at, "evidence_ref": "example-launch-record",
+        "certificate_revision": died_at, "certified": certified, "evidence_ref": "example-launch-record",
         "messages": [{"row_id": envelope_id, "direction": "to", "evidence_ref": "example-delivery"}],
     }
     manifest = tmp_path / "approved.json"
@@ -489,8 +490,20 @@ async def test_legacy_history_requires_approved_backfill(client, setup, db_pool,
         "SELECT EXISTS (SELECT 1 FROM role_mail_occupancies WHERE id = $1::text::uuid)", entry["id"],
     )
     args.apply = sha256(manifest.read_bytes()).hexdigest()
-    args.approval = "example-approved-ref"
+    args.approval = tmp_path / "owner-approval.json"
     args.operator = "example-operator"
+    decision = "certified-1" if certified else "flagged-1"
+    approval = {
+        "reference": "example-approved-ref", "digest_prefix": args.apply[:8],
+        "manifest_sha256": args.apply, "decisions": {decision: "no"},
+    }
+    args.approval.write_text(json.dumps(approval))
+    assert await backfill.run(args) == 0
+    assert not await db_pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM role_mail_occupancies WHERE id = $1::text::uuid)", entry["id"],
+    )
+    approval["decisions"][decision] = "yes"
+    args.approval.write_text(json.dumps(approval))
     assert await backfill.run(args) == 0
     assert await backfill.run(args) == 0
     audit_rows = await db_pool.fetchval(
@@ -498,6 +511,10 @@ async def test_legacy_history_requires_approved_backfill(client, setup, db_pool,
         "AND detail::jsonb->>'occupancy' = $1", entry["id"],
     )
     assert audit_rows == 1
+    assert await db_pool.fetchval(
+        "SELECT detail::jsonb->>'approval_decision' FROM audit_log WHERE action = 'role_mail.backfill' "
+        "AND detail::jsonb->>'occupancy' = $1", entry["id"],
+    ) == decision
     after = await post(client, "/memory/role-history", reader, query="legacy message")
     assert [item["id"] for item in after.json()["items"]] == [message_id]
 

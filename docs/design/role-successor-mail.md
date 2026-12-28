@@ -354,13 +354,52 @@ The shared bridge reads capabilities from `GET /session/role-capabilities`.
 History reports the actual recipient of each stored envelope. It exposes
 the server's verified owner marker and the original seat attribution.
 
-`scripts/role-mail-backfill.py` consumes an explicit manifest. Run the
-default dry run against the intended database and submit its digest and
-evidence for owner review. Applying requires the exact digest, owner
-approval reference and operator attribution. The script uses explicit
-occupancy and envelope evidence, so older envelopes without such evidence
-remain unavailable. The launcher must export the relevant records for the
-operator to prepare the manifest.
+`scripts/role-mail-backfill.py` consumes a UTF-8 JSON manifest. Each row
+identifies an occupancy with `id` (UUID), `project`, `person`, `role`,
+`seat`, `session_key`, `nonce`, `granted_at` and `evidence_ref`. Use the
+canonical project name. Include `host` to validate qualified deliveries.
+The `messages` array identifies the exact envelopes with a numeric
+`row_id`, `direction` (`to` or `from`) and `evidence_ref`. An export may
+include the session's `harness`, `model`, and `ended_at`; message details
+may include `with_owner` (boolean), `sent_at`, `sender`, `recipients`,
+`subject` and `body`. Dates should include the time zone.
+
+Generate the owner review pages using only that manifest, and run the
+default dry run against the intended database to validate the evidence.
+
+```sh
+python scripts/role-mail-approval-page.py manifest.json review-pages
+python scripts/role-mail-backfill.py manifest.json
+```
+
+The generator creates a new private directory with one Markdown page per
+project. Each page shows the first eight characters of the SHA-256 of the
+manifest's exact bytes. Rows with a numeric `certificate_id` and a
+`certificate_revision` are grouped by project, person, and role. Set
+`certified: false` to flag a row for individual review. Rows missing the
+certificate pair are also flagged. A certified group has one decision
+line and each flagged row has its own.
+
+Record the owner's answers in a JSON file with `reference` (where the
+owner's decision was recorded), `digest_prefix` (the eight characters
+named by the owner), `manifest_sha256` (the full digest from the dry run),
+and `decisions` (a mapping of the page's decision IDs to `yes` or `no`).
+For example, `{"certified-1":"yes","flagged-2":"no"}` approves the
+certified group beginning at manifest row 1. Omitted decisions carry no
+approval. Apply the approved rows with the recorded answers and operator
+attribution.
+
+```sh
+python scripts/role-mail-backfill.py manifest.json --apply "$manifest_sha256" \
+  --approval recorded-approval.json --operator example-operator
+```
+
+Apply still verifies an exact death certificate for every selected
+occupancy. A flagged row needs its individual yes and matching
+certificate evidence. If a row lacks that evidence, obtain it through the
+usual certificate workflow, add it to the manifest and submit the new
+digest for approval. Older envelopes without explicit evidence remain
+unavailable.
 
 ## Inbox indexes at release
 
