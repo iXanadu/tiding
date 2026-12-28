@@ -36,7 +36,7 @@ build-backend = "setuptools.build_meta"
 include = ["server*"]
 
 [tool.setuptools.package-data]
-server = ["memories_indexes.sql"]
+server = ["memories_indexes.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

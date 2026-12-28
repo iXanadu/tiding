@@ -176,7 +176,7 @@ Set `ENGRAM_WARN_UNAUTHED=true` to log warnings for unauthenticated requests wit
 ```bash
 git clone https://github.com/iXanadu/tiding.git && cd tiding
 ./scripts/bootstrap-db.sh    # installs PostgreSQL 17 + pgvector (brew), creates the DB
-./scripts/install.sh         # python env, deps, .env, memories indexes, boot service
+./scripts/install.sh         # python env, deps, .env, boot service
 python3 scripts/health_usable.py http://localhost:8920/health
 ```
 
@@ -216,7 +216,6 @@ pip install -e ".[dev]"
 
 # Database
 createdb engram
-# (Tables and indexes are created automatically on first run)
 
 # Configuration
 cp .env.example .env
@@ -224,8 +223,11 @@ cp .env.example .env
 #   ENGRAM_DB_USER=your_username
 #   ENGRAM_DB_PASSWORD=
 
-# Run
+# Run the server once (schema is created; health is degraded until indexes exist)
 uvicorn server.main:app --port 8920   # loopback by default; see security posture before exposing
+# Then, in another shell, with the same .env:
+python scripts/memories-indexes.py
+# GET /health should then report status ok (postgres + embeddings + indexes)
 ```
 
 The embedding model (nomic-ai/nomic-embed-text-v1.5, ~520MB) is downloaded automatically on first start and cached in `~/.cache/huggingface/`. No external services required — embeddings run in-process, on CPU by default (`ENGRAM_EMBED_DEVICE` selects another device).
@@ -714,7 +716,7 @@ Any HTTP client can use engram. See [integrations/README.md](integrations/README
 Scripts for running engram as a system service:
 
 ```bash
-./scripts/install.sh    # Set up pyenv, deps, memories indexes, launchd/systemd service
+./scripts/install.sh    # Set up pyenv, deps, and launchd/systemd service
 ./scripts/start.sh      # Start the service
 ./scripts/stop.sh       # Stop the service
 ./scripts/restart.sh    # Restart the service

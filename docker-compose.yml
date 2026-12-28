@@ -1,4 +1,5 @@
 # One-command engram stack: `docker compose up -d` → server + database.
+#   Indexes:  docker compose --profile indexes run --rm indexes
 #   Health:   python3 scripts/health_usable.py http://localhost:8920/health
 #   First boot downloads the embedding model (~270MB) into the hf-cache
 #   volume — allow a few minutes once; every later boot is seconds.
@@ -31,8 +32,6 @@ services:
 
   engram:
     build: .
-    # Operator index build once the DB is up; idempotent on later starts.
-    command: ["sh", "-c", "python /app/scripts/memories-indexes.py && python -m server"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -46,6 +45,24 @@ services:
       - "127.0.0.1:8920:8920"
     volumes:
       - hf-cache:/home/engram/.cache/huggingface
+
+  # One-shot operator. Not started by `up`. After the server has created
+  # schema: docker compose --profile indexes run --rm indexes
+  indexes:
+    profiles: ["indexes"]
+    build: .
+    command: ["python", "/app/scripts/memories-indexes.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      engram:
+        condition: service_healthy
+    environment:
+      ENGRAM_DB_HOST: postgres
+      ENGRAM_DB_PORT: "5432"
+      ENGRAM_DB_NAME: engram
+      ENGRAM_DB_USER: engram
+      ENGRAM_DB_PASSWORD: engram
 
 volumes:
   pgdata:

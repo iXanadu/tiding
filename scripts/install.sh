@@ -108,13 +108,6 @@ echo "Running preflight self-check..."
 (cd "$APP_DIR" && "$VENV_PYTHON" -m server.preflight) || \
     echo "NOTE: preflight reported issues above — resolve them before/at start (start.sh will gate)."
 
-echo "Applying memories indexes (CREATE INDEX CONCURRENTLY; once per install)..."
-(cd "$APP_DIR" && "$VENV_PYTHON" "$SCRIPT_DIR/memories-indexes.py") || {
-    echo "ERROR: memories indexes failed. Re-run: $VENV_PYTHON $SCRIPT_DIR/memories-indexes.py"
-    echo "       Raw psql of the SQL resource is unsupported."
-    exit 1
-}
-
 # NOTE: engram's installer deliberately does NOT touch ~/.claude/CLAUDE.md or
 # any other provider-global agent config. Wiring engram into an agent's global
 # instructions is the operator's call — see docs/getting-started.md and
@@ -215,7 +208,8 @@ PLIST
     echo ""
     echo "Next steps:"
     echo "  1. Edit .env with your database credentials"
-    echo "  2. Start: ./scripts/start.sh"
+    echo "  2. Start: ./scripts/start.sh   # boots degraded until indexes exist"
+    echo "  3. Apply memories indexes: $VENV_PYTHON $SCRIPT_DIR/memories-indexes.py"
 
 elif [[ "$(uname)" == "Linux" ]]; then
     # Linux: systemd
@@ -267,7 +261,8 @@ SERVICE
     echo ""
     echo "Next steps:"
     echo "  1. Edit .env with your database credentials"
-    echo "  2. sudo systemctl enable --now engram"
+    echo "  2. sudo systemctl enable --now engram   # boots degraded until indexes exist"
+    echo "  3. Apply memories indexes: $VENV_PYTHON $SCRIPT_DIR/memories-indexes.py"
 
 else
     echo "ERROR: Unsupported platform: $(uname)"

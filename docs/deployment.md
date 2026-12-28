@@ -18,10 +18,12 @@ every path from wherever the repo actually sits — it writes the service
 definition (launchd plist on macOS, systemd unit on Linux) with *your* clone's
 absolute paths. Clone to `~/code/engram`, `/srv/engram`, wherever.
 
-`install.sh` runs `scripts/memories-indexes.py` once (the only supported
-index operator: `CREATE INDEX CONCURRENTLY`, advisory lock, mismatch
-repair). Startup never builds memories indexes. Do not `psql -f` the
-packaged SQL.
+Start the server once so it can create schema (health is degraded while
+indexes are missing), then run `scripts/memories-indexes.py` (the only
+supported index operator). `install.sh` documents that order; `start.sh`
+runs the operator after the server is usable. Docker: `docker compose up -d`
+boots the server only; `docker compose --profile indexes run --rm indexes`
+applies indexes. Startup never CREATE/DROP memories indexes.
 
 You'll see `/opt/srv/engram` in examples and in the static templates
 (`launchd/com.engram.plist`, `systemd/engram.service`). That is a

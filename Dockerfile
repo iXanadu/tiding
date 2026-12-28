@@ -27,9 +27,10 @@ RUN useradd -u 10001 -m engram && mkdir -p /home/engram/.cache/huggingface \
     && chown -R engram /home/engram/.cache
 ENV HF_HOME=/home/engram/.cache/huggingface
 COPY scripts/health_usable.py /app/scripts/health_usable.py
-# Memories indexes are not created at server startup. Once per fresh
-# database, after Postgres is up: python /app/scripts/memories-indexes.py
-# (the only supported operator; raw psql of the packaged SQL is unsupported).
+# Memories indexes are not created at server startup. After the server has
+# booted once (degraded): python /app/scripts/memories-indexes.py
+# Compose: docker compose --profile indexes run --rm indexes
+# Raw psql of the packaged spec is unsupported.
 COPY scripts/memories-indexes.py /app/scripts/memories-indexes.py
 USER engram
 
