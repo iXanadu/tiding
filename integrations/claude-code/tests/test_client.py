@@ -240,3 +240,26 @@ async def test_omitted_provider_on_client_requests(mock_api, client):
     assert [json.loads(route.calls.last.request.content)["provider"] for route in (claim, beat)] == [
         "unknown", "unknown",
     ]
+
+
+async def test_role_grant_requires_echo_from_old_server(mock_api, client):
+    mock_api.post("/session/claim").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "seat": "example-seat"})
+    )
+    with pytest.raises(ValueError, match="role grant"):
+        await client.session_claim(
+            "slot", "example", session_nonce="process-nonce",
+            assigned_role="pm", holder_key_name="pending-child",
+        )
+
+
+async def test_role_history_forwards_cursor_and_filters(mock_api, client):
+    route = mock_api.post("/memory/role-history").mock(
+        return_value=httpx.Response(200, json={"items": [], "next_cursor": None})
+    )
+    assert await client.role_history(query="example", cursor="next", limit=3) == {
+        "items": [], "next_cursor": None,
+    }
+    assert json.loads(route.calls.last.request.content) == {
+        "query": "example", "cursor": "next", "limit": 3,
+    }
