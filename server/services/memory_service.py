@@ -25,7 +25,7 @@ from fastapi import HTTPException
 
 from server.services import project_alias, role_mail
 from server.config import settings
-from server.db import get_pool
+from server.db import clear_stale_role_mail_heads, get_pool
 from server.embeddings import embed
 from server.models import InboxMessage, MemoryItem, SenderBinding
 from server.services.display_names import display_address
@@ -1603,9 +1603,12 @@ async def inbox_send(
 
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        if settings.session_keys == "on" or (authz and authz.checking):
-            await lock_names(conn, "seat", [to.partition("@")[0]])
         if settings.session_keys == "on":
+            seats = [to.partition("@")[0]]
+            if sender_binding and sender_binding.get("from_child_key_id"):
+                seats.append(sender_binding["from_seat"])
+            await lock_names(conn, "seat", seats)
+            await clear_stale_role_mail_heads(conn, INBOX_NAMESPACE, seats)
             recipient = await role_mail.recipient_assignment(conn, INBOX_NAMESPACE, to)
             if recipient:
                 metadata["recipient_role_occupancy_id"] = str(recipient)
@@ -1613,6 +1616,8 @@ async def inbox_send(
                 sender_occupancy = await role_mail.sender_assignment(conn, INBOX_NAMESPACE, sender_binding)
                 if sender_occupancy:
                     metadata["sender_role_occupancy_id"] = str(sender_occupancy)
+        elif authz and authz.checking:
+            await lock_names(conn, "seat", [to.partition("@")[0]])
         if supersedes and authz and authz.checking:
             sender = await conn.fetchrow(
                 """

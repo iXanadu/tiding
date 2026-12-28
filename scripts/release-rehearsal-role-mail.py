@@ -191,6 +191,10 @@ class App:
         return {
             "health": response.json(), "ready_ms": 1000 * (perf_counter() - start), **timings,
             "index_warning": any("Role mail index" in line and "is invalid" in line for line in lines),
+            "reconciled_heads": next(
+                (int(line.split("Role mail reconciliation cleared ")[1].split()[0])
+                 for line in lines if "Role mail reconciliation cleared " in line), 0,
+            ),
         }
 
     async def stop(self):
@@ -546,7 +550,7 @@ async def role_path(app, launcher, machine):
         return claim, response["seat"], pending["raw_token"]
 
     predecessor, seat, _ = await grant("role-first", "pm")
-    await app.request("POST", "/memory/send", json={"to": seat, "body": "Synthetic PM handoff"})
+    sent = await app.request("POST", "/memory/send", json={"to": seat, "body": "Synthetic PM handoff"})
     await app.request("POST", "/session/death", machine, json={
         **predecessor, "seat": seat, "died_at": datetime.now(timezone.utc).isoformat(),
     })
@@ -558,7 +562,50 @@ async def role_path(app, launcher, machine):
     denied = await app.request("POST", "/memory/role-history", worker, status=403, json={})
     if denied["detail"]["code"] != "role_history_disabled":
         raise RuntimeError("Wrong worker refusal")
-    return {"seat": worker_seat, "fields": worker_fields, "token": worker}
+    await app.request("POST", f"/memory/inbox/{sent['id']}/resolve", json={"reader_identity": seat})
+    return (
+        {"seat": worker_seat, "fields": worker_fields, "token": worker},
+        {"seat": seat, "prior_message": sent["id"], "successor": successor},
+    )
+
+
+async def role_head(conn, seat):
+    return await conn.fetchval(
+        "SELECT role_occupancy_id FROM seat_claimants WHERE namespace = $1 AND project = $2 AND seat = $3",
+        NS, PROJECT, seat,
+    )
+
+
+async def rollback_turnover(app, conn, machine, turnover):
+    prior = await role_head(conn, turnover["seat"])
+    if prior is None:
+        raise RuntimeError("Missing original role head before turnover")
+    reused = await app.request("POST", "/session/claim", machine, json={
+        **fields("rollback-turnover"),
+        "preferred_seat": turnover["seat"], "assigned_by": "launcher",
+    })
+    if reused["seat"] != turnover["seat"] or "assigned_role" in reused:
+        raise RuntimeError("Rollback did not reuse the exact address as an ordinary claim")
+    if await role_head(conn, turnover["seat"]) != prior:
+        raise RuntimeError("Rollback did not preserve the legacy head fixture")
+
+
+async def verify_turnover(app, conn, turnover):
+    if await role_head(conn, turnover["seat"]) is not None:
+        raise RuntimeError("Forward reconciliation kept an outdated role head")
+    sent = await app.request("POST", "/memory/send", json={
+        "to": turnover["seat"], "body": "Synthetic mail to the replacement",
+    })
+    stamped = await conn.fetchval(
+        "SELECT metadata->>'recipient_role_occupancy_id' FROM memories "
+        "WHERE namespace = $1 AND scope = 'inbox' AND key = $2",
+        NS, sent["id"],
+    )
+    if stamped is not None:
+        raise RuntimeError("Replacement mail acquired an outdated role stamp")
+    history = await app.request("POST", "/memory/role-history", turnover["successor"], json={})
+    if [item["id"] for item in history["items"]] != [turnover["prior_message"]]:
+        raise RuntimeError("Expected the original stamped transcript only")
 
 
 def worktree(stack, directory, ref):
@@ -624,7 +671,7 @@ async def run(args):
             report[label + "_bridge_wake_ms"] = await watch.wake(label + "-bridge-wake")
             await watch.close()
         await app.request("PATCH", "/admin/principals/rehearsal-launcher", json={"assign_roles": True})
-        worker = await role_path(app, launcher, machine)
+        worker, turnover = await role_path(app, launcher, machine)
         report["role_path"] = "accepted echo, certified history and exact worker refusal"
         report["candidate_lock_overlap"] = await force_overlap(app, conn, worker)
         report["candidate_beats"] = await benchmark(
@@ -636,10 +683,13 @@ async def run(args):
         if await original.claim() != first_claim:
             raise RuntimeError("Original watcher claim changed during rollback")
         report["rollback_wake_ms"] = await original.wake("rollback-wake")
+        await rollback_turnover(app, conn, machine, turnover)
         report["forward_boot"] = await app.boot(candidate)
         if await original.claim() != first_claim:
             raise RuntimeError("Original watcher claim changed during return to candidate")
         report["forward_wake_ms"] = await original.wake("forward-wake")
+        await verify_turnover(app, conn, turnover)
+        report["rollback_turnover"] = "ordinary replacement held the address, prior transcript retained"
     return report
 
 

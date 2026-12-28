@@ -7,7 +7,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from server.config import settings
-from server.db import get_pool
+from server.db import CURRENT_ROLE_MAIL_HEAD, get_pool
 from server.dependencies import check_namespace_access
 from server.services import project_alias, session_credentials
 from server.services.audit_service import write_audit
@@ -152,7 +152,8 @@ async def recipient_assignment(conn, namespace, address):
         return None
     rows = await conn.fetch(
         f"""
-        SELECT CASE WHEN o.certificate_id IS NOT NULL OR p.effective_person = o.person
+        SELECT CASE WHEN (o.certificate_id IS NOT NULL OR p.effective_person = o.person)
+                          AND {CURRENT_ROLE_MAIL_HEAD}
                     THEN h.role_occupancy_id END AS role_occupancy_id, h.mail_blocked, o.host
         FROM seat_claimants h LEFT JOIN role_mail_occupancies o ON o.id = h.role_occupancy_id
         LEFT JOIN principal_keys k ON k.id = o.child_id
@@ -172,16 +173,16 @@ async def sender_assignment(conn, namespace, binding):
     return await conn.fetchval(
         f"""
         SELECT o.id FROM role_mail_occupancies o
+        JOIN seat_claimants h ON (h.namespace, h.project, h.seat) = (o.namespace, o.project, o.seat)
+             AND h.role_occupancy_id = o.id
         JOIN principal_keys k ON k.id = o.child_id AND k.active
         JOIN principal_keys parent ON parent.id = k.parent_key_id AND parent.active
         JOIN (
             SELECT id, {EFFECTIVE_PERSON_SQL} AS effective_person FROM principals WHERE active
         ) p ON p.id = k.principal_id
-        JOIN memories s ON s.namespace = o.namespace AND s.scope = 'seat' AND s.user_id = 'global'
-             AND s.project = o.project AND s.key = 'seat/' || o.seat
-             AND s.metadata->>'role_occupancy_id' = o.id::text
         WHERE o.namespace = $1 AND o.child_id = $2::text::uuid AND o.seat = $3 AND o.nonce = $4
           AND o.person = p.effective_person AND o.certificate_id IS NULL
+          AND {CURRENT_ROLE_MAIL_HEAD}
         """,
         namespace, binding["from_child_key_id"], binding["from_seat"], binding["from_nonce"],
     )

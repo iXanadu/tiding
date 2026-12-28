@@ -166,9 +166,10 @@ Use the original per-recipient inbox rows as the source of truth.
   address when the host qualification matches the recorded route. Record
   server-resolved recipient occupancy on new seat deliveries in the send
   transaction under the seat lock. Include pre-grant queued mail only when
-  the registry proves it was delivered to that occupancy. If a certified
-  seat has no replacement and its route still unambiguously points to its
-  durable claim, include later deliveries to that claim as history.
+  the registry proves it was delivered to that occupancy. For a later
+  delivery, the durable assignment must still match the current seat row's
+  nonce, session key and child credential ID. A reused or absent seat
+  receives no role stamp from the historical pointer.
 - Sent mail uses the authenticated sender binding already stamped on sends
   (`from_seat`, `from_child_key_id`, `from_nonce` and bound project).
   Validate against the durable occupancy. A display `from`, a project
@@ -338,6 +339,12 @@ the sender's effective person at send time as well as authenticating the
 sender binding. This also fences an old seat whose principal has since
 been assigned to another person. Ambiguous merged address heads stop
 stamping new deliveries. Existing proven envelopes retain their provenance.
+
+The send transaction checks the exact seat tuple for both recipient and
+sender stamps and clears outdated address heads. Startup also reconciles
+those heads and logs the count. Neither cleanup rewrites older envelopes
+with verified stamps. A rollback release can leave stale address pointers,
+so forward recovery performs reconciliation before serving requests.
 
 The shared bridge reads capabilities from `GET /session/role-capabilities`.
 History reports the actual recipient of each stored envelope. It exposes

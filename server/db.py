@@ -721,6 +721,37 @@ async def role_mail_index_status(conn) -> dict[str, str]:
     return status
 
 
+# The caller supplies a seat_claimants row as h. Require the stored grant
+# and the exact current seat together, including after a rollback.
+CURRENT_ROLE_MAIL_HEAD = """
+    EXISTS (
+        SELECT 1 FROM role_mail_occupancies occupancy
+        JOIN memories seat ON seat.namespace = occupancy.namespace
+             AND seat.project = occupancy.project AND seat.key = 'seat/' || occupancy.seat
+             AND seat.scope = 'seat' AND seat.user_id = 'global'
+        WHERE occupancy.id = h.role_occupancy_id
+          AND (occupancy.namespace, occupancy.project, occupancy.seat) = (h.namespace, h.project, h.seat)
+          AND (seat.metadata->>'session_nonce', seat.metadata->>'session_key',
+               seat.metadata->>'session_credential_id')
+              = (occupancy.nonce, occupancy.session_key, occupancy.child_id::text)
+    )
+"""
+
+
+async def clear_stale_role_mail_heads(conn, namespace=None, seats=None) -> int:
+    result = await conn.execute(
+        f"""
+        UPDATE seat_claimants h SET role_occupancy_id = NULL
+        WHERE h.role_occupancy_id IS NOT NULL
+          AND ($1::text IS NULL OR h.namespace = $1)
+          AND ($2::text[] IS NULL OR h.seat = ANY($2))
+          AND NOT {CURRENT_ROLE_MAIL_HEAD}
+        """,
+        namespace, seats,
+    )
+    return int(result.rsplit(" ", 1)[1])
+
+
 async def init_pool() -> asyncpg.Pool:
     global pool
     primary_pool = await asyncpg.create_pool(
@@ -733,9 +764,11 @@ async def init_pool() -> asyncpg.Pool:
         async with primary_pool.acquire() as conn, conn.transaction():
             await conn.execute(SCHEMA_SQL)
             await conn.execute(_render_migrate_sql())
+            cleared_heads = await clear_stale_role_mail_heads(conn)
     except BaseException:
         await primary_pool.close()
         raise
+    logger.info("Role mail reconciliation cleared %d stale seat claimant heads", cleared_heads)
     pool = primary_pool
     async with primary_pool.acquire() as conn:
         for name, status in (await role_mail_index_status(conn)).items():

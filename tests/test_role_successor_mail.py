@@ -523,3 +523,63 @@ async def test_numbered_launcher_grant_retries_and_child_renewal(client, setup):
     assert renewal.status_code == 200
     assert renewal.json()["seat"] == preferred
     assert "assigned_role" not in renewal.json()
+
+
+async def test_stale_role_head_cannot_stamp_replacement_mail(client, setup, db_pool):
+    old = await setup.grant(client, "old")
+    prior = await send(client, setup.admin, old[2], "previous occupancy")
+    assert (await setup.finish(client, old)).status_code == 200
+    _, reader, _, _ = await setup.grant(client, "next")
+    old_head = await db_pool.fetchval(
+        "SELECT role_occupancy_id FROM seat_claimants WHERE project = $1 AND seat = $2",
+        setup.project, old[2],
+    )
+    async with db_pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            """
+            UPDATE memories SET metadata = metadata || jsonb_build_object(
+                'session_nonce', 'replacement', 'session_key', 'replacement')
+            WHERE scope = 'seat' AND project = $1 AND key = 'seat/' || $2
+            """,
+            setup.project, old[2],
+        )
+        # Simulate the on-disk head left by a pre-role trigger during rollback.
+        await conn.execute(
+            "UPDATE seat_claimants SET role_occupancy_id = $1 WHERE project = $2 AND seat = $3",
+            old_head, setup.project, old[2],
+        )
+
+    later = await send(client, setup.admin, old[2], "replacement occupancy")
+    assert await db_pool.fetchval(
+        "SELECT metadata->>'recipient_role_occupancy_id' FROM memories WHERE scope = 'inbox' AND key = $1",
+        later,
+    ) is None
+    assert await db_pool.fetchval(
+        "SELECT role_occupancy_id FROM seat_claimants WHERE project = $1 AND seat = $2",
+        setup.project, old[2],
+    ) is None
+    history = await post(client, "/memory/role-history", reader)
+    assert history.status_code == 200
+    assert [item["id"] for item in history.json()["items"]] == [prior]
+
+
+async def test_sender_stamp_requires_current_durable_head(client, setup, db_pool):
+    old = await setup.grant(client, "old", role="product")
+    other = await setup.grant(client, "other", role="product")
+    await db_pool.execute(
+        """
+        UPDATE seat_claimants AS target SET role_occupancy_id = source.role_occupancy_id
+        FROM seat_claimants AS source
+        WHERE target.project = $1 AND target.seat = $2 AND source.project = $1 AND source.seat = $3
+        """,
+        setup.project, other[2], old[2],
+    )
+    message = await send(client, other[1], "example-peer", "sender without matching head")
+    assert await db_pool.fetchval(
+        "SELECT metadata->>'sender_role_occupancy_id' FROM memories WHERE scope = 'inbox' AND key = $1",
+        message,
+    ) is None
+    assert await db_pool.fetchval(
+        "SELECT role_occupancy_id FROM seat_claimants WHERE project = $1 AND seat = $2",
+        setup.project, other[2],
+    ) is None
