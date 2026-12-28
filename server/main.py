@@ -8,9 +8,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import ClientDisconnect
 
 from server.auth import PrincipalAuthMiddleware
 from server.config import settings
@@ -306,24 +305,21 @@ app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts_list()
 )
 
-# OBS-REQLOG-1: added LAST so it runs OUTERMOST — it must see the requests that
-# never reach a route (a rejected credential, a forged Host header), which an
-# inner middleware would never be handed. It reads request.state when the
-# response has finished, so being outermost costs no principal attribution.
+# OBS-REQLOG-1: added after TrustedHost so it still sees requests that never
+# reach a route (a rejected credential, a forged Host header). It is no longer
+# the outermost layer — ClientDisconnectMiddleware wraps it, so a hangup in
+# auth or standby is 499 rather than a ServerError 500. It reads request.state
+# when the response has finished, so sitting outside auth costs no principal
+# attribution.
 from server.request_logging import (  # noqa: E402
-    CLIENT_CLOSED_REQUEST,
+    ClientDisconnectMiddleware,
     RequestLogMiddleware,
-    log_client_closed_request,
 )
 
 app.add_middleware(RequestLogMiddleware)
-
-@app.exception_handler(ClientDisconnect)
-async def client_closed_request(request: Request, exc: ClientDisconnect):
-    # CLIENT-DISCONNECT-500-1: one handler for every route. A hangup while
-    # reading the body is not a server error — 499, one INFO line, no traceback.
-    log_client_closed_request(request)
-    return Response(status_code=CLIENT_CLOSED_REQUEST)
+# CLIENT-DISCONNECT-500-1: pure-ASGI, added last so it is outermost among
+# user middleware (outside auth, standby, seat_homes, request logging).
+app.add_middleware(ClientDisconnectMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
