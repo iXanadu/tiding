@@ -24,13 +24,11 @@ inside this subprocess, which is unreliable (see commit 223b17b).
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import locale
 import os
 import re
 import sys
 import socket
 import subprocess
-import time
 
 from engram_mcp.scoping import (
     resolve_inbox_groups,
@@ -410,33 +408,42 @@ ABSENT = Absent()
 UNKNOWN = Unknown()
 
 
-def _pinned_lstart(value: str) -> bool:
-    """C-locale ``ps lstart``: ``time.strptime`` under LC_TIME=C."""
-    prev = None
-    try:
-        try:
-            prev = locale.setlocale(locale.LC_TIME)
-            locale.setlocale(locale.LC_TIME, "C")
-        except locale.Error:
-            prev = None
-        time.strptime(value, "%a %b %d %H:%M:%S %Y")
-        return True
-    except (ValueError, OverflowError, OSError):
-        return False
-    finally:
-        if prev is not None:
-            try:
-                locale.setlocale(locale.LC_TIME, prev)
-            except locale.Error:
-                pass
+_PINNED_LSTART = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$"
+)
+_CLOCK_FIELD = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
+_YEAR_FIELD = re.compile(r"^(\d{4})$")
 
 
-def _legacy_lstart(value: str) -> bool:
-    """Locale-rendered ``%c``: a ``H:MM:SS`` field and a 4-digit year at the end."""
+def _clock_in_range(hour: int, minute: int, second: int) -> bool:
+    return 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 60
+
+
+def _year_in_range(year: int) -> bool:
+    return 1970 <= year <= 2100
+
+
+def _valid_lstart(value: str, *, pinned: bool) -> bool:
+    """Pure-Python lstart check. No setlocale, no strptime."""
+    if pinned:
+        match = _PINNED_LSTART.fullmatch(value)
+        if not match:
+            return False
+        day, hour, minute, second, year = (int(match.group(i)) for i in (3, 4, 5, 6, 7))
+        return 1 <= day <= 31 and _clock_in_range(hour, minute, second) and _year_in_range(year)
     parts = value.split()
-    if not parts or not re.fullmatch(r"\d{4}", parts[-1]):
+    if len(parts) < 2 or not _YEAR_FIELD.fullmatch(parts[-1]):
         return False
-    return any(re.fullmatch(r"\d{1,2}:\d{2}:\d{2}", part) for part in parts)
+    year = int(parts[-1])
+    if not _year_in_range(year):
+        return False
+    clocks = [part for part in parts[:-1] if _CLOCK_FIELD.fullmatch(part)]
+    if len(clocks) != 1:
+        return False
+    hour, minute, second = (int(piece) for piece in clocks[0].split(":"))
+    return _clock_in_range(hour, minute, second)
 
 
 def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
@@ -444,7 +451,7 @@ def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
 
     Absent: status 1 AND empty stdout AND empty stderr.
     Same: status 0 AND exactly one fully parsed row whose lstart shape is
-    valid (pinned ``strptime`` or legacy clock+year).
+    valid (pinned C regex+ranges or legacy clock+year ranges).
     Unknown: everything else, including a truncated or junk lstart.
     """
     stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
@@ -465,11 +472,11 @@ def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
         except ValueError:
             return UNKNOWN
         token = " ".join(parts[1:6])
-        if not _pinned_lstart(token):
+        if not _valid_lstart(token, pinned=True):
             return UNKNOWN
         return Same(ppid=ppid, token=token)
     token = " ".join(parts[:5])
-    if not _legacy_lstart(token):
+    if not _valid_lstart(token, pinned=False):
         return UNKNOWN
     return Same(ppid=0, token=token)
 
@@ -478,7 +485,7 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     """One ``ps`` probe for arming and death checks. Token format is unchanged.
 
     Same: status 0 and exactly one fully parsed ``ppid,lstart`` row (TZ=UTC
-    LC_ALL=C) whose lstart parses as C ``strptime``. Absent: status 1 and
+    LC_ALL=C) whose lstart passes ``_valid_lstart``. Absent: status 1 and
     empty stdout and empty stderr. Unknown: everything else, including a
     truncated year, junk text, UnicodeDecodeError, or any exception here.
     Unknown never yields replaced, gone, or farewell.

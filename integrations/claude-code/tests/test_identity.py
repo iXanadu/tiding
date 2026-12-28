@@ -878,6 +878,33 @@ def test_real_ps_probe_skips_when_denied():
     assert identity.process_is_gone(os.getpid(), result.token) is False
 
 
+def test_lstart_validator_is_thread_local_and_stable():
+    """No process-global LC_TIME mutation; identical rows yield identical results."""
+    import locale
+    import threading
+
+    before = locale.setlocale(locale.LC_TIME)
+    good = "Wed Aug 13 14:52:42 2026"
+    bad = "Wed Aug 13 99:99:99 2026"
+    results = []
+    barrier = threading.Barrier(8)
+
+    def worker():
+        barrier.wait()
+        results.append(identity._valid_lstart(good, pinned=True))
+        results.append(identity._valid_lstart(bad, pinned=True))
+        results.append(identity._valid_lstart(good, pinned=False))
+        results.append(identity._valid_lstart(bad, pinned=False))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert locale.setlocale(locale.LC_TIME) == before
+    assert results == [True, False, True, False] * 8
+
+
 # --- A discarded declaration must not be silent (2026-08-02) -------------
 
 

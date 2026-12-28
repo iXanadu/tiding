@@ -178,6 +178,30 @@ async def test_junk_lstart_never_farewells_on_primary_or_reask(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_out_of_range_clock_never_farewells_on_primary_or_reask(monkeypatch):
+    ok, c = await _no_farewell(
+        monkeypatch,
+        lambda *a, **k: _ps(0, "  1 Wed Aug 13 99:99:99 2026\n", ""),
+    )
+    assert identity.probe(1234) is identity.UNKNOWN
+    assert ok is False and c.farewells == []
+
+    monkeypatch.setattr(
+        identity.subprocess, "run",
+        _ps_run(
+            _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", ""),
+            _ps(0, "Wed Aug 13 99:99:99 2026\n", ""),
+        ),
+    )
+    assert identity.probe(1234, stored="Wed Aug 13 10:52:42 2026") is identity.UNKNOWN
+    c = _Client()
+    ok = await iw._observe_exit_then_farewell(
+        c, (1234, "Wed Aug 13 10:52:42 2026"), "proj-claude-2@host",
+        "/tmp/proj", window=0.04, poll=0.005)
+    assert ok is False and c.farewells == []
+
+
+@pytest.mark.asyncio
 async def test_unicode_decode_error_is_unknown(monkeypatch):
     def boom(*a, **k):
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
