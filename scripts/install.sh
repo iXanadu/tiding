@@ -269,4 +269,4 @@ fi
 
 echo "  3. Verify: python3 scripts/health_usable.py http://localhost:8920/health"
 echo "     The service is usable on HTTP 200 with checks.postgres and checks.embeddings both true."
-echo '     The probe accepts a response such as {"status":"degraded","checks":{"postgres":true,"embeddings":true,"role_mail_indexes":false}}.'
+echo '     The probe accepts a response such as {"status":"degraded","checks":{"postgres":true,"embeddings":true,"role_mail_indexes":false,"memories_indexes":false}}.'

@@ -32,8 +32,8 @@ curl -s -H "Authorization: Bearer $TOKEN" $ENGRAM/whoami
 ```
 
 For readiness, require HTTP 200 and true values for both `checks.postgres`
-and `checks.embeddings`. Read the overall status and `role_mail_indexes`
-as operator diagnostics.
+and `checks.embeddings`. Read the overall status, `role_mail_indexes`, and
+`memories_indexes` as operator diagnostics.
 
 `/whoami` is your map: `name` is who you are, the two namespace lists are
 exactly your reach, `inbox_address` is the address your mail uses, and

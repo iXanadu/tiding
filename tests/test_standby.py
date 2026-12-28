@@ -54,6 +54,7 @@ class DisposableDatabases:
         conn = await self.connect(name, control=True)
         try:
             await conn.execute(db.SCHEMA_SQL)
+            await db.apply_memories_indexes(conn)
             for token, principal, is_admin, enabled in (
                 ("fixture-reader", "reader", False, active),
                 ("fixture-legacy", "legacy", False, True),

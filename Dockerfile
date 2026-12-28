@@ -27,6 +27,7 @@ RUN useradd -u 10001 -m engram && mkdir -p /home/engram/.cache/huggingface \
     && chown -R engram /home/engram/.cache
 ENV HF_HOME=/home/engram/.cache/huggingface
 COPY scripts/health_usable.py /app/scripts/health_usable.py
+COPY scripts/memories-indexes.sql /app/scripts/memories-indexes.sql
 USER engram
 
 # Use the same readiness probe as native deployments.

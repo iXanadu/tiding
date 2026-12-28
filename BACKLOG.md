@@ -627,15 +627,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the public front door. Detail: project memory vuln/SESSION-WATCH-ISOLATION-1.
   · Status: OPEN · Root: session route authorization · Found: isolation test suite
 
-- **STARTUP-INDEX-LOCK-1** *(found in review 2026-12-28)* DEGRADING. The
-  startup schema SQL still has plain `CREATE INDEX IF NOT EXISTS` on
-  `memories` (embedding HNSW, key, and the scope, user, namespace and inbox
-  helpers). On a first boot they build under a write-blocking lock, and on
-  every boot they take a brief SHARE lock that can queue behind a long
-  transaction. Fix: the same rule as the role-mail indexes: build out of
-  band with CONCURRENTLY, and have startup only verify that each index
-  exists and is valid. · Status: OPEN · Root: startup DDL · Found: source review
-
 - **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
   proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a
   stream truncated mid-hold) raises out of the watcher's held path instead

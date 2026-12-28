@@ -240,10 +240,11 @@ All memory endpoints accept JSON POST. Admin and principal endpoints use standar
 `GET /health` reports service status and dependency checks. The service is
 usable when the response is HTTP 200 and `checks.postgres` and
 `checks.embeddings` are both `true`. `status: degraded` flags an issue for the
-operator. This response is usable even with the missing role-mail index.
+operator. This response is usable even with a missing role-mail or memories
+index (a missing HNSW index sequential-scans; it does not return wrong hits).
 
 ```json
-{"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}}
+{"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false, "memories_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}, "memories_indexes": {"idx_memories_embedding_hnsw": "missing"}}
 ```
 
 For automation, run [the health probe](scripts/health_usable.py) as shown in

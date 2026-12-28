@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import re
+from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from pathlib import Path
 import asyncpg
 from pgvector.asyncpg import register_vector
 
@@ -53,9 +55,9 @@ CREATE TABLE IF NOT EXISTS memories (
     UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)
 );
 
-CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw ON memories
-    USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64);
-CREATE INDEX IF NOT EXISTS idx_memories_key ON memories (key);
+-- Memories indexes are out of band: scripts/memories-indexes.sql
+-- (CREATE INDEX CONCURRENTLY). Startup verifies them and builds
+-- concurrently only when the table is empty.
 
 -- Durable claimant of a flat inbox address. Active seat rows may be deleted
 -- at release or renamed, but mail can still be addressed to the old seat.
@@ -194,31 +196,6 @@ CREATE TABLE IF NOT EXISTS seat_merge_snapshots (
     survivor JSONB NOT NULL,
     history JSONB
 );
-
-CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
-CREATE INDEX IF NOT EXISTS idx_memories_seat_project ON memories (namespace, project)
-    WHERE scope IN ('project-root', 'seat') AND project IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);
-CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories (namespace);
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, scope, user_id);
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_base
-    ON memories (namespace, scope, lower(split_part(user_id, '@', 1)));
--- IDLE-CPU-1: lets the inbox/wake long-poll's `created_at > cursor` range
--- predicate walk the index instead of sorting the reader's whole inbox.
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_created
-    ON memories (namespace, scope, user_id, created_at DESC);
--- INBOX-HANDLED-SCAN-1: the handled verdict on every inbox listing looks up
--- replies by in_reply_to and, for legacy asks, by thread_id. Without these
--- each lookup scanned the whole table (measured 2026-12-11: 55-90 ms apiece,
--- about two thirds of the owner's 320 ms listing).
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_in_reply_to
-    ON memories (namespace, scope, (metadata->>'in_reply_to'));
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_thread
-    ON memories (namespace, scope, (metadata->>'thread_id'));
-CREATE INDEX IF NOT EXISTS idx_memories_search_text_trgm ON memories
-    USING gin (search_text gin_trgm_ops);
-CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories (expires_at)
-    WHERE expires_at IS NOT NULL;
 
 -- Principals: identity & access control
 CREATE TABLE IF NOT EXISTS principals (
@@ -707,19 +684,101 @@ END $$;
 
 
 ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupancy")
+MEMORIES_INDEX_SQL = Path(__file__).resolve().parents[1] / "scripts" / "memories-indexes.sql"
+_CREATE_MEMORIES_INDEX = re.compile(
+    r"CREATE INDEX CONCURRENTLY IF NOT EXISTS ([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.I,
+)
 
 
-async def role_mail_index_status(conn) -> dict[str, str]:
+def memories_index_ddl() -> tuple[tuple[str, str], ...]:
+    stripped = "\n".join(
+        line.split("--", 1)[0] for line in MEMORIES_INDEX_SQL.read_text().splitlines()
+    )
+    statements = []
+    for part in stripped.split(";"):
+        stmt = " ".join(part.split())
+        if not stmt:
+            continue
+        match = _CREATE_MEMORIES_INDEX.match(stmt)
+        if not match:
+            raise ValueError(f"unexpected statement in memories-indexes.sql: {stmt}")
+        statements.append((match.group(1), stmt))
+    if not statements:
+        raise ValueError("memories-indexes.sql has no CREATE INDEX statements")
+    return tuple(statements)
+
+
+MEMORIES_INDEXES = tuple(name for name, _ in memories_index_ddl())
+
+
+async def index_status(conn, names: Sequence[str]) -> dict[str, str]:
+    names = tuple(names)
+    if not names:
+        return {}
     rows = await conn.fetch(
         """
         SELECT c.relname, i.indisvalid
         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
         WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
         """,
-        list(ROLE_MAIL_INDEXES),
+        list(names),
     )
-    status = dict.fromkeys(ROLE_MAIL_INDEXES, "missing")
+    status = dict.fromkeys(names, "missing")
     status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
+    return status
+
+
+async def role_mail_index_status(conn) -> dict[str, str]:
+    return await index_status(conn, ROLE_MAIL_INDEXES)
+
+
+async def memories_index_status(conn) -> dict[str, str]:
+    return await index_status(conn, MEMORIES_INDEXES)
+
+
+class MemoriesIndexError(RuntimeError):
+    pass
+
+
+async def apply_memories_indexes(conn) -> None:
+    """CREATE INDEX CONCURRENTLY from the operator SQL. Drop invalid, retry once."""
+    if conn.is_in_transaction():
+        raise MemoriesIndexError("CREATE INDEX CONCURRENTLY cannot run in a transaction")
+    for name, ddl in memories_index_ddl():
+        last_error = None
+        for _attempt in range(2):
+            state = (await index_status(conn, (name,)))[name]
+            if state == "valid":
+                break
+            if state == "invalid":
+                await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+            try:
+                await conn.execute(ddl)
+            except Exception as exc:
+                last_error = exc
+                continue
+            state = (await index_status(conn, (name,)))[name]
+            if state == "valid":
+                break
+            last_error = MemoriesIndexError(f"{name} is {state}")
+        else:
+            raise MemoriesIndexError(
+                f"memories index {name} is not valid after retry"
+            ) from last_error
+
+
+async def verify_memories_indexes(conn) -> dict[str, str]:
+    """Startup: build concurrently only on an empty memories table; otherwise verify."""
+    empty = await conn.fetchval("SELECT NOT EXISTS (SELECT 1 FROM memories)")
+    if empty:
+        await apply_memories_indexes(conn)
+    status = await memories_index_status(conn)
+    for name, state in status.items():
+        if state != "valid":
+            logger.warning(
+                "Memories index %s is %s; queries may sequential-scan", name, state,
+            )
     return status
 
 
@@ -828,6 +887,7 @@ async def init_pool() -> asyncpg.Pool:
         raise
     pool = primary_pool
     async with primary_pool.acquire() as conn:
+        await verify_memories_indexes(conn)
         for name, status in (await role_mail_index_status(conn)).items():
             if status != "valid":
                 logger.warning("Role mail index %s is %s; history queries may be slower", name, status)
