@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from ._health import health_usable
+
 
 @dataclass
 class EngramClient:
@@ -115,7 +117,7 @@ class EngramClient:
             return False
         try:
             data = await self.health()
-            return isinstance(data, dict) and data.get("status") == "ok"
+            return health_usable(200, data)
         except Exception:
             return False
 
@@ -142,12 +144,17 @@ class EngramClient:
                 ns.append(extra)
         return ns
 
-    async def _request(self, method: str, path: str, **kwargs) -> dict:
+    async def _request(self, method: str, path: str, *, expected_status: int | None = None, **kwargs) -> dict:
         client = self._get_client()
         for attempt in range(2):
             try:
                 resp = await client.request(method, path, **kwargs)
                 resp.raise_for_status()
+                if expected_status is not None and resp.status_code != expected_status:
+                    raise httpx.HTTPStatusError(
+                        f"Expected HTTP {expected_status}, got {resp.status_code}",
+                        request=resp.request, response=resp,
+                    )
                 return resp.json()
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
                 if attempt == 0:
@@ -445,8 +452,8 @@ class EngramClient:
         return send
 
     async def health(self) -> dict:
-        """Check engram server health."""
-        return await self._request("GET", "/health")
+        """Return the health diagnostics, including any role-mail index degradation."""
+        return await self._request("GET", "/health", expected_status=200)
 
     async def close(self):
         """Close the underlying HTTP connection pool."""

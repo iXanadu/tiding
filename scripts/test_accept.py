@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from acceptance import conftest
@@ -20,6 +21,27 @@ def test_scratch_server_forces_offline_model_loading(monkeypatch, target):
 
     env = spawn.call_args.kwargs["env"]
     assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+
+
+def test_scratch_server_waits_for_core_health(target):
+    target.db_port = 6000
+    responses = [
+        httpx.Response(200, json={"status": "ok", "checks": {"postgres": False, "embeddings": True}}),
+        httpx.Response(200, json={"status": "degraded", "checks": {"postgres": True, "embeddings": True}}),
+    ]
+    with (
+        patch.object(conftest, "_ensure_db"),
+        patch.object(conftest, "_free_port", return_value=9999),
+        patch.object(conftest.subprocess, "Popen") as spawn,
+        patch.object(conftest.httpx, "get", side_effect=responses) as health,
+        patch.object(conftest.time, "sleep"),
+    ):
+        spawn.return_value.poll.return_value = None
+        server = conftest.accept_server.__wrapped__()
+        assert next(server)["url"] == "http://127.0.0.1:9999"
+        assert health.call_count == 2
+        with pytest.raises(StopIteration):
+            next(server)
 
 
 @pytest.fixture

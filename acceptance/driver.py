@@ -31,28 +31,20 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 # the harness from ever speaking to a server that isn't its own.
 ACCEPT_TOKEN = "accept-harness-scratch-token"
 
-# The bridge lives in the cc-memory venv; the server in engram-3.12. Resolve
-# the bridge python the same way the fleet does, with the stable fallbacks.
-_CC_PY_CANDIDATES = [
-    os.path.expanduser("~/.pyenv/versions/cc-memory-3.12/bin/python"),
-    "/usr/local/pyenv/versions/cc-memory-3.12/bin/python",
-]
+class BridgePythonUnavailable(RuntimeError):
+    """The shared resolver found no bridge interpreter."""
 
 
 def bridge_python() -> str:
-    for p in _CC_PY_CANDIDATES:
-        if os.path.exists(p):
-            return p
     resolver = REPO_ROOT / "scripts" / "resolve-venv-python.sh"
-    if resolver.exists():
-        out = subprocess.run(
-            [str(resolver), "cc-memory-3.12", "python"],
-            capture_output=True, text=True, timeout=30,
-        )
-        cand = out.stdout.strip()
-        if cand and os.path.exists(cand):
-            return cand
-    raise RuntimeError("no cc-memory-3.12 python found for the bridge")
+    result = subprocess.run(
+        [str(resolver), "cc-memory-3.12", "python"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode == 1:
+        raise BridgePythonUnavailable(result.stderr.strip() or "No cc-memory-3.12 python found")
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 def watcher_binary(home: str) -> str:

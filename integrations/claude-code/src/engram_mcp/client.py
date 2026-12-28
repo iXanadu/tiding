@@ -157,7 +157,12 @@ def _watch_reader_fields_refused(response: httpx.Response) -> bool:
 
 
 def _decode_response(resp: httpx.Response, *, primary_path: str | None,
-                     content: bytearray | None = None) -> dict:
+                     content: bytearray | None = None, expected_status: int | None = None) -> dict:
+    if expected_status is not None and resp.is_success and resp.status_code != expected_status:
+        raise httpx.HTTPStatusError(
+            f"Expected HTTP {expected_status}, got {resp.status_code}",
+            request=resp.request, response=resp,
+        )
     try:
         body = resp.json() if content is None else json.loads(content)
     except ValueError:
@@ -323,7 +328,7 @@ class MemoryClient:
         return headers
 
     async def _request(self, method: str, path: str, *, allow_standby: bool = False,
-                       retry_read: bool = True, **kwargs) -> dict:
+                       retry_read: bool = True, expected_status: int | None = None, **kwargs) -> dict:
         """Retry the primary once, with optional fallback after connection failures."""
         read_timed_out = False
         attempts = 2 if retry_read else 1
@@ -341,13 +346,16 @@ class MemoryClient:
                         raise
                     if not allow_standby:
                         raise PrimaryUnreachable() from None
-                    return await self._request_standby(self._standby, method, path, **kwargs)
+                    return await self._request_standby(
+                        self._standby, method, path, expected_status=expected_status, **kwargs,
+                    )
             await asyncio.sleep(0.5)
 
-        return _decode_response(resp, primary_path=path)
+        return _decode_response(resp, primary_path=path, expected_status=expected_status)
 
     async def _request_standby(
-        self, standby: httpx.AsyncClient, method: str, path: str, **kwargs,
+        self, standby: httpx.AsyncClient, method: str, path: str, *,
+        expected_status: int | None = None, **kwargs,
     ) -> dict:
         if path in {"/memory/get", "/memory/keys", "/memory/search"}:
             body = kwargs["json"]
@@ -364,7 +372,7 @@ class MemoryClient:
             resp = await standby.request(method, path, **kwargs)
         except httpx.RequestError:
             raise StandbyReadError("Standby request failed (data_as_of: unknown)") from None
-        return _decode_response(resp, primary_path=None)
+        return _decode_response(resp, primary_path=None, expected_status=expected_status)
 
     async def store(
         self,
@@ -719,6 +727,8 @@ class MemoryClient:
         project_dir: str | None = None,
         runtime_seat: bool = False,
         assigned_by: str | None = None,
+        assigned_role: str | None = None,
+        holder_key_name: str | None = None,
     ) -> dict:
         """Claim this session's unique inbox address (SEAT-3).
 
@@ -727,7 +737,10 @@ class MemoryClient:
         taken deliberately mid-session, so continuity should MOVE the
         registration to it rather than answer with the seat already held.
         """
-        return await self._request(
+        requesting_role = assigned_role is not None or holder_key_name is not None
+        if requesting_role and not (assigned_role and holder_key_name):
+            raise ValueError("A role grant requires both assigned_role and holder_key_name")
+        result = await self._request(
             "POST",
             "/session/claim",
             json={
@@ -739,8 +752,36 @@ class MemoryClient:
                 "preferred_seat": preferred_seat,
                 "runtime_seat": runtime_seat,
                 **({"assigned_by": assigned_by} if assigned_by else {}),
+                **({"assigned_role": assigned_role, "holder_key_name": holder_key_name}
+                   if requesting_role else {}),
             },
             headers=self._provenance_headers(project_dir),
+        )
+        if requesting_role and (
+            result.get("status") != "ok" or not result.get("seat") or result.get("assigned_role") != assigned_role
+        ):
+            raise ValueError("Server did not confirm the requested role grant")
+        return result
+
+    async def role_capabilities(self) -> dict:
+        try:
+            return await self._request("GET", "/session/role-capabilities")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return {"role_claim_grant": False, "role_history": False}
+            raise
+
+    async def role_history(
+        self, *, query: str | None = None, since: str | None = None, until: str | None = None,
+        thread_id: str | None = None, counterpart: str | None = None, cursor: str | None = None,
+        limit: int = 25,
+    ) -> dict:
+        body = {
+            "query": query, "since": since, "until": until, "thread_id": thread_id,
+            "counterpart": counterpart, "cursor": cursor, "limit": limit,
+        }
+        return await self._request(
+            "POST", "/memory/role-history", json={key: value for key, value in body.items() if value is not None},
         )
 
     async def session_release(
@@ -1003,7 +1044,9 @@ class MemoryClient:
         timeout = 10.0
         if self.standby_configured:
             timeout = httpx.Timeout(10.0, connect=_FALLBACK_CONNECT_TIMEOUT)
-        return await self._request("GET", "/health", allow_standby=allow_standby, timeout=timeout)
+        return await self._request(
+            "GET", "/health", allow_standby=allow_standby, expected_status=200, timeout=timeout,
+        )
 
     async def close(self):
         await self._client.aclose()

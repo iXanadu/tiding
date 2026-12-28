@@ -19,6 +19,7 @@ import sys
 
 import httpx
 
+from engram_mcp._health import health_usable
 from engram_mcp.config import CONFIG_SOURCE, settings
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
@@ -48,14 +49,23 @@ async def run() -> int:
         # 2. server reachable
         try:
             r = await c.get(f"{url}/health")
-            if r.status_code == 200 and "ok" in r.text:
+            try:
+                health = r.json() if r.status_code == 200 else None
+            except ValueError:
+                health = None
+            if health_usable(r.status_code, health):
                 reachable = True
-                results.append(_line(PASS, f"Server reachable at {url} (health ok)."))
+                results.append(_line(PASS, f"Server reachable at {url}. Postgres and embeddings are ready."))
+                if health.get("status") == "degraded":
+                    results.append(_line(WARN, "Server reports degraded health. See /health for diagnostics."))
             elif r.status_code == 400:
                 results.append(_line(FAIL,
                     f"Server returned 400 to /health — it REJECTED this box's Host header.",
                     f"Add this box's reach-name to the SERVER's ENGRAM_TRUSTED_HOSTS "
                     f"(the host in {url}), then restart the server."))
+            elif r.status_code == 200:
+                results.append(_line(FAIL, "Server answered /health without ready Postgres and embeddings.",
+                                     "Check /health and the server logs."))
             else:
                 results.append(_line(FAIL, f"Server at {url} answered /health with HTTP {r.status_code}.",
                                      "Check the URL and that the server is healthy."))

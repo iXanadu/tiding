@@ -26,11 +26,12 @@ EXPOSE 8920
 RUN useradd -u 10001 -m engram && mkdir -p /home/engram/.cache/huggingface \
     && chown -R engram /home/engram/.cache
 ENV HF_HOME=/home/engram/.cache/huggingface
+COPY scripts/health_usable.py /app/scripts/health_usable.py
 USER engram
 
-# Healthcheck without curl: stdlib only.
+# Use the same readiness probe as native deployments.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=300s --retries=20 \
-  CMD python -c "import urllib.request,sys; sys.exit(0 if b'ok' in urllib.request.urlopen('http://127.0.0.1:8920/health', timeout=4).read() else 1)"
+  CMD ["python", "/app/scripts/health_usable.py", "http://127.0.0.1:8920/health"]
 
 # `python -m server` binds ENGRAM_HOST (0.0.0.0 here, with the explicit
 # ALLOW_INSECURE_BIND opt-out above) so guard-input == real bind.

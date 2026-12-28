@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from server.config import settings
-from server.db import get_pool
+from server.db import get_pool, role_mail_index_status
 from server.embeddings import check_health as check_embeddings
 
 logger = logging.getLogger(__name__)
@@ -79,18 +79,27 @@ SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds")
 async def health():
     checks = {"postgres": False, "embeddings": False}
 
+    role_indexes = None
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
             await conn.fetchval("SELECT 1")
+            role_indexes = await role_mail_index_status(conn)
         checks["postgres"] = True
     except Exception:
         if settings.standby_mode:
             raise
 
+    checks["role_mail_indexes"] = role_indexes is not None and all(
+        status == "valid" for status in role_indexes.values()
+    )
     checks["embeddings"] = await check_embeddings()
 
-    ok = all(checks.values())
+    # Standby reports its replica's indexes for operators, but only the
+    # primary serves role history and includes these indexes in readiness.
+    ok = checks["postgres"] and checks["embeddings"] and (
+        settings.standby_mode or checks["role_mail_indexes"]
+    )
     return {
         "status": "ok" if ok else "degraded",
         "checks": checks,
@@ -99,4 +108,5 @@ async def health():
         "sha": SERVER_SHA,
         "started_at": SERVER_STARTED_AT,
         "inbox_authz_mode": settings.inbox_authz_mode,
+        **({"role_mail_indexes": role_indexes} if role_indexes is not None else {}),
     }

@@ -13,12 +13,15 @@ Run this when entering a project that has a `claude/` directory with state files
 
 ## Prerequisites
 
-- engram MCP server is running (`memory_status` returns healthy)
+- The engram MCP bridge can call `memory_status`
 - You are in the project's root directory
 
 ## Step 1: Verify engram is live
 
-Call `memory_status`. Confirm it returns "Memory service: ok". If not, stop — the service must be running before migrating.
+Call `memory_status` and wait for `Memory service: usable` before migrating.
+That means `/health` returned HTTP 200 with `checks.postgres` and
+`checks.embeddings` both `true`. A separate `Server health: degraded` line
+flags an issue for the operator. Migration can proceed when the service is usable.
 
 ## Step 2: Read all state files
 

@@ -48,14 +48,18 @@ CH_STATUS=""
 CH_DETAIL=""
 
 check_engram_health() {
-    local health
-    health=$(curl -s -m 8 "$ENGRAM_URL/health" 2>/dev/null)
-    if [ -z "$health" ]; then
-        CH_STATUS=crit; CH_DETAIL="no answer from $ENGRAM_URL/health"
-    elif echo "$health" | grep -q '"postgres":true' && echo "$health" | grep -q '"embeddings":true'; then
-        CH_STATUS=ok; CH_DETAIL="postgres+embeddings ok"
+    local health python script_dir
+    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    python="$(command -v python3 || command -v python)" || {
+        CH_STATUS=unknown; CH_DETAIL="no Python for the health probe"
+        return
+    }
+    if health=$("$python" "$script_dir/health_usable.py" "${ENGRAM_URL%/}/health"); then
+        CH_STATUS=ok; CH_DETAIL="postgres+embeddings ok: $health"
+    elif [ -n "$health" ]; then
+        CH_STATUS=crit; CH_DETAIL="answered but unusable: $health"
     else
-        CH_STATUS=crit; CH_DETAIL="answered but degraded: $health"
+        CH_STATUS=crit; CH_DETAIL="no usable health response from $ENGRAM_URL/health"
     fi
 }
 
