@@ -2094,7 +2094,7 @@ async def test_assigned_candidate_rereads_root_removed_while_waiting(db_pool, mo
 
     async def observe_discovery(*args, **kwargs):
         hints = await discover(*args, **kwargs)
-        observed_roots.update(hints)
+        observed_roots.update(hints.roots)
         return hints
 
     async def observe_lock_attempt(conn, name):
@@ -2138,10 +2138,10 @@ async def test_off_claim_rereads_presence_after_waiting_on_seat_lock(db_pool, mo
     waiting = asyncio.Event()
     lock_names = inbox_authz.lock_names
 
-    async def observe_lock_attempt(conn, kind, names):
+    async def observe_lock_attempt(conn, kind, names, **kwargs):
         if kind == "seat" and preferred in names:
             waiting.set()
-        await lock_names(conn, kind, names)
+        await lock_names(conn, kind, names, **kwargs)
 
     monkeypatch.setattr(inbox_authz, "lock_names", observe_lock_attempt)
     claimant = None

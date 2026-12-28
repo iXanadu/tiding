@@ -432,15 +432,15 @@ async def _resolve_routes(
     return holds
 
 
-async def lock_names(conn, kind: str, names) -> None:
-    """Acquire deterministic transaction locks for the specific records at issue."""
+async def lock_names(conn, kind: str, names, *, session=False) -> None:
+    """Acquire deterministic advisory locks for the specific records at issue."""
+    lock = "pg_advisory_lock" if session else "pg_advisory_xact_lock"
     for name in sorted(set(names)):
-        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                           f"inbox-authz:{kind}:{name}")
+        await conn.execute(f"SELECT {lock}(hashtextextended($1, 0))", f"inbox-authz:{kind}:{name}")
 
 
 @asynccontextmanager
-async def seat_attempt(conn, authz: Decision | None, names, *, force_lock=False):
+async def seat_attempt(conn, authz: Decision | None, names):
     """Rollback a skipped attempt so it releases its candidate locks immediately."""
     keep = False
 
@@ -448,7 +448,7 @@ async def seat_attempt(conn, authz: Decision | None, names, *, force_lock=False)
         nonlocal keep
         keep = True
 
-    if not force_lock and (not authz or not authz.checking):
+    if not authz or not authz.checking:
         yield keep_changes
         return
     savepoint = conn.transaction()
@@ -464,6 +464,26 @@ async def seat_attempt(conn, authz: Decision | None, names, *, force_lock=False)
             await savepoint.commit()
         else:
             await savepoint.rollback()
+
+
+async def lock_seat_candidate(conn, seat, previous):
+    """Change the allocation probe's seat lock without retaining skipped locks."""
+    if previous is None:
+        await lock_names(conn, "seat", [seat], session=True)
+    elif previous != seat:
+        # The previous probe made no writes. Release its lock before waiting
+        # for the next one, even if the candidate order differs across claims.
+        await conn.execute(
+            """
+            WITH released AS MATERIALIZED (
+                SELECT pg_advisory_unlock(hashtextextended($2, 0))
+            )
+            SELECT pg_advisory_lock(hashtextextended($1, 0)) FROM released
+            """,
+            f"inbox-authz:seat:{seat}", f"inbox-authz:seat:{previous}",
+        )
+    # After the final probe, the pool resets session locks when the connection
+    # is returned, after the claim transaction has committed or rolled back.
 
 
 async def session_report(policy: Decision, request, *, seat_proof=True,

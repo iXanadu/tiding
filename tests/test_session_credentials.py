@@ -494,6 +494,60 @@ async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, clie
     ) == 1
 
 
+@pytest.mark.parametrize("assigned", [True, False], ids=["assigned", "allocator"])
+async def test_cross_slot_takeover_prelocks_displaced_child(harness, db_pool, monkeypatch, assigned):
+    _, machine = await harness.create_principal("parent")
+    seat = f"{harness.project}-codex-2"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=seat)
+    assert first.status_code == 200, first.text
+    child = first.json()["raw_token"]
+    child_id = (await harness.row(child))["id"]
+    await db_pool.execute(
+        """
+        UPDATE memories SET last_used_at = now() - interval '10 days'
+        WHERE scope = 'seat' AND project = $1 AND key = $2
+        """,
+        harness.project, f"seat/{seat}",
+    )
+    events = []
+    fetch = asyncpg.Connection.fetch
+    fetchrow = asyncpg.Connection.fetchrow
+    execute = asyncpg.Connection.execute
+
+    async def record_fetch(conn, sql, *args, **kwargs):
+        result = await fetch(conn, sql, *args, **kwargs)
+        if "FROM principal_keys" in sql and "ORDER BY id FOR NO KEY UPDATE" in sql:
+            assert child_id in args[0]
+            assert any(row["id"] == child_id for row in result)
+            events.append("child")
+        return result
+
+    async def record_execute(conn, sql, *args, **kwargs):
+        if ("pg_advisory_xact_lock(" in sql or "pg_advisory_lock(" in sql) and (
+            args == (f"inbox-authz:seat:{seat}",)
+        ):
+            events.append("seat")
+        return await execute(conn, sql, *args, **kwargs)
+
+    async def record_fetchrow(conn, sql, *args, **kwargs):
+        if "UPDATE memories" in sql and "RETURNING key" in sql:
+            events.append("occupancy")
+        return await fetchrow(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", record_fetch)
+    monkeypatch.setattr(asyncpg.Connection, "execute", record_execute)
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", record_fetchrow)
+    successor = await harness.claim(
+        machine, session_key="different-slot", session_nonce="epoch-two",
+        assigned_by="launcher" if assigned else None, preferred_seat=seat,
+    )
+    assert successor.status_code == 200, successor.text
+    assert successor.json()["seat"] == seat
+    assert events == ["child", "seat", "occupancy"]
+    assert not (await harness.row(child))["active"]
+    assert (await harness.row(successor.json()["raw_token"]))["bound_session_key"] == "different-slot"
+
+
 async def _age_slot(db_pool, project):
     await db_pool.execute(
         """
@@ -741,12 +795,12 @@ async def test_unassigned_allocation_serializes_with_supersede(
     allocator = None
     supersede = None
 
-    async def observe_lock(conn, kind, names):
+    async def observe_lock(conn, kind, names, **kwargs):
         watches_destination = kind == "seat" and new_seat in names
         allocator_lock = watches_destination and supersede is None
         if watches_destination and not allocator_lock and not supersede_pid.done():
             supersede_pid.set_result(conn.get_server_pid())
-        await lock_names(conn, kind, names)
+        await lock_names(conn, kind, names, **kwargs)
         if allocator_lock:
             assert conn.is_in_transaction()
             allocator_pid.set_result(conn.get_server_pid())
