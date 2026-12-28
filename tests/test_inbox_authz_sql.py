@@ -309,3 +309,41 @@ async def test_held_addresses_probes_durable_seat_indexes(db_pool, monkeypatch):
                     )
         finally:
             await txn.rollback()
+
+
+@pytest.mark.asyncio
+async def test_seat_candidate_root_recheck_uses_index(db_pool):
+    from server.services.session_registry import (
+        PRESENCE_SCOPE,
+        SEAT_NAMESPACE,
+        SEAT_USER_ID,
+        _LOCKED_CANDIDATE_FACTS,
+    )
+
+    async with db_pool.acquire() as conn:
+        txn = conn.transaction()
+        await txn.start()
+        try:
+            await conn.execute("""
+                INSERT INTO memories (namespace, key, value, scope, user_id, project)
+                SELECT $1, 'project/plan-root-' || n, '', 'project-root', 'global', 'plan-root-' || n
+                FROM generate_series(1, 20000) n
+            """, SEAT_NAMESPACE)
+            await conn.execute("ANALYZE memories")
+            for mode in ("force_custom_plan", "force_generic_plan"):
+                await conn.execute("SELECT set_config('plan_cache_mode', $1, true)", mode)
+                stmt = await conn.prepare("EXPLAIN (FORMAT JSON) " + _LOCKED_CANDIDATE_FACTS)
+                plan = await stmt.fetchval(
+                    SEAT_NAMESPACE, "plan-probe", SEAT_USER_ID, "plan-root-1",
+                    PRESENCE_SCOPE, settings.primary_namespace, "inbox", "open", True,
+                )
+                pending = [json.loads(plan)[0]["Plan"]]
+                used_indexes = set()
+                while pending:
+                    node = pending.pop()
+                    pending.extend(node.get("Plans", ()))
+                    if "Index Name" in node:
+                        used_indexes.add(node["Index Name"])
+                assert "idx_memories_seat_project" in used_indexes, (mode, plan)
+        finally:
+            await txn.rollback()

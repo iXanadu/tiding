@@ -1998,7 +1998,6 @@ async def test_candidate_discovery_allows_same_project_release_before_claim_lock
     async def pause_after_read(conn, *args, **kwargs):
         snapshot = await discover(conn, *args, **kwargs)
         assert not conn.is_in_transaction()
-        assert preferred in snapshot.breathing
         found.set()
         await resume.wait()
         return snapshot
@@ -2044,7 +2043,6 @@ async def test_claim_rechecks_presence_added_after_candidate_discovery(client, d
 
     async def pause_after_read(conn, *args, **kwargs):
         snapshot = await discover(conn, *args, **kwargs)
-        assert preferred not in snapshot.breathing
         planned.set()
         await resume.wait()
         return snapshot
@@ -2073,4 +2071,100 @@ async def test_claim_rechecks_presence_added_after_candidate_discovery(client, d
             claimant.cancel()
             await asyncio.gather(claimant, return_exceptions=True)
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $1", project)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", project)
+
+
+@pytest.mark.asyncio
+async def test_assigned_candidate_rereads_root_removed_while_waiting(db_pool, monkeypatch):
+    from server.config import settings
+    from server.services import session_credentials, session_registry
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    project = f"root-race-{uuid4().hex[:8]}"
+    assigned = f"{project}-codex-2"
+    await db_pool.execute("""
+        INSERT INTO memories (namespace, key, value, scope, user_id, project)
+        VALUES ($1, 'project/' || $2, '', 'project-root', 'global', $2)
+    """, INBOX_NAMESPACE, assigned)
+    waiting = asyncio.Event()
+    lock_project = session_credentials.lock_project
+    discover = session_registry._discover_allocation
+    observed_roots = set()
+
+    async def observe_discovery(*args, **kwargs):
+        hints = await discover(*args, **kwargs)
+        observed_roots.update(hints)
+        return hints
+
+    async def observe_lock_attempt(conn, name):
+        waiting.set()
+        await lock_project(conn, name)
+
+    monkeypatch.setattr(session_credentials, "lock_project", observe_lock_attempt)
+    monkeypatch.setattr(session_registry, "_discover_allocation", observe_discovery)
+    claimant = None
+    try:
+        async with db_pool.acquire() as writer, writer.transaction():
+            await lock_project(writer, project)
+            claimant = asyncio.create_task(session_registry.seat_claim(
+                "arriving", project, "codex", session_nonce="new",
+                preferred_seat=assigned, assigned_by="launcher",
+            ))
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            assert assigned in observed_roots
+            await writer.execute("DELETE FROM memories WHERE scope = 'project-root' AND project = $1",
+                                 assigned)
+        result = await asyncio.wait_for(claimant, timeout=3)
+        assert result["seat"] == assigned
+        assert result["is_new"]
+    finally:
+        if claimant is not None and not claimant.done():
+            claimant.cancel()
+            await asyncio.gather(claimant, return_exceptions=True)
+        await db_pool.execute("DELETE FROM memories WHERE project = ANY($1::text[])", [project, assigned])
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", project)
+
+
+@pytest.mark.asyncio
+async def test_off_claim_rereads_presence_after_waiting_on_seat_lock(db_pool, monkeypatch):
+    from server.config import settings
+    from server.services import inbox_authz, session_registry
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    project = f"beat-lock-{uuid4().hex[:8]}"
+    preferred = f"{project}-codex-2"
+    waiting = asyncio.Event()
+    lock_names = inbox_authz.lock_names
+
+    async def observe_lock_attempt(conn, kind, names):
+        if kind == "seat" and preferred in names:
+            waiting.set()
+        await lock_names(conn, kind, names)
+
+    monkeypatch.setattr(inbox_authz, "lock_names", observe_lock_attempt)
+    claimant = None
+    try:
+        async with db_pool.acquire() as writer, writer.transaction():
+            await lock_names(writer, "seat", [preferred])
+            claimant = asyncio.create_task(session_registry.seat_claim(
+                "arriving", project, "codex", session_nonce="new", preferred_seat=preferred,
+            ))
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            await writer.execute("""
+                INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+                VALUES ($1, 'presence/' || $2, '', 'presence', $3, $3,
+                    jsonb_build_object('sessions', jsonb_build_object(
+                        'foreign', jsonb_build_object('last_seen', clock_timestamp())
+                    )))
+            """, INBOX_NAMESPACE, preferred, project)
+        result = await asyncio.wait_for(claimant, timeout=3)
+        assert result["seat"] != preferred
+        assert "heartbeating" in result["warning"]
+    finally:
+        if claimant is not None and not claimant.done():
+            claimant.cancel()
+            await asyncio.gather(claimant, return_exceptions=True)
+        await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
         await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", project)

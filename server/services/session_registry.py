@@ -39,6 +39,7 @@ import logging
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 from fastapi import HTTPException
 
@@ -314,22 +315,19 @@ _PARKED_REASON_TEXT = {
 }
 
 
+_KNOWN_ROOTS = """
+    namespace = $1 AND scope IN ('project-root', 'seat') AND project IS NOT NULL
+"""
+
+
 async def _fetch_known_roots(conn, candidates=None) -> set[str]:
-    """Every project root the store knows — registered on the claim census
-    OR observed via seat rows (the Step-9 audit amendment: registered-only
-    would leave a root squattable exactly while its registry row waits for
-    the project's next claim). Exempt roles are not roots."""
-    filters = "AND project = ANY($4::text[])" if candidates is not None else ""
-    candidate_params = (candidates,) if candidates is not None else ()
+    """Roots include both registered projects and projects observed via seats."""
+    filters = "AND project = ANY($2::text[])" if candidates is not None else ""
+    args = (SEAT_NAMESPACE, candidates) if candidates is not None else (SEAT_NAMESPACE,)
     rows = await conn.fetch(
-        f"""
-        SELECT DISTINCT project FROM memories
-        WHERE namespace = $1 AND scope IN ($2, $3)
-          AND project IS NOT NULL {filters}
-        """,
-        SEAT_NAMESPACE, PROJECT_REGISTRY_SCOPE, SEAT_SCOPE, *candidate_params,
+        f"SELECT DISTINCT project FROM memories WHERE {_KNOWN_ROOTS} {filters}", *args,
     )
-    return {r["project"] for r in rows} - SEAT_EXEMPT_IDENTITIES
+    return {row["project"] for row in rows} - SEAT_EXEMPT_IDENTITIES
 
 
 def is_reserved_lane(seat: str, project: str) -> bool:
@@ -402,17 +400,33 @@ def _claim_intent(project, provider, preferred, assigned_by, runtime_seat):
     return _ClaimIntent(preferred, None, False, None)
 
 
-@dataclass(frozen=True)
-class _AllocationDiscovery:
-    known_roots: set[str]
-    breathing: set[str]
+_NOTE_CLAIM_PROJECT = """
+    INSERT INTO memories (namespace, key, value, scope, user_id, project, last_used_at, metadata)
+    VALUES ($1, 'project/' || $2, 'project-root', 'project-root', $3, $2, NOW(),
+            jsonb_build_object('kind', 'project-root'))
+    ON CONFLICT (namespace, key, scope, user_id, project)
+      DO UPDATE SET last_used_at = NOW()
+"""
 
 
-async def _discover_allocation(conn, candidates, project, nonce):
-    """Read the fallback inventory without taking any write-phase locks."""
-    roots = await _fetch_known_roots(conn, candidates)
-    breathing = await _breathing_at(conn, candidates, project, exclude_nonce=nonce)
-    return _AllocationDiscovery(roots, breathing)
+async def _discover_allocation(conn, candidates, project, nonce, session_key) -> set[str]:
+    """Batch root discovery with the census and skip it for same-nonce claims."""
+    rows = await conn.fetch(
+        f"""
+        WITH census AS ({_NOTE_CLAIM_PROJECT}),
+        continuation AS MATERIALIZED (
+            SELECT 1 FROM memories
+            WHERE namespace = $1 AND scope = 'seat' AND user_id = $3 AND project = $2
+              AND metadata->>'session_key' = $4 AND metadata->>'session_nonce' = $5
+            LIMIT 1
+        )
+        SELECT DISTINCT project FROM memories
+        WHERE {_KNOWN_ROOTS} AND project = ANY($6::text[])
+          AND NOT EXISTS (SELECT 1 FROM continuation)
+        """,
+        SEAT_NAMESPACE, project, SEAT_USER_ID, session_key, nonce, candidates,
+    )
+    return {row["project"] for row in rows} - SEAT_EXEMPT_IDENTITIES
 
 
 def _md(row) -> dict:
@@ -460,11 +474,15 @@ def _join_warnings(*warnings: str | None) -> str | None:
     return "; ".join(warning for warning in warnings if warning) or None
 
 
-_OPEN_MAIL = """
-    namespace = $1 AND scope = $2
-    AND COALESCE((metadata->>'archived')::bool, false) = false
-    AND COALESCE(metadata->>'status', $4) = $4
-"""
+def _open_mail_filter(namespace, scope, state):
+    return f"""
+        namespace = {namespace} AND scope = {scope}
+        AND COALESCE((metadata->>'archived')::bool, false) = false
+        AND COALESCE(metadata->>'status', {state}) = {state}
+    """
+
+
+_OPEN_MAIL = _open_mail_filter("$1", "$2", "$4")
 
 
 async def _address_holds_mail(conn, seat: str) -> bool:
@@ -1029,24 +1047,65 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
     }
 
 
+_CLAIM_ROWS = """
+    SELECT key, metadata, last_used_at{created} FROM memories
+    WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
+      AND metadata->>'session_key' = $5
+"""
+
+
 async def _claim_rows(conn, project: str, session_key: str, *, checking: bool, lock=False):
-    created = ", created_at" if checking else ""
-    locking = "ORDER BY key FOR UPDATE" if lock else ""
-    return await conn.fetch(
+    query = _CLAIM_ROWS.format(created=", created_at" if checking else "")
+    if lock:
+        query += " ORDER BY key FOR UPDATE"
+    return await conn.fetch(query, SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key)
+
+
+async def _claim_occupancy(conn, project, session_key, binding_project, *, checking):
+    """View the slot credential and its occupancy in one statement."""
+    query = _CLAIM_ROWS.format(created=", created_at" if checking else "")
+    child_query = session_credentials._SLOT_CHILD.format(project="$6", slot="$5")
+    rows = await conn.fetch(
         f"""
-        SELECT key, metadata, last_used_at{created} FROM memories
-        WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
-          AND metadata->>'session_key' = $5
-        {locking}
+        SELECT occupants.*, child.id AS child_id, child.parent_key_id, child.principal_id,
+               child.bound_seat, child.bound_nonce, child.bound_session_key
+        FROM (VALUES (1)) AS slot(anchor)
+        LEFT JOIN LATERAL ({child_query} LIMIT 1) child ON true
+        LEFT JOIN LATERAL ({query}) occupants ON true
         """,
-        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, binding_project,
     )
+    first = rows[0]
+    child = None
+    if first["child_id"] is not None:
+        child = {
+            field: first[field] for field in
+            ("parent_key_id", "principal_id", "bound_seat", "bound_nonce", "bound_session_key")
+        }
+        child["id"] = first["child_id"]
+    return child, [row for row in rows if row["key"] is not None]
 
 
 async def _lock_session_occupancy(conn, project, session_key, rows, extra_seats=()):
     seats = [row["key"].removeprefix("seat/") for row in rows]
     await lock_names(conn, "seat", [*seats, *extra_seats])
     return await _claim_rows(conn, project, session_key, checking=True, lock=True)
+
+
+def _occupancy_children(rows):
+    return {
+        UUID(child)
+        for row in rows
+        if (child := _md(row).get("session_credential_id")) is not None
+    }
+
+
+async def _prelock_occupancy_children(conn, ids):
+    if ids:
+        await conn.fetch(
+            "SELECT id FROM principal_keys WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE",
+            sorted(ids),
+        )
 
 
 def _session_occupancy_live(row, cutoff):
@@ -1165,6 +1224,48 @@ async def _seat_holder(conn, project: str, seat: str):
     )
 
 
+_LOCKED_CANDIDATE_FACTS = f"""
+    WITH root AS MATERIALIZED (
+        SELECT EXISTS (SELECT 1 FROM memories WHERE {_KNOWN_ROOTS} AND project = $4) AS present
+    )
+    SELECT occupant.metadata, occupant.last_used_at, occupant.created_at,
+           presence.last_used_at AS presence_at, presence.metadata AS presence_meta,
+           root.present AS root,
+           CASE WHEN root.present AND $9 THEN false ELSE
+               EXISTS (SELECT 1 FROM memories
+                       WHERE {_open_mail_filter("$6", "$7", "$8")} AND user_id = $4)
+           END AS holds_mail
+    FROM root
+    LEFT JOIN memories occupant
+      ON NOT (root.present AND $9)
+     AND occupant.namespace = $1 AND occupant.scope = 'seat' AND occupant.user_id = $3
+     AND occupant.project = $2 AND occupant.key = 'seat/' || $4
+    LEFT JOIN memories presence
+      ON NOT (root.present AND $9)
+     AND presence.namespace = $1 AND presence.scope = $5 AND presence.user_id = $2
+     AND presence.key = 'presence/' || $4
+"""
+
+
+async def _locked_candidate_facts(conn, seat, project, nonce, *, probe_root_first):
+    facts = await conn.fetch(
+        _LOCKED_CANDIDATE_FACTS, SEAT_NAMESPACE, project, SEAT_USER_ID, seat,
+        PRESENCE_SCOPE, INBOX_NAMESPACE, INBOX_SCOPE, INBOX_OPEN, probe_root_first,
+    )
+    first = facts[0]
+    occupant = first if first["created_at"] is not None else None
+    now = datetime.now(timezone.utc)
+    fresh = [
+        {"seat": seat, "last_used_at": row["presence_at"], "metadata": row["presence_meta"]}
+        for row in facts
+        if row["presence_at"] is not None
+        and (now - row["presence_at"]).total_seconds() < SEAT_LIVE_SECONDS
+    ]
+    breathing = bool(_breathing_seats(fresh, now, nonce))
+    return occupant, first["root"] and seat not in SEAT_EXEMPT_IDENTITIES, first["holds_mail"], breathing, bool(fresh)
+
+
+
 def _assignment_conflict(seat: str, row) -> HTTPException:
     return HTTPException(status_code=409, detail={
         "reason": "assigned_seat_held",
@@ -1264,30 +1365,16 @@ async def seat_claim(
 
     pool = await get_pool()
     async with pool.acquire() as conn, AsyncExitStack() as transaction:
-        discovery = None
-        if locks_claim:
-            discovery = await _discover_allocation(
-                conn, candidates, project, session_nonce,
-            )
-
-        # Step 8: the project root registers itself on first contact. Every
-        # session claims, so this IS the census; claims are heartbeat-
-        # throttled, so the upsert is cheap. Best-effort — the registry is
-        # an observation, never a gate on the claim.
+        # Census is best-effort and finishes before any claim lock is held.
+        root_hints = set()
         try:
-            await conn.execute(
-                """
-                INSERT INTO memories (namespace, key, value, scope, user_id,
-                                      project, tags, tags_search, metadata,
-                                      last_used_at)
-                VALUES ($1, $2, 'project-root', $3, $4, $5, '', '',
-                        jsonb_build_object('kind', 'project-root'), NOW())
-                ON CONFLICT (namespace, key, scope, user_id, project)
-                  DO UPDATE SET last_used_at = NOW()
-                """,
-                SEAT_NAMESPACE, f"project/{project}",
-                PROJECT_REGISTRY_SCOPE, SEAT_USER_ID, project,
-            )
+            bound_refresh = binding and credential.kind == "session" and principal.get("bound_seat")
+            if locks_claim and not bound_refresh:
+                root_hints = await _discover_allocation(
+                    conn, candidates, project, session_nonce, session_key,
+                )
+            else:
+                await conn.execute(_NOTE_CLAIM_PROJECT, SEAT_NAMESPACE, project, SEAT_USER_ID)
         except Exception:
             pass
         if locks_claim:
@@ -1315,7 +1402,9 @@ async def seat_claim(
         superseded_row = None
         displaced = []
         if protect_bindings:
-            claimed_child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
+            claimed_child, held_rows = await _claim_occupancy(
+                conn, project, session_key, binding_project, checking=checking or keys_enabled,
+            )
             if claimed_child:
                 if (key is None or key["kind"] != "machine"
                         or claimed_child["parent_key_id"] != key["id"]
@@ -1361,16 +1450,23 @@ async def seat_claim(
         #
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
-        held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
+        if not protect_bindings:
+            held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
         if (protect_bindings and not binding
                 and any(_md(row).get("session_parent_key_id") for row in held_rows)):
             raise session_credentials.refusal("session_key_occupancy_held", 409)
         if binding:
             if held_rows:
+                credential_ids = _occupancy_children(held_rows)
+                if claimed_child:
+                    credential_ids.add(claimed_child["id"])
+                await _prelock_occupancy_children(conn, credential_ids - {key["id"]})
                 held_rows = await _lock_session_occupancy(
                     conn, project, session_key, held_rows,
                     [preferred] if preferred and (runtime_seat or assigned_seat) else (),
                 )
+                if _occupancy_children(held_rows) - credential_ids:
+                    raise session_credentials.refusal("session_key_occupancy_held", 409)
             parent_id = key["parent_key_id"] if key["kind"] == "session" else key["id"]
             live_cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
             for row in held_rows:
@@ -1858,10 +1954,9 @@ async def seat_claim(
         parked_reason = None
         base = f"{project}-{lane_provider}"
         distinct_preferred = preferred if preferred != base else None
-        if discovery is None:
-            discovery = await _discover_allocation(conn, candidates, project, session_nonce)
-        known_roots = discovery.known_roots
-        breathing = discovery.breathing
+        if not locks_claim:
+            known_roots = await _fetch_known_roots(conn, candidates)
+            breathing = await _breathing_at(conn, candidates, project, exclude_nonce=session_nonce)
         for seat in candidates:
             inherited_warning = None
             # LANE-1 + Step 9: reserved lane AND root strings are never
@@ -1872,19 +1967,31 @@ async def seat_claim(
             # lane, so first occupants allocate from `<base>-2` upward.
             if (is_reserved_lane(seat, project)
                     or is_reserved_root(seat, project)
-                    or _known_root_blocks(seat, project, known_roots, checking, root_projects)):
+                    or (not locks_claim and _known_root_blocks(
+                        seat, project, known_roots, checking, root_projects,
+                    ))):
                 if seat == distinct_preferred:
                     parked_reason = _PARKED_REASON_TEXT["reserved-root"] \
                         if not is_reserved_lane(seat, project) \
                         else _PARKED_REASON_TEXT["reserved-lane"]
                 continue
-            async with seat_attempt(conn, authz, [seat, *previous_names]) as keep:
-                if locks_claim and _known_root_blocks(
-                    seat, project, await _fetch_known_roots(conn, [seat]), checking, root_projects,
-                ):
-                    if seat == distinct_preferred:
-                        parked_reason = _PARKED_REASON_TEXT["reserved-root"]
-                    continue
+            async with seat_attempt(
+                conn, authz, [seat, *previous_names],
+                force_lock=protect_bindings and not assigned_seat,
+            ) as keep:
+                if locks_claim:
+                    # A root hint can avoid the other probes only if the
+                    # locked statement independently confirms the reservation.
+                    probe_root_first = _known_root_blocks(
+                        seat, project, root_hints, checking, root_projects,
+                    )
+                    row, root, holds_mail, live_at_address, presence_fresh = await _locked_candidate_facts(
+                        conn, seat, project, session_nonce, probe_root_first=probe_root_first,
+                    )
+                    if root and _known_root_blocks(seat, project, {seat}, checking, root_projects):
+                        if seat == distinct_preferred:
+                            parked_reason = _PARKED_REASON_TEXT["reserved-root"]
+                        continue
                 if checking:
                     reason = await _claim_home_refusal(conn, seat, project, projects)
                     if reason and authz.refuse(reason, seat, site="claim.candidate_home", partial=True):
@@ -1910,24 +2017,14 @@ async def seat_claim(
                 # takeover on ONE condition, past the full grace window (the
                 # "same slot" shortcut was a live-address steal, dropped
                 # 2026-07-24).
-                row = await _seat_holder(conn, project, seat)
+                if not locks_claim:
+                    row = await _seat_holder(conn, project, seat)
+                    holds_mail = await _address_holds_mail(conn, seat)
+                    live_at_address = seat in breathing
+                    presence_fresh = False
                 age = ((now - row["last_used_at"]).total_seconds()
                        if row is not None else None)
-                holds_mail = await _address_holds_mail(conn, seat)
-                live_at_address = seat in breathing
-                # A concurrent beat or clean release can change the snapshot.
-                # Reread when presence can affect the candidate's grant.
-                if locks_claim and (
-                    row is None or (seat == distinct_preferred and not runtime_seat)
-                ):
-                    live_at_address = seat in await _breathing_at(
-                        conn, [seat], project, exclude_nonce=session_nonce,
-                    )
-                # Presence only decides at the last rung — don't pay the query
-                # on candidates the earlier rungs already park.
-                presence_fresh = False
-                if (row is not None and age is not None
-                        and age >= SEAT_GRACE_SECONDS and not holds_mail):
+                if not locks_claim and age is not None and age >= SEAT_GRACE_SECONDS and not holds_mail:
                     presence_fresh = await _presence_is_fresh(conn, seat, project)
                 d = allocation_decision(
                     root=False, lane=False, age=age, holds_mail=holds_mail,
@@ -1972,8 +2069,8 @@ async def seat_claim(
                     elif row is None:
                         holder_gone = True
                     elif age is not None and age >= SEAT_GRACE_SECONDS:
-                        holder_gone = not await _presence_is_fresh(
-                            conn, seat, project)
+                        holder_gone = not (presence_fresh if locks_claim else
+                                           await _presence_is_fresh(conn, seat, project))
                     else:
                         holder_gone = False
                     if holder_gone:
@@ -2018,9 +2115,6 @@ async def seat_claim(
                         report_mail_block = True
                         meta["inherited_mail_blocked"] = True
                 if row is None:
-                    if protect_bindings and not checking and not assigned_seat:
-                        # Out-of-scope allocations can still race an in-scope supersede.
-                        await lock_names(conn, "seat", [seat])
                     if await _try_insert(conn, seat, project, meta, checking=checking):
                         await seat_homes.record_grant(conn, seat, project, projects)
                         await finish_grant(seat, previous)

@@ -440,7 +440,7 @@ async def lock_names(conn, kind: str, names) -> None:
 
 
 @asynccontextmanager
-async def seat_attempt(conn, authz: Decision | None, names):
+async def seat_attempt(conn, authz: Decision | None, names, *, force_lock=False):
     """Rollback a skipped attempt so it releases its candidate locks immediately."""
     keep = False
 
@@ -448,7 +448,7 @@ async def seat_attempt(conn, authz: Decision | None, names):
         nonlocal keep
         keep = True
 
-    if not authz or not authz.checking:
+    if not force_lock and (not authz or not authz.checking):
         yield keep_changes
         return
     savepoint = conn.transaction()

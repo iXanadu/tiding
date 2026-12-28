@@ -430,7 +430,7 @@ async def test_bound_child_assignment_refresh_cannot_move_seat(harness):
     assert refreshed.json()["seat"] == (await harness.row(child))["bound_seat"] == "sample-test-2"
 
 
-async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, client, db_pool):
+async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, client, db_pool, monkeypatch):
     """TOKEN-BIND-SUPERSEDE-1: a launcher slot key names the slot, not a launch.
 
     A dead bound row must not pin the next parent-key claim to that seat.
@@ -450,10 +450,35 @@ async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, clie
         """,
         harness.project,
     )
+    child_id = (await harness.row(old_child))["id"]
+    events = []
+    prelock = session_registry._prelock_occupancy_children
+    lock_names = session_registry.lock_names
+    claim_rows = session_registry._claim_rows
+
+    async def record_prelock(conn, ids):
+        assert child_id in ids
+        await prelock(conn, ids)
+        events.append("child")
+
+    async def record_seat(conn, kind, names):
+        if kind == "seat":
+            events.append("seat")
+        await lock_names(conn, kind, names)
+
+    async def record_occupancy(conn, *args, **kwargs):
+        if kwargs.get("lock"):
+            events.append("occupancy")
+        return await claim_rows(conn, *args, **kwargs)
+
+    monkeypatch.setattr(session_registry, "_prelock_occupancy_children", record_prelock)
+    monkeypatch.setattr(session_registry, "lock_names", record_seat)
+    monkeypatch.setattr(session_registry, "_claim_rows", record_occupancy)
     launched = await harness.claim(
         machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
     )
     assert launched.status_code == 200, launched.text
+    assert events[:3] == ["child", "seat", "occupancy"]
     assert launched.json()["seat"] == new_seat
     assert await _slot_binding(db_pool, harness.project, old_seat) is None
     assert await _seat_row(db_pool, harness.project, old_seat)
@@ -696,6 +721,8 @@ async def test_supersede_keeps_predecessor_nonce_past_history_cap(
 async def test_unassigned_allocation_serializes_with_supersede(
     harness, db_pool, monkeypatch, selective_rollout,
 ):
+    from server.services import inbox_authz
+
     parent, machine = await harness.create_principal("parent")
     _, other = await harness.create_principal("other")
     monkeypatch.setattr(settings, "session_keys_scope", parent["name"] if selective_rollout else "")
@@ -726,6 +753,7 @@ async def test_unassigned_allocation_serializes_with_supersede(
             await release_allocator.wait()
 
     monkeypatch.setattr(session_registry, "lock_names", observe_lock)
+    monkeypatch.setattr(inbox_authz, "lock_names", observe_lock)
     allocator = asyncio.create_task(harness.claim(
         other, project=f"{harness.project}-other", session_key="other-slot", preferred_seat=new_seat,
     ))
@@ -2251,3 +2279,22 @@ async def test_claim_discovers_fallbacks_while_mint_holds_project_lock(harness, 
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_bound_refresh_does_not_read_fallback_inventory(harness, monkeypatch):
+    principal, machine = await harness.create_principal("refresh-order")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    first = await harness.claim(machine)
+    assert first.status_code == 200, first.text
+    calls = []
+    discover = session_registry._discover_allocation
+
+    async def observe_discovery(*args, **kwargs):
+        calls.append(True)
+        return await discover(*args, **kwargs)
+
+    monkeypatch.setattr(session_registry, "_discover_allocation", observe_discovery)
+    refreshed = await harness.claim(first.json()["raw_token"])
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["seat"] == first.json()["seat"]
+    assert not calls

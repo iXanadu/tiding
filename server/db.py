@@ -153,6 +153,8 @@ CREATE TABLE IF NOT EXISTS seat_merge_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
+CREATE INDEX IF NOT EXISTS idx_memories_seat_project ON memories (namespace, project)
+    WHERE scope IN ('project-root', 'seat') AND project IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories (namespace);
 CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, scope, user_id);
