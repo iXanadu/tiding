@@ -55,9 +55,9 @@ this JSON to `POST /session/claim` using its own machine credential.
   "project": "example-project",
   "session_key": "<registered-slot-key>",
   "session_nonce": "<process-nonce>",
-  "provider": "example-provider",
+  "provider": "example",
   "host": "<host>",
-  "preferred_seat": "example-project-example-provider-2",
+  "preferred_seat": "example-project-example-2",
   "assigned_by": "launcher",
   "runtime_seat": false,
   "assigned_role": "pm",
@@ -92,7 +92,7 @@ must validate are:
 ```json
 {
   "status": "ok",
-  "seat": "example-project-example-provider-2",
+  "seat": "example-project-example-2",
   "assigned_role": "pm"
 }
 ```
@@ -235,7 +235,7 @@ or deletion can change subsequent results. Return no global counts.
 
 Each item has message `id`, UTC `created_at`, `sender`, `recipients`,
 `subject`, `body`, `thread_id` (nullable) and `matches` such as
-`[{"direction":"to","seat":"example-project-example-provider-2"}]`.
+`[{"direction":"to","seat":"example-project-example-2"}]`.
 Use one result per stored envelope. Include both matched directions
 when applicable. Expose original envelope recipients only where recorded
 as part of the visible envelope. Otherwise return the actual delivery

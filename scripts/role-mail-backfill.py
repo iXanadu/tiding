@@ -3,8 +3,8 @@
 
 The JSON manifest contains occupancies with id, project, person, role, seat,
 session_key, nonce, granted_at, certificate_id, certificate_revision and
-evidence_ref. Optional messages list objects with row_id, direction and
-evidence_ref. IDs are durable database IDs. Each reference must identify the
+evidence_ref. Include host to validate qualified deliveries. Optional
+messages list objects with row_id, direction and evidence_ref. IDs are durable database IDs. Each reference must identify the
 trusted launcher record or owner's explicit mapping. Apply requires approval
 of the exact manifest digest. The default only validates and reports counts.
 """
@@ -41,6 +41,9 @@ async def validate(conn, entry):
     namespace = settings.primary_namespace
     project = project_alias.canonical(entry["project"])
     seat, slot, nonce = entry["seat"], entry["session_key"], entry["nonce"]
+    routes = [seat]
+    if entry.get("host"):
+        routes.append(f"{seat}@{entry['host']}")
     grant, death = (timestamp(entry[field]) for field in ("granted_at", "certificate_revision"))
     if (not all((project, seat, slot, nonce, entry["person"], entry["evidence_ref"]))
             or entry["role"] not in ROLES or death < grant):
@@ -89,11 +92,11 @@ async def validate(conn, entry):
             SELECT EXISTS (
                 SELECT 1 FROM memories
                 WHERE id = $1 AND namespace = $2 AND scope = 'inbox'
-                  AND ($3 = 'from' OR split_part(user_id, '@', 1) = $4)
+                  AND ($3 = 'from' OR user_id = ANY($4::text[]))
                   AND ($3 = 'to' OR created_at BETWEEN $5 AND $6)
             )
             """,
-            message["row_id"], namespace, direction, seat, grant, death,
+            message["row_id"], namespace, direction, routes, grant, death,
         )
         conflict = await conn.fetchval(
             """

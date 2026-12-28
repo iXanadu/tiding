@@ -351,3 +351,26 @@ async def test_legacy_history_requires_approved_backfill(client, setup, db_pool,
     assert audit_rows == 1
     after = await post(client, "/memory/role-history", reader, query="legacy message")
     assert [item["id"] for item in after.json()["items"]] == [message_id]
+
+
+async def test_numbered_launcher_grant_retries_and_child_renewal(client, setup):
+    _, parent = await setup.principal("numbered")
+    slot = {"project": setup.project, "session_key": "registered-slot", "session_nonce": uuid4().hex}
+    pending = await post(client, "/session/credentials", parent, **slot)
+    assert pending.status_code == 200
+    preferred = f"{setup.project}-example-2"
+    grant = {
+        **slot, "provider": "example", "host": "example-host",
+        "preferred_seat": preferred, "assigned_by": "launcher", "runtime_seat": False,
+        "assigned_role": "pm", "holder_key_name": pending.json()["key_name"],
+    }
+    for _ in range(2):
+        response = await post(client, "/session/claim", setup.launcher, **grant)
+        assert response.status_code == 200
+        assert response.json()["seat"] == preferred
+        assert response.json()["assigned_role"] == "pm"
+        assert "raw_token" not in response.json()
+    renewal = await post(client, "/session/claim", pending.json()["raw_token"], **slot, provider="example")
+    assert renewal.status_code == 200
+    assert renewal.json()["seat"] == preferred
+    assert "assigned_role" not in renewal.json()
