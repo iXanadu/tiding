@@ -622,7 +622,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   conflicts ruled on first. Phase 1 (person partitioning, with every write
   dual-written to the writer's own partition) is live since 2026-12-27.
   Rollback: restore the flag, then run `scripts/silo-rollback-report.py`
-  (see docs/deployment.md). Left: phase 2, keying working state by role;
+  (see docs/deployment.md). Left: phase 2, keying working state by role (design accepted
+  2026-12-27: docs/design/working-state-by-role.md, five PRs; PR 1 next);
   phase 3, reconciling the duplicate keys that predate phase 1. The read-only
   `scripts/silo-dup-report.py` (2026-12-27) found one real conflict, a
   decision awaiting an owner ruling. It also lists each person-mode write and
