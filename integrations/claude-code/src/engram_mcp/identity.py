@@ -413,8 +413,7 @@ _PINNED_LSTART = re.compile(
     r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
     r"+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$"
 )
-_CLOCK_FIELD = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
-_YEAR_FIELD = re.compile(r"^(\d{4})$")
+_CLOCK_GROUP = re.compile(r"(?<!\d)(\d{1,2})([:.])(\d{2})\2(\d{2})(?!\d)")
 
 
 def _clock_in_range(hour: int, minute: int, second: int) -> bool:
@@ -425,33 +424,57 @@ def _year_in_range(year: int) -> bool:
     return 1970 <= year <= 2100
 
 
-def _valid_lstart(value: str, *, pinned: bool) -> bool:
-    """Pure-Python lstart check. No setlocale, no strptime."""
-    if pinned:
-        match = _PINNED_LSTART.fullmatch(value)
-        if not match:
+def _valid_lstart(value: str, *, pinned: bool = True) -> bool:
+    """Pinned C ``lstart``: English weekday/month regex plus ranges."""
+    match = _PINNED_LSTART.fullmatch(value)
+    if not match:
+        return False
+    day, hour, minute, second, year = (int(match.group(i)) for i in (3, 4, 5, 6, 7))
+    return 1 <= day <= 31 and _clock_in_range(hour, minute, second) and _year_in_range(year)
+
+
+def _shape_token(token: str) -> str:
+    """Digit runs D1/DN, letter runs A, other characters literal."""
+    pieces: list[str] = []
+    index = 0
+    while index < len(token):
+        char = token[index]
+        if char.isdigit():
+            end = index
+            while end < len(token) and token[end].isdigit():
+                end += 1
+            width = end - index
+            pieces.append("D1" if width <= 2 else f"D{width}")
+            index = end
+        elif char.isalpha():
+            end = index
+            while end < len(token) and token[end].isalpha():
+                end += 1
+            pieces.append("A")
+            index = end
+        else:
+            pieces.append(char)
+            index += 1
+    return "".join(pieces)
+
+
+def _shape_signature(value: str) -> str:
+    return " ".join(_shape_token(token) for token in value.split())
+
+
+def _clocks_in_range(value: str) -> bool:
+    for match in _CLOCK_GROUP.finditer(value):
+        hour, minute, second = (int(match.group(i)) for i in (1, 3, 4))
+        if not _clock_in_range(hour, minute, second):
             return False
-        day, hour, minute, second, year = (int(match.group(i)) for i in (3, 4, 5, 6, 7))
-        return 1 <= day <= 31 and _clock_in_range(hour, minute, second) and _year_in_range(year)
-    parts = value.split()
-    if len(parts) < 2 or not _YEAR_FIELD.fullmatch(parts[-1]):
-        return False
-    year = int(parts[-1])
-    if not _year_in_range(year):
-        return False
-    clocks = [part for part in parts[:-1] if _CLOCK_FIELD.fullmatch(part)]
-    if len(clocks) != 1:
-        return False
-    hour, minute, second = (int(piece) for piece in clocks[0].split(":"))
-    return _clock_in_range(hour, minute, second)
+    return True
 
 
-def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
-    """Map one ``ps`` completion to Same, Absent, or Unknown.
+def _classify_ps(out) -> Same | Absent | Unknown:
+    """Map the pinned ``ppid,lstart`` ``ps`` completion to Same, Absent, or Unknown.
 
     Absent: status 1 AND empty stdout AND empty stderr.
-    Same: status 0 AND exactly one fully parsed row whose lstart shape is
-    valid (pinned C regex+ranges or legacy clock+year ranges).
+    Same: status 0 AND exactly one fully parsed C-locale lstart row.
     Unknown: everything else, including a truncated or junk lstart.
     """
     stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
@@ -464,21 +487,37 @@ def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
     if len(lines) != 1:
         return UNKNOWN
     parts = lines[0].split()
-    if len(parts) != nfields:
+    if len(parts) != 6:
         return UNKNOWN
-    if nfields == 6:
-        try:
-            ppid = int(parts[0])
-        except ValueError:
-            return UNKNOWN
-        token = " ".join(parts[1:6])
-        if not _valid_lstart(token, pinned=True):
-            return UNKNOWN
-        return Same(ppid=ppid, token=token)
-    token = " ".join(parts[:5])
-    if not _valid_lstart(token, pinned=False):
+    try:
+        ppid = int(parts[0])
+    except ValueError:
         return UNKNOWN
-    return Same(ppid=0, token=token)
+    token = " ".join(parts[1:6])
+    if not _valid_lstart(token, pinned=True):
+        return UNKNOWN
+    return Same(ppid=ppid, token=token)
+
+
+def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
+    """Compare an unpinned ``lstart`` row to the stored token's own shape."""
+    stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
+    stderr = out.stderr if getattr(out, "stderr", None) is not None else ""
+    if out.returncode != 0:
+        return UNKNOWN
+    if stderr != "":
+        return UNKNOWN
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return UNKNOWN
+    token = lines[0].strip()
+    if token == stored:
+        return Same(ppid=0, token=token, legacy_token=token)
+    if _shape_signature(token) != _shape_signature(stored):
+        return UNKNOWN
+    if not _clocks_in_range(token):
+        return UNKNOWN
+    return Same(ppid=0, token=token, legacy_token=token)
 
 
 def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
@@ -491,8 +530,8 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     Unknown never yields replaced, gone, or farewell.
 
     When ``stored`` is set and the stable token differs, the unpinned ``lstart``
-    re-ask uses the same classifier plus the legacy clock+year shape. Only a
-    status-0 fully parsed token that differs counts as reuse.
+    re-ask is Same only if it is byte-equal to the stored token, and reuse
+    only if the shape signatures match and every clock-like group is in range.
     """
     try:
         return _probe(pid, stored)
@@ -505,7 +544,7 @@ def _probe(pid: int, stored: str | None) -> Same | Absent | Unknown:
         ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
         capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
     )
-    stable = _classify_ps(out, nfields=6)
+    stable = _classify_ps(out)
     if not isinstance(stable, Same):
         return stable
     if stored is None or stored == stable.token:
@@ -514,11 +553,11 @@ def _probe(pid: int, stored: str | None) -> Same | Absent | Unknown:
         ["ps", "-o", "lstart=", "-p", str(pid)],
         capture_output=True, text=True, timeout=5,
     )
-    classified = _classify_ps(legacy, nfields=5)
+    classified = _classify_legacy_reask(legacy, stored)
     if not isinstance(classified, Same):
         return UNKNOWN
     return Same(ppid=stable.ppid, token=stable.token,
-                legacy_token=classified.token)
+                legacy_token=classified.legacy_token or classified.token)
 
 
 def _proc_info(pid: int) -> tuple[int, str] | None:
