@@ -1140,6 +1140,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
+- **ROLE-SUCCESSOR-MAIL-1** *(owner requirement 2026-12-28)* NEEDS-DECISION.
+  A successor in a role (for example a new PM on another model) cannot read
+  mail sent to or from its dead predecessor's seat. Today a dead seat's
+  address is readable only by its claimant principal, so access follows the
+  harness, not the role. Measured: get by id gives 403 inbox_party_required;
+  a listing refuses the address. Proposal: a read-only "role-successor" route
+  keyed by (project, server-assigned role), for a certified-dead predecessor
+  only, covering received and sent mail. Home: PROJECT-SILO-1 phase 2 PR 3
+  (role assignment). A launcher-asserted interim is possible. Awaits the
+  owner's go via admin.
+  · Status: OPEN (NEEDS-DECISION) · Root: seat-keyed mail authz · Found: owner
+
 - **GROUP-WAKE-1** *(measured 2026-09-25; owner chose **A** on 2026-10-07:
   "likely important once everything else is stable" — build after the
   launch stabilises, not before)* GROUP-FYI-1 only defaults an OMITTED intent,
