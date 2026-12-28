@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from server.config import settings
 from server.db import get_pool, role_mail_index_status
 from server.embeddings import check_health as check_embeddings
+from server.services.seat_act_check import health_snapshot as seat_act_check_health
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
@@ -94,6 +95,8 @@ async def health():
         status == "valid" for status in role_indexes.values()
     )
     checks["embeddings"] = await check_embeddings()
+    # Informational only — never part of status or usable.
+    checks["seat_act_check"] = seat_act_check_health()
 
     # Standby reports its replica's indexes for operators, but only the
     # primary serves role history and includes these indexes in readiness.

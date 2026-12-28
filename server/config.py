@@ -226,6 +226,12 @@ class Settings(BaseSettings):
     inbox_janitor_enabled: bool = True
     inbox_janitor_interval_seconds: PositiveInt = 3600
 
+    # SEAT-ACT-CHECK-1: unattended, read-only detection of a different
+    # principal acting on a seat via watch/presence. 0 disables the loop.
+    # The notify address is operator config (never inferred from a seat name).
+    seat_act_check_interval_seconds: int = 900
+    seat_act_check_notify: str = "admin"
+
     # LANE-1 (docs/design/immortal-addresses.md): reserve lane strings —
     # `<project>-<provider>` — so the seat allocator never mints an occupant
     # seat equal to a lane (the immortal mailbox). DEFAULT OFF: the ratified

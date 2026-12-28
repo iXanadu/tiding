@@ -241,6 +241,15 @@ All memory endpoints accept JSON POST. Admin and principal endpoints use standar
 usable when the response is HTTP 200 and `checks.postgres` and
 `checks.embeddings` are both `true`. `status: degraded` flags an issue for the
 operator. This response is usable even with the missing role-mail index.
+`checks.seat_act_check` is informational only (it never changes `status` or
+usable). It reports the last run of a read-only scan that flags when a
+non-admin principal acted on a seat whose recorded claimant is a different
+principal (`/session/watch/*` and `/memory/presence`). Blind spots are
+counted, not hits: a request with no resolved seat, a seat row that is gone
+by scan time, and a row whose principal equals the claimant — seats of one
+provider share a principal, so same-principal traffic is invisible. Interval
+`0` disables the loop and shows `enabled: false`. The notify address is
+`ENGRAM_SEAT_ACT_CHECK_NOTIFY` (operator config).
 
 ```json
 {"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}}

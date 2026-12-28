@@ -78,6 +78,37 @@ def _clip(value):
     return value.strip()[:_MAX_PROVENANCE] or None
 
 
+def set_resolved_seat(request, seat: str | None) -> None:
+    """Record the seat this route actually resolved.
+
+    Request logging prefers this over the client-supplied x-engram-seat
+    header. A route must never set a seat it did not resolve.
+    """
+    if not seat:
+        return
+    request.state.resolved_seat = seat
+
+
+def _safe_seat(value: str | None) -> str | None:
+    clipped = _clip(value)
+    if not clipped:
+        return None
+    redacted = redact_tokens(clipped)
+    if not isinstance(redacted, str) or contains_raw_token(redacted):
+        return None
+    return _clip(redacted)
+
+
+def _logged_seat(request, principal, header_seat: str | None) -> str | None:
+    resolved = getattr(request.state, "resolved_seat", None)
+    if resolved is not None:
+        return _safe_seat(resolved)
+    child = principal and principal.get("key_kind") == "session"
+    if child:
+        return principal.get("bound_seat")
+    return _safe_seat(header_seat)
+
+
 class RequestLogMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -165,7 +196,6 @@ class RequestLogMiddleware:
                 finish()
                 duration_ms = int((finished - started) * 1000)
                 principal = getattr(request.state, "principal", None)
-                child = principal and principal.get("key_kind") == "session"
                 await record_request(
                     principal=(principal or {}).get("name") if principal else None,
                     principal_key=getattr(request.state, "principal_key", None),
@@ -192,6 +222,10 @@ class RequestLogMiddleware:
                     # against a caller that lies. That is enough for the question
                     # they exist for: separating our own fleet's traffic by origin.
                     machine=_clip(machine),
-                    project=principal.get("bound_project") if child else _clip(project),
-                    seat=principal.get("bound_seat") if child else _clip(seat),
+                    project=(
+                        principal.get("bound_project")
+                        if principal and principal.get("key_kind") == "session"
+                        else _clip(project)
+                    ),
+                    seat=_logged_seat(request, principal, seat),
                 )
