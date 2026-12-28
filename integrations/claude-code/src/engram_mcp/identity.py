@@ -464,7 +464,7 @@ def _classify_ps(out) -> Same | Absent | Unknown:
 def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
     """c40e4f0 comparison: ``' '.join(stdout.split()[:5])`` versus stored.
 
-    Gates: exit 0, empty stderr, and at least five fields. Then equal is Same
+    Gates: exit 0, empty stderr, and non-empty stdout. Then equal is Same
     and not equal is reuse. No shape, regex, or clock check on this path.
     """
     stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
@@ -472,7 +472,7 @@ def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
     if out.returncode != 0 or stderr != "":
         return UNKNOWN
     parts = stdout.split()
-    if len(parts) < 5:
+    if not parts:
         return UNKNOWN
     token = " ".join(parts[:5])
     return Same(ppid=0, token=token, legacy_token=token)
@@ -489,7 +489,7 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
 
     When ``stored`` is set and the stable token differs, the unpinned ``lstart``
     re-ask uses c40e4f0's ``' '.join(split()[:5])`` compare: equal is Same,
-    not equal is reuse. Failed gates (nonzero exit, stderr, short stdout) are
+    not equal is reuse. Failed gates (nonzero exit, stderr, empty stdout) are
     Unknown.
     """
     try:
