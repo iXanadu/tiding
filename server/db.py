@@ -696,9 +696,24 @@ SELECT ic.relname,
        tc.relname AS table_name,
        COALESCE(ic.reloptions, '{}'::text[]) AS reloptions,
        pg_get_expr(i.indpred, i.indrelid, true) AS predicate,
-       ARRAY(
-           SELECT pg_get_indexdef(i.indexrelid, k.k, true)
-           FROM generate_series(1, i.indnkeyatts) AS k(k)
+       (
+           SELECT jsonb_agg(j.obj ORDER BY j.ord)
+           FROM (
+               SELECT k.k AS ord,
+                      jsonb_build_object(
+                          'expr', pg_get_indexdef(i.indexrelid, k.k + 1, true),
+                          'opclass', opc.opcname,
+                          'opclass_schema', nsp.nspname,
+                          'indoption', i.indoption[k.k],
+                          'collation', CASE WHEN i.indcollation[k.k] = 0 THEN NULL ELSE col.collname END,
+                          'collation_schema', CASE WHEN i.indcollation[k.k] = 0 THEN NULL ELSE cn.nspname END
+                      ) AS obj
+               FROM generate_series(0, i.indnkeyatts - 1) AS k(k)
+               JOIN pg_opclass opc ON opc.oid = i.indclass[k.k]
+               JOIN pg_namespace nsp ON nsp.oid = opc.opcnamespace
+               LEFT JOIN pg_collation col ON col.oid = i.indcollation[k.k]
+               LEFT JOIN pg_namespace cn ON cn.oid = col.collnamespace
+           ) j
        ) AS keys
 FROM pg_index i
 JOIN pg_class ic ON ic.oid = i.indexrelid
@@ -726,12 +741,33 @@ def _spec_by_name() -> dict[str, dict]:
     return {item["name"]: item for item in memories_index_spec()}
 
 
+def _key_shape(key) -> tuple:
+    if isinstance(key, str):
+        key = json.loads(key)
+    return (
+        key["expr"],
+        key["opclass"],
+        key["opclass_schema"],
+        int(key["indoption"]),
+        key.get("collation"),
+        key.get("collation_schema"),
+    )
+
+
+def _parse_keys(keys) -> list[tuple]:
+    if not keys:
+        return []
+    if isinstance(keys, str):
+        keys = json.loads(keys)
+    return [_key_shape(key) for key in keys]
+
+
 def _index_shape(amname, indisunique, table_name, keys, predicate, reloptions) -> tuple:
     return (
         amname,
         bool(indisunique),
         table_name,
-        list(keys),
+        _parse_keys(keys),
         predicate,
         tuple(sorted(reloptions or ())),
     )
@@ -751,6 +787,42 @@ def live_index_shape(row) -> tuple:
     )
 
 
+def database_dsn(database: str | None = None) -> str:
+    from urllib.parse import quote, urlencode
+    name = database or settings.db_name
+    if settings.standby_mode and settings.db_host.startswith("/"):
+        params = {"host": settings.db_host, "port": settings.db_port, "user": settings.db_user}
+        if settings.db_password:
+            params["password"] = settings.db_password
+        return f"postgresql:///{quote(name, safe='')}?{urlencode(params)}"
+    if settings.db_password:
+        return (
+            f"postgresql://{settings.db_user}:{settings.db_password}"
+            f"@{settings.db_host}:{settings.db_port}/{name}"
+        )
+    return f"postgresql://{settings.db_user}@{settings.db_host}:{settings.db_port}/{name}"
+
+
+def dsn_from_peer(conn, database: str) -> str:
+    """Connect to `database` on the same server as `conn` (not settings.dsn)."""
+    from urllib.parse import quote, urlencode
+    addr = getattr(conn, "_addr", None)
+    params = getattr(conn, "_params", None)
+    if addr is None or params is None:
+        return database_dsn(database)
+    user = params.user
+    password = params.password or ""
+    if isinstance(addr, str):
+        query = {"host": addr, "user": user}
+        if password:
+            query["password"] = password
+        return f"postgresql:///{quote(database, safe='')}?{urlencode(query)}"
+    host, port = addr
+    if password:
+        return f"postgresql://{user}:{password}@{host}:{port}/{database}"
+    return f"postgresql://{user}@{host}:{port}/{database}"
+
+
 async def ensure_extensions(conn) -> None:
     await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
     await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
@@ -765,17 +837,17 @@ async def bootstrap_extensions(dsn: str | None = None) -> None:
         await conn.close()
 
 
-async def fetch_memories_index_catalog(conn, names: Sequence[str]) -> list:
-    """Catalog fields with quote_all_identifiers off and a pinned search_path."""
-    async def _query():
-        await conn.execute("SET LOCAL quote_all_identifiers = off")
-        await conn.execute("SET LOCAL search_path = pg_catalog, public")
-        return await conn.fetch(_INDEX_CATALOG_SQL, list(names))
-
-    if conn.is_in_transaction():
-        return await _query()
-    async with conn.transaction():
-        return await _query()
+async def fetch_memories_index_catalog(peer, names: Sequence[str]) -> list:
+    """Own connection and transaction so SET LOCAL cannot leak to the caller."""
+    database = await peer.fetchval("SELECT current_database()")
+    conn = await asyncpg.connect(dsn=dsn_from_peer(peer, database))
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL quote_all_identifiers = off")
+            await conn.execute("SET LOCAL search_path = pg_catalog, public")
+            return await conn.fetch(_INDEX_CATALOG_SQL, list(names))
+    finally:
+        await conn.close()
 
 
 async def index_status(
@@ -801,7 +873,17 @@ async def index_status(
 
 
 async def role_mail_index_status(conn) -> dict[str, str]:
-    return await index_status(conn, ROLE_MAIL_INDEXES)
+    rows = await conn.fetch(
+        """
+        SELECT c.relname, i.indisvalid
+        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
+        """,
+        list(ROLE_MAIL_INDEXES),
+    )
+    status = dict.fromkeys(ROLE_MAIL_INDEXES, "missing")
+    status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
+    return status
 
 
 async def memories_index_status(conn) -> dict[str, str]:

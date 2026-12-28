@@ -18,14 +18,17 @@ every path from wherever the repo actually sits — it writes the service
 definition (launchd plist on macOS, systemd unit on Linux) with *your* clone's
 absolute paths. Clone to `~/code/engram`, `/srv/engram`, wherever.
 
-Start the server once so it can create schema (health is degraded while
-indexes are missing), then run `python scripts/memories-indexes.py` (the only
-supported memories-index operator). No start path repairs indexes;
-`install.sh` and `start.sh` print that same operator command. Docker:
-`docker compose up -d` boots the server only;
-`docker compose --profile indexes run --rm indexes` applies indexes.
+A superuser enables the extensions once in the application DB before the
+first start (`psql -d <engram db> -c 'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;'`).
+The service role stays unprivileged. Start the server once so it can create
+schema (health is degraded while indexes are missing), then run
+`python scripts/memories-indexes.py` (the only supported memories-index
+operator). No start path repairs indexes; `install.sh` and `start.sh` print
+that same operator command. Docker: `docker compose up -d` boots the server
+only; `docker compose --profile indexes run --rm indexes` applies indexes.
 Startup never CREATE/DROP memories indexes. Role-mail indexes are a
-separate operator: `psql -v ON_ERROR_STOP=1 -f scripts/role-mail-indexes.sql`.
+separate operator against the same database:
+`psql -d <engram db> -v ON_ERROR_STOP=1 -f scripts/role-mail-indexes.sql`.
 `/health` is fully ok only after both.
 
 You'll see `/opt/srv/engram` in examples and in the static templates

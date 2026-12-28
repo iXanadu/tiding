@@ -216,6 +216,8 @@ pip install -e ".[dev]"
 
 # Database
 createdb engram
+# Superuser, once, in the application DB. The service role stays unprivileged.
+psql -d engram -c 'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;'
 
 # Configuration
 cp .env.example .env
@@ -230,9 +232,9 @@ python scripts/memories-indexes.py
 ```
 
 After the memories operator, `checks.memories_indexes` turns true. Role-mail
-indexes are a separate step: `psql -v ON_ERROR_STOP=1 -f scripts/role-mail-indexes.sql`
-(autocommit; never `--single-transaction`). `GET /health` is fully ok only
-after both.
+indexes are a separate step (same `-d`, autocommit; never `--single-transaction`):
+`psql -d engram -v ON_ERROR_STOP=1 -f scripts/role-mail-indexes.sql`.
+`GET /health` is fully ok only after both.
 
 The embedding model (nomic-ai/nomic-embed-text-v1.5, ~520MB) is downloaded automatically on first start and cached in `~/.cache/huggingface/`. No external services required — embeddings run in-process, on CPU by default (`ENGRAM_EMBED_DEVICE` selects another device).
 

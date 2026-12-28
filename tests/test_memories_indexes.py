@@ -60,6 +60,10 @@ def test_memories_indexes_are_out_of_band():
         assert "indexdef" not in item
         for key in ("amname", "indisunique", "table", "keys", "predicate", "reloptions"):
             assert key in item
+        assert item["keys"]
+        for col in item["keys"]:
+            for field in ("expr", "opclass", "opclass_schema", "indoption", "collation", "collation_schema"):
+                assert field in col
     assert not (ROOT / "scripts" / "memories-indexes.sql").exists()
     assert not (ROOT / "server" / "memories_indexes.sql").exists()
 
@@ -213,6 +217,81 @@ async def test_quote_all_identifiers_on_preserves_oids_without_rebuild(
             )
         }
         assert oids_after == oids_before
+
+
+@pytest.mark.asyncio
+async def test_l2_hnsw_is_mismatch_and_repair_uses_cosine_index(db_test_target):
+    name = "idx_memories_embedding_hnsw"
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+        await conn.execute(
+            f"CREATE INDEX CONCURRENTLY {name} ON memories "
+            "USING hnsw (embedding vector_l2_ops) WITH (m=16, ef_construction=64)"
+        )
+        assert (await memories_index_status(conn))[name] == "mismatch"
+        await apply_memories_indexes(conn)
+        assert (await memories_index_status(conn))[name] == "valid"
+        await conn.execute(
+            "INSERT INTO memories (namespace, key, value, embedding) "
+            "SELECT 'hnsw-plan', 'k' || g, 'v', array_fill(0.1::real, ARRAY[768])::vector "
+            "FROM generate_series(1, 32) g"
+        )
+        await conn.execute("SET enable_seqscan = off")
+        vec = "[" + ",".join(["0.1"] * 768) + "]"
+        plan = "\n".join(
+            row[0]
+            for row in await conn.fetch(
+                "EXPLAIN SELECT id FROM memories "
+                "ORDER BY embedding <=> $1::vector LIMIT 5",
+                vec,
+            )
+        )
+        assert name in plan
+
+
+@pytest.mark.asyncio
+async def test_asc_in_place_of_desc_is_mismatch(db_test_target):
+    name = "idx_memories_ns_scope_uid_created"
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+        await conn.execute(
+            f"CREATE INDEX CONCURRENTLY {name} ON memories "
+            "(namespace, scope, user_id, created_at)"
+        )
+        assert (await memories_index_status(conn))[name] == "mismatch"
+
+
+@pytest.mark.asyncio
+async def test_text_pattern_ops_in_place_of_default_is_mismatch(db_test_target):
+    name = "idx_memories_key"
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+        await conn.execute(
+            f"CREATE INDEX CONCURRENTLY {name} ON memories (key text_pattern_ops)"
+        )
+        assert (await memories_index_status(conn))[name] == "mismatch"
+
+
+@pytest.mark.asyncio
+async def test_verifier_does_not_leak_set_local_into_caller_transaction(db_test_target):
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        async with conn.transaction():
+            await conn.execute("SET LOCAL quote_all_identifiers = on")
+            await conn.execute("SET LOCAL search_path = pg_temp, public")
+            quote_before = await conn.fetchval("SHOW quote_all_identifiers")
+            path_before = await conn.fetchval("SHOW search_path")
+            assert await memories_index_status(conn) == dict.fromkeys(MEMORIES_INDEXES, "valid")
+            assert await conn.fetchval("SHOW quote_all_identifiers") == quote_before
+            assert await conn.fetchval("SHOW search_path") == path_before
+            assert quote_before == "on"
 
 
 @pytest.mark.asyncio
