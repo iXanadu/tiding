@@ -378,16 +378,19 @@ manifest's exact bytes. Rows with a numeric `certificate_id` and a
 `certificate_revision` are grouped by project, person, and role. Set
 `certified: false` to flag a row for individual review. Rows missing the
 certificate pair are also flagged. A certified group has one decision
-line and each flagged row has its own.
+line and each flagged row has its own. Each line shows an eight-character
+check code. It is the first eight hex characters of SHA-256 over
+`<full manifest digest>:<kind>:<occupancy UUID>`, using `certified` with
+the first occupancy in a group or `flagged` with that row's occupancy.
 
 Record the owner's answers in a JSON file with `reference` (where the
 owner's decision was recorded), `digest_prefix` (the eight characters
 named by the owner), `manifest_sha256` (the full digest from the dry run),
-and `decisions` (a mapping of the page's decision IDs to `yes` or `no`).
-For example, `{"certified-1":"yes","flagged-2":"no"}` approves the
-certified group beginning at manifest row 1. Omitted decisions carry no
-approval. Apply the approved rows with the recorded answers and operator
-attribution.
+and `decisions` (a mapping of the pages' check codes to `yes` or `no`).
+Record every check code across all project pages exactly once, including
+explicit no answers. Apply rejects the entire record if a code is unknown,
+missing, or repeated. Apply the approved rows with the recorded answers
+and operator attribution.
 
 ```sh
 python scripts/role-mail-backfill.py manifest.json --apply "$manifest_sha256" \

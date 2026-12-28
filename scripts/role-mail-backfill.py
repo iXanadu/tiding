@@ -172,7 +172,7 @@ async def run(args):
     outcomes = {}
     selected = []
     for entry in manifest.entries:
-        if approval is not None and entry.decision not in approval.yes:
+        if approval is not None and entry.decision_code not in approval.yes:
             outcomes[entry.number] = {"entry": entry.number, "status": "not_approved"}
         elif entry.data.get("certificate_id") is None:
             outcomes[entry.number] = {"entry": entry.number, "status": "certificate_required"}
@@ -207,7 +207,7 @@ async def backfill(entries, digest, operator, approval):
                             checked = await validate(conn, entry.data)
                             if approval is not None:
                                 await apply_entry(
-                                    conn, entry.data, checked, digest, operator, approval.reference, entry.decision,
+                                    conn, entry.data, checked, digest, operator, approval.reference, entry.decision_code,
                                 )
                     except (KeyError, TypeError, ValueError):
                         outcomes[entry.number] = {"entry": entry.number, "status": "invalid"}

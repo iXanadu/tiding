@@ -14,7 +14,7 @@ class Entry:
     number: int
     data: dict
     certified: bool
-    decision: str
+    decision_code: str
 
 
 @dataclass(frozen=True)
@@ -68,12 +68,18 @@ def _valid_message(message):
     )
 
 
+def _decision_code(digest: str, kind: str, occupancy: UUID) -> str:
+    return sha256(f"{digest}:{kind}:{occupancy}".encode("ascii")).hexdigest()[:8]
+
+
 def load_manifest(path: Path) -> Manifest:
     raw, records = _read_json(path, "manifest")
     if not isinstance(records, list):
         raise ValueError("The manifest must be a JSON list of occupancy objects.")
+    digest = sha256(raw).hexdigest()
     required = ("id", "project", "person", "role", "seat", "session_key", "nonce", "granted_at", "evidence_ref")
     groups = {}
+    codes = set()
     entries = []
     occupancies = set()
     incarnations = set()
@@ -103,13 +109,16 @@ def load_manifest(path: Path) -> Manifest:
         if not isinstance(messages, list) or not all(_valid_message(message) for message in messages):
             raise ValueError(f"Manifest row {number} contains invalid envelope evidence.")
 
-        if certified:
-            key = (row["project"], row["person"], row["role"])
-            decision = groups.setdefault(key, f"certified-{number}")
-        else:
-            decision = f"flagged-{number}"
-        entries.append(Entry(number, row, certified, decision))
-    return Manifest(sha256(raw).hexdigest(), tuple(entries))
+        kind = "certified" if certified else "flagged"
+        key = (kind, row["project"], row["person"], row["role"]) if certified else (kind, occupancy)
+        if key not in groups:
+            code = _decision_code(digest, kind, occupancy)
+            if code in codes:
+                raise ValueError("Two decisions have the same check code. Regenerate and review the manifest.")
+            groups[key] = code
+            codes.add(code)
+        entries.append(Entry(number, row, certified, groups[key]))
+    return Manifest(digest, tuple(entries))
 
 
 def load_approval(path: Path, manifest: Manifest) -> Approval:
@@ -123,9 +132,11 @@ def load_approval(path: Path, manifest: Manifest) -> Approval:
     if not _nonempty(data.get("reference")):
         raise ValueError("The approval record requires an owner approval reference.")
     decisions = data.get("decisions")
-    known = {entry.decision for entry in manifest.entries}
-    if not isinstance(decisions, dict) or any(
-        key not in known or answer not in ("yes", "no") for key, answer in decisions.items()
+    known = {entry.decision_code for entry in manifest.entries}
+    if (
+        not isinstance(decisions, dict)
+        or decisions.keys() != known
+        or any(answer not in ("yes", "no") for answer in decisions.values())
     ):
-        raise ValueError("Record yes or no against the decision IDs on this manifest's approval pages.")
+        raise ValueError("Record exactly one yes or no for every check code on this manifest's approval pages.")
     return Approval(data["reference"], frozenset(key for key, answer in decisions.items() if answer == "yes"))

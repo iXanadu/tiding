@@ -1,6 +1,7 @@
 """The owner reviews the same manifest and decisions that the backfill uses."""
 
 from argparse import Namespace
+from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from scripts import role_mail_manifest
 from scripts.role_mail_manifest import load_manifest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -83,16 +85,21 @@ def test_pages_group_by_project_and_render_only_manifest_data(tmp_path):
     generate(path, output)
     assert sorted(file.name for file in output.iterdir()) == ["project-001.md", "project-002.md"]
     page = (output / "project-001.md").read_text()
-    assert page.count("Approval `certified-1`") == 1
-    assert "Approval `certified-2`" not in page
+    manifest = load_manifest(path)
+    certified_code = sha256(f"{manifest.digest}:certified:{first['id']}".encode()).hexdigest()[:8]
+    assert page.count(f"Approval code `{certified_code}`") == 1
+    assert manifest.entries[0].decision_code == manifest.entries[1].decision_code == certified_code
+    assert page.count("Approval code") == 3
     assert page.count("this session is over and its mail may be read by its successor") == 2
-    assert "Approval `flagged-3`" in page and "Approval `flagged-4`" in page
+    for row in (flagged, missing):
+        code = sha256(f"{manifest.digest}:flagged:{row['id']}".encode()).hexdigest()[:8]
+        assert f"Approval code `{code}` — this session is over" in page
     assert "example-other-project-session" not in page
     assert "Message ` 341 `" in page
     for value in ("example-harness", "example-model", "example-owner-subject", "example-owner-body"):
         assert value in page
     assert "example-harness" not in (output / "project-002.md").read_text()
-    assert load_manifest(path).digest not in page
+    assert manifest.digest not in page
     empty = write_json(tmp_path / "empty.json", [occupancy("unknown-project")])
     generate(empty, tmp_path / "empty-pages")
     empty_page = (tmp_path / "empty-pages" / "project-001.md").read_text()
@@ -103,21 +110,26 @@ def test_pages_group_by_project_and_render_only_manifest_data(tmp_path):
 async def test_group_yes_does_not_select_flagged_rows(tmp_path, backfill):
     path = write_json(tmp_path / "manifest.json", [occupancy(), occupancy(certified=False)])
     manifest = load_manifest(path)
-    approval_path = make_approval(tmp_path / "approval.json", manifest, {"certified-1": "yes"})
+    certified, flagged = (entry.decision_code for entry in manifest.entries)
+    approval_path = make_approval(tmp_path / "approval.json", manifest, {certified: "yes", flagged: "no"})
     args = Namespace(manifest=path, apply=manifest.digest, approval=approval_path, operator="example-operator")
     backfill.backfill.return_value = {1: {"entry": 1, "status": "applied"}}
     assert await backfill.run(args) == 0
-    assert [entry.decision for entry in backfill.backfill.await_args.args[0]] == ["certified-1"]
+    assert [entry.decision_code for entry in backfill.backfill.await_args.args[0]] == [certified]
 
-    make_approval(approval_path, manifest, {"certified-1": "no", "flagged-2": "yes"})
+    make_approval(approval_path, manifest, {certified: "no", flagged: "yes"})
     backfill.backfill.return_value = {2: {"entry": 2, "status": "applied"}}
     assert await backfill.run(args) == 0
-    assert [entry.decision for entry in backfill.backfill.await_args.args[0]] == ["flagged-2"]
+    assert [entry.decision_code for entry in backfill.backfill.await_args.args[0]] == [flagged]
 
 
-def test_an_occupancy_cannot_be_listed_as_both_certified_and_flagged(tmp_path):
+@pytest.mark.parametrize("duplicate_field", ["session", "occupancy_uuid"])
+def test_an_occupancy_cannot_be_listed_as_both_certified_and_flagged(tmp_path, duplicate_field):
     first = occupancy()
-    duplicate = {**first, "id": str(uuid4()), "certified": False}
+    if duplicate_field == "session":
+        duplicate = {**first, "id": str(uuid4()), "certified": False}
+    else:
+        duplicate = occupancy(id=first["id"], session_key="example-other-session", certified=False)
     path = write_json(tmp_path / "manifest.json", [first, duplicate])
     with pytest.raises(ValueError, match="row 2 repeats an occupancy"):
         load_manifest(path)
@@ -126,7 +138,7 @@ def test_an_occupancy_cannot_be_listed_as_both_certified_and_flagged(tmp_path):
 async def test_individual_yes_does_not_supply_a_certificate(tmp_path, backfill, capsys):
     path = write_json(tmp_path / "manifest.json", [occupancy(certificate_id=None, certificate_revision=None)])
     manifest = load_manifest(path)
-    approval = make_approval(tmp_path / "approval.json", manifest, {"flagged-1": "yes"})
+    approval = make_approval(tmp_path / "approval.json", manifest, {manifest.entries[0].decision_code: "yes"})
     args = Namespace(manifest=path, apply=manifest.digest, approval=approval, operator="example-operator")
     assert await backfill.run(args) == 1
     assert json.loads(capsys.readouterr().out)["results"] == [{"entry": 1, "status": "certificate_required"}]
@@ -137,7 +149,7 @@ async def test_individual_yes_does_not_supply_a_certificate(tmp_path, backfill, 
 async def test_mismatched_approval_refused_before_database_work(tmp_path, backfill, changed):
     path = write_json(tmp_path / "manifest.json", [occupancy()])
     manifest = load_manifest(path)
-    approval = make_approval(tmp_path / "approval.json", manifest, {"certified-1": "yes"})
+    approval = make_approval(tmp_path / "approval.json", manifest, {manifest.entries[0].decision_code: "yes"})
     if changed == "manifest":
         path.write_bytes(path.read_bytes() + b"\n")
     else:
@@ -148,3 +160,39 @@ async def test_mismatched_approval_refused_before_database_work(tmp_path, backfi
     with pytest.raises(SystemExit, match="approval record must name this manifest"):
         await backfill.run(args)
     backfill.backfill.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", ["changed-certified", "changed-flagged", "foreign", "missing", "duplicate"])
+async def test_bad_check_codes_refuse_the_whole_approval(tmp_path, backfill, error):
+    path = write_json(tmp_path / "manifest.json", [occupancy(), occupancy(certified=False)])
+    manifest = load_manifest(path)
+    certified, flagged = (entry.decision_code for entry in manifest.entries)
+    decisions = {certified: "yes", flagged: "no"}
+    if error.startswith("changed-"):
+        code = certified if error == "changed-certified" else flagged
+        changed = ("1" if code[0] == "0" else "0") + code[1:]
+        decisions[changed] = decisions.pop(code)
+    elif error == "foreign":
+        other_path = tmp_path / "other-manifest.json"
+        other_path.write_bytes(path.read_bytes() + b"\n")
+        foreign = load_manifest(other_path).entries[0].decision_code
+        assert foreign not in decisions
+        decisions[foreign] = decisions.pop(certified)
+    elif error == "missing":
+        decisions.pop(flagged)
+    approval = make_approval(tmp_path / "approval.json", manifest, decisions)
+    if error == "duplicate":
+        original = f'"{flagged}": "no"'
+        approval.write_text(approval.read_text().replace(original, f'{original}, "{flagged}": "yes"'))
+    args = Namespace(manifest=path, apply=manifest.digest, approval=approval, operator="example-operator")
+    match = "unique object keys" if error == "duplicate" else "every check code"
+    with pytest.raises(SystemExit, match=match):
+        await backfill.run(args)
+    backfill.backfill.assert_not_awaited()
+
+
+def test_colliding_decision_codes_refuse_manifest(tmp_path, monkeypatch):
+    path = write_json(tmp_path / "manifest.json", [occupancy(), occupancy(certified=False)])
+    monkeypatch.setattr(role_mail_manifest, "_decision_code", lambda *_: "12345678")
+    with pytest.raises(ValueError, match="same check code"):
+        load_manifest(path)

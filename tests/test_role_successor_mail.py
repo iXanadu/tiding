@@ -492,7 +492,8 @@ async def test_legacy_history_requires_approved_backfill(client, setup, db_pool,
     args.apply = sha256(manifest.read_bytes()).hexdigest()
     args.approval = tmp_path / "owner-approval.json"
     args.operator = "example-operator"
-    decision = "certified-1" if certified else "flagged-1"
+    kind = "certified" if certified else "flagged"
+    decision = sha256(f"{args.apply}:{kind}:{entry['id']}".encode()).hexdigest()[:8]
     approval = {
         "reference": "example-approved-ref", "digest_prefix": args.apply[:8],
         "manifest_sha256": args.apply, "decisions": {decision: "no"},

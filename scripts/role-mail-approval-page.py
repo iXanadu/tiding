@@ -57,7 +57,7 @@ def write_pages(manifest: Manifest, output: Path) -> int:
     projects = {}
     for entry in manifest.entries:
         groups = projects.setdefault(entry.data["project"], {})
-        groups.setdefault(entry.decision, []).append(entry)
+        groups.setdefault(entry.decision_code, []).append(entry)
 
     output.mkdir(mode=0o700)
     for page, (project, groups) in enumerate(sorted(projects.items()), 1):
@@ -66,20 +66,20 @@ def write_pages(manifest: Manifest, output: Path) -> int:
             "",
             f"Manifest SHA-256 prefix `{manifest.short_digest}`",
             "",
-            "Record the prefix and a yes or no for each decision you review.",
+            "Record the prefix and a yes or no for every check code on the approval pages.",
         ]
-        for decision, entries in groups.items():
+        for code, entries in groups.items():
             first = entries[0]
             if first.certified:
                 person, role = first.data["person"], first.data["role"]
                 lines.extend((
                     "", f"## Certified sessions for {_literal(person)} in role {_literal(role)}",
-                    f"- Approval `{decision}` — **yes / no**",
+                    f"- Approval code `{code}` — **yes / no**",
                 ))
             else:
                 lines.extend((
                     "", "## Flagged session",
-                    f"- Approval `{decision}` — this session is over and its mail may be read by its successor — **yes / no**",
+                    f"- Approval code `{code}` — this session is over and its mail may be read by its successor — **yes / no**",
                 ))
             for entry in entries:
                 _session(lines, entry)
