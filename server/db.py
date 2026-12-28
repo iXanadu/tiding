@@ -688,7 +688,24 @@ ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupanc
 MEMORIES_INDEX_LOCK = (87201401, 1)
 MEMORIES_INDEX_LOCK_WAIT_S = 600
 MEMORIES_INDEX_LOCK_POLL_S = 1
-_WITH_CLAUSE = re.compile(r"\s+WITH\s*\([^)]*\)")
+_INDEX_CATALOG_SQL = """
+SELECT ic.relname,
+       i.indisvalid,
+       i.indisunique,
+       am.amname,
+       tc.relname AS table_name,
+       COALESCE(ic.reloptions, '{}'::text[]) AS reloptions,
+       pg_get_expr(i.indpred, i.indrelid, true) AS predicate,
+       ARRAY(
+           SELECT pg_get_indexdef(i.indexrelid, k.k, true)
+           FROM generate_series(1, i.indnkeyatts) AS k(k)
+       ) AS keys
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+JOIN pg_class tc ON tc.oid = i.indrelid
+JOIN pg_am am ON am.oid = ic.relam
+WHERE i.indrelid = 'public.memories'::regclass AND ic.relname = ANY($1::text[])
+"""
 
 
 def memories_index_spec() -> list[dict]:
@@ -705,12 +722,60 @@ def memories_index_ddl() -> tuple[tuple[str, str], ...]:
 MEMORIES_INDEXES = tuple(name for name, _ in memories_index_ddl())
 
 
-def indexdef_without_with(defn: str) -> str:
-    return _WITH_CLAUSE.sub("", defn)
-
-
 def _spec_by_name() -> dict[str, dict]:
     return {item["name"]: item for item in memories_index_spec()}
+
+
+def _index_shape(amname, indisunique, table_name, keys, predicate, reloptions) -> tuple:
+    return (
+        amname,
+        bool(indisunique),
+        table_name,
+        list(keys),
+        predicate,
+        tuple(sorted(reloptions or ())),
+    )
+
+
+def spec_index_shape(spec: dict) -> tuple:
+    return _index_shape(
+        spec["amname"], spec["indisunique"], spec["table"],
+        spec["keys"], spec.get("predicate"), spec.get("reloptions") or [],
+    )
+
+
+def live_index_shape(row) -> tuple:
+    return _index_shape(
+        row["amname"], row["indisunique"], row["table_name"],
+        row["keys"], row["predicate"], row["reloptions"],
+    )
+
+
+async def ensure_extensions(conn) -> None:
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+
+
+async def bootstrap_extensions(dsn: str | None = None) -> None:
+    """Plain connection: CREATE EXTENSION before any codec registration."""
+    conn = await asyncpg.connect(dsn=dsn or settings.dsn)
+    try:
+        await ensure_extensions(conn)
+    finally:
+        await conn.close()
+
+
+async def fetch_memories_index_catalog(conn, names: Sequence[str]) -> list:
+    """Catalog fields with quote_all_identifiers off and a pinned search_path."""
+    async def _query():
+        await conn.execute("SET LOCAL quote_all_identifiers = off")
+        await conn.execute("SET LOCAL search_path = pg_catalog, public")
+        return await conn.fetch(_INDEX_CATALOG_SQL, list(names))
+
+    if conn.is_in_transaction():
+        return await _query()
+    async with conn.transaction():
+        return await _query()
 
 
 async def index_status(
@@ -719,16 +784,7 @@ async def index_status(
     names = tuple(names)
     if not names:
         return {}
-    rows = await conn.fetch(
-        """
-        SELECT c.relname, i.indisvalid,
-               pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef,
-               COALESCE(c.reloptions, '{}'::text[]) AS reloptions
-        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-        WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
-        """,
-        list(names),
-    )
+    rows = await fetch_memories_index_catalog(conn, names)
     status = dict.fromkeys(names, "missing")
     for row in rows:
         if not row["indisvalid"]:
@@ -738,9 +794,9 @@ async def index_status(
         if spec is None:
             status[row["relname"]] = "valid"
             continue
-        same_def = indexdef_without_with(row["indexdef"]) == indexdef_without_with(spec["indexdef"])
-        same_opts = sorted(row["reloptions"]) == sorted(spec["reloptions"])
-        status[row["relname"]] = "valid" if same_def and same_opts else "mismatch"
+        status[row["relname"]] = (
+            "valid" if live_index_shape(row) == spec_index_shape(spec) else "mismatch"
+        )
     return status
 
 
@@ -892,6 +948,7 @@ async def _log_role_mail_backlog(dsn: str) -> None:
 
 async def init_pool() -> asyncpg.Pool:
     global pool, _role_mail_backlog_task
+    await bootstrap_extensions()
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
         min_size=min(2, settings.db_pool_max_size),

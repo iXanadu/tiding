@@ -209,7 +209,6 @@ PLIST
     echo "Next steps:"
     echo "  1. Edit .env with your database credentials"
     echo "  2. Start: ./scripts/start.sh   # boots degraded until indexes exist"
-    echo "  3. Apply memories indexes: $VENV_PYTHON $SCRIPT_DIR/memories-indexes.py"
 
 elif [[ "$(uname)" == "Linux" ]]; then
     # Linux: systemd
@@ -262,13 +261,13 @@ SERVICE
     echo "Next steps:"
     echo "  1. Edit .env with your database credentials"
     echo "  2. sudo systemctl enable --now engram   # boots degraded until indexes exist"
-    echo "  3. Apply memories indexes: $VENV_PYTHON $SCRIPT_DIR/memories-indexes.py"
 
 else
     echo "ERROR: Unsupported platform: $(uname)"
     exit 1
 fi
 
-echo "  3. Verify: python3 scripts/health_usable.py http://localhost:8920/health"
+echo "  3. Apply memories indexes: python scripts/memories-indexes.py"
+echo "  4. Verify: python3 scripts/health_usable.py http://localhost:8920/health"
 echo "     The service is usable on HTTP 200 with checks.postgres and checks.embeddings both true."
 echo '     The probe accepts a response such as {"status":"degraded","checks":{"postgres":true,"embeddings":true,"role_mail_indexes":false,"memories_indexes":false}}.'

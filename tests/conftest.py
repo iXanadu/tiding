@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from acceptance._pg_guard import pg_port_error
 import server
 from server.config import settings
-from server.db import apply_memories_indexes, init_pool, close_pool
+from server.db import apply_memories_indexes, ensure_extensions, init_pool, close_pool
 from server.embeddings import init_client, close_client
 
 # The services fixture redirects settings.db_port to the scratch instance.
@@ -131,8 +131,7 @@ async def _ensure_test_db_exists(target: dict) -> None:
     # connection, which requires the extension to already exist).
     conn = await asyncpg.connect(**target)
     try:
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        await ensure_extensions(conn)
     finally:
         await conn.close()
 

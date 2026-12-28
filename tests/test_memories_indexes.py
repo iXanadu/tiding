@@ -12,17 +12,21 @@ import pytest
 
 from server import db as db_mod
 from server.config import settings
+from pgvector.asyncpg import register_vector
+
 from server.db import (
-    MEMORIES_INDEX_LOCK,
     MEMORIES_INDEXES,
     SCHEMA_SQL,
     _render_migrate_sql,
     apply_memories_indexes,
-    indexdef_without_with,
+    ensure_extensions,
+    fetch_memories_index_catalog,
     init_pool,
+    live_index_shape,
     memories_index_ddl,
     memories_index_spec,
     memories_index_status,
+    spec_index_shape,
     verify_memories_indexes,
 )
 
@@ -53,16 +57,20 @@ def test_memories_indexes_are_out_of_band():
     for item in spec:
         assert item["create"].startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
         assert f"CREATE INDEX IF NOT EXISTS {item['name']}" not in SCHEMA_SQL
+        assert "indexdef" not in item
+        for key in ("amname", "indisunique", "table", "keys", "predicate", "reloptions"):
+            assert key in item
     assert not (ROOT / "scripts" / "memories-indexes.sql").exists()
     assert not (ROOT / "server" / "memories_indexes.sql").exists()
 
 
 @asynccontextmanager
-async def _scratch(db_test_target):
+async def _scratch(db_test_target, *, template=None):
     name = f"engram_test_mil_{uuid4().hex[:12]}"
     admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
     try:
-        await admin.execute(f'CREATE DATABASE "{name}"')
+        extra = f" TEMPLATE {template}" if template else ""
+        await admin.execute(f'CREATE DATABASE "{name}"{extra}')
         conn = await asyncpg.connect(**{**db_test_target, "database": name})
         try:
             yield name, conn
@@ -71,6 +79,16 @@ async def _scratch(db_test_target):
         await admin.execute(f'DROP DATABASE "{name}"')
     finally:
         await admin.close()
+
+
+def test_start_and_install_print_operator_and_start_does_not_run_it():
+    start = (ROOT / "scripts" / "start.sh").read_text()
+    install = (ROOT / "scripts" / "install.sh").read_text()
+    command = "python scripts/memories-indexes.py"
+    assert command in start
+    assert command in install
+    assert re.search(r"\$PF_PY\b.*memories-indexes\.py", start) is None
+    assert "Applying memories indexes" not in start
 
 
 def _operator_env(db_test_target, name):
@@ -119,22 +137,17 @@ async def test_operator_builds_indexes_on_empty_db(db_test_target):
 
 
 @pytest.mark.asyncio
-async def test_canonical_create_matches_stored_pg_get_indexdef(db_test_target):
+async def test_canonical_create_matches_stored_catalog_fields(db_test_target):
     async with _scratch(db_test_target) as (_name, conn):
         await conn.execute(SCHEMA_SQL)
         for item in memories_index_spec():
             await conn.execute(item["create"])
-            row = await conn.fetchrow(
-                """
-                SELECT pg_get_indexdef(i.indexrelid) AS indexdef,
-                       COALESCE(c.reloptions, '{}'::text[]) AS reloptions
-                FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-                WHERE c.relname = $1
-                """,
-                item["name"],
-            )
-            assert row["indexdef"] == item["indexdef"], item["name"]
-            assert sorted(row["reloptions"]) == sorted(item["reloptions"]), item["name"]
+        live = {
+            row["relname"]: row
+            for row in await fetch_memories_index_catalog(conn, MEMORIES_INDEXES)
+        }
+        for item in memories_index_spec():
+            assert live_index_shape(live[item["name"]]) == spec_index_shape(item), item["name"]
 
 
 @pytest.mark.asyncio
@@ -152,6 +165,57 @@ async def test_uppercase_partial_predicate_is_mismatch(db_test_target):
 
 
 @pytest.mark.asyncio
+async def test_quoted_with_literal_in_predicate_is_mismatch(db_test_target):
+    name = "idx_memories_seat_project"
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+        await conn.execute(
+            f"CREATE INDEX CONCURRENTLY {name} ON memories (namespace, project) "
+            "WHERE scope IN ('project-root WITH (x)', 'seat') AND project IS NOT NULL"
+        )
+        assert (await memories_index_status(conn))[name] == "mismatch"
+
+
+@pytest.mark.asyncio
+async def test_quote_all_identifiers_on_preserves_oids_without_rebuild(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        oids_before = {
+            row["relname"]: row["oid"]
+            for row in await conn.fetch(
+                "SELECT relname, oid FROM pg_class WHERE relname = ANY($1::text[])",
+                list(MEMORIES_INDEXES),
+            )
+        }
+        await conn.execute("SET quote_all_identifiers = on")
+        assert await memories_index_status(conn) == dict.fromkeys(MEMORIES_INDEXES, "valid")
+        executed = []
+        original = asyncpg.Connection.execute
+
+        async def spy(self, query, *args, **kwargs):
+            executed.append(query)
+            return await original(self, query, *args, **kwargs)
+
+        monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+        await apply_memories_indexes(conn)
+        hits = [hit for query in executed for hit in _memories_index_ddl(query)]
+        assert hits == []
+        oids_after = {
+            row["relname"]: row["oid"]
+            for row in await conn.fetch(
+                "SELECT relname, oid FROM pg_class WHERE relname = ANY($1::text[])",
+                list(MEMORIES_INDEXES),
+            )
+        }
+        assert oids_after == oids_before
+
+
+@pytest.mark.asyncio
 async def test_reordered_with_options_are_a_match(db_test_target):
     name = "idx_memories_embedding_hnsw"
     async with _scratch(db_test_target) as (_name, conn):
@@ -163,13 +227,6 @@ async def test_reordered_with_options_are_a_match(db_test_target):
         for item in memories_index_spec():
             if item["name"] != name:
                 await conn.execute(item["create"])
-        live = await conn.fetchval(
-            "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i "
-            "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1",
-            name,
-        )
-        expected = next(item["indexdef"] for item in memories_index_spec() if item["name"] == name)
-        assert indexdef_without_with(live) == indexdef_without_with(expected)
         assert (await memories_index_status(conn))[name] == "valid"
 
 
@@ -302,6 +359,55 @@ async def test_init_pool_on_empty_db_does_not_build_indexes(
         hits = [hit for query in executed for hit in _memories_index_ddl(query)]
         assert hits == []
         assert status == dict.fromkeys(MEMORIES_INDEXES, "missing")
+
+
+@pytest.mark.asyncio
+async def test_template0_has_files_none_active_and_codec_fails(db_test_target):
+    async with _scratch(db_test_target, template="template0") as (_name, conn):
+        active = await conn.fetch(
+            "SELECT extname FROM pg_extension WHERE extname = ANY($1::text[])",
+            ["vector", "pg_trgm"],
+        )
+        available = await conn.fetch(
+            "SELECT name FROM pg_available_extensions WHERE name = ANY($1::text[])",
+            ["vector", "pg_trgm"],
+        )
+        assert [row["extname"] for row in active] == []
+        assert {row["name"] for row in available} == {"vector", "pg_trgm"}
+        with pytest.raises(ValueError, match="unknown type: public.vector"):
+            await register_vector(conn)
+
+
+@pytest.mark.asyncio
+async def test_template0_shared_bootstrap_enables_codec(db_test_target):
+    async with _scratch(db_test_target, template="template0") as (_name, conn):
+        try:
+            await ensure_extensions(conn)
+        except asyncpg.InsufficientPrivilegeError:
+            pytest.skip(
+                "test role cannot CREATE EXTENSION vector on template0; "
+                "c40e4f0 fails the same way (codec before CREATE EXTENSION)"
+            )
+        await register_vector(conn)
+
+
+@pytest.mark.asyncio
+async def test_init_pool_bootstraps_extensions_before_pool(monkeypatch):
+    order = []
+
+    async def boot(dsn=None):
+        order.append("bootstrap")
+
+    async def create_pool(**kwargs):
+        order.append("create_pool")
+        assert kwargs.get("init") is db_mod._init_connection
+        raise RuntimeError("stop-after-order")
+
+    monkeypatch.setattr(db_mod, "bootstrap_extensions", boot)
+    monkeypatch.setattr(db_mod.asyncpg, "create_pool", create_pool)
+    with pytest.raises(RuntimeError, match="stop-after-order"):
+        await init_pool()
+    assert order == ["bootstrap", "create_pool"]
 
 
 @pytest.mark.asyncio

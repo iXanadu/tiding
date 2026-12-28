@@ -3,79 +3,131 @@
     {
       "name": "idx_memories_embedding_hnsw",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_embedding_hnsw ON memories USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64)",
-      "indexdef": "CREATE INDEX idx_memories_embedding_hnsw ON public.memories USING hnsw (embedding vector_cosine_ops) WITH (m='16', ef_construction='64')",
+      "amname": "hnsw",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["embedding"],
+      "predicate": null,
       "reloptions": ["m=16", "ef_construction=64"]
     },
     {
       "name": "idx_memories_key",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_key ON memories (key)",
-      "indexdef": "CREATE INDEX idx_memories_key ON public.memories USING btree (key)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["key"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_scope",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_scope ON memories (scope)",
-      "indexdef": "CREATE INDEX idx_memories_scope ON public.memories USING btree (scope)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["scope"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_seat_project",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_seat_project ON memories (namespace, project) WHERE scope IN ('project-root', 'seat') AND project IS NOT NULL",
-      "indexdef": "CREATE INDEX idx_memories_seat_project ON public.memories USING btree (namespace, project) WHERE ((scope = ANY (ARRAY['project-root'::text, 'seat'::text])) AND (project IS NOT NULL))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace", "project"],
+      "predicate": "(scope = ANY (ARRAY['project-root'::text, 'seat'::text])) AND project IS NOT NULL",
       "reloptions": []
     },
     {
       "name": "idx_memories_user_id",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_user_id ON memories (user_id)",
-      "indexdef": "CREATE INDEX idx_memories_user_id ON public.memories USING btree (user_id)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["user_id"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_namespace",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_namespace ON memories (namespace)",
-      "indexdef": "CREATE INDEX idx_memories_namespace ON public.memories USING btree (namespace)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_ns_scope_uid",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, scope, user_id)",
-      "indexdef": "CREATE INDEX idx_memories_ns_scope_uid ON public.memories USING btree (namespace, scope, user_id)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace", "scope", "user_id"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_ns_scope_uid_base",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid_base ON memories (namespace, scope, lower(split_part(user_id, '@', 1)))",
-      "indexdef": "CREATE INDEX idx_memories_ns_scope_uid_base ON public.memories USING btree (namespace, scope, lower(split_part(user_id, '@'::text, 1)))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace", "scope", "lower(split_part(user_id, '@'::text, 1))"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_ns_scope_uid_created",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid_created ON memories (namespace, scope, user_id, created_at DESC)",
-      "indexdef": "CREATE INDEX idx_memories_ns_scope_uid_created ON public.memories USING btree (namespace, scope, user_id, created_at DESC)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace", "scope", "user_id", "created_at"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_ns_scope_in_reply_to",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_in_reply_to ON memories (namespace, scope, (metadata->>'in_reply_to'))",
-      "indexdef": "CREATE INDEX idx_memories_ns_scope_in_reply_to ON public.memories USING btree (namespace, scope, ((metadata ->> 'in_reply_to'::text)))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace", "scope", "(metadata ->> 'in_reply_to'::text)"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_ns_scope_thread",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_thread ON memories (namespace, scope, (metadata->>'thread_id'))",
-      "indexdef": "CREATE INDEX idx_memories_ns_scope_thread ON public.memories USING btree (namespace, scope, ((metadata ->> 'thread_id'::text)))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["namespace", "scope", "(metadata ->> 'thread_id'::text)"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_search_text_trgm",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_search_text_trgm ON memories USING gin (search_text gin_trgm_ops)",
-      "indexdef": "CREATE INDEX idx_memories_search_text_trgm ON public.memories USING gin (search_text gin_trgm_ops)",
+      "amname": "gin",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["search_text"],
+      "predicate": null,
       "reloptions": []
     },
     {
       "name": "idx_memories_expires_at",
       "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_expires_at ON memories (expires_at) WHERE expires_at IS NOT NULL",
-      "indexdef": "CREATE INDEX idx_memories_expires_at ON public.memories USING btree (expires_at) WHERE (expires_at IS NOT NULL)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": ["expires_at"],
+      "predicate": "expires_at IS NOT NULL",
       "reloptions": []
     }
   ]

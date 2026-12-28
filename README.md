@@ -227,8 +227,12 @@ cp .env.example .env
 uvicorn server.main:app --port 8920   # loopback by default; see security posture before exposing
 # Then, in another shell, with the same .env:
 python scripts/memories-indexes.py
-# GET /health should then report status ok (postgres + embeddings + indexes)
 ```
+
+After the memories operator, `checks.memories_indexes` turns true. Role-mail
+indexes are a separate step: `psql -v ON_ERROR_STOP=1 -f scripts/role-mail-indexes.sql`
+(autocommit; never `--single-transaction`). `GET /health` is fully ok only
+after both.
 
 The embedding model (nomic-ai/nomic-embed-text-v1.5, ~520MB) is downloaded automatically on first start and cached in `~/.cache/huggingface/`. No external services required — embeddings run in-process, on CPU by default (`ENGRAM_EMBED_DEVICE` selects another device).
 
