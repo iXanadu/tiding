@@ -125,7 +125,7 @@ async def test_claim_api_unreachable_runs_unheld_not_dead():
 
 
 @pytest.mark.asyncio
-async def test_beat_three_verdicts_map_to_three_behaviors():
+async def test_beat_distinguishes_holder_displaced_and_unknown():
     class C:
         def __init__(self, r):
             self.r = r
@@ -139,7 +139,6 @@ async def test_beat_three_verdicts_map_to_three_behaviors():
     st.held = True
     assert await st.beat(C({"verdict": "holder"})) == "holder"
     assert await st.beat(C({"verdict": "displaced"})) == "displaced"
-    # lost response is UNKNOWN — pause, not death, not emission
     assert await st.beat(C(ConnectionError("blip"))) == "unknown"
 
 
@@ -264,11 +263,8 @@ def test_release_after_signal_uses_a_fresh_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pause_then_recover_logs_both_once(capsys):
-    """OBS (2026-08-21): a lost beat logs a pause; the recovery on the next
-    successful beat must ALSO log, once — otherwise a log ending at the pause
-    line reads as a stuck watcher when it has in fact resumed and gone quiet.
-    """
+async def test_failed_beat_and_recovery_log_once(capsys):
+    """Log one failure per outage and log recovery on the next holder verdict."""
     class C:
         def __init__(self, r):
             self.r = r
@@ -285,10 +281,8 @@ async def test_pause_then_recover_logs_both_once(capsys):
     assert await st.beat(C(ConnectionError("blip"))) == "unknown"  # still down
     assert await st.beat(C({"verdict": "holder"})) == "holder"     # recovered
     err = capsys.readouterr().err
-    # pause logged exactly once across the outage (not once per failed cycle)
-    assert err.count("pausing emission until a verdict") == 1
-    # recovery logged exactly once
-    assert err.count("watch beat recovered — emission resumed") == 1
+    assert err.count("watch beat failed — coverage unconfirmed") == 1
+    assert err.count("watch beat recovered") == 1
 
 
 @pytest.mark.asyncio
@@ -302,8 +296,7 @@ async def test_steady_holder_beats_log_nothing(capsys):
     for _ in range(3):
         assert await st.beat(C()) == "holder"
     err = capsys.readouterr().err
-    assert "pausing emission" not in err
-    assert "emission resumed" not in err  # no false "recovered" without a pause
+    assert not err
 
 
 @pytest.mark.asyncio

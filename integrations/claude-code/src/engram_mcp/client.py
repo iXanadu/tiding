@@ -134,6 +134,28 @@ def _record_primary_response(resp: httpx.Response, path: str) -> None:
         _note_auth_ok()
 
 
+def _watch_reader_fields_refused(response: httpx.Response) -> bool:
+    if response.status_code != 422:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    detail = body.get("detail") if isinstance(body, dict) else None
+    errors = detail if isinstance(detail, list) else [detail]
+    for error in errors:
+        if isinstance(error, dict):
+            loc = error.get("loc")
+            if isinstance(loc, list) and loc and loc[-1] in (
+                "reader_attached", "reader_observed_at",
+            ):
+                return True
+            error = error.get("msg") or error.get("message")
+        if isinstance(error, str) and re.search(r"\b(reader_attached|reader_observed_at)\b", error):
+            return True
+    return False
+
+
 def _decode_response(resp: httpx.Response, *, primary_path: str | None,
                      content: bytearray | None = None) -> dict:
     try:
@@ -224,6 +246,7 @@ class MemoryClient:
     ):
         self.base_url = base_url.rstrip("/")
         self.api_token = api_token
+        self._watch_reader_fields_rejected = False
         standby_url = standby_url.strip()
         self.standby_warning = None
         if standby_url and not _allowed_standby_url(standby_url):
@@ -791,10 +814,24 @@ class MemoryClient:
                          reader_attached: bool | None = None,
                          reader_observed_at: str | None = None) -> dict:
         payload = {"seat": seat, "nonce": nonce, "fetched_through": fetched_through}
-        if reader_attached is not None:
-            payload.update(reader_attached=reader_attached, reader_observed_at=reader_observed_at)
+        headers = self._provenance_headers(None)
+        # A detach report must get out of the reattach path promptly.
+        retry_read = reader_attached is not False
+        if reader_attached is not None and not self._watch_reader_fields_rejected:
+            try:
+                return await self._request("POST", "/session/watch/beat", json={
+                    **payload, "reader_attached": reader_attached,
+                    "reader_observed_at": reader_observed_at,
+                }, headers=headers, retry_read=retry_read)
+            except httpx.HTTPStatusError as exc:
+                if not _watch_reader_fields_refused(exc.response):
+                    raise
+                # Older servers reject extra fields. This client stays bound
+                # to one primary for the life of the watcher.
+                self._watch_reader_fields_rejected = True
+                retry_read = False
         return await self._request("POST", "/session/watch/beat", json=payload,
-                                   headers=self._provenance_headers(None))
+                                   headers=headers, retry_read=retry_read)
 
     async def watch_release(self, seat: str, nonce: str) -> dict:
         return await self._request("POST", "/session/watch/release", json={

@@ -277,17 +277,20 @@ async def test_overlapping_startup_claims_wait_for_child(fresh_bridge, monkeypat
         await client.close()
 
 
-def test_mail_and_room_wake_lines_preserve_server_sender_binding(monkeypatch):
+async def test_mail_and_room_wake_lines_preserve_server_sender_binding(monkeypatch):
     emitted = []
-    monkeypatch.setattr(inbox_wait, "_out", emitted.append)
+    async def capture(line, *, client=None):
+        emitted.append(line)
+
+    monkeypatch.setattr(inbox_wait, "_out", capture)
     binding = {
         "from_principal": "principal", "from_parent_key_id": "parent-id",
         "from_child_key_id": "child-id", "from_seat": "bound-seat",
         "from_nonce": "occupancy-epoch", "from_project": "bound-project",
     }
     message = {"id": "record", "from_": "bound-seat", **binding}
-    inbox_wait._emit(message)
-    inbox_wait._emit_wake(message)
+    await inbox_wait._emit(message)
+    await inbox_wait._emit_wake(message)
     for line in emitted:
         payload = json.loads(line)
         assert payload["from"] == "bound-seat"
