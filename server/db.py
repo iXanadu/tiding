@@ -110,13 +110,6 @@ CREATE TABLE IF NOT EXISTS role_mail_legacy_evidence (
 );
 CREATE INDEX IF NOT EXISTS role_mail_occupancies_tuple
     ON role_mail_occupancies (namespace, person, role, project);
-CREATE INDEX IF NOT EXISTS role_mail_inbox_recipient
-    ON memories (namespace, (metadata->>'recipient_role_occupancy_id'))
-    WHERE scope = 'inbox' AND metadata->>'recipient_role_occupancy_id' IS NOT NULL;
-CREATE INDEX IF NOT EXISTS role_mail_inbox_sent_occupancy
-    ON memories (namespace, (metadata->>'sender_role_occupancy_id'))
-    WHERE scope = 'inbox' AND metadata->>'sender_role_occupancy_id' IS NOT NULL;
-
 CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -711,6 +704,23 @@ END $$;
 """
 
 
+ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupancy")
+
+
+async def role_mail_index_status(conn) -> dict[str, str]:
+    rows = await conn.fetch(
+        """
+        SELECT c.relname, i.indisvalid
+        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
+        """,
+        list(ROLE_MAIL_INDEXES),
+    )
+    status = dict.fromkeys(ROLE_MAIL_INDEXES, "missing")
+    status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
+    return status
+
+
 async def init_pool() -> asyncpg.Pool:
     global pool
     primary_pool = await asyncpg.create_pool(
@@ -727,6 +737,10 @@ async def init_pool() -> asyncpg.Pool:
         await primary_pool.close()
         raise
     pool = primary_pool
+    async with primary_pool.acquire() as conn:
+        for name, status in (await role_mail_index_status(conn)).items():
+            if status != "valid":
+                logger.warning("Role mail index %s is %s; history queries may be slower", name, status)
     try:
         from server.services.inbox_notify import start_listener
         await start_listener()

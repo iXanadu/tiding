@@ -351,6 +351,19 @@ occupancy and envelope evidence, so older envelopes without such evidence
 remain unavailable. The launcher must export the relevant records for the
 operator to prepare the manifest.
 
+## Inbox indexes at release
+
+Before deploying the server, run `psql -v ON_ERROR_STOP=1 -f
+scripts/role-mail-indexes.sql` against the intended database with autocommit.
+The two inbox expression indexes build concurrently. No application
+startup builds or repairs either index. A failed concurrent build can
+leave an invalid index behind. Inspect the startup warning and the
+`role_mail_indexes` object in `/health`. An operator must explicitly
+drop an invalid index concurrently before rerunning the script.
+History remains available if either index is missing or invalid.
+PostgreSQL then chooses a slower plan, and an index problem does not
+block service startup or mail access.
+
 ## Acceptance tests after design PASS
 
 Write the tests before implementation.
