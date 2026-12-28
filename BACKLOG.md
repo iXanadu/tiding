@@ -611,6 +611,19 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **WATCHER-EXIT-NO-DEATH-MARK-1** *(measured 2026-12-28)* DEGRADING, and it
+  gates ROLE-SUCCESSOR-MAIL-1. When the bridge and the session die together
+  (a tmux kill), the watcher's orphan path (`_observe_exit_then_farewell`,
+  8 s window with 0.5 s polls) can still see the session alive, conclude
+  "bridge died alone", release the watch and exit with no farewell. The seat
+  then reads "beat recently, unheld" until the 7-day idle sweep releases it
+  with `evidence="inferred"`. That is a release, NOT a death certificate, so
+  the seat is never certified, and a role successor can never read its
+  history. Fix shape: on that path, re-check after a longer back-off
+  (session group, tmux pane) and file the farewell when it is gone. Give the
+  launcher a certify path for sessions it reaped or found gone (no hand-edits).
+  · Status: OPEN · Root: watcher orphan path · Found: admin measurement
+
 - **REPLY-ROUTE-LANE-1** *(measured 2026-12-28)* DEGRADING. memory_reply to
   a message from a live seat (`<project>-claude-2@<host>`) sometimes
   delivers to the sender's whole PROJECT lane (`<project>`) and wakes every
