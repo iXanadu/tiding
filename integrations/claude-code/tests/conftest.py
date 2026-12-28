@@ -92,6 +92,26 @@ def _isolate_seat_files(monkeypatch, tmp_path):
     identity._DISCOVERED_SEAT_PATH = None
 
 
+# c40e4f0 stored `.proc` as `"{pid} {lstart}\n"` where lstart is the five
+# tokens from `ps -o ppid=,lstart=` under TZ=UTC LC_ALL=C. Do not change.
+C40E4F0_LSTART = "Fri Jul 24 10:29:35 2026"
+C40E4F0_PROC_LINE = b"4813 Fri Jul 24 10:29:35 2026\n"
+
+
+@pytest.fixture
+def inject_probe(monkeypatch):
+    """The sandbox-denied ``ps`` paths must not spawn a real ``ps``."""
+
+    def fake(pid, stored=None):
+        token = C40E4F0_LSTART
+        if stored is None or stored == token:
+            return identity.Same(ppid=1, token=token)
+        return identity.Same(ppid=1, token=token, legacy_token="")
+
+    monkeypatch.setattr(identity, "probe", fake)
+    return C40E4F0_LSTART
+
+
 @pytest.fixture(autouse=True)
 def _reset_principal_cache():
     """Isolate the /whoami principal cache between tests.

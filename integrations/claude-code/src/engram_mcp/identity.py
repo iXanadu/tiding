@@ -23,6 +23,7 @@ inside this subprocess, which is unreliable (see commit 223b17b).
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import os
 import re
 import sys
@@ -376,14 +377,47 @@ def _ps_stable_env() -> dict:
     return env
 
 
-def _proc_info(pid: int) -> tuple[int, str] | None:
-    """``(ppid, start_time)`` for ``pid`` via POSIX ps, or None.
+@dataclass(frozen=True)
+class Same:
+    """``ps`` found this pid; ``token`` is the stable ``lstart`` string."""
 
-    ``ps`` rather than /proc so one implementation covers macOS and Linux. The
-    start time is opaque — we only need it to be stable for a process's
-    lifetime and different after a PID is recycled. Stability REQUIRES the
-    pinned rendering env (see ``_ps_stable_env``): without it the token
-    changes under the process's feet on any tz or locale change.
+    ppid: int
+    token: str
+    legacy_token: str | None = None
+
+
+class Absent:
+    """``ps`` ran, exited with its no-such-process status, and printed nothing."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "Absent"
+
+
+class Unknown:
+    """Could not ask — PermissionError, timeout, other status, or unparseable."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "Unknown"
+
+
+ABSENT = Absent()
+UNKNOWN = Unknown()
+
+
+def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
+    """One ``ps`` probe for arming and death checks. Token format is unchanged.
+
+    Same: parsed ``ppid`` plus the five-token ``lstart`` from TZ=UTC LC_ALL=C.
+    Absent: only when ``ps`` ran, exited 1 (no such process), and printed nothing.
+    Unknown: everything else. Unknown never yields replaced, gone, or farewell.
+
+    When ``stored`` is set and the stable token differs, the unpinned ``lstart``
+    re-ask (pre-TZ-pin files) runs here too — still this function, not a
+    second call site.
     """
     try:
         out = subprocess.run(
@@ -391,14 +425,41 @@ def _proc_info(pid: int) -> tuple[int, str] | None:
             capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return UNKNOWN
     parts = out.stdout.split()
-    if len(parts) < 6:
+    if len(parts) >= 6:
+        try:
+            ppid = int(parts[0])
+        except ValueError:
+            return UNKNOWN
+        token = " ".join(parts[1:6])
+        if stored is None or stored == token:
+            return Same(ppid=ppid, token=token)
+        try:
+            legacy = subprocess.run(
+                ["ps", "-o", "lstart=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return UNKNOWN
+        legacy_parts = legacy.stdout.split()
+        legacy_token = " ".join(legacy_parts[:5]) if legacy_parts else ""
+        return Same(ppid=ppid, token=token, legacy_token=legacy_token)
+    if out.returncode == 1 and not out.stdout.strip():
+        return ABSENT
+    return UNKNOWN
+
+
+def _proc_info(pid: int) -> tuple[int, str] | None:
+    """``(ppid, start_time)`` for ``pid`` via the shared probe, or None.
+
+    ``None`` covers both Absent and Unknown — arming has no identity to record
+    either way. Death checks call ``probe`` so Unknown stays distinct.
+    """
+    result = probe(pid)
+    if not isinstance(result, Same):
         return None
-    try:
-        return int(parts[0]), " ".join(parts[1:6])
-    except ValueError:
-        return None
+    return result.ppid, result.token
 
 
 def auto_session_key_for(pid: int, start: str, host: str | None = None) -> str:
@@ -700,55 +761,28 @@ def discover_session_process() -> tuple[int, str] | None:
 def process_is_gone(pid: int, start: str) -> bool:
     """POSITIVE evidence that the process which was ``(pid, start)`` has exited.
 
+    Unknown never yields replaced, gone or farewell.
+
     Asks the question in the direction that fails safe, which is the whole
     point. The obvious spelling — ``not process_is_alive(...)`` over
     ``_proc_info`` — has a hole we have now hit at three different layers:
-    ``_proc_info`` returns None BOTH when the process is genuinely absent and
-    when ``ps`` ITSELF FAILED (timeout, OSError, fork pressure). Reading that
-    None as "gone" turns a transient hiccup into a death notice for a live
-    session. ABSENT IS NOT DEAD, and "I could not ask" is not an answer.
+    a failed probe (timeout, PermissionError, unparseable ``ps``) is Unknown,
+    not Absent. Reading Unknown as "gone" turns a sandbox or a transient
+    hiccup into a death notice for a live session. ABSENT IS NOT DEAD, and
+    "I could not ask" is not an answer.
 
-    So: True only on a definite negative — ``ps`` ran and reported no such
-    process, or reported a DIFFERENT process under a recycled pid. Every other
-    outcome, including every failure to ask, returns False. Uncertainty can
-    never produce a farewell.
+    True only on a definite negative — ``probe`` returned Absent, or Same
+    with a DIFFERENT token under a recycled pid (stable and legacy ``lstart``
+    both mismatch). Every other outcome, including Unknown, returns False.
     """
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False  # could not ask — not evidence of anything
-    parts = out.stdout.split()
-    if len(parts) >= 6:
-        # Something is running under this pid. It is OUR process only if the
-        # start time matches; otherwise the pid was recycled and ours is gone.
-        if " ".join(parts[1:6]) == start:
-            return False
-        # MIGRATION GUARD (same incident, other edge): a proc file written by
-        # a pre-fix bridge stored the LOCAL-tz rendering. Comparing it against
-        # the pinned-UTC rendering above mismatches for a LIVE process — the
-        # exact false death this fix exists to end, reintroduced by the fix.
-        # So before ruling "recycled", ask once more the way the old code did
-        # (current tz/locale). A match there means: same process, old-format
-        # file — alive. Files migrate as sessions restart; a mismatch under
-        # BOTH renderings is a genuine recycle. Uncertainty still never
-        # produces a farewell.
-        try:
-            legacy = subprocess.run(
-                ["ps", "-o", "lstart=", "-p", str(pid)],
-                capture_output=True, text=True, timeout=5,
-            )
-            if legacy.stdout.split() and \
-                    " ".join(legacy.stdout.split()[:5]) == start:
-                return False
-        except (OSError, subprocess.SubprocessError):
-            return False  # could not double-check — not evidence
+    result = probe(pid, stored=start)
+    if result is UNKNOWN:
+        return False
+    if result is ABSENT:
         return True
-    if out.returncode == 1:
-        return True  # ps ran and found nothing: the one definite answer
-    return False  # ps failed some other way — still not an answer
+    if result.token == start or result.legacy_token == start:
+        return False
+    return True
 
 
 def read_seat_file() -> str | None:

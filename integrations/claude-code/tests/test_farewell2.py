@@ -75,6 +75,21 @@ async def test_orphan_with_no_identified_session_is_never_a_farewell():
     assert ok is False and c.farewells == []
 
 
+@pytest.mark.asyncio
+async def test_unknown_never_farewells_across_two_polls():
+    c = _Client()
+    polls = []
+
+    def unknown(*_):
+        polls.append(1)
+        return False
+
+    ok = await iw._observe_exit_then_farewell(
+        c, (1, "s"), "x@h", None, window=0.04, poll=0.005, is_gone=unknown)
+    assert len(polls) >= 2
+    assert ok is False and c.farewells == []
+
+
 def test_sighup_is_handled_like_sigterm_observe_then_farewell_or_gasp():
     """A closed terminal / hung-up tty delivers SIGHUP; unhandled, it was a
     silent death with no observation. Now it raises a SystemExit the main()

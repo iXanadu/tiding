@@ -2,6 +2,8 @@
 
 import os
 
+import pytest
+
 import engram_mcp.identity as identity
 from engram_mcp.identity import compute_identity
 
@@ -505,7 +507,7 @@ class TestSeatFile:
 
     teardown_method = setup_method
 
-    def test_no_launcher_key_still_gets_a_seat_file(self, monkeypatch):
+    def test_no_launcher_key_still_gets_a_seat_file(self, monkeypatch, inject_probe):
         """SEAT-3 reverses the old "no launcher, no seat file" contract.
 
         Previously a hand-launched session got no session key, so no seat file,
@@ -749,7 +751,9 @@ class TestAdminFallbackVisibility:
 # --- The goodbye: identifying the SESSION process (2026-08-01) -----------
 
 
-def test_bridge_records_and_watcher_rediscovers_the_session(monkeypatch, tmp_path):
+def test_bridge_records_and_watcher_rediscovers_the_session(
+    monkeypatch, tmp_path, inject_probe,
+):
     """The bridge writes down what only it can know; the watcher reads it.
 
     Only the bridge can identify the session, because its parent IS the
@@ -766,7 +770,7 @@ def test_bridge_records_and_watcher_rediscovers_the_session(monkeypatch, tmp_pat
     )
 
 
-def test_a_recycled_pid_is_not_the_same_process(monkeypatch):
+def test_a_recycled_pid_is_not_the_same_process(monkeypatch, inject_probe):
     """A PID ALONE IS AN ADDRESS, NOT AN IDENTITY.
 
     The OS recycles pids. Matching on the number alone would report a stranger
@@ -831,6 +835,43 @@ def test_a_definite_absence_is_a_death(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Absent())
     assert identity.process_is_gone(1234, "whenever") is True
+
+
+def test_unknown_never_farewells_across_two_polls(monkeypatch):
+    monkeypatch.setattr(identity, "probe", lambda *a, **k: identity.UNKNOWN)
+    assert identity.process_is_gone(1234, "Wed Aug 13 14:52:42 2026") is False
+    assert identity.process_is_gone(1234, "Wed Aug 13 14:52:42 2026") is False
+
+
+def test_proc_file_bytes_match_c40e4f0(inject_probe, monkeypatch, tmp_path):
+    """Stored token format is byte-identical to c40e4f0 for the same process."""
+    monkeypatch.setattr(identity.os, "getppid", lambda: 4813)
+    monkeypatch.setattr(
+        identity, "seat_file_path", lambda key=None: str(tmp_path / "k.seat")
+    )
+    path = identity.record_session_process()
+    assert path is not None
+    assert open(path, "rb").read() == b"4813 Fri Jul 24 10:29:35 2026\n"
+
+
+def test_real_ps_probe_skips_when_denied():
+    """The one live ``ps`` check. Skip with this reason when the sandbox denies it."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "ppid=,lstart=", "-p", str(os.getpid())],
+            capture_output=True, text=True, timeout=5,
+            env=identity._ps_stable_env(),
+        )
+    except PermissionError:
+        pytest.skip("ps denied in this sandbox; injected-probe tests cover the contract")
+    if out.returncode != 0 or len(out.stdout.split()) < 6:
+        pytest.skip("ps denied in this sandbox; injected-probe tests cover the contract")
+    result = identity.probe(os.getpid())
+    assert isinstance(result, identity.Same)
+    assert result.token == " ".join(out.stdout.split()[1:6])
+    assert identity.process_is_gone(os.getpid(), result.token) is False
 
 
 # --- A discarded declaration must not be silent (2026-08-02) -------------
