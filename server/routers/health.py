@@ -91,6 +91,10 @@ async def health():
         if settings.standby_mode:
             raise
 
+    if not settings.standby_mode:
+        checks["role_mail_indexes"] = role_indexes is not None and all(
+            status == "valid" for status in role_indexes.values()
+        )
     checks["embeddings"] = await check_embeddings()
 
     ok = all(checks.values())

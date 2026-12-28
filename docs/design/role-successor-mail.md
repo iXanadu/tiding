@@ -346,7 +346,9 @@ those heads and logs the count. Neither cleanup rewrites older envelopes
 with verified stamps. A rollback release can leave stale address pointers,
 so forward recovery performs reconciliation before serving requests. The
 reconciliation runs after the migration commits, skips locked rows, and
-logs both counts. A deferred head still has to pass the send-time guard.
+logs both counts. A table-lock timeout schedules a backlog count outside
+the timed transaction so startup can continue. A deferred head still has
+to pass the send-time guard.
 
 The shared bridge reads capabilities from `GET /session/role-capabilities`.
 History reports the actual recipient of each stored envelope. It exposes
@@ -370,8 +372,8 @@ leave an invalid index behind. Inspect the startup warning and the
 `role_mail_indexes` object in `/health`. An operator must explicitly
 drop an invalid index concurrently before rerunning the script.
 History remains available if either index is missing or invalid.
-PostgreSQL then chooses a slower plan, and an index problem does not
-block service startup or mail access.
+PostgreSQL then chooses a slower plan. Health reports degraded and sets
+`checks.role_mail_indexes` to false. Startup and mail access continue.
 
 ## Acceptance tests after design PASS
 

@@ -180,8 +180,10 @@ class App:
                     raise RuntimeError("Server exited before health became ready")
                 try:
                     response = await self.http.get("/health")
-                    if response.status_code == 200 and response.json()["status"] == "ok":
-                        break
+                    if response.status_code == 200:
+                        checks = response.json()["checks"]
+                        if checks.get("postgres") and checks.get("embeddings"):
+                            break
                 except httpx.TransportError:
                     pass
                 await asyncio.sleep(0.1)

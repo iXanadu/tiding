@@ -1,6 +1,7 @@
+import asyncio
 import logging
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import asyncpg
 from pgvector.asyncpg import register_vector
@@ -10,6 +11,7 @@ from server.config import settings
 logger = logging.getLogger(__name__)
 
 pool: asyncpg.Pool | None = None
+_role_mail_backlog_task: asyncio.Task[None] | None = None
 
 
 class StandbyPool:
@@ -778,8 +780,27 @@ async def reconcile_role_mail_heads(conn) -> tuple[int, int]:
     return result["cleared"], result["deferred"]
 
 
+async def _log_role_mail_backlog(dsn: str) -> None:
+    # An exclusive table lock can also delay the count. Wait for it on a
+    # separate connection without holding up startup or holding DDL locks.
+    try:
+        conn = await asyncpg.connect(dsn=dsn)
+        try:
+            remaining = await conn.fetchval(
+                f"""
+                SELECT count(*) FROM seat_claimants h
+                WHERE h.role_occupancy_id IS NOT NULL AND NOT {CURRENT_ROLE_MAIL_HEAD}
+                """,
+            )
+        finally:
+            await conn.close()
+        logger.warning("Role mail reconciliation backlog after lock timeout: %d stale heads", remaining)
+    except Exception:
+        logger.exception("Could not count the role mail reconciliation backlog")
+
+
 async def init_pool() -> asyncpg.Pool:
-    global pool
+    global pool, _role_mail_backlog_task
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
         min_size=min(2, settings.db_pool_max_size),
@@ -796,6 +817,7 @@ async def init_pool() -> asyncpg.Pool:
                 cleared, deferred = await reconcile_role_mail_heads(conn)
         except asyncpg.LockNotAvailableError:
             logger.warning("Role mail reconciliation deferred because its table was locked")
+            _role_mail_backlog_task = asyncio.create_task(_log_role_mail_backlog(settings.dsn))
         else:
             logger.info(
                 "Role mail reconciliation cleared %d stale seat claimant heads and deferred %d",
@@ -858,9 +880,14 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 
 async def close_pool() -> None:
-    global pool
+    global pool, _role_mail_backlog_task
     from server.services.inbox_notify import stop_listener
     await stop_listener(reconnect=False)
+    if _role_mail_backlog_task is not None:
+        _role_mail_backlog_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _role_mail_backlog_task
+        _role_mail_backlog_task = None
     if pool:
         await pool.close()
         pool = None
