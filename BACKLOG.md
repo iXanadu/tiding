@@ -628,9 +628,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   a message from a live seat (`<project>-claude-2@<host>`) sometimes
   delivers to the sender's whole PROJECT lane (`<project>`) and wakes every
   seat there (10 in the measured case), not the sender seat. A reply minutes
-  earlier on another thread went correctly to the seat. Find what picks
-  the lane (thread origin, a reply_to field, or a seat-to-lane fallback) and
-  make a reply address the sender seat unless that seat is dead.
+  earlier on another thread went correctly to the seat. Cause found: the
+  documented CROSS-PROJECT rule in memory_reply (a reply to another project
+  goes to that project's channel). It fired again on 12-28 and woke 13. The
+  same-project reply goes to the live seat. Fix: a cross-project reply goes
+  to the sender's seat while that seat is live, and to the project channel
+  only when the seat is dead or the sender was the lane itself.
   · Status: OPEN · Root: reply recipient resolution · Found: PM operation
 
 - **PROJECT-SILO-1** *(DEGRADING, found 2026-12-24)* Project-scope memory is
