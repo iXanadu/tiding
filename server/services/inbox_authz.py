@@ -432,11 +432,25 @@ async def _resolve_routes(
     return holds
 
 
-async def lock_names(conn, kind: str, names, *, session=False) -> None:
-    """Acquire deterministic advisory locks for the specific records at issue."""
+async def lock_names(conn, kind: str, names, *, session=False, replace=None) -> None:
+    """Acquire advisory locks, optionally replacing a previous session lock."""
     lock = "pg_advisory_lock" if session else "pg_advisory_xact_lock"
+    lock_id = "hashtextextended(${}, 0)"
+    key = "inbox-authz:{}:{}".format
     for name in sorted(set(names)):
-        await conn.execute(f"SELECT {lock}(hashtextextended($1, 0))", f"inbox-authz:{kind}:{name}")
+        if replace is None:
+            await conn.execute(f"SELECT {lock}({lock_id.format(1)})", key(kind, name))
+        else:
+            # Release the skipped candidate before waiting for the next one.
+            await conn.execute(
+                f"""
+                WITH released AS MATERIALIZED (
+                    SELECT pg_advisory_unlock({lock_id.format(2)})
+                )
+                SELECT {lock}({lock_id.format(1)}) FROM released
+                """,
+                key(kind, name), key(kind, replace),
+            )
 
 
 @asynccontextmanager
@@ -468,20 +482,8 @@ async def seat_attempt(conn, authz: Decision | None, names):
 
 async def lock_seat_candidate(conn, seat, previous):
     """Change the allocation probe's seat lock without retaining skipped locks."""
-    if previous is None:
-        await lock_names(conn, "seat", [seat], session=True)
-    elif previous != seat:
-        # The previous probe made no writes. Release its lock before waiting
-        # for the next one, even if the candidate order differs across claims.
-        await conn.execute(
-            """
-            WITH released AS MATERIALIZED (
-                SELECT pg_advisory_unlock(hashtextextended($2, 0))
-            )
-            SELECT pg_advisory_lock(hashtextextended($1, 0)) FROM released
-            """,
-            f"inbox-authz:seat:{seat}", f"inbox-authz:seat:{previous}",
-        )
+    if previous != seat:
+        await lock_names(conn, "seat", [seat], session=True, replace=previous)
     # After the final probe, the pool resets session locks when the connection
     # is returned, after the claim transaction has committed or rolled back.
 

@@ -121,6 +121,29 @@ async def test_keys_on_fresh_claim_advisory_lock_budget(
 
 
 @pytest.mark.asyncio
+async def test_candidate_lock_swap_uses_lock_names_ids(db_pool):
+    async def lock_ids(conn):
+        return await conn.fetch("""
+            SELECT classid, objid, objsubid FROM pg_locks
+            WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted
+        """)
+
+    previous, seat = "previous-candidate", "next-candidate"
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            await inbox_authz.lock_names(conn, "seat", [seat])
+            expected = await lock_ids(conn)
+            assert len(expected) == 1
+
+        await inbox_authz.lock_seat_candidate(conn, previous, None)
+        previous_ids = await lock_ids(conn)
+        assert len(previous_ids) == 1
+        assert previous_ids != expected
+        await inbox_authz.lock_seat_candidate(conn, seat, previous)
+        assert await lock_ids(conn) == expected
+
+
+@pytest.mark.asyncio
 async def test_keys_on_claim_sql_budget_with_multiple_skips(client, db_pool, monkeypatch):
     monkeypatch.setattr(settings, "inbox_authz_mode", "off")
     monkeypatch.setattr(settings, "session_keys", "on")

@@ -494,6 +494,27 @@ async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, clie
     ) == 1
 
 
+async def test_concurrent_same_key_and_nonce_claims_share_one_projection(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    seat = f"{harness.project}-test-2"
+    responses = await asyncio.gather(*(
+        harness.claim(machine, assigned_by="launcher", preferred_seat=seat)
+        for _ in range(8)
+    ))
+    for response in responses:
+        assert response.status_code == 200, response.text
+        assert response.json()["seat"] == seat
+
+    projections = await db_pool.fetch(
+        """
+        SELECT key, metadata->>'session_key' AS slot, metadata->>'session_nonce' AS nonce
+        FROM memories WHERE scope = 'seat' AND project = $1
+        """,
+        harness.project,
+    )
+    assert [tuple(row) for row in projections] == [(f"seat/{seat}", "test-slot", "epoch-one")]
+
+
 @pytest.mark.parametrize("assigned", [True, False], ids=["assigned", "allocator"])
 async def test_cross_slot_takeover_prelocks_displaced_child(harness, db_pool, monkeypatch, assigned):
     _, machine = await harness.create_principal("parent")

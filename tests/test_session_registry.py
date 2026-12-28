@@ -1803,6 +1803,29 @@ async def test_held_assignment_refuses_without_renumbering(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_claims_for_one_assigned_seat(client, db_pool):
+    project = f"assigned-contention-{uuid4().hex[:8]}"
+    seat = f"{project}-claude-2"
+    try:
+        responses = await asyncio.gather(*(
+            _claim(client, f"racer-{i}", project=project, session_nonce=f"nonce-{i}",
+                   preferred_seat=seat, assigned_by="launcher")
+            for i in range(8)
+        ))
+        assert sorted(response.status_code for response in responses) == [200] + [409] * 7
+        for response in responses:
+            if response.status_code == 409:
+                assert response.json()["detail"]["reason"] == "assigned_seat_held"
+
+        holders = await db_pool.fetch(
+            "SELECT key FROM memories WHERE scope = 'seat' AND project = $1", project,
+        )
+        assert [holder["key"] for holder in holders] == [f"seat/{seat}"]
+    finally:
+        await _clear(db_pool, project)
+
+
+@pytest.mark.asyncio
 async def test_assigned_restart_after_holder_expires(client, db_pool):
     await _clear(db_pool)
     seat = ASSIGNMENT["preferred_seat"]
