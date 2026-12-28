@@ -2160,9 +2160,9 @@ def fold_shared_watches(watch_by_seat: dict[str, dict],
     Claims for a shared role are keyed `<seat>@<host>` (one per box) and, for
     watchers that claimed before WATCH-ADMIN-SEAT-1 deployed, `<seat>`. The
     roster has ONE entry for the role, so it gets the fold: `by_host` maps
-    each box to its own state, and the role-level `state` is `covered` only
-    when every box with a claim is covered — one deaf box must not hide
-    behind another's coverage, which is the bug this replaces. ``metas``
+    each box to its own state, and the role-level `state` is `claimed` only
+    when every box with a claim is claimed — an expired claim must remain visible
+    alongside fresh claims, which is the bug this replaces. ``metas``
     maps the same keys to the claim metadata (for a pre-fix row's host).
     """
     for seat in SEAT_EXEMPT_IDENTITIES:
@@ -2175,18 +2175,18 @@ def fold_shared_watches(watch_by_seat: dict[str, dict],
                                (metas.get(k) or {}).get("host"))) or "unknown"
             # A claim silent past the presence-stale window belongs to a box
             # whose admin session is gone (wrapped, rebooted): no live admin
-            # there to be deaf. Counting it pinned the role at `expired`
+            # there to own the stream. Counting it pinned the role at `expired`
             # forever after one box wrapped (measured 2026-10-14 23:27Z).
-            if w["state"] != "covered" and _beat_age(w) > PRESENCE_STALE_AFTER_SECONDS:
+            if w["state"] != "claimed" and _beat_age(w) > PRESENCE_STALE_AFTER_SECONDS:
                 continue
             # A box's lingering pre-fix row (expired) must not mask its
-            # new per-host one (covered).
-            if h not in by_host or w["state"] == "covered":
+            # new per-host one (claimed).
+            if h not in by_host or w["state"] == "claimed":
                 by_host[h] = w
         if by_host:
             states = {w["state"] for w in by_host.values()}
             watch_by_seat[seat] = {
-                "state": "covered" if states == {"covered"} else "expired",
+                "state": "claimed" if states == {"claimed"} else "expired",
                 "by_host": by_host,
             }
     return watch_by_seat
@@ -2732,16 +2732,20 @@ def _as_aware(value) -> datetime | None:
     return t
 
 
+def watch_claim_is_fresh(metadata: dict, now: datetime) -> bool:
+    last_beat = _as_aware(metadata.get("last_beat"))
+    return last_beat is not None and last_beat >= now - timedelta(seconds=WATCH_EXPIRY_SECONDS)
+
+
 def watch_coverage(metadata: dict | None, now: datetime) -> str:
     """Classify wake coverage from a claim and its independent reader observation."""
     md = metadata or {}
     fresh_after = now - timedelta(seconds=WATCH_EXPIRY_SECONDS)
-    last_beat = _as_aware(md.get("last_beat"))
-    if last_beat is None or last_beat < fresh_after:
+    if not watch_claim_is_fresh(md, now):
         return "uncovered"
     observed_at = _as_aware(md.get("reader_observed_at"))
     attached = md.get("reader_attached")
-    if observed_at is None or observed_at < fresh_after or not isinstance(attached, bool):
+    if observed_at is None or min(observed_at, now) < fresh_after or not isinstance(attached, bool):
         return "unknown"
     return "covered" if attached else "uncovered"
 
@@ -2957,7 +2961,7 @@ async def roster_list(
         for r in seat_rows if r["claimant_principal"]
     }
     assistants = set(settings.assistant_names)
-    # Claim ownership for the roster: covered = a holder
+    # Claim ownership for the roster: claimed = a holder
     # beating inside the window; expired = a holder that went silent past it;
     # ABSENT = unheld, supplied at the point of use so "no row" and "stale
     # row" stay distinguishable. `unheld` is never a death verdict — a
@@ -2970,7 +2974,7 @@ async def roster_list(
             wmd = json.loads(wmd)
         wmd = wmd or {}
         watch_by_seat[wr["seat"]] = {
-            "state": "covered" if wr["fresh"] else "expired",
+            "state": "claimed" if wr["fresh"] else "expired",
             "armed_by": wmd.get("armed_by"),
             "last_beat": wmd.get("last_beat"),
         }

@@ -1223,13 +1223,13 @@ class AddressWatch(BaseModel):
     and `NOT COVERED` on its own status line at the same instant. Two
     surfaces, two confident answers, one of them wrong.
 
-    Three-valued, and the same three values ``watch_status`` serves:
-    covered = a holder beating inside the expiry window; expired = a holder
+    Claim ownership states:
+    claimed = a holder beating inside the expiry window; expired = a holder
     exists and has gone silent past it; unheld = no claim at all. ``unheld``
     is NEVER a death verdict — a session can legitimately run unheld (the
     store may have been unreachable when its watcher armed).
     """
-    state: str  # covered | expired | unheld
+    state: str  # claimed | expired | unheld
     armed_by: str | None = None   # bridge | ab | agent — provenance, not authority
     last_beat: str | None = None
     # WATCH-ADMIN-SEAT-1: a shared role (admin) holds one claim PER BOX; this

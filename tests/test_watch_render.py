@@ -16,7 +16,7 @@ minutes; one of them nearly published a correction of the other.
 anyone own this seat's wake stream", and the roster had no field that could.
 These tests pin the missing fact onto both surfaces — the roster agents are
 told to consult, and the address register the owner reads — in the same
-three-valued vocabulary `watch_status` already served: covered / expired /
+claim ownership vocabulary: claimed / expired /
 unheld.
 
 `unheld` is NEVER a death verdict: a session may legitimately run unheld (the
@@ -121,7 +121,7 @@ async def test_beating_watcher_without_a_claim_reads_unheld(services):
 
 
 @pytest.mark.asyncio
-async def test_claimed_watch_reads_covered(services):
+async def test_fresh_watch_reads_claimed(services):
     try:
         await seat_claim(
             project=PROJECT, provider="cursor",
@@ -136,7 +136,7 @@ async def test_claimed_watch_reads_covered(services):
         assert verdict["verdict"] == "granted", verdict
         e = await _roster_entry(BEATER)
         assert e["watcher_alive"] is True
-        assert e["watch"]["state"] == "covered"
+        assert e["watch"]["state"] == "claimed"
         # Provenance rides along — never authority, but a reader debugging a
         # split like the Cursor one needs to know WHICH arm took the claim.
         assert e["watch"]["armed_by"] == "bridge"
@@ -195,7 +195,7 @@ async def test_address_register_carries_the_same_fact(services):
         )
         entries = await address_register(project=PROJECT)
         rows = [e for e in entries if e["address"] == BEATER]
-        assert rows[0]["watch"]["state"] == "covered"
+        assert rows[0]["watch"]["state"] == "claimed"
     finally:
         await _cleanup()
 

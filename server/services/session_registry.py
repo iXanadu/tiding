@@ -3197,7 +3197,7 @@ async def address_register(project: str | None = None,
         # seat, never watch_status() in a loop. A beat and a claim are two
         # different facts and the register carried only the first: the old
         # arm-your-own watcher BEATS without ever claiming, so a seat whose
-        # wake stream nobody owns rendered identically to a covered one.
+        # wake stream nobody owns rendered identically to a claimed one.
         # Measured 2026-08-23 on a live hub-spawned Cursor seat, which read
         # `watcher beat recently` here and `NOT COVERED` on its own status
         # line at the same instant. The register reports claim ownership.
@@ -3217,7 +3217,7 @@ async def address_register(project: str | None = None,
 
     mail_by_addr = {r["user_id"]: int(r["n"]) for r in mail_rows}
     # Claim ownership states for the register:
-    # covered = a live holder beating inside the window; expired = a holder
+    # claimed = a live holder beating inside the window; expired = a holder
     # exists and has gone silent; ABSENT here = unheld, which is NOT "dead"
     # (a session may legitimately run unheld — the store can be unreachable at
     # arm time). The renderer supplies "unheld" for a seat with no row rather
@@ -3231,7 +3231,7 @@ async def address_register(project: str | None = None,
             wmd = json.loads(wmd)
         wmd = wmd or {}
         watch_by_seat[r["seat"]] = {
-            "state": "covered" if r["fresh"] else "expired",
+            "state": "claimed" if r["fresh"] else "expired",
             "armed_by": wmd.get("armed_by"),
             "last_beat": wmd.get("last_beat"),
         }

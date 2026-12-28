@@ -54,6 +54,7 @@ from server.services.memory_service import (
     SEAT_SCOPE,
     short_watch_host as _short_host,
     watch_host_of as _host_of,
+    watch_claim_is_fresh,
     watch_coverage,
     WATCH_EXPIRY_SECONDS as _WATCH_EXPIRY_SECONDS,
     WATCH_SCOPE as _WATCH_SCOPE,
@@ -417,7 +418,7 @@ async def watch_beat(seat: str, nonce: str,
                     || CASE WHEN $10::boolean IS NULL THEN '{}'::jsonb
                             ELSE jsonb_build_object(
                                 'reader_attached', $10::boolean,
-                                'reader_observed_at', COALESCE($11::timestamptz, NOW())
+                                'reader_observed_at', LEAST($11::timestamptz, NOW())
                             )
                        END,
                 last_used_at = CASE WHEN $8 THEN last_used_at ELSE NOW() END
@@ -493,18 +494,21 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
         row_host = (k.split("@", 1)[1] if "@" in k
                     else _host_of(seat, md.get("listen_set"), md.get("host")))
         parsed.append((_short_host(row_host), watch_coverage(md, now), md))
+    rank = {"covered": 2, "unknown": 1, "uncovered": 0}
+    elsewhere = {}
     if seat in SEAT_EXEMPT_IDENTITIES and h:
         mine = [p for p in parsed if p[0] == h]
-        elsewhere = sorted({row_host or "unknown" for row_host, state, _ in parsed
-                            if row_host != h and state == "covered"})
+        for row_host, state, md in sorted(parsed, key=lambda p: rank[p[1]]):
+            if row_host != h and watch_claim_is_fresh(md, now):
+                elsewhere[row_host or "unknown"] = state
     else:
-        mine, elsewhere = parsed, []
+        mine = parsed
+    other_claims = {
+        "held_elsewhere": sorted(elsewhere),
+        "held_elsewhere_coverage": dict(sorted(elsewhere.items())),
+    } if elsewhere else {}
     if not mine:
-        out = {"state": watch_coverage(None, now), "seat": seat}
-        if elsewhere:
-            out["held_elsewhere"] = elsewhere
-        return out
-    rank = {"covered": 2, "unknown": 1, "uncovered": 0}
+        return {"state": watch_coverage(None, now), "seat": seat, **other_claims}
     row_host, state, md = max(mine, key=lambda p: (rank[p[1]], p[2].get("last_beat") or ""))
     out = {
         "state": state,
@@ -519,9 +523,7 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
     }
     if seat in SEAT_EXEMPT_IDENTITIES:
         out["host"] = row_host
-    if elsewhere:
-        out["held_elsewhere"] = elsewhere
-    return out
+    return {**out, **other_claims}
 
 
 async def _holder_session_key(seat: str, seat_nonce: str | None) -> str | None:

@@ -1556,6 +1556,8 @@ def _wake_stream_banner() -> str:
     reason = f"state={st}"
     recovery = "within ~10s of attach"
     if st == "covered":
+        # The bridge supplies the reader observation. A local zero-reader
+        # check can warn immediately, before the server sees the next beat.
         if not _wake_readers_missing():
             _SHOWN_ONCE.discard("banner:wake")
             return ""
@@ -2957,7 +2959,7 @@ async def memory_roster(
             # conclusions inside twenty minutes. Still worded as what was
             # seen, never as a verdict.
             ws = (e.get("watch") or {}).get("state")
-            if ws == "covered":
+            if ws in ("claimed", "covered"):  # Older servers used "covered" for ownership.
                 ear = " · watcher beat recently, owns the wake stream"
             elif ws is None:
                 # Pre-WATCH-RENDER-1 server: it cannot answer, so say so

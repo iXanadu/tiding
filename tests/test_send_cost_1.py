@@ -129,6 +129,34 @@ async def test_reader_false_overwrites_true_and_omission_preserves_fact(client, 
 
 
 @pytest.mark.asyncio
+async def test_future_reader_observation_expires_after_one_window(client, db_pool):
+    from server.services.memory_service import WATCH_EXPIRY_SECONDS, watch_coverage
+
+    seat = f"{LANE}-3"
+    await _clean(db_pool)
+    try:
+        start = datetime.now(timezone.utc)
+        supplied = start + timedelta(days=1)
+        nonce = await _watch(client, seat, reader_attached=True,
+                             reader_observed_at=supplied.isoformat())
+        status = await _status(client, seat)
+        assert status["state"] == "covered"
+        stored = datetime.fromisoformat(status["reader_observed_at"])
+        assert start <= stored <= datetime.now(timezone.utc)
+
+        later = stored + timedelta(seconds=WATCH_EXPIRY_SECONDS + 1)
+        # The claim keeps beating without reporting another reader observation.
+        assert watch_coverage({**status, "last_beat": later}, later) == "unknown"
+        response = await client.post("/session/watch/beat", json={
+            "seat": seat, "nonce": nonce, "reader_attached": True,
+            "reader_observed_at": "garbage",
+        })
+        assert response.status_code == 422
+    finally:
+        await _clean(db_pool)
+
+
+@pytest.mark.asyncio
 async def test_fyi_wakes_nobody_and_says_so(client, db_pool):
     await _clean(db_pool)
     await _beat(client, f"{PFX}-codex-3")

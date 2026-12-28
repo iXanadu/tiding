@@ -151,7 +151,7 @@ async def test_death_without_certifier_still_renders(monkeypatch):
 async def test_beat_with_a_live_claim_says_it_owns_the_stream(monkeypatch):
     out = await _render(monkeypatch, [
         _entry("proj-claude-1", watcher_alive=True,
-               watch={"state": "covered", "armed_by": "bridge"}),
+               watch={"state": "claimed", "armed_by": "bridge"}),
     ])
     assert "owns the wake stream" in out
     assert "NOBODY OWNS" not in out
