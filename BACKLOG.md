@@ -628,13 +628,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   decision awaiting an owner ruling. It also lists each person-mode write and
   its own writer twin as a "duplicate"; skip such pairs by design. Detail:
   project memory backlog/project-silo-1.
-- **WAKE-COUNT-COVERAGE-1** *(DEGRADING, found 2026-12-25)* The "Woke N"
-  line on send counts a recipient as woken when its watch claim has a fresh
-  heartbeat, not when a reader is attached. A remote seat whose watcher never
-  started was reported "woke 1" and stayed idle. Wanted: count only covered
-  seats, and report uncovered ones as "queued, no reader". The heartbeat
-  writer for remote seats is being confirmed with the launcher hub. Site:
-  memory_service.py, the wake summary near line 3192.
 - **WAKE-SENDER-AUTH-1** *(DEGRADING, asked by the launcher project
   2026-12-08)* Mail wake lines carry a sender label the HTTP client chooses,
   and the authenticated principal is shared by every holder of a project

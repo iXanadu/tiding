@@ -108,8 +108,8 @@ async def test_beat_and_release_find_the_per_host_row(clean_admin_watch):
     # a nonce never reaches another box's row
     assert (await watch_release("admin", mint_nonce()))["verdict"] == "not-holder"
     assert (await watch_release("admin", na))["verdict"] == "released"
-    assert (await watch_status("admin", host=a))["state"] == "unheld"
-    assert (await watch_status("admin", host=b))["state"] == "covered"
+    assert (await watch_status("admin", host=a))["state"] == "uncovered"
+    assert (await watch_status("admin", host=b))["state"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -132,7 +132,7 @@ async def test_prefix_row_keeps_beating_after_deploy(clean_admin_watch):
     assert (await watch_beat("admin", n))["verdict"] == "holder"
     # and status credits it to ITS box, read from its listen set
     s = await watch_status("admin", host=a)
-    assert s["state"] == "covered" and s["host"] == a
+    assert s["state"] == "unknown" and s["host"] == a
     # while another box, deferring under the old scheme, now gets its own
     b = _host()
     assert (await watch_claim("admin", mint_nonce(), "bridge", "/m",
@@ -157,14 +157,14 @@ async def test_fqdn_listen_set_status_and_claim_agree_on_short_host(clean_admin_
     ra = await watch_claim("admin", na, "bridge", "/m", ls)
     assert ra["verdict"] == "granted"
     st = await watch_status("admin", host=short)
-    assert st["state"] == "covered", (
+    assert st["state"] == "unknown", (
         f"status for short host {short!r} missed the FQDN-keyed claim "
         f"(key={ra.get('key')}): {st}"
     )
 
     rb_live = await watch_claim("admin", nb, "bridge", "/m", ls)
     assert rb_live["verdict"] == "held"
-    assert (await watch_status("admin", host=short))["state"] != "unheld", (
+    assert (await watch_status("admin", host=short))["state"] == "unknown", (
         "claim said held (a row exists) but status said unheld — different keys"
     )
 
@@ -178,12 +178,12 @@ async def test_fqdn_listen_set_status_and_claim_agree_on_short_host(clean_admin_
         )
     st_exp = await watch_status("admin", host=short)
     rb = await watch_claim("admin", nb, "bridge", "/m", ls)
-    assert st_exp["state"] in ("expired", "unheld"), st_exp
+    assert st_exp["state"] == "uncovered", st_exp
     assert rb["verdict"] == "granted", (
         f"after expiry status={st_exp['state']} but claim={rb.get('verdict')} "
         f"(must grant when nobody live holds this box)"
     )
-    assert (await watch_status("admin", host=short))["state"] == "covered"
+    assert (await watch_status("admin", host=short))["state"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -207,17 +207,26 @@ async def test_legacy_fqdn_claim_row_is_same_box_not_a_second_holder(clean_admin
             json.dumps(md))
     r = await watch_claim("admin", mint_nonce(), "bridge", "/m", ls)
     assert r["verdict"] == "held", r
-    assert (await watch_status("admin", host=short))["state"] == "covered"
+    assert (await watch_status("admin", host=short))["state"] == "unknown"
 
 
 @pytest.mark.asyncio
 async def test_status_never_lends_another_boxs_coverage(clean_admin_watch):
     """WAKE-STATUS-1's admin half: one box read COVERED off another box's claim."""
-    a, b = _host(), _host()
-    await watch_claim("admin", mint_nonce(), "bridge", "/m", _admin_ls(a))
+    a, b, legacy, detached = _host(), _host(), _host(), _host()
+    nonce = mint_nonce()
+    await watch_claim("admin", nonce, "bridge", "/m", _admin_ls(a))
+    await watch_beat("admin", nonce, reader_attached=True)
+    await watch_claim("admin", mint_nonce(), "bridge", "/m", _admin_ls(legacy))
+    detached_nonce = mint_nonce()
+    await watch_claim("admin", detached_nonce, "bridge", "/m", _admin_ls(detached))
+    await watch_beat("admin", detached_nonce, reader_attached=False)
     s = await watch_status("admin", host=b)
-    assert s["state"] == "unheld"
-    assert s["held_elsewhere"] == [a]
+    assert s["state"] == "uncovered"
+    assert s["held_elsewhere"] == sorted([a, legacy, detached])
+    assert s["held_elsewhere_coverage"] == {
+        a: "covered", legacy: "unknown", detached: "uncovered",
+    }
     assert (await watch_status("admin", host=a))["state"] == "covered"
     # an old caller with no host gets the pre-fix fleet-wide answer
     assert (await watch_status("admin"))["state"] == "covered"
@@ -228,14 +237,14 @@ def _ago(sec):
     return (datetime.now(timezone.utc) - timedelta(seconds=sec)).isoformat()
 
 
-def test_roster_fold_one_deaf_box_is_not_covered():
+def test_roster_fold_one_expired_claim_keeps_role_expired():
     w = {
-        "admin@hosta": {"state": "covered"},
+        "admin@hosta": {"state": "claimed"},
         "admin@hostb": {"state": "expired", "last_beat": _ago(200)},
-        "proj-claude-2": {"state": "covered"},
+        "proj-claude-2": {"state": "claimed"},
     }
     out = fold_shared_watches(w, {})
-    assert out["proj-claude-2"] == {"state": "covered"}
+    assert out["proj-claude-2"] == {"state": "claimed"}
     assert out["admin"]["state"] == "expired"
     assert set(out["admin"]["by_host"]) == {"hosta", "hostb"}
     assert "admin@hosta" not in out
@@ -243,21 +252,21 @@ def test_roster_fold_one_deaf_box_is_not_covered():
 
 def test_roster_fold_prefix_row_and_new_row_same_box():
     w = {"admin": {"state": "expired", "last_beat": _ago(200)},
-         "admin@hosta": {"state": "covered"}}
+         "admin@hosta": {"state": "claimed"}}
     metas = {"admin": {"listen_set": _admin_ls("hosta")}}
     out = fold_shared_watches(w, metas)
-    assert out["admin"]["state"] == "covered"
-    assert out["admin"]["by_host"] == {"hosta": {"state": "covered"}}
+    assert out["admin"]["state"] == "claimed"
+    assert out["admin"]["by_host"] == {"hosta": {"state": "claimed"}}
 
 
 def test_roster_fold_drops_a_wrapped_boxs_dead_claim():
     """A box whose admin wrapped leaves an expired claim behind; it must not
     pin the role at `expired` once it is past the presence-stale window."""
     w = {"admin": {"state": "expired", "last_beat": _ago(4 * 3600)},
-         "admin@hostb": {"state": "covered"}}
+         "admin@hostb": {"state": "claimed"}}
     metas = {"admin": {"listen_set": _admin_ls("hosta")}}
     out = fold_shared_watches(w, metas)
-    assert out["admin"]["state"] == "covered"
+    assert out["admin"]["state"] == "claimed"
     assert set(out["admin"]["by_host"]) == {"hostb"}
 
 
@@ -266,7 +275,7 @@ def test_roster_watch_model_keeps_by_host():
     """The fold's by_host must survive the roster response model; it was
     silently dropped (the model only had state/armed_by/last_beat)."""
     from server.models import AddressWatch
-    w = AddressWatch(**{"state": "covered",
-                        "by_host": {"hosta": {"state": "covered"}}})
-    assert w.model_dump()["by_host"] == {"hosta": {"state": "covered"}}
+    w = AddressWatch(**{"state": "claimed",
+                        "by_host": {"hosta": {"state": "claimed"}}})
+    assert w.model_dump()["by_host"] == {"hosta": {"state": "claimed"}}
     assert AddressWatch(state="unheld").model_dump()["by_host"] is None

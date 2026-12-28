@@ -54,6 +54,8 @@ from server.services.memory_service import (
     SEAT_SCOPE,
     short_watch_host as _short_host,
     watch_host_of as _host_of,
+    watch_claim_is_fresh,
+    watch_coverage,
     WATCH_EXPIRY_SECONDS as _WATCH_EXPIRY_SECONDS,
     WATCH_SCOPE as _WATCH_SCOPE,
     WATCH_USER_ID as _WATCH_USER_ID,
@@ -386,7 +388,9 @@ async def watch_claim(
 
 async def watch_beat(seat: str, nonce: str,
                      fetched_through: str | None = None, *,
-                     wait_renewal: bool = False) -> dict:
+                     wait_renewal: bool = False,
+                     reader_attached: bool | None = None,
+                     reader_observed_at: datetime | None = None) -> dict:
     """One beat. Returns ``holder`` or ``displaced`` — never ambiguity.
 
     The beat is a CAS on the nonce: if this process no longer holds the
@@ -410,6 +414,12 @@ async def watch_beat(seat: str, nonce: str,
                     || jsonb_build_object('last_beat', NOW()::text)
                     || CASE WHEN $6::text IS NULL THEN '{}'::jsonb
                             ELSE jsonb_build_object('fetched_through', $6::text)
+                       END
+                    || CASE WHEN $10::boolean IS NULL THEN '{}'::jsonb
+                            ELSE jsonb_build_object(
+                                'reader_attached', $10::boolean,
+                                'reader_observed_at', LEAST($11::timestamptz, NOW())
+                            )
                        END,
                 last_used_at = CASE WHEN $8 THEN last_used_at ELSE NOW() END
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
@@ -421,7 +431,7 @@ async def watch_beat(seat: str, nonce: str,
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID, nonce,
             fetched_through, sorted(SEAT_EXEMPT_IDENTITIES),
-            wait_renewal, WATCH_EXPIRY_SECONDS,
+            wait_renewal, WATCH_EXPIRY_SECONDS, reader_attached, reader_observed_at,
         )
     if beat:
         return {"verdict": "holder", "seat": seat}
@@ -451,37 +461,29 @@ async def watch_release(seat: str, nonce: str) -> dict:
 async def watch_status(seat: str, host: str | None = None) -> dict:
     """What the register can honestly say about a seat's watch.
 
-    Three-valued on purpose, mirroring _watcher_state's discipline:
-      covered   — live holder, beating inside the window
-      expired   — a holder exists but has gone silent past EXPIRY
-      unheld    — no claim at all. NEVER rendered as "dead"; a session may
-                  be running UNHELD legitimately (store was unreachable at
-                  arm time — kill K3), it is just not COVERED.
-
-    A shared role (SEAT_EXEMPT_IDENTITIES) answers FOR ONE BOX: ``host`` is
-    the asking box (the router reads it from X-Engram-Machine). Another box's
-    claim is not this box's coverage — WATCH-ADMIN-SEAT-1 / WAKE-STATUS-1:
-    admin@hostb read COVERED for weeks off admin@hosta's claim while its
-    own watcher deferred. Such a box reads ``unheld`` with ``held_elsewhere``
-    naming who does hold one. With no host (an old caller) the answer is the
-    pre-fix fleet-wide one, because nothing narrower can be said honestly.
+    Coverage is per box for a shared role when the caller names a host
+    (directly or via X-Engram-Machine). A hostless call reports the best
+    coverage of any holder. A claim with a live beat but no fresh reader
+    observation is unknown.
     """
     seat = (seat or "").strip().lower()
-    h = (host or "").strip().lower().split(".", 1)[0] or None
+    base, _, qualified_host = seat.partition("@")
+    if base in SEAT_EXEMPT_IDENTITIES:
+        seat, host = base, qualified_host or host
+    h = _short_host(host)
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT key, metadata,
-                   (metadata->>'last_beat')::timestamptz
-                       >= NOW() - make_interval(secs => $5) AS fresh
+            SELECT key, metadata
             FROM memories
             WHERE namespace=$1 AND scope=$3 AND user_id=$4
-              AND """ + watch_key_clause("$2", 6) + """
+              AND """ + watch_key_clause("$2", 5) + """
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID,
-            WATCH_EXPIRY_SECONDS, sorted(SEAT_EXEMPT_IDENTITIES),
+            sorted(SEAT_EXEMPT_IDENTITIES),
         )
+    now = datetime.now(timezone.utc)
     parsed = []
     for r in rows:
         md = r["metadata"]
@@ -491,36 +493,37 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
         k = r["key"]
         row_host = (k.split("@", 1)[1] if "@" in k
                     else _host_of(seat, md.get("listen_set"), md.get("host")))
-        parsed.append((_short_host(row_host), bool(r["fresh"]), md))
+        parsed.append((_short_host(row_host), watch_coverage(md, now), md))
+    rank = {"covered": 2, "unknown": 1, "uncovered": 0}
+    elsewhere = {}
     if seat in SEAT_EXEMPT_IDENTITIES and h:
         mine = [p for p in parsed if p[0] == h]
-        elsewhere = sorted({p[0] or "unknown" for p in parsed
-                            if p[0] != h and p[1]})
+        for row_host, state, md in sorted(parsed, key=lambda p: rank[p[1]]):
+            if row_host != h and watch_claim_is_fresh(md, now):
+                elsewhere[row_host or "unknown"] = state
     else:
-        mine, elsewhere = parsed, []
+        mine = parsed
+    other_claims = {
+        "held_elsewhere": sorted(elsewhere),
+        "held_elsewhere_coverage": dict(sorted(elsewhere.items())),
+    } if elsewhere else {}
     if not mine:
-        out = {"state": "unheld", "seat": seat}
-        if elsewhere:
-            out["held_elsewhere"] = elsewhere
-        return out
-    # Fresh first: a box whose pre-fix fleet-wide row lingers expired beside
-    # its new per-host row is covered, not expired.
-    mine.sort(key=lambda p: not p[1])
-    row_host, fresh, md = mine[0]
+        return {"state": watch_coverage(None, now), "seat": seat, **other_claims}
+    row_host, state, md = max(mine, key=lambda p: (rank[p[1]], p[2].get("last_beat") or ""))
     out = {
-        "state": "covered" if fresh else "expired",
+        "state": state,
         "seat": seat,
         "armed_by": md.get("armed_by"),
         "listen_set": md.get("listen_set"),
         "project_dir": md.get("project_dir"),
         "last_beat": md.get("last_beat"),
+        "reader_attached": md.get("reader_attached"),
+        "reader_observed_at": md.get("reader_observed_at"),
         "session_key": await _holder_session_key(seat, md.get("seat_nonce")),
     }
     if seat in SEAT_EXEMPT_IDENTITIES:
         out["host"] = row_host
-    if elsewhere:
-        out["held_elsewhere"] = elsewhere
-    return out
+    return {**out, **other_claims}
 
 
 async def _holder_session_key(seat: str, seat_nonce: str | None) -> str | None:

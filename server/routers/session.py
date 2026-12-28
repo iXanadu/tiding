@@ -429,7 +429,7 @@ async def list_seats(req: SeatListRequest, request: Request):
 # reach them runs UNCLAIMED and loudly UNHELD (kill K3) — the repair crew
 # hears each other while the store is sick.
 
-from pydantic import BaseModel as _BM, Field as _F  # local: models.py additions ride next pass
+from pydantic import AwareDatetime, BaseModel as _BM, Field as _F, StrictBool  # local: models.py additions ride next pass
 
 from server.services.watch_claim import (  # noqa: E402
     watch_beat as _watch_beat,
@@ -460,6 +460,8 @@ class WatchBeatRequest(_BM):
     # mail waits becomes displaceable — beating proves existence, this
     # proves delivery.
     fetched_through: str | None = _F(default=None, max_length=64)
+    reader_attached: StrictBool | None = None
+    reader_observed_at: AwareDatetime | None = None
 
 
 @router.post("/watch/claim")
@@ -486,8 +488,10 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
     await session_report(decision("/session/watch/beat", principal), request,
                          reader=req.seat)
     try:
-        return await _watch_beat(seat=req.seat, nonce=req.nonce,
-                                 fetched_through=req.fetched_through)
+        return await _watch_beat(
+            seat=req.seat, nonce=req.nonce, fetched_through=req.fetched_through,
+            reader_attached=req.reader_attached, reader_observed_at=req.reader_observed_at,
+        )
     except Exception:
         logger.exception("watch_beat failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")

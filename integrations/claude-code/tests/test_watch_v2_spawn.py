@@ -373,7 +373,7 @@ def test_spawned_watcher_env_carries_the_bridge_seat_nonce(monkeypatch, tmp_path
 
 def test_wake_by_launcher_flag_reads_env(monkeypatch):
     """CODEX-WAKE-NOISE-1: a launcher that delivers wakes itself sets
-    ENGRAM_WAKE_BY_LAUNCHER, and memory_status then says COVERED BY LAUNCHER
+    ENGRAM_WAKE_BY_LAUNCHER, and memory_status names launcher delivery
     instead of NOT COVERED (which sent 58 identical reports to engram)."""
     from engram_mcp import server as srv
     monkeypatch.delenv("ENGRAM_WAKE_BY_LAUNCHER", raising=False)

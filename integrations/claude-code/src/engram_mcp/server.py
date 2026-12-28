@@ -1272,25 +1272,16 @@ _WAKE_UNSEATED_LINE = "  wake stream: unavailable because this process is unseat
 _NO_WAKE_READERS = "store says covered, 0 readers on this box's FIFO"
 
 
-async def _wake_covered_line(attach: str) -> str:
+def _wake_covered_line(attach: str) -> str:
     from engram_mcp.inbox_wait import count_fifo_readers
 
-    fifo = _WATCHER_SUP.get("fifo")
-    n_readers = count_fifo_readers(fifo)
-    if n_readers == 0:
-        # The consumer sleeps one second between FIFO opens.
-        await asyncio.sleep(1.1)
-        n_readers = count_fifo_readers(fifo)
-        if n_readers == 0:
-            return _wake_uncovered_line(_NO_WAKE_READERS, attach)
-
+    n_readers = count_fifo_readers(_WATCHER_SUP.get("fifo"))
     covered = "COVERED"
     if n_readers is not None and n_readers > 1:
         covered += f" ({n_readers} readers — one may be stale)"
-    reader = "reader count unavailable" if n_readers is None else "reader attached"
     return (
         f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
-        f"{reader}, last beat {_WATCH_STATE.get('last_beat')}) "
+        f"reader attached at last observation, last beat {_WATCH_STATE.get('last_beat')}) "
         f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
     )
 
@@ -1496,25 +1487,15 @@ _WATCH_CHECK_UNCOVERED_EVERY = 10.0  # uncovered: re-check briskly so a fresh
 #                                      or two, not two minutes later
 
 
-def _watcher_child_alive() -> bool:
-    proc = _WATCHER_SUP.get("proc")
-    return proc is not None and proc.poll() is None
-
-
-async def _refresh_watch_state(project_dir: str | None) -> None:
+async def _refresh_watch_state(project_dir: str | None, *, force: bool = False) -> None:
     """Best-effort; never fails the caller. Skipped when the bridge does not
     own a watcher (kill-switch) — there is no stream to be attached to."""
     if not _watcher_allowed() or not _WATCHER_SUP.get("started") or not _WATCHER_SUP.get("fifo"):
         return
     now = time.monotonic()
-    # The supervisor already knows whether its child lives. Re-GET
-    # /session/watch/status every heartbeat while covered was a duplicate of
-    # that local fact (PERF-POLL-1 slice 2).
-    if (_WATCH_STATE["state"] == "covered" and _watcher_child_alive()):
-        return
     every = (_WATCH_CHECK_COVERED_EVERY if _WATCH_STATE["state"] == "covered"
              else _WATCH_CHECK_UNCOVERED_EVERY)
-    if now - _WATCH_STATE["checked"] < every:
+    if not force and now - _WATCH_STATE["checked"] < every:
         return
     _WATCH_STATE["checked"] = now
     try:
@@ -1564,10 +1545,10 @@ def _wake_stream_banner() -> str:
     if st != "covered":
         _WATCH_STATE["zero_checks"] = 0
         _WATCH_STATE["missing_readers"] = False
-    if st not in ("covered", "expired", "unheld"):
+    if st not in ("covered", "uncovered", "expired", "unheld"):
         _SHOWN_ONCE.discard("banner:wake")   # next uncovered episode is full again
         return ""
-    if resolve_provider() not in ("claude", "unknown") or (st == "covered" and _wake_by_launcher()):
+    if resolve_provider() not in ("claude", "unknown") or _wake_by_launcher():
         return ""
     attach = _watcher_attach_command()
     if not attach:
@@ -1575,6 +1556,8 @@ def _wake_stream_banner() -> str:
     reason = f"state={st}"
     recovery = "within ~10s of attach"
     if st == "covered":
+        # The bridge supplies the reader observation. A local zero-reader
+        # check can warn immediately, before the server sees the next beat.
         if not _wake_readers_missing():
             _SHOWN_ONCE.discard("banner:wake")
             return ""
@@ -2616,28 +2599,28 @@ async def memory_status() -> str:
             lines.append("  seat claim: not yet attempted")
         # watch-claim v2: the wake stream's attach point. The one act left to
         # the agent (where a Monitor tool exists) is running this command; a
-        # session that never attaches stays honestly UNHELD in the register.
+        # session that never attaches has no wake coverage.
         attach = _watcher_attach_command()
         if attach:
             # Measure, don't assume: a FIFO with a dead reader looks armed
             # from here and is deaf (2026-08-21). Force a fresh store read.
-            _WATCH_STATE["checked"] = 0.0
-            await _refresh_watch_state(None)
+            await _refresh_watch_state(None, force=True)
             st = _WATCH_STATE.get("state") or "unknown"
             if st == "covered":
-                wake_line = await _wake_covered_line(attach)
+                wake_line = _wake_covered_line(attach)
             elif _wake_by_launcher():
                 # CODEX-WAKE-NOISE-1 (2026-10-07): a launcher that delivers
                 # wakes itself (AB's Codex manager) never attaches this FIFO,
-                # so the store honestly reads it unheld. Printing NOT COVERED
+                # so the bridge's stream will usually be uncovered. Printing NOT COVERED
                 # here made every such session follow the global rule and
                 # mail engram — 58 identical reports in 11 days. State the
                 # store's measurement, and that it is expected.
                 wake_line = (
-                    f"  wake stream: COVERED BY LAUNCHER (bridge stream "
-                    f"state={st} is expected — the launcher delivers wakes; "
-                    f"nothing to attach, nothing to report)"
+                    f"  wake stream: {st.upper()} (launcher delivers wakes "
+                    "separately)"
                 )
+            elif st == "unknown":
+                wake_line = f"  wake stream: UNKNOWN (reader attachment unconfirmed) — consumer: {attach}"
             else:
                 wake_line = _wake_uncovered_line(f"state={st}", attach)
         else:
@@ -2976,7 +2959,7 @@ async def memory_roster(
             # conclusions inside twenty minutes. Still worded as what was
             # seen, never as a verdict.
             ws = (e.get("watch") or {}).get("state")
-            if ws == "covered":
+            if ws in ("claimed", "covered"):  # Older servers used "covered" for ownership.
                 ear = " · watcher beat recently, owns the wake stream"
             elif ws is None:
                 # Pre-WATCH-RENDER-1 server: it cannot answer, so say so

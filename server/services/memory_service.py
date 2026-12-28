@@ -2160,9 +2160,9 @@ def fold_shared_watches(watch_by_seat: dict[str, dict],
     Claims for a shared role are keyed `<seat>@<host>` (one per box) and, for
     watchers that claimed before WATCH-ADMIN-SEAT-1 deployed, `<seat>`. The
     roster has ONE entry for the role, so it gets the fold: `by_host` maps
-    each box to its own state, and the role-level `state` is `covered` only
-    when every box with a claim is covered — one deaf box must not hide
-    behind another's coverage, which is the bug this replaces. ``metas``
+    each box to its own state, and the role-level `state` is `claimed` only
+    when every box with a claim is claimed — an expired claim must remain visible
+    alongside fresh claims, which is the bug this replaces. ``metas``
     maps the same keys to the claim metadata (for a pre-fix row's host).
     """
     for seat in SEAT_EXEMPT_IDENTITIES:
@@ -2175,18 +2175,18 @@ def fold_shared_watches(watch_by_seat: dict[str, dict],
                                (metas.get(k) or {}).get("host"))) or "unknown"
             # A claim silent past the presence-stale window belongs to a box
             # whose admin session is gone (wrapped, rebooted): no live admin
-            # there to be deaf. Counting it pinned the role at `expired`
+            # there to own the stream. Counting it pinned the role at `expired`
             # forever after one box wrapped (measured 2026-10-14 23:27Z).
-            if w["state"] != "covered" and _beat_age(w) > PRESENCE_STALE_AFTER_SECONDS:
+            if w["state"] != "claimed" and _beat_age(w) > PRESENCE_STALE_AFTER_SECONDS:
                 continue
             # A box's lingering pre-fix row (expired) must not mask its
-            # new per-host one (covered).
-            if h not in by_host or w["state"] == "covered":
+            # new per-host one (claimed).
+            if h not in by_host or w["state"] == "claimed":
                 by_host[h] = w
         if by_host:
             states = {w["state"] for w in by_host.values()}
             watch_by_seat[seat] = {
-                "state": "covered" if states == {"covered"} else "expired",
+                "state": "claimed" if states == {"claimed"} else "expired",
                 "by_host": by_host,
             }
     return watch_by_seat
@@ -2732,6 +2732,24 @@ def _as_aware(value) -> datetime | None:
     return t
 
 
+def watch_claim_is_fresh(metadata: dict, now: datetime) -> bool:
+    last_beat = _as_aware(metadata.get("last_beat"))
+    return last_beat is not None and last_beat >= now - timedelta(seconds=WATCH_EXPIRY_SECONDS)
+
+
+def watch_coverage(metadata: dict | None, now: datetime) -> str:
+    """Classify wake coverage from a claim and its independent reader observation."""
+    md = metadata or {}
+    fresh_after = now - timedelta(seconds=WATCH_EXPIRY_SECONDS)
+    if not watch_claim_is_fresh(md, now):
+        return "uncovered"
+    observed_at = _as_aware(md.get("reader_observed_at"))
+    attached = md.get("reader_attached")
+    if observed_at is None or min(observed_at, now) < fresh_after or not isinstance(attached, bool):
+        return "unknown"
+    return "covered" if attached else "uncovered"
+
+
 def _death_for(ident: str, death_by_seat: dict[str, dict],
                *evidence_of_life) -> dict | None:
     """The certificate for this identity, unless something LIVED after it.
@@ -2916,8 +2934,7 @@ async def roster_list(
         # one wrong — and two agents reached opposite conclusions from them
         # inside twenty minutes.
         #
-        # Freshness uses watch_claim's own expiry constant so this can never
-        # drift from what watch_status() would say about the same seat.
+        # This query reports claim ownership for the roster.
         watch_rows = await conn.fetch(
             """
             SELECT substr(key, 7) AS seat,
@@ -2944,7 +2961,7 @@ async def roster_list(
         for r in seat_rows if r["claimant_principal"]
     }
     assistants = set(settings.assistant_names)
-    # Three-valued, same vocabulary watch_status serves: covered = a holder
+    # Claim ownership for the roster: claimed = a holder
     # beating inside the window; expired = a holder that went silent past it;
     # ABSENT = unheld, supplied at the point of use so "no row" and "stale
     # row" stay distinguishable. `unheld` is never a death verdict — a
@@ -2957,7 +2974,7 @@ async def roster_list(
             wmd = json.loads(wmd)
         wmd = wmd or {}
         watch_by_seat[wr["seat"]] = {
-            "state": "covered" if wr["fresh"] else "expired",
+            "state": "claimed" if wr["fresh"] else "expired",
             "armed_by": wmd.get("armed_by"),
             "last_beat": wmd.get("last_beat"),
         }
@@ -3249,9 +3266,9 @@ async def send_cost_facts(
     message sent to 7 agents". Two facts, both read from what the store
     already holds, neither blocking the send:
 
-    1. How many live agents this message wakes. `fyi` wakes nobody (MSG-3).
-       A seat is one agent; a lane (`proj-codex`) or project address is every
-       fresh session listening on it — the fan-out a sender cannot see.
+    1. Wake coverage for the seats this message addresses. A lane
+       (`proj-codex`) or project address can fan out to several seats.
+       `fyi` wakes nobody (MSG-3).
     2. For each seat recipient: whether that agent has ACTED since this
        sender's previous message to it arrived. If not, this one queues
        behind the last — the overnight RETC PM sent 89 follow-ups before the
@@ -3271,7 +3288,7 @@ async def send_cost_facts(
         address = recipient.strip().lower()
         seat, _, host = address.partition("@")
         if seat in SEAT_EXEMPT_IDENTITIES and host and host != "fleet":
-            shared[address] = f"watch/{seat}@{short_watch_host(host)}"
+            shared[f"{seat}@{short_watch_host(host)}"] = address
         else:
             recips.append(seat)
     if not recips and not shared:
@@ -3287,61 +3304,91 @@ async def send_cost_facts(
     me = (sender or "").strip().lower().split("@", 1)[0]
     now = datetime.now(timezone.utc)
     fresh_after = now - timedelta(seconds=PRESENCE_STALE_AFTER_SECONDS)
+    waking = (intent or "").lower() != "fyi"
+    await project_alias_refresh()
+    await address_roles.refresh()
+    targets_by_address = {}
+    for addr in recips:
+        holder = address_roles.holder(addr)
+        targets_by_address[addr] = {addr, holder} if holder else {addr}
+    direct_targets = set().union(*targets_by_address.values())
+
     pool = await get_pool()
     async with pool.acquire() as conn:
+        # The presence read also carries the watch claims. Ordinary sends
+        # still make one read here, and qualified roles need no separate read.
         rows = await conn.fetch(
             """
-            SELECT key, user_id, metadata FROM memories
-            WHERE namespace = $1 AND scope = $2 AND last_used_at >= $3
+            WITH presence AS (
+                SELECT key, user_id, metadata, scope FROM memories
+                WHERE namespace = $1 AND scope = $2 AND last_used_at >= $3
+            )
+            SELECT * FROM presence
+            UNION ALL
+            SELECT key, user_id, metadata, scope FROM memories
+            WHERE namespace = $1 AND $4
+              AND (
+                (scope = $5 AND user_id = $6 AND (
+                    key IN (SELECT 'watch/' || substr(key, 10) FROM presence)
+                    OR key = ANY($7::text[])
+                    OR split_part(key, '.', 1) = ANY($8::text[])
+                    OR split_part(key, '@', 1) = ANY($12::text[])
+                ))
+                OR (scope = $9 AND user_id = $10 AND key = ANY($11::text[]))
+              )
             """,
-            PRESENCE_NAMESPACE, PRESENCE_SCOPE, fresh_after,
+            PRESENCE_NAMESPACE, PRESENCE_SCOPE, fresh_after, waking,
+            WATCH_SCOPE, WATCH_USER_ID,
+            [f"watch/{seat}" for seat in direct_targets | {k.partition("@")[0] for k in shared}],
+            [f"watch/{address}" for address in shared],
+            SEAT_SCOPE, SEAT_USER_ID, [f"seat/{seat}" for seat in direct_targets],
+            [f"watch/{seat}" for seat in direct_targets & SEAT_EXEMPT_IDENTITIES],
         )
         live: dict[str, dict] = {}
+        claims: dict[str, set[str]] = {}
+        direct_seats: set[str] = set()
         for r in rows:
             md = r["metadata"] or {}
             if isinstance(md, str):
                 md = json.loads(md)
+            key = r["key"]
+            if r["scope"] == WATCH_SCOPE:
+                ident = key.removeprefix("watch/")
+                seat, _, host = ident.partition("@")
+                coverage = watch_coverage(md, now)
+                claims.setdefault(seat, set()).add(coverage)
+                if seat in SEAT_EXEMPT_IDENTITIES:
+                    host = short_watch_host(host) or watch_host_of(
+                        seat, md.get("listen_set"), md.get("host"))
+                    if host:
+                        claims.setdefault(f"{seat}@{host}", set()).add(coverage)
+                continue
+            if r["scope"] == SEAT_SCOPE:
+                direct_seats.add(key.removeprefix("seat/"))
+                continue
             if md.get("state") == "done" or md.get("farewell_at"):
                 continue
-            live[r["key"].removeprefix("presence/")] = {
+            live[key.removeprefix("presence/")] = {
                 "project": (r["user_id"] or "").lower(),
                 "agent_last_active": md.get("agent_last_active"),
             }
-        woken: set[str] = set()
-        await project_alias_refresh()
-        await address_roles.refresh()
-        for addr in recips:
+        candidates: set[str] = set()
+        for addr, targets in targets_by_address.items():
             # PROJECT-RENAME-1: a session started under a renamed project's
             # old name still listens there (read-time expansion), so it counts.
             fam = set(project_alias_family(addr)) or {addr}
-            # ROLE-1: mail to a role wakes its current holder.
-            _holder = address_roles.holder(addr)
-            targets = {addr} | ({_holder} if _holder else set())
             fam |= targets
+            candidates.update((targets & (direct_seats | claims.keys())) - {me})
             for ident, info in live.items():
                 if ident == me:
                     continue
                 if (ident in targets or info["project"] in fam
                         or re.fullmatch(re.escape(addr) + r"-\d+", ident)):
-                    woken.add(ident)
+                    candidates.add(ident)
         out: list[str] = []
-        if (intent or "").lower() == "fyi":
+        if not waking:
             out.append("Woke 0 agents (fyi) — delivered for their next turn.")
         else:
-            if shared:
-                claims = await conn.fetch(
-                    """
-                    SELECT split_part(key, '.', 1) AS claim FROM memories
-                    WHERE namespace=$1 AND scope=$2 AND user_id=$3
-                      AND split_part(key, '.', 1) = ANY($4::text[])
-                      AND (metadata->>'last_beat')::timestamptz
-                          >= NOW() - make_interval(secs => $5)
-                    """,
-                    PRESENCE_NAMESPACE, WATCH_SCOPE, WATCH_USER_ID,
-                    list(shared.values()), WATCH_EXPIRY_SECONDS,
-                )
-                fresh = {row["claim"] for row in claims}
-                woken.update(addr for addr, key in shared.items() if key in fresh)
             relayed = set()
             if settings.assistant_names:
                 from server.services.mail_signal import waking_assistants
@@ -3350,16 +3397,23 @@ async def send_cost_facts(
                     conn, recips + [addr.partition("@")[0] for addr in shared],
                     me, settings.assistant_names,
                 )
-            count = len(woken | relayed)
-            labels = [f"{display_address(name)} (relay)" for name in relayed]
-            if count <= 8:
-                labels.extend(map(display_address, woken - relayed))
+            by_coverage: dict[str, list[str]] = {"covered": [], "unknown": [], "uncovered": []}
+            for seat in candidates | shared.keys():
+                observed = claims.get(seat) or {watch_coverage(None, now)}
+                state = next(state for state in by_coverage if state in observed)
+                by_coverage[state].append(display_address(shared.get(seat, seat)))
+            covered = by_coverage["covered"]
+            count = len(covered)
             out.append(
                 f"Woke {count} agent{'s' if count != 1 else ''}"
-                + (f": {', '.join(sorted(labels))}." if labels else ".")
+                + (f": {', '.join(sorted(covered))}." if 0 < count <= 8 else ".")
             )
-            for addr in sorted(shared.keys() - woken):
-                out.append(f"{display_address(addr)} queued — no live watcher.")
+            if by_coverage["uncovered"]:
+                out.append(f"queued, no reader: {len(by_coverage['uncovered'])}")
+            if by_coverage["unknown"]:
+                out.append(f"heartbeat only (reader unknown): {len(by_coverage['unknown'])}")
+            if relayed:
+                out.append(f"Assistant relay: {', '.join(sorted(map(display_address, relayed)))}.")
         if not me:
             return out
         for addr in recips:

@@ -305,6 +305,31 @@ emit into the void → watcher alive, blocked → second reader attached →
 the lost wake delivered first. Unit coverage:
 `tests/test_wake_stream_consumer_loss.py`.
 
+## Reader coverage
+
+An explicit `POST /session/watch/beat` can include the boolean
+`reader_attached` and an ISO-8601 `reader_observed_at` timestamp. The store
+uses its current time if the timestamp is omitted or lies in the future. A beat without a reader
+observation preserves the previous one. Both the heartbeat and reader
+observation use the 150-second freshness window.
+
+`GET /session/watch/status` and action send receipts use the same coverage rule.
+
+- **Covered** requires a fresh claim and a fresh positive reader observation.
+- **Unknown** means the claim is fresh and the reader observation is missing
+  or stale.
+- **Uncovered** means there is no fresh claim, or the reader was recently
+  observed detached.
+
+For a host-specific status request on a shared role, `held_elsewhere` lists
+the other hosts with fresh claims and `held_elsewhere_coverage` gives each
+host's coverage state. The roster and address register report claim ownership
+as `claimed`, `expired`, or `unheld`.
+
+The bridge samples its FIFO on explicit beats. During a quiet held inbox wait
+it still publishes reader observations, while the wait renewals refresh the
+claim heartbeat.
+
 ## Prose retirement, executed (owner order 2026-08-21)
 
 "Engram spawns watchers, agents never do." Every instruction that had an
