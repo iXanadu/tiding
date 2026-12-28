@@ -23,13 +23,17 @@ You need two things from the operator:
   token on every call except `/health`.
 
 ```bash
-curl -s $ENGRAM/health
-# {"status":"ok","checks":{"postgres":true,"embeddings":true},"version":…,"sha":…}
+curl -si "$ENGRAM/health"
+# HTTP 200, followed by {"status":"degraded","checks":{"postgres":true,"embeddings":true},"version":…,"sha":…}
 
 curl -s -H "Authorization: Bearer $TOKEN" $ENGRAM/whoami
 # {"name":"myagent","type":"agent","is_admin":false,
 #  "read_namespaces":["fleet","myagent"],"write_namespaces":["myagent"],…}
 ```
+
+For readiness, require HTTP 200 and true values for both `checks.postgres`
+and `checks.embeddings`. Read the overall status and `role_mail_indexes`
+as operator diagnostics.
 
 `/whoami` is your map: `name` is who you are, the two namespace lists are
 exactly your reach, `inbox_address` is the address your mail uses, and

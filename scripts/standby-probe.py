@@ -124,6 +124,8 @@ def probe(origin, token, namespace, timeout, max_lag):
         )
         if age_hours > max_lag and body.get("status") in ("ok", "degraded"):
             result.update(status="stale", detail="restore lag exceeded")
+        # Standby index diagnostics do not change its status. Keep the
+        # explicit status gate here to enforce standby freshness/readiness.
         elif body.get("status") != "ok":
             raise ProbeError("health status is not ok")
 

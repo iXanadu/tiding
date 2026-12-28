@@ -26,6 +26,8 @@ from uuid import uuid4
 import asyncpg
 import httpx
 
+from health_usable import health_usable
+
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "05140e2"
 NS = "fleet"
@@ -180,11 +182,9 @@ class App:
                     raise RuntimeError("Server exited before health became ready")
                 try:
                     response = await self.http.get("/health")
-                    if response.status_code == 200:
-                        checks = response.json()["checks"]
-                        if checks.get("postgres") and checks.get("embeddings"):
-                            break
-                except httpx.TransportError:
+                    if health_usable(response.status_code, response.json()):
+                        break
+                except (httpx.TransportError, ValueError):
                     pass
                 await asyncio.sleep(0.1)
         lines = log_path.read_text().splitlines()

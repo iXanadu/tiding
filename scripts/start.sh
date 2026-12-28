@@ -48,17 +48,18 @@ fi
 # Wait and verify — poll, don't sleep-once. Same reason as restart.sh: the
 # embedding model loads during startup, so a single 2s probe reports failure
 # on a service that is merely still booting.
+ENGRAM_URL="${ENGRAM_URL:-http://localhost:8920}"
 HEALTH_TIMEOUT="${ENGRAM_HEALTH_TIMEOUT:-45}"
 healthy=0
 for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
-    if curl -sf http://localhost:8920/health > /dev/null 2>&1; then
+    if HEALTH_JSON="$("$PF_PY" "$SCRIPT_DIR/health_usable.py" "${ENGRAM_URL%/}/health")"; then
         healthy=1
         break
     fi
     sleep 1
 done
 if [[ "$healthy" == "1" ]]; then
-    echo "Health check: OK (${i}s)"
+    echo "Health check: usable (${i}s) — $HEALTH_JSON"
 else
     echo "WARNING: still unhealthy after ${HEALTH_TIMEOUT}s — check logs"
     if [[ "$(uname)" == "Darwin" ]]; then

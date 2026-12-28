@@ -204,7 +204,11 @@ Delete a memory by key. Returns `True` if it existed.
 
 ### `health()` / `is_available()`
 
-`health()` returns `{"status": "ok", "checks": {...}}`. `is_available()` is a never-raising convenience: returns `True` only if the client is `enabled` and the server is healthy — use it to gate memory-dependent paths and degrade gracefully.
+`is_available()` returns true when the client is enabled and `/health`
+answers HTTP 200 with both `checks.postgres` and `checks.embeddings` true.
+It returns false on request or response errors. Call `health()` for
+diagnostics, including the overall status and individual `role_mail_indexes`
+states when the server supplies them.
 
 ### `whoami()` / `namespaces()`
 

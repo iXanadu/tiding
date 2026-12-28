@@ -2,6 +2,7 @@
 
 import os
 
+import httpx
 import pytest
 
 from engram_client import EngramClient
@@ -46,14 +47,25 @@ async def test_is_available_false_when_disabled():
 
 
 @pytest.mark.asyncio
-async def test_is_available_true_when_healthy(monkeypatch):
-    c = EngramClient(url="http://x", token="", namespace="n", project="")
-
-    async def fake_health():
-        return {"status": "ok"}
-
-    monkeypatch.setattr(c, "health", fake_health)
-    assert await c.is_available() is True
+@pytest.mark.parametrize(
+    "code, postgres, embeddings, expected",
+    [(200, True, True, True), (200, False, True, False),
+     (200, True, False, False), (200, 1, True, False), (201, True, True, False)],
+)
+async def test_is_available_uses_required_health_checks(code, postgres, embeddings, expected):
+    c = EngramClient(url="http://example.org", token="", namespace="n", project="")
+    payload = {
+        "status": "degraded",
+        "checks": {"postgres": postgres, "embeddings": embeddings, "role_mail_indexes": False},
+        "role_mail_indexes": {"role_mail_inbox_recipient": "missing"},
+    }
+    async with httpx.AsyncClient(
+        base_url=c.url, transport=httpx.MockTransport(lambda _: httpx.Response(code, json=payload)),
+    ) as client:
+        c._client = client
+        assert await c.is_available() is expected
+        if code == 200:
+            assert await c.health() == payload
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,8 @@ set -uo pipefail
 
 APP_DIR="${ENGRAM_APP_DIR:-/opt/srv/engram}"
 LABEL="com.engram"
-HEALTH="http://localhost:8920/health"
+ENGRAM_URL="${ENGRAM_URL:-http://localhost:8920}"
+HEALTH="${ENGRAM_URL%/}/health"
 PULL=1; DRY=0
 for a in "$@"; do
     case "$a" in
@@ -163,18 +164,24 @@ if kill -0 "$PID" 2>/dev/null; then
     die "pid $PID still alive 30s after SIGTERM — NOT escalating to SIGKILL. Investigate; the service is still serving."
 fi
 
-# --- 4. launchd (KeepAlive=true) brings it back; wait for READY, not for a pid -
+# --- 4. launchd (KeepAlive=true) brings it back -------------------------------
+HEALTH_PY="$("$APP_DIR/scripts/resolve-venv-python.sh" engram-3.12 python 2>/dev/null)" ||
+    HEALTH_PY="$(command -v python3 || command -v python)" || die "no Python for the health probe"
+READY=0
 for _ in $(seq 1 60); do
-    curl -sf "$HEALTH" >/dev/null 2>&1 && break
+    if HEALTH_JSON="$("$HEALTH_PY" "$APP_DIR/scripts/health_usable.py" "$HEALTH")"; then
+        READY=1
+        break
+    fi
     sleep 1
 done
 END=$(date +%s)
 
-HEALTH_JSON="$(curl -s "$HEALTH" 2>/dev/null)"
-case "$HEALTH_JSON" in
-    *'"status":"ok"'*) say "  back in $((END-START))s — $HEALTH_JSON" ;;
-    *) die "unhealthy after $((END-START))s: ${HEALTH_JSON:-<no response>}  → rollback: git checkout $PREV && $0 --no-pull" ;;
-esac
+if [[ $READY -eq 1 ]]; then
+    say "  back in $((END-START))s — $HEALTH_JSON"
+else
+    die "unhealthy after $((END-START))s: ${HEALTH_JSON:-<no response>}  → rollback: git checkout $PREV && $0 --no-pull"
+fi
 
 # --- 5. Prove it is SERVING, not merely up ------------------------------------
 # A 200 on /health says the process started. It does not say the store answers.
@@ -182,6 +189,6 @@ esac
 say ""
 say "── verify ──"
 say "  running : $(git rev-parse --short HEAD)"
-say "  serving : $(curl -s "$HEALTH" | tr -d '\n')"
+say "  serving : $HEALTH_JSON"
 say ""
 say "✓ deployed. Confirm the specific thing you shipped is live — health is not that check."

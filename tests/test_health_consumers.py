@@ -1,0 +1,127 @@
+"""Probe executable operator scripts against a disposable loopback response."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+DEGRADED = {
+    "status": "degraded",
+    "checks": {"postgres": True, "embeddings": True, "role_mail_indexes": False},
+}
+
+
+@pytest.fixture
+def health_endpoint():
+    replies = []
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            code, payload = replies[min(len(requests) - 1, len(replies) - 1)]
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if code == 302:
+                self.send_header("Location", "/redirected")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", replies, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("script, arguments", [
+    ("graceful-deploy.sh", ["--no-pull"]),
+    ("start.sh", []),
+    ("restart.sh", []),
+])
+def test_service_scripts_wait_for_core_health(script, arguments, tmp_path, health_endpoint):
+    url, replies, requests = health_endpoint
+    replies.extend([(200, {"status": "ok", "checks": {"postgres": True, "embeddings": False}}),
+                    (200, DEGRADED)])
+    app_scripts = tmp_path / "scripts"
+    app_scripts.mkdir()
+    for name in (script, "health_usable.py"):
+        shutil.copy(SCRIPTS / name, app_scripts / name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "git": 'if [ "$1" = rev-parse ]; then echo example-sha; fi',
+        "psql": "exit 0",
+        "uname": "echo Linux",
+        "sudo": "exit 0",
+        "launchctl": 'printf "  pid = %s\\n" "$TEST_SERVICE_PID"',
+        "python-stub": 'if [ "$1" = -m ]; then exit 0; fi\nexec "$TEST_PYTHON" "$@"',
+    }
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    resolver = app_scripts / "resolve-venv-python.sh"
+    resolver.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_PYTHON_WRAPPER"\n')
+    resolver.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+        "ENGRAM_APP_DIR": str(tmp_path), "ENGRAM_URL": url,
+        "TEST_PYTHON": sys.executable, "TEST_PYTHON_WRAPPER": str(bin_dir / "python-stub"),
+    }
+    # The deploy script sends SIGTERM to this isolated process reported by
+    # the launchctl stub. The test only reaps that process.
+    with subprocess.Popen(["sleep", "30"]) as service:
+        reaper = threading.Thread(target=service.wait, daemon=True)
+        reaper.start()
+        try:
+            result = subprocess.run(
+                ["bash", str(app_scripts / script), *arguments],
+                env={**env, "TEST_SERVICE_PID": str(service.pid)},
+                capture_output=True, text=True, timeout=20, check=True,
+            )
+        finally:
+            if service.poll() is None:
+                service.terminate()
+            reaper.join(timeout=5)
+    assert requests == ["/health", "/health"]
+    assert '"status":"degraded"' in result.stdout
+    assert "still unhealthy" not in result.stdout
+
+
+def test_host_doctor_keeps_degraded_diagnostics(health_endpoint):
+    url, replies, requests = health_endpoint
+    replies.append((200, DEGRADED))
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "doctor.sh"), "check", "engram_health"],
+        env={**os.environ, "ENGRAM_URL": url}, capture_output=True, text=True, timeout=10, check=True,
+    )
+    health = json.loads(result.stdout)
+    assert requests == ["/health"]
+    assert health["status"] == "ok"
+    assert "status:degraded" in health["detail"]
+
+
+def test_shell_health_probe_requires_direct_http_200(health_endpoint):
+    url, replies, requests = health_endpoint
+    replies.extend([(302, DEGRADED), (200, DEGRADED)])
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "health_usable.py"), url + "/health"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert requests == ["/health"]
+    assert result.returncode == 1
+    assert result.stdout.strip() == "HTTP 302"

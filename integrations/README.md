@@ -70,4 +70,8 @@ If the server has `ENGRAM_API_TOKEN` set, include the token in all requests:
 Authorization: Bearer <token>
 ```
 
-The `/health` endpoint is always accessible without authentication.
+The `/health` endpoint is accessible without authentication. Memory
+readiness requires HTTP 200 and true values for both `checks.postgres` and
+`checks.embeddings`. Overall status reports operator diagnostics. The
+client packages and repository scripts share the same
+[readiness helper](../scripts/health_usable.py).
