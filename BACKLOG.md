@@ -1213,6 +1213,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Needs-decision
 
+- **ADMIN-PROMOTE-1** *(owner decision; found 2026-12-28)* The principals
+  create and update endpoints can still set the admin flag at runtime: an
+  existing admin can create another admin, and in the legacy no-auth mode
+  so can any operator. Decide whether admin may be granted only by explicit
+  provisioning, never by a runtime API call. Found: SESSION-WATCH-
+  ISOLATION-1 r2 review (scoped out of that fix).
+
 - **HUB-OWN-PRINCIPAL-1** *(owner decision, January; admin 2026-12-28)* The
   launcher acts on the seats it launches (claim, close, death certificate,
   status) under the owner's admin principal, because seats claimed with
