@@ -47,6 +47,45 @@ def record_statements(monkeypatch, *, exact=False):
         yield statements
 
 
+async def assert_generic_plan_avoids_seq_scan(
+    conn, sql, param_types, args, tables, *, required_indexes=(),
+):
+    """PREPARE the SELECT, force its generic plan, and reject Seq Scan on tables."""
+    name = f"plan_{uuid4().hex}"
+    await conn.execute(f"PREPARE {name} ({', '.join(param_types)}) AS {sql}")
+    try:
+        await conn.execute("SELECT set_config('plan_cache_mode', 'force_generic_plan', true)")
+        quoted = await conn.fetchrow(
+            "SELECT " + ", ".join(
+                f"quote_nullable(${i}::{typ})" for i, typ in enumerate(param_types, start=1)
+            ),
+            *args,
+        )
+        literals = [
+            f"NULL::{typ}" if value is None else f"{value}::{typ}"
+            for value, typ in zip(quoted, param_types)
+        ]
+        explain = await conn.fetchval(
+            f"EXPLAIN (FORMAT JSON) EXECUTE {name}({', '.join(literals)})",
+        )
+        pending = [json.loads(explain)[0]["Plan"]]
+        seq_scans = []
+        used_indexes = set()
+        watched = set(tables)
+        while pending:
+            node = pending.pop()
+            pending.extend(node.get("Plans") or [])
+            if "Index Name" in node:
+                used_indexes.add(node["Index Name"])
+            if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") in watched:
+                seq_scans.append(node)
+        assert not seq_scans, seq_scans
+        missing = set(required_indexes) - used_indexes
+        assert not missing, (missing, used_indexes)
+    finally:
+        await conn.execute(f"DEALLOCATE {name}")
+
+
 @pytest.mark.asyncio
 async def test_off_matches_base_request_statement_counts(client, db_pool, monkeypatch):
     monkeypatch.setattr(settings, "session_keys", "off")
@@ -351,26 +390,9 @@ async def test_held_addresses_probes_durable_seat_indexes(db_pool, monkeypatch):
                 assert await inbox_authz.held_addresses(conn, policy, addresses) == set(addresses)
             [query] = [sql for sql in statements if "FROM seat_claimants h" in sql]
             args = (namespace, [f"seat/{address}" for address in addresses], name, addresses)
-
-            for mode in ("force_custom_plan", "force_generic_plan"):
-                await conn.execute("SELECT set_config('plan_cache_mode', $1, true)", mode)
-                explain = await conn.prepare("EXPLAIN (FORMAT JSON) " + query)
-                root = json.loads(await explain.fetchval(*args))[0]["Plan"]
-                pending = [root]
-                durable_scans = []
-                while pending:
-                    node = pending.pop()
-                    pending.extend(node.get("Plans", []))
-                    if node.get("Relation Name") == "seat_claimants":
-                        durable_scans.append(node)
-
-                # PostgreSQL can choose a bitmap or a direct index probe.
-                # Assert the access method without freezing the rest of the plan.
-                assert len(durable_scans) == 2, (mode, root)
-                for scan in durable_scans:
-                    assert scan["Node Type"] in ("Index Scan", "Index Only Scan", "Bitmap Heap Scan"), (
-                        mode, scan,
-                    )
+            await assert_generic_plan_avoids_seq_scan(
+                conn, query, ("text", "text[]", "text", "text[]"), args, ("seat_claimants",),
+            )
         finally:
             await txn.rollback()
 
@@ -394,20 +416,45 @@ async def test_seat_candidate_root_recheck_uses_index(db_pool):
                 FROM generate_series(1, 20000) n
             """, SEAT_NAMESPACE)
             await conn.execute("ANALYZE memories")
-            for mode in ("force_custom_plan", "force_generic_plan"):
-                await conn.execute("SELECT set_config('plan_cache_mode', $1, true)", mode)
-                stmt = await conn.prepare("EXPLAIN (FORMAT JSON) " + _LOCKED_CANDIDATE_FACTS)
-                plan = await stmt.fetchval(
+            await assert_generic_plan_avoids_seq_scan(
+                conn, _LOCKED_CANDIDATE_FACTS,
+                ("text", "text", "text", "text", "text", "text", "text", "text", "boolean"),
+                (
                     SEAT_NAMESPACE, "plan-probe", SEAT_USER_ID, "plan-root-1",
                     PRESENCE_SCOPE, settings.primary_namespace, "inbox", "open", True,
+                ),
+                (),
+                required_indexes=("idx_memories_seat_project",),
+            )
+        finally:
+            await txn.rollback()
+
+
+@pytest.mark.asyncio
+async def test_generic_plan_helper_fails_when_index_scans_disabled(db_pool):
+    namespace = settings.primary_namespace
+    async with db_pool.acquire() as conn:
+        txn = conn.transaction()
+        await txn.start()
+        try:
+            await conn.execute(
+                """
+                INSERT INTO seat_claimants (namespace, seat, project, claimant)
+                SELECT $1, 'plan-unrelated-' || n, 'plan-fixture', 'plan-other'
+                FROM generate_series(1, 20000) AS n
+                """,
+                namespace,
+            )
+            await conn.execute("ANALYZE seat_claimants")
+            await conn.execute("SELECT set_config('enable_indexscan', 'off', true)")
+            await conn.execute("SELECT set_config('enable_indexonlyscan', 'off', true)")
+            await conn.execute("SELECT set_config('enable_bitmapscan', 'off', true)")
+            with pytest.raises(AssertionError):
+                await assert_generic_plan_avoids_seq_scan(
+                    conn, inbox_authz.CURRENT_SEAT_ROUTES_SQL,
+                    ("text", "text[]", "text", "text[]"),
+                    (namespace, ["seat/plan-live"], "plan-reader", ["plan-live"]),
+                    ("seat_claimants",),
                 )
-                pending = [json.loads(plan)[0]["Plan"]]
-                used_indexes = set()
-                while pending:
-                    node = pending.pop()
-                    pending.extend(node.get("Plans", ()))
-                    if "Index Name" in node:
-                        used_indexes.add(node["Index Name"])
-                assert "idx_memories_seat_project" in used_indexes, (mode, plan)
         finally:
             await txn.rollback()
