@@ -19,7 +19,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 def occupancy(project="example-project", **fields):
     return {
         "id": str(uuid4()), "project": project, "person": "example-person", "role": "pm",
-        "seat": "example-seat", "session_key": "example-session", "nonce": "example-nonce",
+        "seat": "example-seat", "session_key": "example-session", "nonce": uuid4().hex,
         "granted_at": "2026-01-01T00:00:00+00:00", "certificate_id": 10,
         "certificate_revision": "2026-01-02T00:00:00+00:00", "evidence_ref": "example-launch-record",
         **fields,
@@ -113,6 +113,14 @@ async def test_group_yes_does_not_select_flagged_rows(tmp_path, backfill):
     backfill.backfill.return_value = {2: {"entry": 2, "status": "applied"}}
     assert await backfill.run(args) == 0
     assert [entry.decision for entry in backfill.backfill.await_args.args[0]] == ["flagged-2"]
+
+
+def test_an_occupancy_cannot_be_listed_as_both_certified_and_flagged(tmp_path):
+    first = occupancy()
+    duplicate = {**first, "id": str(uuid4()), "certified": False}
+    path = write_json(tmp_path / "manifest.json", [first, duplicate])
+    with pytest.raises(ValueError, match="row 2 repeats an occupancy"):
+        load_manifest(path)
 
 
 async def test_individual_yes_does_not_supply_a_certificate(tmp_path, backfill, capsys):

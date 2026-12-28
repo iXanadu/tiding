@@ -76,6 +76,7 @@ def load_manifest(path: Path) -> Manifest:
     groups = {}
     entries = []
     occupancies = set()
+    incarnations = set()
     for number, row in enumerate(records, 1):
         if not isinstance(row, dict) or not all(_nonempty(row.get(field)) for field in required):
             raise ValueError(f"Manifest row {number} is missing an occupancy field.")
@@ -83,9 +84,11 @@ def load_manifest(path: Path) -> Manifest:
             occupancy = UUID(row["id"])
         except ValueError:
             raise ValueError(f"Manifest row {number} requires an occupancy UUID.") from None
-        if occupancy in occupancies:
+        incarnation = (row["project"].strip().lower(), row["session_key"], row["nonce"], row["seat"])
+        if occupancy in occupancies or incarnation in incarnations:
             raise ValueError(f"Manifest row {number} repeats an occupancy.")
         occupancies.add(occupancy)
+        incarnations.add(incarnation)
 
         certificate_id = row.get("certificate_id")
         revision = row.get("certificate_revision")
@@ -95,7 +98,7 @@ def load_manifest(path: Path) -> Manifest:
             type(certified) is not bool
             or (not has_certificate and (certified or certificate_id is not None or revision is not None))
         ):
-            raise ValueError(f"Manifest row {number} requires a valid certificate pair or an uncertified flag.")
+            raise ValueError(f"Manifest row {number} needs both certificate fields or neither for an uncertified row.")
         messages = row.get("messages", [])
         if not isinstance(messages, list) or not all(_valid_message(message) for message in messages):
             raise ValueError(f"Manifest row {number} contains invalid envelope evidence.")
