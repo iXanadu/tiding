@@ -29,6 +29,9 @@ import httpx
 from health_usable import health_usable
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from acceptance.driver import bridge_python
+
 BASELINE = "05140e2"
 NS = "fleet"
 PROJECT = "rehearsal"
@@ -148,9 +151,10 @@ async def terminate(process):
 
 
 class App:
-    def __init__(self, db, port, directory, seats_dir):
+    def __init__(self, db, port, directory, seats_dir, bridge_interpreter):
         self.directory = directory
         self.seats_dir = seats_dir
+        self.bridge_interpreter = bridge_interpreter
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.token = "engram_" + secrets.token_urlsafe(32)
@@ -235,7 +239,7 @@ class App:
 
     async def bridge(self, tree, token, method, **fields):
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", BRIDGE, cwd=self.directory, env=self.bridge_env(tree),
+            self.bridge_interpreter, "-c", BRIDGE, cwd=self.directory, env=self.bridge_env(tree),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -264,7 +268,7 @@ class Watch:
     async def start(self):
         env = {**self.app.bridge_env(self.tree), "ENGRAM_SEAT_NONCE": self.nonce}
         self.process = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", WATCHER, "--project-dir", str(self.app.directory),
+            self.app.bridge_interpreter, "-c", WATCHER, "--project-dir", str(self.app.directory),
             "--identity", self.seat, "--address", self.seat, "--claim", "--follow",
             "--poll-interval", "2", cwd=self.app.directory, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -646,7 +650,7 @@ async def run(args, report):
         port = free_port(args.port)
         seats_dir = directory / "seats"
         seats_dir.mkdir(mode=0o700)
-        app = App(name, port, directory, seats_dir)
+        app = App(name, port, directory, seats_dir, bridge_python())
         stack.push_async_callback(app.close)
         report.update(port=port, scratch_database=name, phase="baseline_boot")
         print("Booting baseline", file=sys.stderr, flush=True)

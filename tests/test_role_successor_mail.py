@@ -5,10 +5,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
-import sys
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -18,6 +16,7 @@ import pytest
 import pytest_asyncio
 import uvicorn
 
+from acceptance.driver import BridgePythonUnavailable, bridge_python
 from server.config import settings
 from server.services import principal_service as principals
 from server.token_format import redact_tokens
@@ -283,58 +282,36 @@ async def test_unassigned_claim_has_no_role(client, setup):
     refusal(history, "role_binding_required")
 
 
-def bridge_python():
-    failures = []
-    candidates = []
-    pyenv = shutil.which("pyenv")
-    if pyenv:
-        try:
-            result = subprocess.run(
-                [pyenv, "which", "python"], env={**os.environ, "PYENV_VERSION": "cc-memory-3.12"},
-                capture_output=True, text=True, timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            failures.append("could not resolve cc-memory-3.12")
-        else:
-            if result.returncode == 0 and result.stdout.strip():
-                candidates.append(("cc-memory-3.12", result.stdout.strip()))
-            else:
-                failures.append("cc-memory-3.12 is unavailable")
-    else:
-        failures.append("pyenv is unavailable")
+def live_bridge_python():
+    try:
+        python = bridge_python()
+    except BridgePythonUnavailable as exc:
+        pytest.skip(str(exc))
 
-    candidates.append(("current interpreter", sys.executable))
-    for label, python in candidates:
-        try:
-            probe = subprocess.run(
-                [python, "-I", "-c", "import mcp; from mcp.server.mcpserver import MCPServer"],
-                env={"PATH": os.environ.get("PATH", os.defpath)}, capture_output=True, timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            failures.append(f"could not probe {label}")
-            continue
-        if probe.returncode == 0:
-            return python
-        failures.append(f"{label} cannot import the bridge's MCP package")
-
-    reason = "Live MCP test requires a working bridge interpreter. " + ", ".join(failures)
-    if os.environ.get("CI", "").strip().lower() not in {"", "0", "false", "no"}:
-        pytest.fail(reason)
-    pytest.skip(reason)
+    try:
+        probe = subprocess.run(
+            [python, "-I", "-c", "import mcp; from mcp.server.mcpserver import MCPServer"],
+            env={"PATH": os.environ.get("PATH", os.defpath)}, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.fail(f"Could not run the resolved bridge interpreter: {exc}")
+    if probe.returncode:
+        pytest.fail("The resolved bridge interpreter cannot import the bridge's MCP package")
+    return python
 
 
-async def test_bridge_interpreter_probe_is_required_in_ci(monkeypatch):
-    monkeypatch.setenv("CI", "true")
-    monkeypatch.setattr(shutil, "which", lambda _: None)
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 1))
-    with pytest.raises(pytest.fail.Exception, match="current interpreter cannot import"):
-        bridge_python()
+async def test_resolved_bridge_interpreter_must_import_mcp(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, "/example/cc-memory-3.12/bin/python\n", "",
+    ) if args[0].endswith("resolve-venv-python.sh") else subprocess.CompletedProcess(args, 1))
+    with pytest.raises(pytest.fail.Exception, match="cannot import the bridge's MCP package"):
+        live_bridge_python()
 
 
 async def test_local_http_transcript(setup, db_pool, tmp_path):
     from server.main import app
 
-    python = bridge_python()
+    python = live_bridge_python()
     bridge_source = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "src"
 
     with socket.socket() as sock:
