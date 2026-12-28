@@ -611,6 +611,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **REPLY-ROUTE-LANE-1** *(measured 2026-12-28)* DEGRADING. memory_reply to
+  a message from a live seat (`<project>-claude-2@<host>`) sometimes
+  delivers to the sender's whole PROJECT lane (`<project>`) and wakes every
+  seat there (10 in the measured case), not the sender seat. A reply minutes
+  earlier on another thread went correctly to the seat. Find what picks
+  the lane (thread origin, a reply_to field, or a seat-to-lane fallback) and
+  make a reply address the sender seat unless that seat is dead.
+  · Status: OPEN · Root: reply recipient resolution · Found: PM operation
+
 - **PROJECT-SILO-1** *(DEGRADING, found 2026-12-24)* Project-scope memory is
   partitioned by harness: user_id is the harness login, so a PM on a
   different harness reads a months-old handoff, and 162 keys (26 of them
