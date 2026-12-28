@@ -621,6 +621,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   bridge tests, and mixing backends could misread a live process as
   replaced. Fix: one harness-neutral probe with a stable representation.
 
+- **SEAT-ACT-CHECK-1** *(admin 2026-12-28; this week)* DEGRADING
+  (security monitor). Until the isolation fix ships, add a read-only
+  scheduled check inside the service. Every 15 minutes it looks for seat
+  watch and presence calls made by a principal other than the seat's
+  claimant. On a hit it mails the operator account; /health shows its last
+  run and hit count, so an outside alert can catch a stopped check. Also log
+  the resolved seat on those routes, which today record it only from a
+  header. The check states its blind spots: acts between seats that share
+  one principal, and rows with no recorded seat.
+  · Status: OPEN · Root: no detection for seat-route misuse · Found: isolation r2 exposure review
+
 - **SESSION-WATCH-ISOLATION-1** *(measured 2026-12-28)* DEGRADING
   (security). Some session routes do not fully isolate one principal from
   another. Exposure is internal only, and it blocks opening those routes on
