@@ -287,7 +287,7 @@ async def memory_set(
     # an ownership gate there would break messaging fleet-wide to fix a problem
     # those scopes do not have.
     enforce_owner = scope == "project" and not actor_is_admin and (
-        partition is None or partition.is_wip
+        partition is None or partition.writer_only
     )
 
     dual_write = partition is not None and len(partition.write_partitions) == 2
@@ -301,7 +301,7 @@ async def memory_set(
         async with conn.transaction():
             # A hidden row counts as an empty slot. Lock its prior status
             # because the upsert replaces metadata even on a reclaim.
-            if partition and not partition.is_wip:
+            if partition and not partition.writer_only:
                 await lock_project_write(conn, namespace, key, project, user_id)
                 existing = await conn.fetchrow(
                     f"""
@@ -335,7 +335,7 @@ async def memory_set(
             drained = (
                 existing is not None
                 and (existing["lifecycle_status"] in HIDDEN_STATUSES
-                     or (partition and not partition.is_wip and existing["expired"]))
+                     or (partition and not partition.writer_only and existing["expired"]))
             )
             if enforce_owner and existing is not None:
                 existing_owner = existing["owner"]
@@ -381,7 +381,7 @@ async def memory_set(
                 # Reclaim it via upsert and report created=True — the caller
                 # asked for a fresh key, and default reads already treated the
                 # slot as empty.
-                if partition and not partition.is_wip and existing is not None and not drained:
+                if partition and not partition.writer_only and existing is not None and not drained:
                     raise VersionConflict(existing["value"], compute_version(existing["value"]))
                 if not drained:
                     row = await _insert_if_absent(
@@ -466,7 +466,7 @@ async def memory_set(
                 """,
                 namespace, key, scope, project, user_id, json.dumps(stamp),
             )
-    created = existing is None if partition and not partition.is_wip else bool(row["created"])
+    created = existing is None if partition and not partition.writer_only else bool(row["created"])
     return key, drained or created, compute_version(value)
 
 
@@ -1087,7 +1087,7 @@ async def deletion_queue_list(limit: int = 200) -> list[dict]:
                    metadata->>'deletion_flagged_by_principal' AS flagged_by,
                    metadata->>'deletion_reason' AS reason
             FROM memories
-            WHERE metadata->>'status' = 'deletion_requested'
+            WHERE scope <> 'working' AND metadata->>'status' = 'deletion_requested'
             ORDER BY metadata->>'deletion_flagged_at' NULLS LAST
             LIMIT $1
             """,
@@ -1166,8 +1166,8 @@ async def estate_transfer(
     ``owner`` is NEVER touched — attribution is immutable by construction;
     a transferred row reads ``owner=<author>, custodian=<heir>``.
 
-    Admin-only (enforced at the router). Deliberately excludes protocol
-    scopes: inbox/presence/seat rows are addressing state where user_id
+    Admin-only (enforced at the router). Excludes internal working rows and
+    protocol scopes: inbox/presence/seat rows are addressing state where user_id
     means destination, not authorship — an estate has no claim there.
     Correction needs no transfer (supersede is already open to successors);
     this moves only the right to destroy, which is why it is a deliberate

@@ -27,7 +27,8 @@ async def list_memories(
 ) -> tuple[int, list[MemoryListItem]]:
     pool = await get_pool()
 
-    conditions: list[str] = []
+    # Broad administrative reads and mutations omit internal working rows.
+    conditions: list[str] = ["scope <> 'working'"]
     params: list = []
     idx = 1
 
@@ -119,7 +120,7 @@ async def list_machines() -> list[str]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT DISTINCT metadata->>'machine' AS machine FROM memories "
-            "WHERE metadata->>'machine' IS NOT NULL ORDER BY machine"
+            "WHERE scope <> 'working' AND metadata->>'machine' IS NOT NULL ORDER BY machine"
         )
     return [r["machine"] for r in rows]
 
@@ -128,7 +129,7 @@ async def list_namespaces() -> list[str]:
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT DISTINCT namespace FROM memories ORDER BY namespace"
+            "SELECT DISTINCT namespace FROM memories WHERE scope <> 'working' ORDER BY namespace"
         )
     return [r["namespace"] for r in rows]
 
@@ -201,13 +202,13 @@ async def get_stats(
 
     group_clause = ", ".join(group_cols)
 
-    conditions = []
+    conditions = ["scope <> 'working'"]
     params: list = []
     if namespace is not None:
         conditions.append("namespace = $1")
         params.append(namespace)
 
-    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    where = " AND ".join(conditions)
 
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -220,7 +221,7 @@ async def get_stats(
                        WHERE expires_at IS NOT NULL AND expires_at <= NOW()
                    ) AS expired_count
             FROM memories
-            {where}
+            WHERE {where}
             GROUP BY {group_clause}
             ORDER BY {group_clause}
             """,
@@ -264,7 +265,7 @@ async def bulk_delete(
     # pattern — otherwise key_prefix="%" (or "_") turns the "prefix" guard into
     # a namespace-wide wipe.
     escaped_prefix = key_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    conditions = ["namespace = $1", "key LIKE $2 ESCAPE '\\'"]
+    conditions = ["scope <> 'working'", "namespace = $1", "key LIKE $2 ESCAPE '\\'"]
     params: list = [namespace, escaped_prefix + "%"]
     idx = 3
 
@@ -314,7 +315,7 @@ async def cleanup_expired(batch_size: int = 500) -> int:
                 """
                 DELETE FROM memories WHERE id IN (
                     SELECT id FROM memories
-                    WHERE expires_at IS NOT NULL AND expires_at <= NOW()
+                    WHERE scope <> 'working' AND expires_at IS NOT NULL AND expires_at <= NOW()
                     LIMIT $1
                 )
                 """,

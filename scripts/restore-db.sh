@@ -128,16 +128,17 @@ log "restoring into '$TARGET' (this may take a minute)"
 # pgvector/pg_trgm extensions and ownership noise are expected on a fresh DB;
 # --no-owner keeps it clean. Errors are surfaced but a partial restore still
 # gets verified below rather than being assumed good.
+restore_err="$(mktemp "${TMPDIR:-/tmp}/engram-restore-err.XXXXXX")"
+trap 'rm -f "$restore_err"' EXIT
 set +e
 pg_restore --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" \
-           --dbname="$TARGET" --no-owner --no-privileges "$DUMP" 2>/tmp/engram-restore-err.$$
+           --dbname="$TARGET" --no-owner --no-privileges "$DUMP" 2>"$restore_err"
 RC=$?
 set -e
 if [[ $RC -ne 0 ]]; then
   log "pg_restore exited $RC — showing errors (some are benign on a fresh DB):"
-  sed 's/^/restore-db:   /' /tmp/engram-restore-err.$$ | head -20 >&2
+  sed -n '1,20s/^/restore-db:   /p' "$restore_err" >&2
 fi
-rm -f /tmp/engram-restore-err.$$
 
 # --- verify by counting, not by trusting the exit code ---------------------
 count () { "${PSQL[@]}" --dbname="$1" -c "$2" 2>/dev/null | tr -d ' ' || echo "ERR"; }

@@ -16,10 +16,52 @@ from server.config import settings
 from server.embeddings import embed
 from server.services import memory_service, principal_service
 from server.services.memory_service import _upsert_memory
+from server.services.project_partition import (
+    KeyFamily, classify_project_key, working_key_predicate,
+)
 
 pytestmark = pytest.mark.asyncio
 
 HARNESSES = ("grok", "claude-code", "codex", "cursor")
+
+
+KEY_FAMILIES = [
+    (None, KeyFamily.KNOWLEDGE),
+    ("", KeyFamily.KNOWLEDGE),
+    ("startup", KeyFamily.KNOWLEDGE),
+    ("startup-guide/example", KeyFamily.KNOWLEDGE),
+    ("decision/x", KeyFamily.KNOWLEDGE),
+    (" startup/next", KeyFamily.KNOWLEDGE),
+    ("WİP/current", KeyFamily.KNOWLEDGE),
+    ("wip/", KeyFamily.WIP),
+    ("WIP/current", KeyFamily.WIP),
+    ("StArTuP/next", KeyFamily.STARTUP),
+    ("handoff/x", KeyFamily.HANDOFF),
+    ("HANDOFF/x", KeyFamily.HANDOFF),
+]
+
+
+@pytest.mark.parametrize("key,family", KEY_FAMILIES)
+async def test_project_key_classifier(key, family):
+    assert classify_project_key(key) is family
+
+
+async def test_project_predicate_matches_classifier(db_pool):
+    keys = [key for key, _ in KEY_FAMILIES]
+    rows = await db_pool.fetch(
+        f"""
+        SELECT {working_key_predicate()} AS working,
+               {working_key_predicate(families=(KeyFamily.WIP,))} AS writer_only
+        FROM unnest($1::text[]) WITH ORDINALITY AS x(key, position)
+        ORDER BY position
+        """,
+        keys,
+    )
+    assert [tuple(row) for row in rows] == [
+        (classify_project_key(key) is not KeyFamily.KNOWLEDGE,
+         classify_project_key(key) is KeyFamily.WIP)
+        for key in keys
+    ]
 
 
 @pytest_asyncio.fixture
@@ -92,6 +134,38 @@ async def test_harnesses_share_person_partition(client, db_pool, family, monkeyp
     rolled_back = await memory(client, "get", token, person, key=key, user_id=name)
     assert rolled_back["memory"]["user_id"] == name
     assert rolled_back["memory"]["value"] == value
+
+
+@pytest.mark.parametrize("writer", ["claude-code", "codex", "cursor"])
+async def test_working_families_preserve_legacy_routing(client, db_pool, family, writer):
+    person, agents = family
+    name, token = agents[writer]
+    keys = ["wip/current", "startup/next", "handoff/x", "decision/x", "startup"]
+    for key in keys:
+        expected_partition = name if key == "wip/current" else person
+        result = await memory(client, "set", token, person, key=key.upper(),
+                              value=f"legacy {key}", user_id="*")
+        assert result["user_id"] == expected_partition
+        copies = await db_pool.fetch(
+            "SELECT user_id, owner FROM memories WHERE scope='project' AND project=$1 AND key=$2",
+            person, key,
+        )
+        assert {tuple(row) for row in copies} == {(expected_partition, name), (name, name)}
+        for reader, reader_token in agents.values():
+            result = await memory(client, "get", reader_token, person, key=key, user_id="*")
+            if reader != name and key == "wip/current":
+                assert result["memory"] is None
+            else:
+                assert result["memory"]["user_id"] == expected_partition
+
+    for reader, reader_token in agents.values():
+        expected = {key: person for key in keys if key != "wip/current"}
+        if reader == name:
+            expected["wip/current"] = name
+        listing = await memory(client, "keys", reader_token, person, user_id="*")
+        assert {row["key"]: row["user_id"] for row in listing["keys"]} == expected
+        hits = await memory(client, "search", reader_token, person, query="legacy", user_id="*")
+        assert {row["key"]: row["user_id"] for row in hits["results"]} == expected
 
 
 async def test_legacy_twin_failure_rolls_back_person_write(client, db_pool, family, monkeypatch):
@@ -568,6 +642,11 @@ async def test_person_duplicate_report(db_pool, family, capsys):
                     ("decision/conflict", writer, "alternate", old, None, None, None),
                     ("wip/current", person, "one", old, None, None, None),
                     ("wip/current", writer, "two", new, None, None, None),
+                    ("startup/next", person, "one", old, None, None, None),
+                    ("startup/next", writer, "two", new, None, None, None),
+                    ("handoff/x", person, "one", old, None, None, None),
+                    ("handoff/x", writer, "two", new, None, None, None),
+                    ("note/equal", "unrelated", "foreign", new, None, None, None),
                     ("single", writer, "live", old, None, None, None),
                     ("single", person, "expired", old, new, old, None),
                     ("single", sibling, "hidden", old, new, None, '{"status":"superseded"}'),
@@ -580,7 +659,7 @@ async def test_person_duplicate_report(db_pool, family, capsys):
         result = await script["report"](conn, person)
         after = await conn.fetch(snapshot, person)
 
-    assert len(after) == len(before) == 12
+    assert len(after) == len(before) == 17
     assert after == before
     assert result["summary"] == {
         "total_groups": 3,
@@ -620,3 +699,84 @@ async def test_person_duplicate_report(db_pool, family, capsys):
     assert "Decision conflicts for owner review" in output
     assert decision[:200] in output
     assert "beyond the preview" not in output
+
+
+async def test_working_state_inventory(client, db_pool, family, monkeypatch):
+    report = runpy.run_path(str(
+        Path(__file__).resolve().parents[1] / "scripts" / "working-state-inventory.py"
+    ))["report"]
+    person, agents = family
+    writer, token = agents["claude-code"]
+    for key in ("wip/current", "startup/next", "handoff/x", "startup", "decision/x"):
+        await memory(client, "set", token, person, key=key, value="private payload")
+
+    alias = f"canonical-{person}"
+    foreign, _ = await principal_service.create_principal(f"foreign-{person}", "agent")
+    monkeypatch.setattr(settings, "namespace_aliases", "test=canonical-test")
+
+    class ReadOnlyConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def transaction(self, **kwargs):
+            return self.conn.transaction(**kwargs)
+
+        async def fetch(self, *args):
+            assert await self.conn.fetchval("SHOW transaction_read_only") == "on"
+            return await self.conn.fetch(*args)
+
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO project_aliases(old_name, new_name) VALUES ($1, $2)", person, alias)
+        try:
+            await conn.execute("UPDATE principals SET active=false WHERE name=$1", writer)
+            await conn.execute(
+                """
+                UPDATE memories SET value='other private payload', written_at=NOW(),
+                    expires_at=NOW() - INTERVAL '1 day', metadata='{"status":"superseded"}'
+                WHERE project=$1 AND key='handoff/x' AND user_id=$2
+                """,
+                person, writer,
+            )
+            await conn.execute(
+                """
+                INSERT INTO memories(namespace, scope, key, project, user_id, value, owner)
+                VALUES ('test', 'project', 'handoff/unattributed', $1, 'unknown-writer', 'private payload', NULL),
+                       ('test', 'project', 'handoff/ambiguous', $1, $2, 'private payload', $3)
+                """,
+                person, foreign["name"], writer,
+            )
+            rows = [row for row in await report(ReadOnlyConnection(conn)) if row["project"] == alias]
+        finally:
+            await conn.execute("DELETE FROM project_aliases WHERE old_name=$1", person)
+
+    assert {"canonical-test"} == {row["namespace"] for row in rows}
+    assert {"missing", "ambiguous"} == {row["assignment"] for row in rows}
+    assert {None} == {row["proposed_lane"] for row in rows}
+    assert "private payload" not in json.dumps(rows)
+    assert {key: [row["copy_agreement"] for row in rows if row["key"] == key]
+            for key in {row["key"] for row in rows}} == {
+        "wip/current": ["not_expected"],
+        "startup/next": ["match"],
+        "handoff/x": ["different", "different"],
+        "handoff/unattributed": ["missing"],
+        "handoff/ambiguous": ["missing"],
+    }
+    mirror = next(row for row in rows if row["key"] == "startup/next")
+    assert mirror["person"] == person
+    assert {source["partition"] for source in mirror["sources"]} == {person, writer}
+    assert len({source["row_id"] for source in mirror["sources"]}) == 2
+    assert len({source["written_at"] for source in mirror["sources"]}) == 1
+    assert {source["version"] for source in mirror["sources"]} == {
+        memory_service.compute_version("private payload"),
+    }
+    divergent = [row["sources"][0] for row in rows if row["key"] == "handoff/x"]
+    assert {(source["status"], source["expired"]) for source in divergent} == {
+        ("live", False), ("superseded", True),
+    }
+    missing = next(row for row in rows if row["key"] == "handoff/unattributed")
+    assert missing["person"] is None
+    assert missing["person_resolution"] == missing["assignment"] == "missing"
+    ambiguous = next(row for row in rows if row["key"] == "handoff/ambiguous")
+    assert ambiguous["person"] is None
+    assert ambiguous["person_resolution"] == ambiguous["assignment"] == "ambiguous"
+    assert set(ambiguous["person_candidates"]) == {person, foreign["name"]}

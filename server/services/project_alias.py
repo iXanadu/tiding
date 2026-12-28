@@ -12,7 +12,7 @@ on the old one.
 
 Three parts, all keyed off one table (``project_aliases``: old -> new):
 
-1. ``relabel`` — move every scope=project row of N source names into the
+1. ``relabel`` — move every project and working-scope row of N source names into the
    target in ONE transaction. Same-key collisions keep the target's own row
    (then the first source listed) and rename the rest to
    ``archive/<source>/<key>``; every moved row is stamped ``moved_from`` so
@@ -224,21 +224,21 @@ def _plan(rows, sources: list[str], target: str) -> tuple[dict, list[dict]]:
     rank = {target: 0, **{s: i + 1 for i, s in enumerate(sources)}}
     groups: dict[tuple, list] = {}
     for r in rows:
-        groups.setdefault((r["namespace"], r["user_id"], r["key"]), []).append(r)
-    taken = {(r["namespace"], r["user_id"], r["key"]) for r in rows}
+        groups.setdefault((r["namespace"], r["scope"], r["user_id"], r["key"]), []).append(r)
+    taken = {(r["namespace"], r["scope"], r["user_id"], r["key"]) for r in rows}
     renames: list[dict] = []
     new_key: dict = {}
-    for (ns, uid, key), members in groups.items():
+    for (ns, scope, uid, key), members in groups.items():
         members.sort(key=lambda r: rank[r["project"]])
         for loser in members[1:]:
             base = f"{ARCHIVE_PREFIX}{loser['project']}/{key}"
             cand, n = base, 2
-            while (ns, uid, cand) in taken:
+            while (ns, scope, uid, cand) in taken:
                 cand, n = f"{base}-{n}", n + 1
-            taken.add((ns, uid, cand))
+            taken.add((ns, scope, uid, cand))
             new_key[loser["id"]] = cand
             renames.append({"from_project": loser["project"], "key": key,
-                            "new_key": cand, "user_id": uid})
+                            "new_key": cand, "user_id": uid, "scope": scope})
     counts = {s: 0 for s in sources}
     for r in rows:
         if r["project"] in counts:
@@ -248,7 +248,7 @@ def _plan(rows, sources: list[str], target: str) -> tuple[dict, list[dict]]:
 
 async def relabel(sources: list[str], target: str, dry_run: bool = True,
                   actor: str | None = None) -> dict:
-    """Merge every scope=project row of ``sources`` into ``target`` and make
+    """Merge project and working-scope rows of ``sources`` into ``target`` and make
     each source an alias of it. See the module docstring."""
     target = validate_project_name(target)
     srcs: list[str] = []
@@ -288,9 +288,9 @@ async def relabel(sources: list[str], target: str, dry_run: bool = True,
         async with conn.transaction():
             rows = await conn.fetch(
                 """
-                SELECT id, namespace, key, user_id, project
+                SELECT id, namespace, scope, key, user_id, project
                 FROM memories
-                WHERE scope = 'project' AND project = ANY($1::text[])
+                WHERE scope IN ('project', 'working') AND project = ANY($1::text[])
                 FOR UPDATE
                 """,
                 srcs + [target],
@@ -316,7 +316,7 @@ async def relabel(sources: list[str], target: str, dry_run: bool = True,
                         || jsonb_build_object('project', $2::text,
                                               'moved_from', project,
                                               'moved_at', NOW()::text)
-                WHERE scope = 'project' AND project = ANY($1::text[])
+                WHERE scope IN ('project', 'working') AND project = ANY($1::text[])
                 """,
                 srcs, target,
             )
@@ -354,7 +354,7 @@ async def reverse(source: str, target: str, actor: str | None = None) -> dict:
             rows = await conn.fetch(
                 """
                 SELECT id, key FROM memories
-                WHERE scope = 'project' AND project = $1
+                WHERE scope IN ('project', 'working') AND project = $1
                   AND metadata->>'moved_from' = $2
                 FOR UPDATE
                 """,

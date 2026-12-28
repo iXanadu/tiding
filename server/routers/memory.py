@@ -82,7 +82,9 @@ from server.services.inbox_guidance import (
 from server.services import project_alias
 from server.request_logging import provenance_project
 from server.services.request_log import record_lesson_reads
-from server.services.project_partition import implicit_project_mutation, project_partition
+from server.services.project_partition import (
+    implicit_project_mutation, project_partition, reject_working_scope,
+)
 from server.services.memory_service import (
     commit_watermark,
     compute_version,
@@ -209,6 +211,7 @@ async def _probe_namespaces(principal, fallback_ns: str) -> list[str]:
 @router.post("/set", response_model=MemorySetResponse)
 async def set_memory(req: MemorySetRequest, request: Request):
     logger.debug(f"SET ns={req.namespace} key={req.key} user_id={req.user_id} scope={req.scope}")
+    reject_working_scope(req.scope)
     _reject_reserved_scope(req.scope)
     principal = get_current_principal(request)
     _check_protocol_write(req.scope, req.key, decision("/memory/set", principal))
@@ -386,6 +389,7 @@ def _principal_name(principal: dict | None) -> str | None:
 @router.post("/get", response_model=MemoryGetResponse)
 async def get_memory(req: MemoryGetRequest, request: Request):
     reject_scope(req.scope)
+    reject_working_scope(req.scope)
     _reject_wake_read(req.scope)
     logger.debug(f"GET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
     principal = get_current_principal(request)
@@ -476,6 +480,7 @@ def _snippet(item, max_lines: int):
 @router.post("/search", response_model=MemorySearchResponse)
 async def search_memory(req: MemorySearchRequest, request: Request):
     reject_scope(req.scope)
+    reject_working_scope(req.scope)
     _reject_wake_read(req.scope)
     principal = get_current_principal(request)
     explicit = req.explicit_namespaces()
@@ -566,6 +571,7 @@ async def search_memory(req: MemorySearchRequest, request: Request):
 @router.post("/keys", response_model=MemoryKeysResponse)
 async def list_keys(req: MemoryKeysRequest, request: Request):
     reject_scope(req.scope)
+    reject_working_scope(req.scope)
     _reject_wake_read(req.scope)
     """Deterministic key enumeration under a prefix (MEM-2).
 
@@ -613,6 +619,7 @@ async def list_keys(req: MemoryKeysRequest, request: Request):
 @router.post("/forget", response_model=MemoryForgetResponse)
 async def forget_memory(req: MemoryForgetRequest, request: Request):
     logger.debug(f"FORGET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
+    reject_working_scope(req.scope)
     _reject_reserved_scope(req.scope)
     principal = get_current_principal(request)
     _check_protocol_write(req.scope, req.key, decision("/memory/forget", principal))

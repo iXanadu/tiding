@@ -16,7 +16,9 @@ import asyncpg
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from server.config import settings
-from server.services.project_partition import LIVE_PROJECT_ROW, newest_project_row
+from server.services.project_partition import (
+    LIVE_PROJECT_ROW, newest_project_row, person_partitions_sql, working_key_predicate,
+)
 
 
 async def report(conn, person: str) -> dict:
@@ -30,9 +32,9 @@ async def report(conn, person: str) -> dict:
                 FROM memories
                 WHERE scope = 'project'
                   AND (user_id = $1 OR user_id IN (
-                      SELECT name FROM principals WHERE person = $1
+                      {person_partitions_sql("$1")}
                   ))
-                  AND NOT starts_with(key, 'wip/')
+                  AND NOT {working_key_predicate()}
                   AND {LIVE_PROJECT_ROW}
             )
             SELECT namespace, project, key, user_id, value, written_at, created_at
