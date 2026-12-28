@@ -28,6 +28,7 @@ from server.services.seat_act_check import (
     next_batch,
     pending_batch,
     reset_health,
+    seed_frontier,
 )
 from server.services.session_registry import SEAT_SCOPE
 from tests.conftest import resolve_test_db_target
@@ -107,11 +108,16 @@ async def _log(conn, **fields):
 async def _window(conn, **kwargs):
     now = datetime.now(timezone.utc)
     window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
-    window_start = window_end - timedelta(seconds=SCAN_OVERLAP_SECONDS)
+    overlap_start = now - timedelta(hours=1)
     async with conn.transaction(readonly=True):
         return await check_cross_principal_seat_acts(
-            conn, window_start=window_start, window_end=window_end, **kwargs,
+            conn, window_end=window_end, overlap_start=overlap_start,
+            cursor_at=overlap_start, cursor_id=0, **kwargs,
         )
+
+
+def _seed_past():
+    seed_frontier(datetime.now(timezone.utc) - timedelta(hours=1))
 
 
 def test_finding1_notify_default_empty_and_bare_admin_refused(monkeypatch, caplog):
@@ -148,10 +154,10 @@ def test_no_probe_query_in_watch_or_presence():
 @pytest.mark.asyncio
 async def test_finding2_overlap_counts_late_commit_once(db_pool):
     await _wipe_watch_log(db_pool)
+    _seed_past()
     src = inspect.getsource(check_cross_principal_seat_acts)
-    assert "single-statement" in src or "autocommit" in src
     assert "SCAN_OVERLAP_SECONDS" in src
-    assert "timeout=5" in inspect.getsource(record_request)
+    assert "SET LOCAL statement_timeout = '5s'" in inspect.getsource(record_request)
     target = resolve_test_db_target()
     a = await asyncpg.connect(**target)
     b = await asyncpg.connect(**target)
@@ -203,20 +209,37 @@ async def test_finding2_overlap_counts_late_commit_once(db_pool):
 
 
 @pytest.mark.asyncio
-async def test_finding2_pages_bounded_per_tick(db_pool, monkeypatch):
+async def test_finding2_cursor_resumes_after_full_page_and_skips_prestart(
+    db_pool, monkeypatch,
+):
     await _wipe_watch_log(db_pool)
+    start = datetime.now(timezone.utc)
+    seed_frontier(start - timedelta(minutes=30))
     monkeypatch.setattr(seat_act_check, "PAGE_SIZE", 2)
     monkeypatch.setattr(seat_act_check, "MAX_PAGES_PER_TICK", 1)
     actor, claimant = uuid.uuid4(), uuid.uuid4()
     async with db_pool.acquire() as conn:
-        for _ in range(3):
+        pre = await _log(
+            conn, principal="pre", seat="s", seat_source="resolved",
+            seat_claimant_principal_id=claimant, actor_principal_id=actor,
+            actor_is_admin=False, age_seconds=3600,
+        )
+        ids = [
             await _log(conn, principal="a", seat="s", seat_source="resolved",
                        seat_claimant_principal_id=claimant, actor_principal_id=actor,
                        actor_is_admin=False)
+            for _ in range(3)
+        ]
     first = await apply_seat_act_check()
     assert first.scanned == 2
+    assert first.drained is False
+    assert pre not in [h.id for h in first.hits]
+    seat_act_check._clock_override = start + timedelta(seconds=30)
     second = await apply_seat_act_check()
     assert second.scanned == 1
+    scanned = {h.id for h in first.hits} | {h.id for h in second.hits}
+    assert scanned == set(ids)
+    assert pre not in scanned
 
 
 @pytest.mark.asyncio
@@ -297,6 +320,7 @@ async def test_finding4_no_match_and_header_only(client, db_pool, monkeypatch):
 @pytest.mark.asyncio
 async def test_finding5_scanner_uses_logged_columns_only(db_pool):
     await _wipe_watch_log(db_pool)
+    _seed_past()
     src = inspect.getsource(check_cross_principal_seat_acts)
     assert "JOIN memories" not in src
     assert "JOIN principals" not in src
@@ -337,6 +361,7 @@ async def test_finding5_scanner_uses_logged_columns_only(db_pool):
 @pytest.mark.asyncio
 async def test_finding6_frozen_key_next_batch_and_cap(db_pool, monkeypatch):
     await _wipe_watch_log(db_pool)
+    _seed_past()
     monkeypatch.setattr(seat_act_check.settings, "seat_act_check_notify", NOTIFY)
     sent = []
 
@@ -386,10 +411,10 @@ async def test_finding6_frozen_key_next_batch_and_cap(db_pool, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_finding_migration_own_txn_lock_timeout(monkeypatch):
+async def test_finding_migration_own_txn_lock_timeout(db_pool, monkeypatch):
     src = inspect.getsource(dbmod.ensure_request_log_evidence_columns)
     assert "lock_timeout = '2s'" in src
-    assert "information_schema" in inspect.getsource(dbmod.request_log_evidence_columns_exist)
+    assert "information_schema" in inspect.getsource(dbmod.request_log_column_names)
     assert "ADD COLUMN IF NOT EXISTS seat_source" not in dbmod.MIGRATE_SQL
 
     class Txn:
@@ -407,6 +432,9 @@ async def test_finding_migration_own_txn_lock_timeout(monkeypatch):
 
         async def fetchval(self, *a, **k):
             return 0
+
+        async def fetch(self, *a, **k):
+            return []
 
         def transaction(self):
             return Txn()
@@ -429,6 +457,19 @@ async def test_finding_migration_own_txn_lock_timeout(monkeypatch):
     dbmod._request_log_evidence_columns = True
     snap = health_snapshot()
     assert "evidence_columns" in snap
+    src_init = inspect.getsource(dbmod.init_pool)
+    assert "strip_request_log_alters" in src_init
+    assert "request_log_column_names" in src_init
+    stripped = dbmod.strip_request_log_alters(dbmod.MIGRATE_SQL)
+    assert "ALTER TABLE request_log ADD COLUMN" not in stripped
+    assert "ADD COLUMN IF NOT EXISTS seat_source" in inspect.getsource(
+        dbmod.ensure_request_log_evidence_columns
+    )
+    monkeypatch.setattr(dbmod, "_request_log_evidence_columns", False)
+    await record_request(
+        principal="legacy", auth_source="principal", method="GET",
+        path="/whoami", status=200, duration_ms=1,
+    )
 
 
 @pytest.mark.asyncio

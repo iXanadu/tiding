@@ -20,22 +20,37 @@ REQUEST_LOG_EVIDENCE_COLUMNS = (
     "actor_principal_id",
     "actor_is_admin",
 )
+REQUEST_LOG_LEGACY_ALTER_COLUMNS = frozenset({
+    "via_public", "machine", "project", "seat", "principal_key",
+})
+_REQUEST_LOG_ALTER_RE = re.compile(
+    r"\nALTER TABLE request_log ADD COLUMN IF NOT EXISTS [^;]+;",
+    re.IGNORECASE,
+)
 
 
 def request_log_evidence_columns_ready() -> bool:
     return _request_log_evidence_columns
 
 
-async def request_log_evidence_columns_exist(conn) -> bool:
-    n = await conn.fetchval(
+async def request_log_column_names(conn) -> set[str]:
+    rows = await conn.fetch(
         """
-        SELECT COUNT(*) FROM information_schema.columns
+        SELECT column_name FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'request_log'
-          AND column_name = ANY($1::text[])
         """,
-        list(REQUEST_LOG_EVIDENCE_COLUMNS),
     )
-    return int(n or 0) == len(REQUEST_LOG_EVIDENCE_COLUMNS)
+    return {r["column_name"] for r in rows}
+
+
+async def request_log_evidence_columns_exist(conn) -> bool:
+    names = await request_log_column_names(conn)
+    return set(REQUEST_LOG_EVIDENCE_COLUMNS) <= names
+
+
+def strip_request_log_alters(sql: str) -> str:
+    """Drop request_log ADD COLUMN statements from the broad migrate block."""
+    return _REQUEST_LOG_ALTER_RE.sub("", sql)
 
 
 async def ensure_request_log_evidence_columns(target_pool) -> bool:
@@ -52,15 +67,18 @@ async def ensure_request_log_evidence_columns(target_pool) -> bool:
                 if await request_log_evidence_columns_exist(conn):
                     _request_log_evidence_columns = True
                     return True
-                await conn.execute("ALTER TABLE request_log ADD COLUMN seat_source TEXT")
                 await conn.execute(
-                    "ALTER TABLE request_log ADD COLUMN seat_claimant_principal_id UUID"
+                    "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT"
                 )
                 await conn.execute(
-                    "ALTER TABLE request_log ADD COLUMN actor_principal_id UUID"
+                    "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+                    "seat_claimant_principal_id UUID"
                 )
                 await conn.execute(
-                    "ALTER TABLE request_log ADD COLUMN actor_is_admin BOOLEAN"
+                    "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID"
+                )
+                await conn.execute(
+                    "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN"
                 )
         _request_log_evidence_columns = True
         return True
@@ -871,9 +889,14 @@ async def init_pool() -> asyncpg.Pool:
         init=_init_connection,
     )
     try:
+        async with primary_pool.acquire() as probe:
+            existing_rl = await request_log_column_names(probe)
         async with primary_pool.acquire() as conn, conn.transaction():
             await conn.execute(SCHEMA_SQL)
-            await conn.execute(_render_migrate_sql())
+            migrate = _render_migrate_sql()
+            if REQUEST_LOG_LEGACY_ALTER_COLUMNS <= existing_rl:
+                migrate = strip_request_log_alters(migrate)
+            await conn.execute(migrate)
         await ensure_request_log_evidence_columns(primary_pool)
         try:
             async with primary_pool.acquire() as conn, conn.transaction():

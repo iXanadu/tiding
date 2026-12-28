@@ -29,9 +29,9 @@ WATCH_AND_PRESENCE_PATHS = (
 )
 
 SYSTEM_SENDER = "system:seat-act-check"
-# request_log inserts are one statement under statement_timeout (5s), so no
-# writer lives longer than SCAN_OVERLAP_SECONDS. Each tick therefore rescans
-# created_at from (last_frontier - overlap) to (now - lag) and dedupes on id.
+# request_log inserts run as SET LOCAL statement_timeout = '5s' plus INSERT
+# in one transaction, so no writer lives longer than SCAN_OVERLAP_SECONDS.
+# The frontier is the (created_at, id) of the last row actually read.
 SCAN_LAG_SECONDS = 120
 SCAN_OVERLAP_SECONDS = 600
 PAGE_SIZE = 1000
@@ -84,7 +84,9 @@ class SeatActCheckResult:
     inbox_key: str | None = None
     window_end: datetime | None = None
     last_id: int = 0
+    last_created_at: datetime | None = None
     observed: list[tuple[int, datetime]] = field(default_factory=list)
+    drained: bool = False
 
 
 _health: dict = {
@@ -100,9 +102,15 @@ _health: dict = {
 }
 _pending: SeatActCheckResult | None = None
 _next_batch: SeatActCheckResult | None = None
-_frontier: datetime | None = None
+_cursor: tuple[datetime, int] | None = None
+_seed_at: datetime | None = None
 _seen_ids: dict[int, datetime] = {}
 _batch_seq = 0
+_clock_override: datetime | None = None
+
+
+def _clock() -> datetime:
+    return _clock_override or datetime.now(timezone.utc)
 
 
 def notify_configured(address: str | None = None) -> bool:
@@ -126,7 +134,7 @@ def health_snapshot() -> dict:
 
 def reset_health() -> None:
     """Test helper — process-global counters otherwise leak across cases."""
-    global _pending, _next_batch, _frontier, _batch_seq
+    global _pending, _next_batch, _cursor, _seed_at, _batch_seq, _clock_override
     _health["last_run_at"] = None
     _health["last_hits"] = 0
     _health["total_hits"] = 0
@@ -135,9 +143,18 @@ def reset_health() -> None:
     }
     _pending = None
     _next_batch = None
-    _frontier = None
+    _cursor = None
+    _seed_at = None
+    _clock_override = None
     _seen_ids.clear()
     _batch_seq = 0
+
+
+def seed_frontier(when: datetime | None = None) -> None:
+    """Process-start cursor: rows created before this instant are not scanned."""
+    global _cursor, _seed_at
+    _seed_at = when or _clock()
+    _cursor = (_seed_at, 0)
 
 
 def pending_batch() -> SeatActCheckResult | None:
@@ -191,16 +208,18 @@ def _hit_from_row(row) -> SeatActHit:
 async def check_cross_principal_seat_acts(
     conn,
     *,
-    window_start: datetime,
     window_end: datetime,
-    after_id: int = 0,
+    overlap_start: datetime,
+    cursor_at: datetime,
+    cursor_id: int,
     seen_ids: set[int] | None = None,
     page_size: int | None = None,
 ) -> SeatActCheckResult:
     """Compare logged actor vs logged claimant. No join to live seat rows.
 
-    Assumption: the request_log insert is one autocommit statement under
-    statement_timeout, so no writer lives longer than SCAN_OVERLAP_SECONDS.
+    Assumption: the request_log insert is SET LOCAL statement_timeout plus
+    INSERT in one transaction, so no writer lives longer than
+    SCAN_OVERLAP_SECONDS. Resume from the last (created_at, id) read.
     """
     result = SeatActCheckResult(window_end=window_end)
     if page_size is None:
@@ -214,23 +233,29 @@ async def check_cross_principal_seat_acts(
         FROM request_log
         WHERE created_at >= $1
           AND created_at < $2
-          AND id > $3
-          AND NOT (id = ANY($4::bigint[]))
           AND path = ANY($5::text[])
-        ORDER BY id
-        LIMIT $6
+          AND (
+            created_at > $3
+            OR (created_at = $3 AND id > $6)
+            OR (created_at < $3 AND NOT (id = ANY($4::bigint[])))
+          )
+        ORDER BY created_at, id
+        LIMIT $7
         """,
-        window_start,
+        overlap_start,
         window_end,
-        after_id,
+        cursor_at,
         skip,
         list(WATCH_AND_PRESENCE_PATHS),
+        cursor_id,
         page_size,
     )
     result.scanned = len(rows)
     if rows:
         result.last_id = rows[-1]["id"]
+        result.last_created_at = rows[-1]["created_at"]
         result.observed = [(row["id"], row["created_at"]) for row in rows]
+    result.drained = len(rows) < page_size
     hits: list[SeatActHit] = []
     for row in rows:
         kind = _classify(row)
@@ -366,17 +391,23 @@ async def _with_scan_connection(handler):
             return await handler(conn)
 
 
-async def _scan_pages(window_start: datetime, window_end: datetime) -> SeatActCheckResult:
-    combined = SeatActCheckResult(window_end=window_end)
-    after_id = 0
+async def _scan_pages(
+    window_end: datetime,
+    overlap_start: datetime,
+    cursor_at: datetime,
+    cursor_id: int,
+) -> SeatActCheckResult:
+    combined = SeatActCheckResult(window_end=window_end, drained=True)
     seen = set(_seen_ids)
+    page_cursor_at, page_cursor_id = cursor_at, cursor_id
 
     async def page(conn):
         return await check_cross_principal_seat_acts(
             conn,
-            window_start=window_start,
             window_end=window_end,
-            after_id=after_id,
+            overlap_start=overlap_start,
+            cursor_at=page_cursor_at,
+            cursor_id=page_cursor_id,
             seen_ids=seen,
         )
 
@@ -390,16 +421,22 @@ async def _scan_pages(window_start: datetime, window_end: datetime) -> SeatActCh
         combined.hits.extend(chunk.hits)
         combined.observed.extend(chunk.observed)
         if chunk.scanned == 0:
+            combined.drained = True
             break
-        after_id = chunk.last_id
+        combined.last_id = chunk.last_id
+        combined.last_created_at = chunk.last_created_at
+        page_cursor_at = chunk.last_created_at
+        page_cursor_id = chunk.last_id
         if chunk.scanned < PAGE_SIZE:
+            combined.drained = True
             break
+        combined.drained = False
     combined.hit_count = len(combined.hits)
     return combined
 
 
 async def apply_seat_act_check() -> SeatActCheckResult:
-    global _pending, _next_batch, _frontier
+    global _pending, _next_batch, _cursor, _seed_at
     if not request_log_evidence_columns_ready():
         return SeatActCheckResult()
     if _pending is not None:
@@ -408,19 +445,24 @@ async def apply_seat_act_check() -> SeatActCheckResult:
             if _next_batch is not None and _next_batch.hit_count:
                 _pending = _freeze(_next_batch)
                 _next_batch = None
-    now = datetime.now(timezone.utc)
+    now = _clock()
+    if _cursor is None:
+        seed_frontier(now)
     window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
-    if _frontier is None:
-        window_start = window_end - timedelta(seconds=SCAN_OVERLAP_SECONDS)
-    else:
-        window_start = _frontier - timedelta(seconds=SCAN_OVERLAP_SECONDS)
-    stale = [i for i, ts in _seen_ids.items() if ts < window_start]
+    cursor_at, cursor_id = _cursor
+    overlap_start = cursor_at - timedelta(seconds=SCAN_OVERLAP_SECONDS)
+    if _seed_at is not None and overlap_start < _seed_at:
+        overlap_start = _seed_at
+    stale = [i for i, ts in _seen_ids.items() if ts < overlap_start]
     for i in stale:
         del _seen_ids[i]
-    result = await _scan_pages(window_start, window_end)
+    result = await _scan_pages(window_end, overlap_start, cursor_at, cursor_id)
     for row_id, created_at in result.observed:
         _seen_ids[row_id] = created_at
-    _frontier = window_end
+    if result.drained:
+        _cursor = (window_end, 0)
+    elif result.last_created_at is not None:
+        _cursor = (result.last_created_at, result.last_id)
     _record_health(result)
     if notify_configured() and result.hits:
         frozen = _freeze(result)
@@ -447,6 +489,7 @@ async def seat_act_check_loop() -> None:
         logger.info("Seat-act check disabled (interval_seconds=0)")
         return
     _warn_if_unconfigured()
+    seed_frontier()
     try:
         while True:
             interval = settings.seat_act_check_interval_seconds

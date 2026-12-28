@@ -182,9 +182,9 @@ async def test_farewell_merge_keeps_a_concurrent_sessions_write(
         client, db_pool, monkeypatch):
     """F1: farewell must not clobber a heartbeat that lands mid-write.
 
-    presence_farewell still reads metadata to decide the occupant, then
-    merges farewell keys in one UPDATE. A sessions change between that
-    read and that write has to survive.
+    presence_farewell applies grant+farewell in one UPDATE that merges
+    farewell keys onto the live row. A sessions change that commits
+    before that UPDATE has to survive.
     """
     seat = await _claim(client, S1_KEY, S1_NONCE)
     await _beat(client, seat, S1_NONCE)
@@ -192,10 +192,8 @@ async def test_farewell_merge_keeps_a_concurrent_sessions_write(
     original = asyncpg.Connection.fetchrow
 
     async def fetchrow(self, query, *args, **kwargs):
-        row = await original(self, query, *args, **kwargs)
         sql = query if isinstance(query, str) else ""
-        if (args and str(args[-1]) == key
-                and "SELECT" in sql.upper() and "metadata" in sql):
+        if "farewell_at" in sql and "WITH seat AS" in sql:
             async with db_pool.acquire() as other:
                 await other.execute(
                     """
@@ -208,7 +206,7 @@ async def test_farewell_merge_keeps_a_concurrent_sessions_write(
                     json.dumps({"concurrent": {"last_seen": "now"}}),
                     PROJECT, key,
                 )
-        return row
+        return await original(self, query, *args, **kwargs)
 
     monkeypatch.setattr(asyncpg.Connection, "fetchrow", fetchrow)
     await _farewell(client, seat, S1_NONCE)

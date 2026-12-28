@@ -243,9 +243,11 @@ usable when the response is HTTP 200 and `checks.postgres` and
 operator. This response is usable even with the missing role-mail index.
 `checks.seat_act_check` is informational only (it never changes `status` or
 usable). Watch and presence operations record actor/claimant principal ids on
-`request_log` from the seat row they already loaded; the scanner compares those
-logged columns only, rescanning an overlapping window (`created_at` from
-frontier minus 10 minutes to now minus 2 minutes) and deduping on id. A hit is
+`request_log` from the seat row they already loaded (claim after grant;
+beat/release RETURNING; status only when its holder-seat lookup resolves —
+otherwise status is blind). The scanner compares those logged columns only,
+resuming from the last `(created_at, id)` read, with a 10-minute overlap for
+late commits and a two-minute lag. A hit is
 `seat_source=resolved` and a non-admin actor id that is not the recorded
 claimant. Everything else is blind (header-only, no seat, same principal,
 missing evidence). Same-principal traffic is invisible because seats of one

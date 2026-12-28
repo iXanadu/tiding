@@ -63,6 +63,11 @@ from server.services.memory_service import (
 
 logger = logging.getLogger(__name__)
 
+def _stamp_granted(seat: str, claimant_id: str | None) -> None:
+    from server.request_logging import report_observed_seat
+    report_observed_seat(seat, claimant_id)
+
+
 WATCH_NAMESPACE = INBOX_NAMESPACE
 # WATCH-RENDER-1: these three now LIVE in memory_service (one layer below,
 # beside the seat/presence/death constants) because the roster has to read a
@@ -211,6 +216,7 @@ async def watch_claim(
     meta = _row_meta(seat, nonce, armed_by, project_dir, normalized, host,
                      seat_nonce)
     key = _claim_key(seat, normalized, host)
+    occupant_claimant_id = None
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
         key = await _coalesce_shared_claim_key(conn, seat, key)
@@ -238,8 +244,7 @@ async def watch_claim(
                     "code": "watch_claim_unseated",
                     "reason": "Take or be granted a seat before claiming its watch.",
                 }
-            from server.request_logging import report_observed_seat
-            report_observed_seat(seat, occupancy["claimant_id"])
+            occupant_claimant_id = occupancy["claimant_id"]
             if occupancy["granted_at"]:
                 grant["seat_granted_at"] = occupancy["granted_at"]
         # Try the free-slot insert first; the 5-tuple unique key settles
@@ -255,6 +260,7 @@ async def watch_claim(
             WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID, json.dumps(meta),
         )
         if inserted:
+            _stamp_granted(seat, occupant_claimant_id)
             return {"verdict": "granted", "seat": seat, "key": key,
                     "expiry_seconds": WATCH_EXPIRY_SECONDS, **grant}
 
@@ -323,6 +329,7 @@ async def watch_claim(
             seat_nonce, seat,
         )
         if stole:
+            _stamp_granted(seat, occupant_claimant_id)
             return {
                 "verdict": "granted", "seat": seat, "key": key, "stolen": True,
                 **grant,
@@ -406,11 +413,14 @@ async def watch_beat(seat: str, nonce: str,
 
     A held wait may extend a live claim only. An explicit beat can still
     reassert an expired but unstolen claim after FIFO reattachment.
+
+    Seat-act evidence comes from this UPDATE's RETURNING (joined to the seat
+    row the watch is bound to). No extra round trip.
     """
     seat = (seat or "").strip().lower()
     pool = await get_pool()
     async with pool.acquire() as conn:
-        beat = await conn.fetchval(
+        beat = await conn.fetchrow(
             """
             UPDATE memories
             SET metadata = metadata
@@ -430,13 +440,20 @@ async def watch_beat(seat: str, nonce: str,
               AND metadata->>'nonce' = $5
               AND (NOT $8 OR (metadata->>'last_beat')::timestamptz
                              >= NOW() - make_interval(secs => $9))
-            RETURNING 1
+            RETURNING COALESCE(memories.metadata->>'seat', $2) AS canonical_seat,
+              (SELECT s.metadata->>'claimant_principal_id'
+               FROM memories s
+               WHERE s.namespace = memories.namespace AND s.scope = 'seat'
+                 AND s.user_id = 'global'
+                 AND s.key = 'seat/' || COALESCE(memories.metadata->>'seat', $2)
+               LIMIT 1) AS claimant_id
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID, nonce,
             fetched_through, sorted(SEAT_EXEMPT_IDENTITIES),
             wait_renewal, WATCH_EXPIRY_SECONDS, reader_attached, reader_observed_at,
         )
     if beat:
+        _stamp_granted(beat["canonical_seat"] or seat, beat["claimant_id"])
         return {"verdict": "holder", "seat": seat}
     return {"verdict": "displaced", "seat": seat}
 
@@ -447,18 +464,27 @@ async def watch_release(seat: str, nonce: str) -> dict:
     seat = (seat or "").strip().lower()
     pool = await get_pool()
     async with pool.acquire() as conn:
-        released = await conn.fetchval(
+        released = await conn.fetchrow(
             """
             DELETE FROM memories
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
               AND """ + watch_key_clause("$2", 6) + """
               AND metadata->>'nonce' = $5
-            RETURNING 1
+            RETURNING COALESCE(memories.metadata->>'seat', $2) AS canonical_seat,
+              (SELECT s.metadata->>'claimant_principal_id'
+               FROM memories s
+               WHERE s.namespace = memories.namespace AND s.scope = 'seat'
+                 AND s.user_id = 'global'
+                 AND s.key = 'seat/' || COALESCE(memories.metadata->>'seat', $2)
+               LIMIT 1) AS claimant_id
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID, nonce,
             sorted(SEAT_EXEMPT_IDENTITIES),
         )
-    return {"verdict": "released" if released else "not-holder", "seat": seat}
+    if released:
+        _stamp_granted(released["canonical_seat"] or seat, released["claimant_id"])
+        return {"verdict": "released", "seat": seat}
+    return {"verdict": "not-holder", "seat": seat}
 
 
 async def watch_status(seat: str, host: str | None = None) -> dict:
@@ -468,6 +494,11 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
     (directly or via X-Engram-Machine). A hostless call reports the best
     coverage of any holder. A claim with a live beat but no fresh reader
     observation is unknown.
+
+    Seat-act evidence is taken from the existing holder-seat lookup
+    (``_holder_session_key``) when that lookup resolves a seat row. If it
+    does not — no seat_nonce, or the register has moved on — the request is
+    blind. Status does not add a seat probe.
     """
     seat = (seat or "").strip().lower()
     base, _, qualified_host = seat.partition("@")
@@ -538,12 +569,18 @@ async def _holder_session_key(seat: str, seat_nonce: str | None) -> str | None:
         return None
     pool = await get_pool()
     async with pool.acquire() as conn:
-        return await conn.fetchval(
+        row = await conn.fetchrow(
             """
-            SELECT metadata->>'session_key' FROM memories
+            SELECT metadata->>'session_key' AS session_key,
+                   metadata->>'claimant_principal_id' AS claimant_id
+            FROM memories
             WHERE namespace = $1 AND scope = $2 AND key = $3
               AND metadata->>'session_nonce' = $4
             ORDER BY last_used_at DESC LIMIT 1
             """,
             WATCH_NAMESPACE, SEAT_SCOPE, "seat/" + seat, seat_nonce,
         )
+    if row is None:
+        return None
+    _stamp_granted(seat, row["claimant_id"])
+    return row["session_key"]

@@ -15,7 +15,7 @@ own loop (``cleanup_task.request_log_prune_loop``) rather than kept forever.
 import asyncio
 import logging
 
-from server.db import get_pool
+from server.db import get_pool, request_log_evidence_columns_ready
 
 logger = logging.getLogger(__name__)
 
@@ -53,24 +53,37 @@ async def record_request(
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
-            # One autocommit INSERT; timeout bounds the writer so it cannot
-            # outlive the seat-act overlap window (SCAN_OVERLAP_SECONDS).
-            await conn.execute(
-                """
-                INSERT INTO request_log
-                    (principal, auth_source, method, path, status, duration_ms,
-                     via_public, machine, project, principal_key, seat,
-                     seat_source, seat_claimant_principal_id, actor_principal_id,
-                     actor_is_admin)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                        $12, $13, $14, $15)
-                """,
-                principal, auth_source, method, path, status, duration_ms,
-                via_public, machine, project, principal_key, seat,
-                seat_source, seat_claimant_principal_id, actor_principal_id,
-                actor_is_admin,
-                timeout=5,
-            )
+            # One transaction: SET LOCAL statement_timeout then INSERT, so a
+            # writer cannot outlive the seat-act overlap window (10 minutes).
+            async with conn.transaction():
+                await conn.execute("SET LOCAL statement_timeout = '5s'")
+                if request_log_evidence_columns_ready():
+                    await conn.execute(
+                        """
+                        INSERT INTO request_log
+                            (principal, auth_source, method, path, status, duration_ms,
+                             via_public, machine, project, principal_key, seat,
+                             seat_source, seat_claimant_principal_id, actor_principal_id,
+                             actor_is_admin)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                                $12, $13, $14, $15)
+                        """,
+                        principal, auth_source, method, path, status, duration_ms,
+                        via_public, machine, project, principal_key, seat,
+                        seat_source, seat_claimant_principal_id, actor_principal_id,
+                        actor_is_admin,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        INSERT INTO request_log
+                            (principal, auth_source, method, path, status, duration_ms,
+                             via_public, machine, project, principal_key, seat)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                        """,
+                        principal, auth_source, method, path, status, duration_ms,
+                        via_public, machine, project, principal_key, seat,
+                    )
     except Exception:
         # Deliberately swallowed and logged, not re-raised. A failure to
         # RECORD a request must never become a failure OF that request.

@@ -18,8 +18,8 @@ from server.services import address_roles, inbox_authz, project_alias
 # (+1 SELECT).
 BASELINE_SHA = "staleadv"
 BASELINE_COUNTS = {
-    "claim": 11, "renew": 7, "send": 16, "list": 7,
-    "ack": 4, "resolve": 4, "archive": 7, "release": 8,
+    "claim": 14, "renew": 10, "send": 19, "list": 10,
+    "ack": 7, "resolve": 7, "archive": 10, "release": 11,
 }
 # SHA-256 of the exact off-mode SQL strings, including whitespace.
 BASELINE_INBOX_QUERY_SHA256 = [
@@ -212,7 +212,7 @@ async def test_keys_on_claim_sql_budget_with_multiple_skips(client, db_pool, mon
         assert response.is_success, response.text
         assert response.json()["seat"] == f"{base}-3"
         assert "mail" in response.json()["warning"]
-        assert len(statements) <= 21, statements  # 68876d1 issued 21.
+        assert len(statements) <= 24, statements  # +3 for request_log SET LOCAL txn.
         assert not any(sql.startswith("SAVEPOINT") for sql in statements)
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
