@@ -1,4 +1,8 @@
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import re
 import uuid
@@ -7,6 +11,7 @@ from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from server.config import settings
 from server.shutdown import shutting_down
@@ -79,7 +84,8 @@ from server.services.inbox_guidance import (
     resolve_guidance,
     send_guidance,
 )
-from server.services import project_alias
+from server.services import project_alias, role_mail
+from server.db import get_pool
 from server.request_logging import provenance_project
 from server.services.request_log import record_lesson_reads
 from server.services.project_partition import (
@@ -108,6 +114,7 @@ from server.services.memory_service import (
     inbox_resolve,
     inbox_resolve_thread,
     inbox_send,
+    inbox_owner_message,
     memory_flag_deletion,
     memory_forget,
     memory_get,
@@ -406,6 +413,8 @@ async def get_memory(req: MemoryGetRequest, request: Request):
             project=req.project,
             authz=policy,
             partition=partition,
+            role_credential=getattr(request.state, "principal_credential", None),
+            role_address=req.user_id if "user_id" in req.model_fields_set else None,
         )
         if item:
             if req.scope == "shared" and not settings.standby_mode:
@@ -1454,6 +1463,75 @@ def _inbox_refusal_fields(refused: list[str]) -> dict:
     if not refused:
         return {}
     return {"refused_addresses": refused, "refusal_code": "inbox_address_not_held"}
+
+
+class RoleHistoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str | None = Field(default=None, max_length=500)
+    since: AwareDatetime | None = None
+    until: AwareDatetime | None = None
+    thread_id: str | None = Field(default=None, max_length=200)
+    counterpart: str | None = Field(default=None, max_length=200)
+    limit: int = Field(default=25, ge=1, le=100)
+    cursor: str | None = Field(default=None, max_length=512)
+
+    @model_validator(mode="after")
+    def valid_range(self):
+        if self.since and self.until and self.since >= self.until:
+            raise ValueError("since must precede until")
+        return self
+
+
+def _role_cursor_signature(credential, filters, position):
+    payload = json.dumps([str(credential.key_id), filters, position], sort_keys=True).encode()
+    return hmac.new(credential.token_hash.encode(), payload, hashlib.sha256).hexdigest()
+
+
+@router.post("/role-history")
+async def role_history(req: RoleHistoryRequest, request: Request, response: Response):
+    principal = get_current_principal(request)
+    credential = getattr(request.state, "principal_credential", None)
+    if not credential or credential.kind != "session":
+        raise HTTPException(403, detail={"code": "role_binding_required"})
+    filters = req.model_dump(mode="json", exclude={"cursor", "limit"})
+    before = None
+    if req.cursor:
+        try:
+            position, signature = json.loads(base64.urlsafe_b64decode(req.cursor))
+            if not hmac.compare_digest(signature, _role_cursor_signature(credential, filters, position)):
+                raise ValueError
+            before = datetime.fromisoformat(position[0]), int(position[1])
+        except (ValueError, TypeError, IndexError):
+            raise HTTPException(422, detail={"code": "role_cursor_invalid"}) from None
+
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        async with project_alias.snapshot(conn):
+            _, rows = await role_mail.eligible_mail(
+                conn, principal, credential, INBOX_NAMESPACE, query=req.query, since=req.since,
+                until=req.until, thread_id=req.thread_id, counterpart=req.counterpart,
+                before=before, limit=req.limit + 1,
+            )
+    items = []
+    for row in rows[:req.limit]:
+        md = (json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]) or {}
+        matches = json.loads(row["role_matches"]) if isinstance(row["role_matches"], str) else row["role_matches"]
+        items.append({
+            "id": row["key"], "created_at": row["created_at"].astimezone(timezone.utc),
+            "sender": display_address(md.get("relayed_from") or md.get("from")),
+            "recipients": [display_address(row["user_id"])],
+            "owner_message": inbox_owner_message(md),
+            "subject": md.get("subject") or "", "body": row["value"], "thread_id": md.get("thread_id"),
+            "matches": matches,
+        })
+    next_cursor = None
+    if len(rows) > req.limit:
+        last = rows[req.limit - 1]
+        position = [last["created_at"].isoformat(), last["id"]]
+        signature = _role_cursor_signature(credential, filters, position)
+        next_cursor = base64.urlsafe_b64encode(json.dumps([position, signature]).encode()).decode()
+    response.headers["Cache-Control"] = "no-store"
+    return {"items": items, "next_cursor": next_cursor}
 
 
 @router.post("/inbox", response_model=InboxListResponse)

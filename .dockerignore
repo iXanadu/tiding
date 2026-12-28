@@ -11,7 +11,8 @@ build/
 tests/
 integrations/
 docs/
-scripts/
+scripts/*
+!scripts/health_usable.py
 launchd/
 systemd/
 BACKLOG.md

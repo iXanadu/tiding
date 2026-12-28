@@ -1,5 +1,5 @@
 # One-command engram stack: `docker compose up -d` → server + database.
-#   Health:   curl http://localhost:8920/health
+#   Health:   python3 scripts/health_usable.py http://localhost:8920/health
 #   First boot downloads the embedding model (~270MB) into the hf-cache
 #   volume — allow a few minutes once; every later boot is seconds.
 #

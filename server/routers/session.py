@@ -15,8 +15,9 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from server.config import settings
 from server.services.inbox_authz import decision, session_report
-from server.services import project_alias, session_credentials
+from server.services import project_alias, role_mail, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal
 from server.models import (
     AddressEntry,
@@ -159,6 +160,12 @@ class SessionRoute(TokenCheckedRoute):
 router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
 
 
+@router.get("/role-capabilities")
+async def role_capabilities():
+    supported = settings.session_keys == "on" and not settings.standby_mode
+    return {"role_claim_grant": supported, "role_history": supported}
+
+
 @router.post("/credentials", response_model=SessionCredentialResponse)
 async def issue_session_credential(req: SessionCredentialRequest, request: Request, response: Response):
     result = await session_credentials.issue(
@@ -179,6 +186,12 @@ async def claim_seat(req: SeatClaimRequest, request: Request, response: Response
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
+    credential = getattr(request.state, "principal_credential", None)
+    role_grant = None
+    if {"assigned_role", "holder_key_name"} & req.model_fields_set:
+        principal, credential, role_grant = await role_mail.holder_for_grant(
+            principal, credential, req.assigned_role, req.holder_key_name, req.session_nonce, req.runtime_seat,
+        )
     policy = decision("/session/claim", principal, session_key=req.session_key)
     await session_report(policy, request, seat_proof=False, project=req.project)
     try:
@@ -193,7 +206,8 @@ async def claim_seat(req: SeatClaimRequest, request: Request, response: Response
             runtime_seat=req.runtime_seat,
             authz=policy,
             principal=principal,
-            credential=getattr(request.state, "principal_credential", None),
+            credential=credential,
+            role_grant=role_grant,
         )
     except session_credentials.MintQuotaExceeded as exc:
         raise await session_credentials.audit_quota(exc) from None
@@ -227,6 +241,7 @@ async def claim_seat(req: SeatClaimRequest, request: Request, response: Response
         response.headers["Cache-Control"] = "no-store"
     return SeatClaimResponse(
         **({"raw_token": result["raw_token"]} if "raw_token" in result else {}),
+        **({"assigned_role": result["assigned_role"]} if "assigned_role" in result else {}),
         status="ok",
         refusal_code=policy.restriction,
         seat=seat,

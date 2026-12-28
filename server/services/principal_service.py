@@ -114,6 +114,7 @@ def _principal_dict(row) -> dict:
         "type": row["type"],
         "person": row["person"] if "person" in row else None,
         "is_admin": row["is_admin"],
+        "assign_roles": row.get("assign_roles", False),
         "is_key_admin": row["is_key_admin"],
         "has_token": row["has_token"],
         "has_password": row["password_hash"] is not None,
@@ -263,7 +264,7 @@ async def get_principal_by_token(raw_token: str, *, record_usage: bool = True) -
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
-            SELECT p.id, p.name, p.type, p.is_admin, p.is_key_admin, p.password_hash, p.read_namespaces,
+            SELECT p.id, p.name, p.type, p.is_admin, p.is_key_admin, p.assign_roles, p.password_hash, p.read_namespaces,
                    p.write_namespaces, p.active, p.created_at, p.updated_at,
                    k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
                    k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token,
@@ -412,6 +413,7 @@ async def update_principal(
     active: bool | None = None,
     is_key_admin: bool | None = None,
     actor: dict | None = None,
+    assign_roles: bool | None = None,
 ) -> dict | None:
     pool = await get_pool()
     sets: list[str] = []
@@ -421,6 +423,10 @@ async def update_principal(
     if is_admin is not None:
         sets.append(f"is_admin = ${idx}")
         params.append(is_admin)
+        idx += 1
+    if assign_roles is not None:
+        sets.append(f"assign_roles = ${idx}")
+        params.append(assign_roles)
         idx += 1
     if is_key_admin is not None:
         sets.append(f"is_key_admin = ${idx}")
@@ -476,7 +482,15 @@ async def update_principal(
                 raise KeyConflictError(
                     f"Before promotion, have a full admin rotate or revoke these keys: {names}."
                 )
+        if assign_roles is not None:
+            previous_role_permission = await conn.fetchval(
+                "SELECT assign_roles FROM principals WHERE name = $1 FOR NO KEY UPDATE", name,
+            )
         row = await conn.fetchrow(sql, *params)
+        if row is not None and assign_roles is not None:
+            await write_audit(conn, "principal.assign_roles", actor, {
+                "target": name, "old": previous_role_permission, "new": assign_roles,
+            }, row["id"])
         if row is not None and active is False:
             await set_revocation_actor(conn, (actor or {}).get("name", "operator"), "principal_deactivated")
             await conn.execute(

@@ -7,6 +7,8 @@
 set -e
 
 LABEL="com.engram"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="$(dirname "$SCRIPT_DIR")"
 
 if [[ "$(uname)" == "Darwin" ]]; then
     # launchctl print reads the system domain without root. When the daemon
@@ -42,22 +44,23 @@ fi
 # WARNING on virtually every healthy restart. An alarm that is usually wrong
 # trains the next operator to ignore the one time it is right, which is worse
 # than printing nothing at all.
+HEALTH_PY="$("$SCRIPT_DIR/resolve-venv-python.sh" engram-3.12 python 2>/dev/null)" ||
+    HEALTH_PY="$(command -v python3 || command -v python)"
+ENGRAM_URL="${ENGRAM_URL:-http://localhost:8920}"
 HEALTH_TIMEOUT="${ENGRAM_HEALTH_TIMEOUT:-45}"
 healthy=0
 for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
-    if curl -sf http://localhost:8920/health > /dev/null 2>&1; then
+    if HEALTH_JSON="$("$HEALTH_PY" "$SCRIPT_DIR/health_usable.py" "${ENGRAM_URL%/}/health")"; then
         healthy=1
         break
     fi
     sleep 1
 done
 if [[ "$healthy" == "1" ]]; then
-    echo "Health check: OK (${i}s)"
+    echo "Health check: usable (${i}s) — $HEALTH_JSON"
 else
     echo "WARNING: still unhealthy after ${HEALTH_TIMEOUT}s — check logs"
     if [[ "$(uname)" == "Darwin" ]]; then
-        SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-        APP_DIR="$(dirname "$SCRIPT_DIR")"
         echo "  tail -f $APP_DIR/logs/engram.err"
     else
         echo "  journalctl -u engram -f"

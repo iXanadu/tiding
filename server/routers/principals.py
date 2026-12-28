@@ -169,11 +169,14 @@ async def update_principal(
     req: PrincipalUpdate,
     _caller=Depends(admin_or_open),
 ):
+    if req.assign_roles is not None and not (_caller and _caller.get("is_admin")):
+        raise HTTPException(403, detail={"code": "role_permission_admin_required"})
     name = await _mutation_target(name, _caller)
     updated = await ps.update_principal(
         name=name,
         is_admin=req.is_admin,
         is_key_admin=req.is_key_admin,
+        assign_roles=req.assign_roles,
         password=req.password,
         read_namespaces=req.read_namespaces,
         write_namespaces=req.write_namespaces,

@@ -39,10 +39,12 @@ product. Platforms change, and an assistant that answers from memory will
 describe a version of itself that no longer exists. Ask your user for the
 server's base URL first; `$BASE` below stands for it.
 
-1. **Can you reach the server?** Request `GET $BASE/health`. It needs no
-   login and answers `{"status":"ok",…}`. If you cannot reach it, stop: the
-   server must be on a public HTTPS address, and that is your user's job
-   (see [What your user must set up](#what-your-user-must-set-up)).
+1. **Can you reach the server?** Request `GET $BASE/health` without a
+   token. The server is ready for memory requests when the response is
+   HTTP 200 and both `checks.postgres` and `checks.embeddings` are true.
+   Overall health status can be degraded while those checks pass. If you
+   cannot reach the server, see
+   [What your user must set up](#what-your-user-must-set-up).
 
 2. **Can you send a secret header you cannot print?** You need
    `Authorization: Bearer <token>` on every call, with the token held in

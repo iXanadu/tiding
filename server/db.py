@@ -1,6 +1,7 @@
+import asyncio
 import logging
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import asyncpg
 from pgvector.asyncpg import register_vector
@@ -10,6 +11,7 @@ from server.config import settings
 logger = logging.getLogger(__name__)
 
 pool: asyncpg.Pool | None = None
+_role_mail_backlog_task: asyncio.Task[None] | None = None
 
 
 class StandbyPool:
@@ -78,9 +80,52 @@ WHERE scope = 'seat' AND project IS NOT NULL AND metadata->>'inherited_mail_bloc
 ON CONFLICT (namespace, seat, project) DO UPDATE SET mail_blocked = true
 WHERE NOT seat_claimants.mail_blocked;
 
+ALTER TABLE seat_claimants ADD COLUMN IF NOT EXISTS role_occupancy_id UUID;
+
+CREATE TABLE IF NOT EXISTS role_mail_occupancies (
+    id UUID PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    project TEXT NOT NULL,
+    person TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('senior_staff', 'product', 'pm', 'worker')),
+    seat TEXT NOT NULL,
+    host TEXT,
+    session_key TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    child_id UUID UNIQUE,
+    parent_id UUID,
+    launcher_id UUID,
+    granted_at TIMESTAMPTZ NOT NULL,
+    certificate_id BIGINT,
+    certificate_revision TIMESTAMPTZ,
+    certificate_evidence JSONB,
+    CHECK ((certificate_id IS NULL) = (certificate_revision IS NULL))
+);
+ALTER TABLE role_mail_occupancies ADD COLUMN IF NOT EXISTS certificate_evidence JSONB;
+
+CREATE TABLE IF NOT EXISTS role_mail_legacy_evidence (
+    occupancy_id UUID REFERENCES role_mail_occupancies(id),
+    message_id BIGINT NOT NULL,
+    message_key TEXT NOT NULL,
+    direction TEXT CHECK (direction IN ('to', 'from')),
+    PRIMARY KEY (occupancy_id, message_id, direction)
+);
+CREATE INDEX IF NOT EXISTS role_mail_occupancies_tuple
+    ON role_mail_occupancies (namespace, person, role, project);
 CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    UPDATE seat_claimants h SET role_occupancy_id = NULL
+    FROM role_mail_occupancies o
+    WHERE h.role_occupancy_id = o.id
+      AND h.namespace = NEW.namespace AND h.project = NEW.project
+      AND h.seat = substr(NEW.key, 6)
+      AND (NEW.metadata->>'session_nonce', NEW.metadata->>'session_key', NEW.metadata->>'session_credential_id')
+          IS DISTINCT FROM (o.nonce, o.session_key, o.child_id::text);
+    IF NEW.metadata->>'claimant_principal' IS NULL
+       AND NEW.metadata->>'inherited_mail_blocked' IS DISTINCT FROM 'true' THEN
+        RETURN NEW;
+    END IF;
     -- Death stamps and unchanged claim renewals have nothing to persist.
     IF TG_OP = 'UPDATE' AND
        (OLD.namespace, OLD.key, OLD.project, OLD.metadata->>'claimant_principal',
@@ -109,9 +154,7 @@ END;
 $$;
 CREATE OR REPLACE TRIGGER remember_seat_claimant
 AFTER INSERT OR UPDATE OF metadata ON memories
-FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
-                   AND (NEW.metadata->>'claimant_principal' IS NOT NULL
-                        OR NEW.metadata->>'inherited_mail_blocked' = 'true'))
+FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL)
 EXECUTE FUNCTION remember_seat_claimant();
 REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM PUBLIC;
 
@@ -201,6 +244,8 @@ CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (id)
 -- idx_principals_token_lookup lives in MIGRATE_SQL: on an existing DB this
 -- CREATE TABLE no-ops, so an index here would reference the column before
 -- the migration adds it.
+
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS assign_roles BOOLEAN NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS principal_keys (
     issuer          JSONB NOT NULL DEFAULT '{"is_admin": true}',
@@ -661,8 +706,101 @@ END $$;
 """
 
 
+ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupancy")
+
+
+async def role_mail_index_status(conn) -> dict[str, str]:
+    rows = await conn.fetch(
+        """
+        SELECT c.relname, i.indisvalid
+        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
+        """,
+        list(ROLE_MAIL_INDEXES),
+    )
+    status = dict.fromkeys(ROLE_MAIL_INDEXES, "missing")
+    status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
+    return status
+
+
+# The caller supplies a seat_claimants row as h. Require the stored grant
+# and the exact current seat together, including after a rollback.
+CURRENT_ROLE_MAIL_HEAD = """
+    EXISTS (
+        SELECT 1 FROM role_mail_occupancies occupancy
+        JOIN memories seat ON seat.namespace = occupancy.namespace
+             AND seat.project = occupancy.project AND seat.key = 'seat/' || occupancy.seat
+             AND seat.scope = 'seat' AND seat.user_id = 'global'
+        WHERE occupancy.id = h.role_occupancy_id
+          AND (occupancy.namespace, occupancy.project, occupancy.seat) = (h.namespace, h.project, h.seat)
+          AND (seat.metadata->>'session_nonce', seat.metadata->>'session_key',
+               seat.metadata->>'session_credential_id')
+              = (occupancy.nonce, occupancy.session_key, occupancy.child_id::text)
+    )
+"""
+
+
+async def clear_stale_role_mail_heads(conn, namespace=None, seats=None) -> int:
+    result = await conn.execute(
+        f"""
+        UPDATE seat_claimants h SET role_occupancy_id = NULL
+        WHERE h.role_occupancy_id IS NOT NULL
+          AND ($1::text IS NULL OR h.namespace = $1)
+          AND ($2::text[] IS NULL OR h.seat = ANY($2))
+          AND NOT {CURRENT_ROLE_MAIL_HEAD}
+        """,
+        namespace, seats,
+    )
+    return int(result.rsplit(" ", 1)[1])
+
+
+async def reconcile_role_mail_heads(conn) -> tuple[int, int]:
+    result = await conn.fetchrow(
+        f"""
+        WITH stale AS MATERIALIZED (
+            SELECT h.namespace, h.project, h.seat, h.role_occupancy_id
+            FROM seat_claimants h
+            WHERE h.role_occupancy_id IS NOT NULL AND NOT {CURRENT_ROLE_MAIL_HEAD}
+        ), unlocked AS MATERIALIZED (
+            SELECT h.namespace, h.project, h.seat, h.role_occupancy_id
+            FROM seat_claimants h JOIN stale
+              USING (namespace, project, seat, role_occupancy_id)
+            FOR NO KEY UPDATE OF h SKIP LOCKED
+        ), cleared AS (
+            UPDATE seat_claimants h SET role_occupancy_id = NULL
+            FROM unlocked u
+            WHERE (h.namespace, h.project, h.seat, h.role_occupancy_id)
+                = (u.namespace, u.project, u.seat, u.role_occupancy_id)
+            RETURNING h.seat
+        )
+        SELECT (SELECT count(*) FROM cleared) AS cleared,
+               (SELECT count(*) FROM stale) - (SELECT count(*) FROM unlocked) AS deferred
+        """,
+    )
+    return result["cleared"], result["deferred"]
+
+
+async def _log_role_mail_backlog(dsn: str) -> None:
+    # An exclusive table lock can also delay the count. Wait for it on a
+    # separate connection without holding up startup or holding DDL locks.
+    try:
+        conn = await asyncpg.connect(dsn=dsn)
+        try:
+            remaining = await conn.fetchval(
+                f"""
+                SELECT count(*) FROM seat_claimants h
+                WHERE h.role_occupancy_id IS NOT NULL AND NOT {CURRENT_ROLE_MAIL_HEAD}
+                """,
+            )
+        finally:
+            await conn.close()
+        logger.warning("Role mail reconciliation backlog after lock timeout: %d stale heads", remaining)
+    except Exception:
+        logger.exception("Could not count the role mail reconciliation backlog")
+
+
 async def init_pool() -> asyncpg.Pool:
-    global pool
+    global pool, _role_mail_backlog_task
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
         min_size=min(2, settings.db_pool_max_size),
@@ -673,10 +811,26 @@ async def init_pool() -> asyncpg.Pool:
         async with primary_pool.acquire() as conn, conn.transaction():
             await conn.execute(SCHEMA_SQL)
             await conn.execute(_render_migrate_sql())
+        try:
+            async with primary_pool.acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '250ms'")
+                cleared, deferred = await reconcile_role_mail_heads(conn)
+        except asyncpg.LockNotAvailableError:
+            logger.warning("Role mail reconciliation deferred because its table was locked")
+            _role_mail_backlog_task = asyncio.create_task(_log_role_mail_backlog(settings.dsn))
+        else:
+            logger.info(
+                "Role mail reconciliation cleared %d stale seat claimant heads and deferred %d",
+                cleared, deferred,
+            )
     except BaseException:
         await primary_pool.close()
         raise
     pool = primary_pool
+    async with primary_pool.acquire() as conn:
+        for name, status in (await role_mail_index_status(conn)).items():
+            if status != "valid":
+                logger.warning("Role mail index %s is %s; history queries may be slower", name, status)
     try:
         from server.services.inbox_notify import start_listener
         await start_listener()
@@ -726,9 +880,14 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 
 async def close_pool() -> None:
-    global pool
+    global pool, _role_mail_backlog_task
     from server.services.inbox_notify import stop_listener
     await stop_listener(reconnect=False)
+    if _role_mail_backlog_task is not None:
+        _role_mail_backlog_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _role_mail_backlog_task
+        _role_mail_backlog_task = None
     if pool:
         await pool.close()
         pool = None

@@ -43,6 +43,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from server.services import role_mail
 from server.config import settings
 from server.services.display_names import display_address
 from server.db import get_pool
@@ -1315,12 +1316,13 @@ async def seat_claim(
     assigned_by: str | None = None,
     principal: dict | None = None,
     credential=None,
+    role_grant=None,
 ) -> dict:
     for _ in range(2):
         try:
             return await _seat_claim(
                 session_key, project, provider, session_nonce, host, preferred_seat,
-                runtime_seat, authz, assigned_by, principal, credential,
+                runtime_seat, authz, assigned_by, principal, credential, role_grant,
             )
         except _ClaimPlanChanged:
             continue
@@ -1339,6 +1341,7 @@ async def _seat_claim(
     assigned_by: str | None = None,
     principal: dict | None = None,
     credential=None,
+    role_grant=None,
 ) -> dict:
     """Allocate (or re-confirm) this session's unique inbox address.
 
@@ -1396,6 +1399,8 @@ async def _seat_claim(
     # Deliberate role-sharing stays shared. ``admin`` is one identity worn by
     # maintenance sessions on several boxes on purpose; allocating them apart
     # would "fix" something that is not broken.
+    if role_grant and not binding:
+        raise session_credentials.refusal("role_holder_invalid")
     if preferred in SEAT_EXEMPT_IDENTITIES or project in SEAT_EXEMPT_IDENTITIES:
         if binding:
             raise session_credentials.refusal("session_key_unbindable_seat", 409)
@@ -1433,6 +1438,11 @@ async def _seat_claim(
         locks_claim = locks_claim or bool(inventory.children)
         if locks_claim:
             await transaction.enter_async_context(conn.transaction())
+            if role_grant:
+                await project_alias.lock_role_project_rewrite(conn)
+                await transaction.enter_async_context(project_alias.snapshot(conn))
+                if project_alias.canonical(project) != project:
+                    raise session_credentials.refusal("role_project_changed", 409)
             if protect_bindings:
                 binding_project = project_alias.canonical(project)
                 await session_credentials.lock_project(conn, binding_project)
@@ -1440,6 +1450,10 @@ async def _seat_claim(
         key = None
         if binding:
             key = await session_credentials.lock_principal(conn, credential, principal, SEAT_NAMESPACE)
+            if role_grant:
+                person = await role_mail.verify_grant(
+                    conn, role_grant, principal, key, SEAT_NAMESPACE, project, session_key, session_nonce,
+                )
             await session_credentials.set_revocation_actor(conn, principal["name"], "displaced")
             if key["kind"] == "session":
                 bound_nonce = key["bound_nonce"]
@@ -1447,10 +1461,13 @@ async def _seat_claim(
                         or (bound_nonce != session_nonce and (assigned_by or bound_nonce is not None))):
                     raise session_credentials.refusal("session_key_binding_mismatch")
                 if key["claimed_at"] is not None:
-                    return await _refresh_bound_claim(
+                    result = await _refresh_bound_claim(
                         conn, key, project, session_nonce, preferred,
                         runtime_seat or bool(assigned_seat), authz,
                     )
+                    if role_grant:
+                        result["assigned_role"] = role_grant.role
+                    return result
         claimed_child = None
         takeover_seat = None
         superseded_row = None
@@ -1604,6 +1621,12 @@ async def _seat_claim(
                     conn, key, principal, SEAT_NAMESPACE, project, session_key,
                 )
             await session_credentials.bind(conn, child, principal, SEAT_NAMESPACE, result["seat"], session_nonce)
+            if role_grant:
+                await role_mail.record_grant(
+                    conn, role_grant, person, principal, child, SEAT_NAMESPACE, project,
+                    result["seat"], session_nonce,
+                )
+                result["assigned_role"] = role_grant.role
             return result
 
         previous = []
@@ -2359,6 +2382,9 @@ async def death_certify(
     checking = bool(authz and authz.checking)
     async with pool.acquire() as conn, (conn.transaction() if checking or keys_enabled else nullcontext()):
         if keys_enabled:
+            await project_alias.lock_role_project_rewrite(conn)
+            async with project_alias.snapshot(conn):
+                project = project_alias.canonical(project)
             await session_credentials.lock_project(conn, project)
         if checking and session_key:
             await lock_names(conn, "session", [json.dumps([project, session_key])])
@@ -2383,6 +2409,8 @@ async def death_certify(
                 (r for r in candidates if _md(r).get("session_nonce") == meta["session_nonce"]),
                 candidates[0] if candidates else None,
             )
+        if keys_enabled and not checking and seat:
+            await lock_names(conn, "seat", [seat])
         async with (nullcontext() if checking or keys_enabled else conn.transaction()):
             bound = await conn.fetch(
                 """
@@ -2394,10 +2422,16 @@ async def death_certify(
                 """,
                 SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, f"seat/{seat}", session_key,
             )
+            cutoff = died_at if died_at.tzinfo else died_at.replace(tzinfo=timezone.utc)
+            role_occupancy = None
+            if keys_enabled and credential:
+                async with project_alias.snapshot(conn):
+                    role_occupancy = await role_mail.death_occupancy(
+                        conn, SEAT_NAMESPACE, project, session_key, seat, meta["session_nonce"], cutoff,
+                    )
             if bound:
                 bound_row = next((r for r in bound if r["key"] == f"seat/{seat}"), None)
                 occupant = _md(bound_row) if bound_row else {}
-                cutoff = died_at if died_at.tzinfo else died_at.replace(tzinfo=timezone.utc)
                 if (bound_row is None or cutoff < bound_row["created_at"]
                         or (session_key and session_key != occupant.get("session_key"))
                         or not await session_credentials.may_close(
@@ -2411,14 +2445,21 @@ async def death_certify(
                 )
             elif credential is not None and credential.kind == "session":
                 return {"created": False}
+            durable_close = False
+            if role_occupancy and credential.kind == "machine":
+                durable_close = await session_credentials.may_close(conn, {
+                    "session_parent_key_id": str(role_occupancy["parent_id"]),
+                    "session_nonce": meta["session_nonce"],
+                }, credential, meta["session_nonce"], SEAT_NAMESPACE)
             if checking:
                 try:
                     check_namespace_access(authz.principal, SEAT_NAMESPACE, "write", force=True)
                 except HTTPException:
                     authz.refuse("seat_write_required", seat, site="death.write")
                 current_meta = _md(current) if current else {}
-                if not authz.admin and (not authz.name or
-                                        current_meta.get("claimant_principal") != authz.name):
+                if not authz.admin and not (durable_close and current is None) and (
+                    not authz.name or current_meta.get("claimant_principal") != authz.name
+                ):
                     authz.refuse("seat_claimant_required", seat, site="death.claimant")
                 if current and (
                     (seat and current["key"] != f"seat/{seat}")
@@ -2441,11 +2482,24 @@ async def death_certify(
                         value = EXCLUDED.value
                     WHERE (memories.metadata->>'died_at')::timestamptz
                           < (EXCLUDED.metadata->>'died_at')::timestamptz
-                RETURNING key, (xmax = 0) AS inserted
+                RETURNING id, key, (xmax = 0) AS inserted
                 """,
                 SEAT_NAMESPACE, key, idem, DEATH_SCOPE, SEAT_USER_ID,
                 project, json.dumps(meta),
             )
+            if row is not None and role_occupancy and (
+                durable_close or (bound and credential.kind == "session"
+                                  and credential.key_id == role_occupancy["child_id"])
+            ):
+                if not bound and role_occupancy["child_id"]:
+                    await session_credentials.set_revocation_actor(
+                        conn, certified_by or "operator", "death_certified",
+                    )
+                    await conn.execute(
+                        "UPDATE principal_keys SET active = false WHERE id = $1 AND active",
+                        role_occupancy["child_id"],
+                    )
+                await role_mail.pin_death(conn, role_occupancy, row["id"], cutoff, meta)
             created = bool(row is not None and row["inserted"])
             updated = bool(row is not None and not row["inserted"])
 

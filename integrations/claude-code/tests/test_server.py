@@ -21,6 +21,7 @@ from engram_mcp.server import (
     memory_declare_identity,
     _format_recency,
 )
+from health_cases import DEGRADED, EMBEDDINGS_DOWN, READY
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -370,22 +371,27 @@ async def test_memory_flag_deletion_not_found(respx_mock):
     assert "re-stamped" in result
 
 
+@pytest.mark.parametrize("payload,usable", [(READY, True), (DEGRADED, True), (EMBEDDINGS_DOWN, False)])
 @respx.mock(base_url="http://localhost:8920")
-async def test_memory_status_ok(respx_mock):
-    respx_mock.get("/health").mock(
-        return_value=httpx.Response(
-            200,
-            json={"status": "ok", "checks": {"postgres": True, "embeddings": True}},
-        )
-    )
+async def test_memory_status_readiness(respx_mock, payload, usable):
+    respx_mock.get("/health").respond(200, json=payload)
     result = await memory_status()
-    assert "Memory service: ok" in result
+    assert result.splitlines()[0] == f"Memory service: {'usable' if usable else 'unusable'}"
+    assert ("Server health: degraded" in result) == (payload["status"] == "degraded")
     assert f"Bridge build: {VERSION}" in result
     # A pre-VER-1 server serves no version: say so, never print the bridge's
     # hash under a server label.
     assert "Server: version not served" in result
     assert "Server version:" not in result
     assert "postgres: ok" in result
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_memory_status_requires_http_200(respx_mock):
+    respx_mock.get("/health").respond(201, json=READY)
+    result = await memory_status()
+    assert "Memory service: usable" not in result
+    assert "Expected HTTP 200, got 201" in result
 
 
 @respx.mock(base_url="http://localhost:8920")

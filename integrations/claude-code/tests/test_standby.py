@@ -10,6 +10,7 @@ from engram_mcp import client as client_module
 from engram_mcp import server
 from engram_mcp.client import MemoryClient, PrimaryUnreachable
 from engram_mcp.config import Settings
+from health_cases import DEGRADED, READY
 
 PRIMARY = "http://primary.example.org"
 STANDBY = "https://standby.example.org"
@@ -88,7 +89,7 @@ async def test_fallback_read_result_marks_snapshot(
     ("POST", "/memory/search", "memory_search", {"query": "sample"}, {"status": "ok", "results": []}),
     ("POST", "/memory/keys", "memory_keys", {}, {"status": "ok", "keys": []}),
     ("GET", "/whoami", "memory_whoami", {}, WHOAMI),
-    ("GET", "/health", "memory_status", {}, {"status": "degraded"}),
+    ("GET", "/health", "memory_status", {}, DEGRADED),
 ])
 async def test_snapshot_at_primary_url_has_same_standby_label(
     respx_mock, monkeypatch, method, path, tool_name, arguments, body,
@@ -214,7 +215,7 @@ async def test_fallback_status_only_uses_health_and_whoami(bridge, respx_mock, m
     monkeypatch.setattr(server, "resolve_project_name", lambda _: "test-project")
     respx_mock.route(host="primary.example.org").mock(side_effect=httpx.ConnectError("offline"))
     respx_mock.get(STANDBY + "/health").respond(json=snapshot(
-        status="degraded", extensions={"vector": "0.8.7"},
+        **DEGRADED, extensions={"vector": "0.8.7"},
     ))
     respx_mock.get(STANDBY + "/whoami").respond(json=snapshot(**WHOAMI))
     respx_mock.route(host="standby.example.org").respond(403, json=snapshot(code="standby-read-only"))
@@ -222,7 +223,7 @@ async def test_fallback_status_only_uses_health_and_whoami(bridge, respx_mock, m
     assert not result.is_error
     output = result.content[0].text
     assert output.splitlines()[0] == STANDBY_LINE
-    assert "Memory service: degraded" in output
+    assert output.splitlines()[1:3] == ["Memory service: usable", "Server health: degraded"]
     assert "Principal: reader" in output
     assert "vector: 0.8.7" in output
     assert [(call.request.url.host, call.request.url.path) for call in respx_mock.calls] == [
@@ -244,13 +245,13 @@ async def test_status_rechecks_primary_health_when_primary_answers_whoami(
     respx_mock.get(PRIMARY + "/health").mock(side_effect=[
         httpx.ConnectError("offline"),
         httpx.ConnectError("offline"),
-        httpx.Response(200, json={"status": "ok", "version": "primary-version"}),
+        httpx.Response(200, json={**READY, "version": "primary-version"}),
     ])
-    respx_mock.get(STANDBY + "/health").respond(json=snapshot(status="degraded"))
+    respx_mock.get(STANDBY + "/health").respond(json=snapshot(**DEGRADED))
     respx_mock.get(PRIMARY + "/whoami").respond(identity_status, json=WHOAMI)
     result = await call_tool("memory_status")
     assert not result.is_error
-    assert result.content[0].text.splitlines()[0] == "Memory service: ok"
+    assert result.content[0].text.splitlines()[0] == "Memory service: usable"
     assert "primary-version" in result.content[0].text
     assert "data_as_of" not in result.content[0].text
     assert [(call.request.url.host, call.request.url.path) for call in respx_mock.calls] == [

@@ -338,6 +338,10 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
                 current = marked(response, expected_stamp)
                 if path == "/health":
                     assert current.pop("extensions").keys() == {"vector", "pg_trgm"}
+                    assert current["role_mail_indexes"] == dict.fromkeys(db.ROLE_MAIL_INDEXES, "missing")
+                    assert current["checks"]["role_mail_indexes"] is False
+                    assert current.pop("status") == "ok"
+                    assert primary.pop("status") == "degraded"
                 assert current == primary
 
             response = await client.post("/memory/search", headers=READER, json={
@@ -796,6 +800,29 @@ async def test_standby_reports_extension_version_skew(
         assert response.status_code == 200
         payload = marked(response, expected_stamp)
         assert payload["status"] == "ok" and payload["extensions"]["vector"] == "0.8.7"
+
+
+async def test_standby_reports_invalid_role_mail_index_without_degrading(databases, configure_standby):
+    configure, stamp, _, _ = configure_standby
+    name = await databases.create("live")
+    recipient, sent = db.ROLE_MAIL_INDEXES
+    control = await databases.connect(name)
+    try:
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await control.execute(f"CREATE UNIQUE INDEX CONCURRENTLY {recipient} ON memories ((1))")
+    finally:
+        await control.close()
+    await databases.make_read_only(name)
+    configure(databases, name)
+    expected_stamp = stamp()
+
+    async with running_app() as client:
+        response = await client.get("/health")
+        assert response.status_code == 200
+        health_status = marked(response, expected_stamp)
+        assert health_status["role_mail_indexes"] == {recipient: "invalid", sent: "missing"}
+        assert health_status["checks"]["role_mail_indexes"] is False
+        assert health_status["status"] == "ok"
 
 
 async def test_standby_freshness_warns_then_refuses_and_recovers(

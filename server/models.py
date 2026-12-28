@@ -648,6 +648,7 @@ class PrincipalCreate(BaseModel):
 
 
 class PrincipalUpdate(BaseModel):
+    assign_roles: bool | None = None
     is_admin: bool | None = None
     is_key_admin: bool | None = None
     password: str | None = None
@@ -671,6 +672,7 @@ class PrincipalPersonUpdate(BaseModel):
 
 
 class PrincipalResponse(BaseModel):
+    assign_roles: bool = False
     person: str | None = None
     id: str
     name: str
@@ -1452,6 +1454,8 @@ class SessionCredentialResponse(BaseModel):
 
 
 class SeatClaimRequest(SessionCredentialRequest):
+    assigned_role: str | None = Field(default=None, max_length=32)
+    holder_key_name: str | None = Field(default=None, max_length=MAX_ADDR)
     provider: str = Field(default="unknown", max_length=MAX_ADDR)
     # Per-PROCESS nonce. With session_key it forms IDENTITY: a known key
     # arriving with a different nonce while the holder is still live means two
@@ -1481,6 +1485,7 @@ class SeatClaimRequest(SessionCredentialRequest):
         return self
 
 class SeatClaimResponse(BaseModel):
+    assigned_role: str | None = None
     status: str
     raw_token: str | None = None
     refusal_code: str | None = None

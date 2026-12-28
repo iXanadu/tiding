@@ -70,4 +70,22 @@ If the server has `ENGRAM_API_TOKEN` set, include the token in all requests:
 Authorization: Bearer <token>
 ```
 
-The `/health` endpoint is always accessible without authentication.
+The `/health` endpoint is accessible without authentication. Memory
+readiness requires HTTP 200 and true values for both `checks.postgres` and
+`checks.embeddings`. Overall status reports operator diagnostics. The
+client packages and repository scripts use the same
+[readiness helper](../scripts/health_usable.py). Regenerate the package copies
+from the repository root after editing it. Regular files let each client
+build from its own source directory.
+
+```bash
+cp scripts/health_usable.py integrations/claude-code/src/engram_mcp/_health.py
+cp scripts/health_usable.py integrations/python-client/src/engram_client/_health.py
+```
+
+The server suite checks that the copies match the source. At release, run
+the isolated wheel build and install check with pyenv and package index access.
+
+```bash
+ENGRAM_TEST_PACKAGE_WHEELS=1 python -m pytest -q tests/test_health_packaging.py
+```
