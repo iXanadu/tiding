@@ -142,6 +142,56 @@ async def test_empty_or_truncated_legacy_reask_is_unknown(monkeypatch):
         assert ok is False and c.farewells == []
 
 
+async def _no_farewell(monkeypatch, run):
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    monkeypatch.setattr(identity.subprocess, "run", run)
+    c = _Client()
+    return await iw._observe_exit_then_farewell(
+        c, (1234, "Wed Aug 13 10:52:42 2026"), "proj-claude-2@host", "/tmp/proj",
+        window=0.05, poll=0.005), c
+
+
+@pytest.mark.asyncio
+async def test_junk_lstart_never_farewells_on_primary_or_reask(monkeypatch):
+    junk_primary = [
+        "  1 Wed Aug 13 14:52:42 202\n",
+        "  1 this is not a timestamp\n",
+    ]
+    for stdout in junk_primary:
+        ok, c = await _no_farewell(
+            monkeypatch, lambda *a, row=stdout, **k: _ps(0, row, ""))
+        assert identity.probe(1234) is identity.UNKNOWN
+        assert ok is False and c.farewells == []
+
+    stable = _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", "")
+    for legacy_out in ("Wed Aug 13 14:52:42 202\n", "this is not a timestamp\n"):
+        monkeypatch.setattr(
+            identity.subprocess, "run",
+            _ps_run(stable, _ps(0, legacy_out, "")),
+        )
+        assert identity.probe(1234, stored="Wed Aug 13 10:52:42 2026") is identity.UNKNOWN
+        c = _Client()
+        ok = await iw._observe_exit_then_farewell(
+            c, (1234, "Wed Aug 13 10:52:42 2026"), "proj-claude-2@host",
+            "/tmp/proj", window=0.04, poll=0.005)
+        assert ok is False and c.farewells == []
+
+
+@pytest.mark.asyncio
+async def test_unicode_decode_error_is_unknown(monkeypatch):
+    def boom(*a, **k):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    monkeypatch.setattr(identity.subprocess, "run", boom)
+    assert identity.probe(1234) is identity.UNKNOWN
+    c = _Client()
+    ok = await iw._observe_exit_then_farewell(
+        c, (1234, "Wed Aug 13 14:52:42 2026"), "proj-claude-2@host", "/tmp/proj",
+        window=0.05, poll=0.005)
+    assert ok is False and c.farewells == []
+
+
 @pytest.mark.asyncio
 async def test_valid_token_mismatch_is_reuse_and_farewells(monkeypatch):
     monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")

@@ -24,11 +24,13 @@ inside this subprocess, which is unreliable (see commit 223b17b).
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import locale
 import os
 import re
 import sys
 import socket
 import subprocess
+import time
 
 from engram_mcp.scoping import (
     resolve_inbox_groups,
@@ -408,12 +410,42 @@ ABSENT = Absent()
 UNKNOWN = Unknown()
 
 
+def _pinned_lstart(value: str) -> bool:
+    """C-locale ``ps lstart``: ``time.strptime`` under LC_TIME=C."""
+    prev = None
+    try:
+        try:
+            prev = locale.setlocale(locale.LC_TIME)
+            locale.setlocale(locale.LC_TIME, "C")
+        except locale.Error:
+            prev = None
+        time.strptime(value, "%a %b %d %H:%M:%S %Y")
+        return True
+    except (ValueError, OverflowError, OSError):
+        return False
+    finally:
+        if prev is not None:
+            try:
+                locale.setlocale(locale.LC_TIME, prev)
+            except locale.Error:
+                pass
+
+
+def _legacy_lstart(value: str) -> bool:
+    """Locale-rendered ``%c``: a ``H:MM:SS`` field and a 4-digit year at the end."""
+    parts = value.split()
+    if not parts or not re.fullmatch(r"\d{4}", parts[-1]):
+        return False
+    return any(re.fullmatch(r"\d{1,2}:\d{2}:\d{2}", part) for part in parts)
+
+
 def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
     """Map one ``ps`` completion to Same, Absent, or Unknown.
 
     Absent: status 1 AND empty stdout AND empty stderr.
-    Same: status 0 AND exactly one fully parsed row (``nfields`` tokens).
-    Unknown: everything else, including status 1 with any stderr.
+    Same: status 0 AND exactly one fully parsed row whose lstart shape is
+    valid (pinned ``strptime`` or legacy clock+year).
+    Unknown: everything else, including a truncated or junk lstart.
     """
     stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
     stderr = out.stderr if getattr(out, "stderr", None) is not None else ""
@@ -432,42 +464,49 @@ def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
             ppid = int(parts[0])
         except ValueError:
             return UNKNOWN
-        return Same(ppid=ppid, token=" ".join(parts[1:6]))
-    return Same(ppid=0, token=" ".join(parts[:5]))
+        token = " ".join(parts[1:6])
+        if not _pinned_lstart(token):
+            return UNKNOWN
+        return Same(ppid=ppid, token=token)
+    token = " ".join(parts[:5])
+    if not _legacy_lstart(token):
+        return UNKNOWN
+    return Same(ppid=0, token=token)
 
 
 def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     """One ``ps`` probe for arming and death checks. Token format is unchanged.
 
     Same: status 0 and exactly one fully parsed ``ppid,lstart`` row (TZ=UTC
-    LC_ALL=C). Absent: status 1 and empty stdout and empty stderr. Unknown:
-    everything else, including status 1 with any stderr. Unknown never yields
-    replaced, gone, or farewell.
+    LC_ALL=C) whose lstart parses as C ``strptime``. Absent: status 1 and
+    empty stdout and empty stderr. Unknown: everything else, including a
+    truncated year, junk text, UnicodeDecodeError, or any exception here.
+    Unknown never yields replaced, gone, or farewell.
 
     When ``stored`` is set and the stable token differs, the unpinned ``lstart``
-    re-ask (pre-TZ-pin files) uses the same classifier. Only a status-0 fully
-    parsed token that differs counts as reuse; an empty or truncated re-ask
-    is Unknown.
+    re-ask uses the same classifier plus the legacy clock+year shape. Only a
+    status-0 fully parsed token that differs counts as reuse.
     """
     try:
-        out = subprocess.run(
-            ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
+        return _probe(pid, stored)
+    except Exception:
         return UNKNOWN
+
+
+def _probe(pid: int, stored: str | None) -> Same | Absent | Unknown:
+    out = subprocess.run(
+        ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
+        capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
+    )
     stable = _classify_ps(out, nfields=6)
     if not isinstance(stable, Same):
         return stable
     if stored is None or stored == stable.token:
         return stable
-    try:
-        legacy = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return UNKNOWN
+    legacy = subprocess.run(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        capture_output=True, text=True, timeout=5,
+    )
     classified = _classify_ps(legacy, nfields=5)
     if not isinstance(classified, Same):
         return UNKNOWN
