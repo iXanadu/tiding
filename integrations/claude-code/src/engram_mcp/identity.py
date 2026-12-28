@@ -387,7 +387,7 @@ class Same:
 
 
 class Absent:
-    """``ps`` ran, exited with its no-such-process status, and printed nothing."""
+    """``ps`` exited 1 with empty stdout and empty stderr — no such process."""
 
     __slots__ = ()
 
@@ -408,16 +408,46 @@ ABSENT = Absent()
 UNKNOWN = Unknown()
 
 
+def _classify_ps(out, *, nfields: int) -> Same | Absent | Unknown:
+    """Map one ``ps`` completion to Same, Absent, or Unknown.
+
+    Absent: status 1 AND empty stdout AND empty stderr.
+    Same: status 0 AND exactly one fully parsed row (``nfields`` tokens).
+    Unknown: everything else, including status 1 with any stderr.
+    """
+    stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
+    stderr = out.stderr if getattr(out, "stderr", None) is not None else ""
+    if out.returncode == 1 and stdout == "" and stderr == "":
+        return ABSENT
+    if out.returncode != 0:
+        return UNKNOWN
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return UNKNOWN
+    parts = lines[0].split()
+    if len(parts) != nfields:
+        return UNKNOWN
+    if nfields == 6:
+        try:
+            ppid = int(parts[0])
+        except ValueError:
+            return UNKNOWN
+        return Same(ppid=ppid, token=" ".join(parts[1:6]))
+    return Same(ppid=0, token=" ".join(parts[:5]))
+
+
 def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     """One ``ps`` probe for arming and death checks. Token format is unchanged.
 
-    Same: parsed ``ppid`` plus the five-token ``lstart`` from TZ=UTC LC_ALL=C.
-    Absent: only when ``ps`` ran, exited 1 (no such process), and printed nothing.
-    Unknown: everything else. Unknown never yields replaced, gone, or farewell.
+    Same: status 0 and exactly one fully parsed ``ppid,lstart`` row (TZ=UTC
+    LC_ALL=C). Absent: status 1 and empty stdout and empty stderr. Unknown:
+    everything else, including status 1 with any stderr. Unknown never yields
+    replaced, gone, or farewell.
 
     When ``stored`` is set and the stable token differs, the unpinned ``lstart``
-    re-ask (pre-TZ-pin files) runs here too — still this function, not a
-    second call site.
+    re-ask (pre-TZ-pin files) uses the same classifier. Only a status-0 fully
+    parsed token that differs counts as reuse; an empty or truncated re-ask
+    is Unknown.
     """
     try:
         out = subprocess.run(
@@ -426,28 +456,23 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
         )
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN
-    parts = out.stdout.split()
-    if len(parts) >= 6:
-        try:
-            ppid = int(parts[0])
-        except ValueError:
-            return UNKNOWN
-        token = " ".join(parts[1:6])
-        if stored is None or stored == token:
-            return Same(ppid=ppid, token=token)
-        try:
-            legacy = subprocess.run(
-                ["ps", "-o", "lstart=", "-p", str(pid)],
-                capture_output=True, text=True, timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return UNKNOWN
-        legacy_parts = legacy.stdout.split()
-        legacy_token = " ".join(legacy_parts[:5]) if legacy_parts else ""
-        return Same(ppid=ppid, token=token, legacy_token=legacy_token)
-    if out.returncode == 1 and not out.stdout.strip():
-        return ABSENT
-    return UNKNOWN
+    stable = _classify_ps(out, nfields=6)
+    if not isinstance(stable, Same):
+        return stable
+    if stored is None or stored == stable.token:
+        return stable
+    try:
+        legacy = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN
+    classified = _classify_ps(legacy, nfields=5)
+    if not isinstance(classified, Same):
+        return UNKNOWN
+    return Same(ppid=stable.ppid, token=stable.token,
+                legacy_token=classified.token)
 
 
 def _proc_info(pid: int) -> tuple[int, str] | None:

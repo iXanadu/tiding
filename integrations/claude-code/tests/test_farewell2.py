@@ -8,7 +8,29 @@ import signal
 
 import pytest
 
+from engram_mcp import identity
 from engram_mcp import inbox_wait as iw
+
+
+def _ps(returncode, stdout, stderr=""):
+    class R:
+        pass
+    r = R()
+    r.returncode = returncode
+    r.stdout = stdout
+    r.stderr = stderr
+    return r
+
+
+def _ps_run(stable, legacy=None):
+    def fake(cmd, **kw):
+        spec = ""
+        if "-o" in cmd:
+            spec = cmd[cmd.index("-o") + 1]
+        if spec.startswith("lstart=") and not spec.startswith("ppid"):
+            return legacy if legacy is not None else stable
+        return stable
+    return fake
 
 
 class _Client:
@@ -76,18 +98,68 @@ async def test_orphan_with_no_identified_session_is_never_a_farewell():
 
 
 @pytest.mark.asyncio
-async def test_unknown_never_farewells_across_two_polls():
+async def test_status1_stderr_never_farewells_over_two_polls(monkeypatch):
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    monkeypatch.setattr(
+        identity.subprocess, "run",
+        lambda *a, **k: _ps(1, "", "ps: operation not permitted\n"),
+    )
     c = _Client()
-    polls = []
-
-    def unknown(*_):
-        polls.append(1)
-        return False
-
     ok = await iw._observe_exit_then_farewell(
-        c, (1, "s"), "x@h", None, window=0.04, poll=0.005, is_gone=unknown)
-    assert len(polls) >= 2
+        c, (1234, "Wed Aug 13 14:52:42 2026"), "proj-claude-2@host", "/tmp/proj",
+        window=0.05, poll=0.005)
     assert ok is False and c.farewells == []
+
+
+@pytest.mark.asyncio
+async def test_failing_status_with_timestamp_row_is_unknown(monkeypatch):
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    monkeypatch.setattr(
+        identity.subprocess, "run",
+        lambda *a, **k: _ps(1, "  1 Wed Aug 13 14:52:42 2026\n", ""),
+    )
+    assert identity.probe(1234) is identity.UNKNOWN
+    c = _Client()
+    ok = await iw._observe_exit_then_farewell(
+        c, (1234, "Wed Aug 13 14:52:42 2026"), "proj-claude-2@host", "/tmp/proj",
+        window=0.05, poll=0.005)
+    assert ok is False and c.farewells == []
+
+
+@pytest.mark.asyncio
+async def test_empty_or_truncated_legacy_reask_is_unknown(monkeypatch):
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    stored = "Wed Aug 13 10:52:42 2026"
+    stable = _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", "")
+    for legacy in (_ps(0, "", ""), _ps(0, "Fri Aug 15\n", "")):
+        monkeypatch.setattr(
+            identity.subprocess, "run", _ps_run(stable, legacy))
+        assert identity.probe(1234, stored=stored) is identity.UNKNOWN
+        c = _Client()
+        ok = await iw._observe_exit_then_farewell(
+            c, (1234, stored), "proj-claude-2@host", "/tmp/proj",
+            window=0.04, poll=0.005)
+        assert ok is False and c.farewells == []
+
+
+@pytest.mark.asyncio
+async def test_valid_token_mismatch_is_reuse_and_farewells(monkeypatch):
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    monkeypatch.setattr(
+        identity.subprocess, "run",
+        _ps_run(
+            _ps(0, "  1 Fri Aug 15 09:00:00 2026\n", ""),
+            _ps(0, "Fri Aug 15 05:00:00 2026\n", ""),
+        ),
+    )
+    assert identity.process_is_gone(1234, "Wed Aug 13 10:52:42 2026") is True
+    c = _Client()
+    ok = await iw._observe_exit_then_farewell(
+        c, (1234, "Wed Aug 13 10:52:42 2026"), "proj-claude-2@host", "/tmp/proj",
+        window=2.0, poll=0.01)
+    assert ok is True
+    assert c.farewells == [{"identity": "proj-claude-2", "project": "proj",
+                            "project_dir": "/tmp/proj"}]
 
 
 def test_sighup_is_handled_like_sigterm_observe_then_farewell_or_gasp():

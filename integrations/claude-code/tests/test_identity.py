@@ -819,6 +819,7 @@ def test_a_failed_probe_is_not_a_death(monkeypatch):
 
     class _Failed:
         stdout = ""
+        stderr = ""
         returncode = 127  # ps missing / exec failure, NOT "no such process"
 
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Failed())
@@ -831,6 +832,7 @@ def test_a_definite_absence_is_a_death(monkeypatch):
 
     class _Absent:
         stdout = ""
+        stderr = ""
         returncode = 1  # POSIX ps: no matching process
 
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Absent())
@@ -855,7 +857,7 @@ def test_proc_file_bytes_match_c40e4f0(inject_probe, monkeypatch, tmp_path):
 
 
 def test_real_ps_probe_skips_when_denied():
-    """The one live ``ps`` check. Skip with this reason when the sandbox denies it."""
+    """The one live ``ps`` check. Skip only on PermissionError."""
     import subprocess
 
     try:
@@ -866,8 +868,10 @@ def test_real_ps_probe_skips_when_denied():
         )
     except PermissionError:
         pytest.skip("ps denied in this sandbox; injected-probe tests cover the contract")
-    if out.returncode != 0 or len(out.stdout.split()) < 6:
-        pytest.skip("ps denied in this sandbox; injected-probe tests cover the contract")
+    assert out.returncode == 0, (
+        f"ps exited {out.returncode} stdout={out.stdout!r} stderr={out.stderr!r}"
+    )
+    assert len(out.stdout.split()) >= 6, f"short ps row: {out.stdout!r}"
     result = identity.probe(os.getpid())
     assert isinstance(result, identity.Same)
     assert result.token == " ".join(out.stdout.split()[1:6])
@@ -1150,6 +1154,7 @@ class TestTzStableProcessWatch:
                 r.stdout = stable_out
             else:
                 r.stdout = legacy_out
+            r.stderr = ""
             r.returncode = 0 if (r.stdout.strip()) else 1
             return r
         return fake_run, calls
