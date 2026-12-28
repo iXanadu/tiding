@@ -177,7 +177,7 @@ Set `ENGRAM_WARN_UNAUTHED=true` to log warnings for unauthenticated requests wit
 git clone https://github.com/iXanadu/tiding.git && cd tiding
 ./scripts/bootstrap-db.sh    # installs PostgreSQL 17 + pgvector (brew), creates the DB
 ./scripts/install.sh         # python env, deps, .env, boot service
-curl http://localhost:8920/health
+python3 scripts/health_usable.py http://localhost:8920/health
 ```
 
 Run `./scripts/demo-huddle.sh` to see one agent wake another and get a reply. Set `ENGRAM_URL` if the server uses a different address from `http://localhost:8920`.
@@ -237,11 +237,17 @@ All memory endpoints accept JSON POST. Admin and principal endpoints use standar
 
 ### Health
 
-`GET /health` — Service status and dependency checks.
+`GET /health` reports service status and dependency checks. The service is
+usable when the response is HTTP 200 and `checks.postgres` and
+`checks.embeddings` are both `true`. `status: degraded` flags an issue for the
+operator. This response is usable even with the missing role-mail index.
 
 ```json
-{"status": "ok", "checks": {"postgres": true, "embeddings": true}}
+{"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}}
 ```
+
+For automation, run [the health probe](scripts/health_usable.py) as shown in
+Quick Start. It exits zero when the service is usable.
 
 ### Memory CRUD
 

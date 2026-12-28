@@ -11,11 +11,9 @@ import threading
 
 import pytest
 
+from health_cases import DEGRADED, EMBEDDINGS_DOWN, HEALTH_CASES
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-DEGRADED = {
-    "status": "degraded",
-    "checks": {"postgres": True, "embeddings": True, "role_mail_indexes": False},
-}
 
 
 @pytest.fixture
@@ -54,8 +52,7 @@ def health_endpoint():
 ])
 def test_service_scripts_wait_for_core_health(script, arguments, tmp_path, health_endpoint):
     url, replies, requests = health_endpoint
-    replies.extend([(200, {"status": "ok", "checks": {"postgres": True, "embeddings": False}}),
-                    (200, DEGRADED)])
+    replies.extend([(200, EMBEDDINGS_DOWN), (200, DEGRADED)])
     app_scripts = tmp_path / "scripts"
     app_scripts.mkdir()
     for name in (script, "health_usable.py"):
@@ -113,6 +110,18 @@ def test_host_doctor_keeps_degraded_diagnostics(health_endpoint):
     assert requests == ["/health"]
     assert health["status"] == "ok"
     assert "status:degraded" in health["detail"]
+
+
+@pytest.mark.parametrize("code,payload,usable", HEALTH_CASES)
+def test_shell_health_probe_exit_code(health_endpoint, code, payload, usable):
+    url, replies, requests = health_endpoint
+    replies.append((code, payload))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "health_usable.py"), url + "/health"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert requests == ["/health"]
+    assert result.returncode == (0 if usable else 1)
 
 
 def test_shell_health_probe_requires_direct_http_200(health_endpoint):

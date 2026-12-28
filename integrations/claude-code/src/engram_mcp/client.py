@@ -157,7 +157,12 @@ def _watch_reader_fields_refused(response: httpx.Response) -> bool:
 
 
 def _decode_response(resp: httpx.Response, *, primary_path: str | None,
-                     content: bytearray | None = None) -> dict:
+                     content: bytearray | None = None, expected_status: int | None = None) -> dict:
+    if expected_status is not None and resp.is_success and resp.status_code != expected_status:
+        raise httpx.HTTPStatusError(
+            f"Expected HTTP {expected_status}, got {resp.status_code}",
+            request=resp.request, response=resp,
+        )
     try:
         body = resp.json() if content is None else json.loads(content)
     except ValueError:
@@ -323,7 +328,7 @@ class MemoryClient:
         return headers
 
     async def _request(self, method: str, path: str, *, allow_standby: bool = False,
-                       retry_read: bool = True, **kwargs) -> dict:
+                       retry_read: bool = True, expected_status: int | None = None, **kwargs) -> dict:
         """Retry the primary once, with optional fallback after connection failures."""
         read_timed_out = False
         attempts = 2 if retry_read else 1
@@ -341,13 +346,16 @@ class MemoryClient:
                         raise
                     if not allow_standby:
                         raise PrimaryUnreachable() from None
-                    return await self._request_standby(self._standby, method, path, **kwargs)
+                    return await self._request_standby(
+                        self._standby, method, path, expected_status=expected_status, **kwargs,
+                    )
             await asyncio.sleep(0.5)
 
-        return _decode_response(resp, primary_path=path)
+        return _decode_response(resp, primary_path=path, expected_status=expected_status)
 
     async def _request_standby(
-        self, standby: httpx.AsyncClient, method: str, path: str, **kwargs,
+        self, standby: httpx.AsyncClient, method: str, path: str, *,
+        expected_status: int | None = None, **kwargs,
     ) -> dict:
         if path in {"/memory/get", "/memory/keys", "/memory/search"}:
             body = kwargs["json"]
@@ -364,7 +372,7 @@ class MemoryClient:
             resp = await standby.request(method, path, **kwargs)
         except httpx.RequestError:
             raise StandbyReadError("Standby request failed (data_as_of: unknown)") from None
-        return _decode_response(resp, primary_path=None)
+        return _decode_response(resp, primary_path=None, expected_status=expected_status)
 
     async def store(
         self,
@@ -1036,7 +1044,9 @@ class MemoryClient:
         timeout = 10.0
         if self.standby_configured:
             timeout = httpx.Timeout(10.0, connect=_FALLBACK_CONNECT_TIMEOUT)
-        return await self._request("GET", "/health", allow_standby=allow_standby, timeout=timeout)
+        return await self._request(
+            "GET", "/health", allow_standby=allow_standby, expected_status=200, timeout=timeout,
+        )
 
     async def close(self):
         await self._client.aclose()

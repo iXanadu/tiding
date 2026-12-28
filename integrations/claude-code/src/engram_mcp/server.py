@@ -19,6 +19,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from engram_mcp import identity as session_identity
+from engram_mcp._health import health_usable
 from engram_mcp.client import (
     MemoryClient, PrimaryUnreachable, StandbyReadError, identity_headers,
     last_server_time_iso, standby_line,
@@ -2498,10 +2499,19 @@ async def _project_rename_line(project_dir: str) -> str | None:
     return None
 
 
+def _health_lines(health: dict) -> list[str]:
+    # MemoryClient.health only returns a payload after HTTP 200.
+    usable = health_usable(200, health)
+    lines = [f"Memory service: {'usable' if usable else 'unusable'}"]
+    if health.get("status") == "degraded":
+        lines.append("Server health: degraded")
+    return lines
+
+
 def _standby_status(health: dict, identity: dict | None, identity_error: Exception | None) -> str:
     lines = [
         standby_line(health).rstrip("\n"),
-        f"Memory service: {health.get('status', 'unknown')}",
+        *_health_lines(health),
         f"Bridge build: {VERSION} (this process, fixed at bridge start)",
     ]
     for name, version in health.get("extensions", {}).items():
@@ -2555,8 +2565,9 @@ async def memory_status() -> str:
                 if not _watcher_allowed():
                     output = f"{output}\n{session_identity.ASSIGNMENT_REFUSAL}\n{_WAKE_UNSEATED_LINE}"
                 return f"{output}\n{warning}" if warning else output
-        checks = result.get("checks", {})
-        status = result.get("status", "unknown")
+        checks = result.get("checks")
+        if not isinstance(checks, dict):
+            checks = {}
         # VER-1: two honest lines. The SERVER's version comes from /health on
         # every call — it changes exactly when the server restarts, so it is
         # the answer to "is my fix live?". The bridge's own hash is a
@@ -2573,7 +2584,7 @@ async def memory_status() -> str:
         else:
             server_line = ("Server: version not served (pre-VER-1 server) — "
                            "read git -C /opt/srv/engram rev-parse --short HEAD")
-        lines = [f"Memory service: {status}", server_line,
+        lines = [*_health_lines(result), server_line,
                  f"Bridge build: {VERSION} (this process, fixed at bridge start)"]
         for name, ok in checks.items():
             lines.append(f"  {name}: {'ok' if ok else 'FAILED'}")
