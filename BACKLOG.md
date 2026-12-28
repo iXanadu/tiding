@@ -611,6 +611,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
+  proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a
+  stream truncated mid-hold) raises out of the watcher's held path instead
+  of falling back to short polls. In a simulated loop, four held attempts in
+  a row failed with no fallback poll. A plain held wait sends no bytes until
+  it returns, so an idle-timeout proxy cuts it. Fix: treat transient gateway
+  statuses and truncated streams as fallback with cursor continuity; bound
+  plain waits below the shortest verified idle budget; prefer the streamed
+  wait behind proxies. Check against PERF-POLL-1 slice 4, which changes this
+  path. · Status: OPEN · Root: watcher held-wait error handling · Found: front-door measurement
+
 - **RENAME-PROJECT-ROWS-1** *(measured 2026-12-28)* BLOCKING for one
   agent. An audited principal rename moved inbox, seat and other rows but
   left that principal's `scope=project` rows under the OLD name as user_id.
