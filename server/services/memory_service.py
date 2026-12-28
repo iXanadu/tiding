@@ -21,7 +21,9 @@ from datetime import datetime, timedelta, timezone
 
 import asyncpg
 import numpy as np
+from fastapi import HTTPException
 
+from server.services import project_alias, role_mail
 from server.config import settings
 from server.db import get_pool
 from server.embeddings import embed
@@ -564,6 +566,8 @@ async def memory_get(
     project: str | None = None,
     authz: Decision | None = None,
     partition: ProjectPartition | None = None,
+    role_credential=None,
+    role_address: str | None = None,
 ) -> MemoryItem | None:
     """Retrieve a memory by exact key within a namespace.
 
@@ -644,15 +648,35 @@ async def memory_get(
                 user_id,
                 project,
             )
+        role_only = False
         if check_inbox:
             sender_allowed = row and authz.name and row["sender"] == authz.name
             if sender_allowed:
                 await _observe_inbox_sender(conn, authz, user_id, _inbox_metadata(row["metadata"]))
             allowed = sender_allowed or (row and user_id in await held_addresses(conn, authz, [user_id]))
-            if not allowed:
-                authz.refuse("inbox_party_required", key, site="inbox.get")
+        else:
+            allowed = row is not None
+        if (not allowed and scope == INBOX_SCOPE and namespace == INBOX_NAMESPACE
+                and role_credential and role_credential.kind == "session"):
+            try:
+                async with conn.transaction(isolation="repeatable_read", readonly=True), project_alias.snapshot(conn):
+                    _, history_rows = await role_mail.eligible_mail(
+                        conn, authz.principal if authz else None, role_credential, namespace,
+                        message_id=key, address=role_address.lower() if role_address else role_address, limit=2,
+                    )
+                    if len(history_rows) == 1:
+                        match = history_rows[0]
+                        if project is None or canonical_project(match["project"]) == canonical_project(project):
+                            row = match
+                            user_id = row["user_id"]
+                            role_only = allowed = True
+            except HTTPException as exc:
+                if exc.status_code != 403:
+                    raise
+        if check_inbox and not allowed:
+            authz.refuse("inbox_party_required", key, site="inbox.get")
         if row:
-            if not settings.standby_mode:
+            if not settings.standby_mode and not role_only:
                 await conn.execute(
                     """UPDATE memories SET last_used_at = NOW()
                        WHERE namespace = $1 AND key = $2 AND scope = $3
@@ -1579,8 +1603,16 @@ async def inbox_send(
 
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        if authz and authz.checking:
+        if settings.session_keys == "on" or (authz and authz.checking):
             await lock_names(conn, "seat", [to.partition("@")[0]])
+        if settings.session_keys == "on":
+            recipient = await role_mail.recipient_assignment(conn, INBOX_NAMESPACE, to)
+            if recipient:
+                metadata["recipient_role_occupancy_id"] = str(recipient)
+            if sender_binding and sender_binding.get("from_child_key_id"):
+                sender_occupancy = await role_mail.sender_assignment(conn, INBOX_NAMESPACE, sender_binding)
+                if sender_occupancy:
+                    metadata["sender_role_occupancy_id"] = str(sender_occupancy)
         if supersedes and authz and authz.checking:
             sender = await conn.fetchrow(
                 """

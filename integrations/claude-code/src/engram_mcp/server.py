@@ -3239,6 +3239,31 @@ async def memory_inbox(
     return _append_guidance(head, result)
 
 
+@mcp.tool()
+async def memory_role_history(
+    query: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    thread_id: str | None = None,
+    counterpart: str | None = None,
+    cursor: str | None = None,
+    limit: int = 25,
+) -> dict:
+    """Read retained mail to or from certified predecessors in your assigned role.
+
+    Time bounds are timezone-aware ISO 8601 dates. Pass the returned
+    next_cursor with the same filters to continue. This tool does not
+    update your inbox or acknowledge messages.
+    """
+    capabilities = await _client.role_capabilities()
+    if not capabilities.get("role_history"):
+        return {"error": "Role history is unavailable on this server.", "capabilities": capabilities}
+    return await _client.role_history(
+        query=query, since=since, until=until, thread_id=thread_id,
+        counterpart=counterpart, cursor=cursor, limit=limit,
+    )
+
+
 MAX_BATCH_IDS = 200
 MAX_MESSAGE_ID_LEN = 128
 

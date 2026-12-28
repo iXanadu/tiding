@@ -78,6 +78,62 @@ WHERE scope = 'seat' AND project IS NOT NULL AND metadata->>'inherited_mail_bloc
 ON CONFLICT (namespace, seat, project) DO UPDATE SET mail_blocked = true
 WHERE NOT seat_claimants.mail_blocked;
 
+ALTER TABLE seat_claimants ADD COLUMN IF NOT EXISTS role_occupancy_id UUID;
+
+CREATE TABLE IF NOT EXISTS role_mail_occupancies (
+    id UUID PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    project TEXT NOT NULL,
+    person TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('senior_staff', 'product', 'pm', 'worker')),
+    seat TEXT NOT NULL,
+    host TEXT,
+    session_key TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    child_id UUID UNIQUE,
+    parent_id UUID,
+    launcher_id UUID,
+    granted_at TIMESTAMPTZ NOT NULL,
+    certificate_id BIGINT,
+    certificate_revision TIMESTAMPTZ,
+    certificate_evidence JSONB,
+    CHECK ((certificate_id IS NULL) = (certificate_revision IS NULL))
+);
+ALTER TABLE role_mail_occupancies ADD COLUMN IF NOT EXISTS certificate_evidence JSONB;
+
+CREATE TABLE IF NOT EXISTS role_mail_legacy_evidence (
+    occupancy_id UUID REFERENCES role_mail_occupancies(id),
+    message_id BIGINT NOT NULL,
+    message_key TEXT NOT NULL,
+    direction TEXT CHECK (direction IN ('to', 'from')),
+    PRIMARY KEY (occupancy_id, message_id, direction)
+);
+CREATE INDEX IF NOT EXISTS role_mail_occupancies_tuple
+    ON role_mail_occupancies (namespace, person, role, project);
+CREATE INDEX IF NOT EXISTS role_mail_inbox_recipient
+    ON memories (namespace, (metadata->>'recipient_role_occupancy_id'))
+    WHERE scope = 'inbox' AND metadata->>'recipient_role_occupancy_id' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS role_mail_inbox_sent_occupancy
+    ON memories (namespace, (metadata->>'sender_role_occupancy_id'))
+    WHERE scope = 'inbox' AND metadata->>'sender_role_occupancy_id' IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION clear_role_mail_address() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE seat_claimants h SET role_occupancy_id = NULL
+    FROM role_mail_occupancies o
+    WHERE h.role_occupancy_id = o.id
+      AND h.namespace = NEW.namespace AND h.project = NEW.project
+      AND h.seat = substr(NEW.key, 6)
+      AND (NEW.metadata->>'session_nonce', NEW.metadata->>'session_key', NEW.metadata->>'session_credential_id')
+          IS DISTINCT FROM (o.nonce, o.session_key, o.child_id::text);
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS role_mail_address_occupant ON memories;
+CREATE TRIGGER role_mail_address_occupant AFTER INSERT OR UPDATE OF metadata ON memories
+FOR EACH ROW WHEN (NEW.scope = 'seat') EXECUTE FUNCTION clear_role_mail_address();
+
 CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -201,6 +257,8 @@ CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (id)
 -- idx_principals_token_lookup lives in MIGRATE_SQL: on an existing DB this
 -- CREATE TABLE no-ops, so an index here would reference the column before
 -- the migration adds it.
+
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS assign_roles BOOLEAN NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS principal_keys (
     issuer          JSONB NOT NULL DEFAULT '{"is_admin": true}',

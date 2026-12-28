@@ -719,6 +719,8 @@ class MemoryClient:
         project_dir: str | None = None,
         runtime_seat: bool = False,
         assigned_by: str | None = None,
+        assigned_role: str | None = None,
+        holder_key_name: str | None = None,
     ) -> dict:
         """Claim this session's unique inbox address (SEAT-3).
 
@@ -727,7 +729,10 @@ class MemoryClient:
         taken deliberately mid-session, so continuity should MOVE the
         registration to it rather than answer with the seat already held.
         """
-        return await self._request(
+        requesting_role = assigned_role is not None or holder_key_name is not None
+        if requesting_role and not (assigned_role and holder_key_name):
+            raise ValueError("A role grant requires both assigned_role and holder_key_name")
+        result = await self._request(
             "POST",
             "/session/claim",
             json={
@@ -739,8 +744,36 @@ class MemoryClient:
                 "preferred_seat": preferred_seat,
                 "runtime_seat": runtime_seat,
                 **({"assigned_by": assigned_by} if assigned_by else {}),
+                **({"assigned_role": assigned_role, "holder_key_name": holder_key_name}
+                   if requesting_role else {}),
             },
             headers=self._provenance_headers(project_dir),
+        )
+        if requesting_role and (
+            result.get("status") != "ok" or not result.get("seat") or result.get("assigned_role") != assigned_role
+        ):
+            raise ValueError("Server did not confirm the requested role grant")
+        return result
+
+    async def role_capabilities(self) -> dict:
+        try:
+            return await self._request("GET", "/session/role-capabilities")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return {"role_claim_grant": False, "role_history": False}
+            raise
+
+    async def role_history(
+        self, *, query: str | None = None, since: str | None = None, until: str | None = None,
+        thread_id: str | None = None, counterpart: str | None = None, cursor: str | None = None,
+        limit: int = 25,
+    ) -> dict:
+        body = {
+            "query": query, "since": since, "until": until, "thread_id": thread_id,
+            "counterpart": counterpart, "cursor": cursor, "limit": limit,
+        }
+        return await self._request(
+            "POST", "/memory/role-history", json={key: value for key, value in body.items() if value is not None},
         )
 
     async def session_release(

@@ -146,10 +146,11 @@ async def _merge_family(conn, seat, canonical, rows, histories):
         INSERT INTO seat_claimants (namespace, seat, project, claimant, host, mail_blocked)
         VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (namespace, seat, project) DO UPDATE
-        SET claimant = EXCLUDED.claimant, host = EXCLUDED.host, mail_blocked = EXCLUDED.mail_blocked
+        SET claimant = EXCLUDED.claimant, host = EXCLUDED.host, mail_blocked = EXCLUDED.mail_blocked,
+            role_occupancy_id = CASE WHEN $7 THEN NULL ELSE seat_claimants.role_occupancy_id END
         """,
         namespace, seat, canonical, history["claimant"] if history else None,
-        history["host"] if history else None, blocked,
+        history["host"] if history else None, blocked, bool(removed or survivor["project"] != canonical),
     )
     await conn.execute(
         """

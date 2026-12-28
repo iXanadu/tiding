@@ -59,6 +59,12 @@ _snapshot_aliases: ContextVar[dict[str, str] | None] = ContextVar(
 )
 
 
+async def lock_role_project_rewrite(conn, *, exclusive=False):
+    """Serialize role tuple decisions with changes to the alias family."""
+    lock = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    await conn.execute(f"SELECT {lock}(hashtextextended('role-mail:project-rewrite', 0))")
+
+
 async def _fetch_aliases(conn):
     return await conn.fetch("SELECT old_name, new_name FROM project_aliases")
 
@@ -286,6 +292,25 @@ async def relabel(sources: list[str], target: str, dry_run: bool = True,
             f"'{target}'. Leave it out of sources.")
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await lock_role_project_rewrite(conn, exclusive=True)
+            async with snapshot(conn):
+                family_names = {name for project in [*srcs, target] for name in family(project)}
+                if await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM role_mail_occupancies o
+                        JOIN principal_keys k ON k.id = o.child_id AND k.active
+                        JOIN principal_keys parent ON parent.id = k.parent_key_id AND parent.active
+                        JOIN principals p ON p.id = k.principal_id AND p.active
+                        JOIN memories s ON s.namespace = o.namespace AND s.scope = 'seat'
+                             AND s.metadata->>'role_occupancy_id' = o.id::text
+                        WHERE o.project = ANY($1::text[]) AND o.role = 'pm' AND o.certificate_id IS NULL
+                        GROUP BY o.namespace, o.person HAVING count(*) > 1
+                    )
+                    """,
+                    sorted(family_names),
+                ):
+                    raise ValueError("Relabel would combine projects with concurrent held PM assignments.")
             rows = await conn.fetch(
                 """
                 SELECT id, namespace, scope, key, user_id, project
@@ -351,6 +376,7 @@ async def reverse(source: str, target: str, actor: str | None = None) -> dict:
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await lock_role_project_rewrite(conn, exclusive=True)
             rows = await conn.fetch(
                 """
                 SELECT id, key FROM memories

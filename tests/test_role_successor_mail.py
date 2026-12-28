@@ -1,4 +1,9 @@
 import asyncio
+from argparse import Namespace
+from hashlib import sha256
+import importlib.util
+import json
+from pathlib import Path
 import socket
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -54,7 +59,8 @@ async def setup(client, db_pool, monkeypatch):
         await db_pool.execute("UPDATE principals SET person = $2 WHERE name = $1", name, f"{project}-{person}")
         return name, token
 
-    _, admin = await principal("admin", admin=True)
+    owner_name, admin = await principal("admin", admin=True)
+    monkeypatch.setattr(settings, "owner_principal_name", owner_name)
     name, launcher = await principal("launcher")
     changed = await client.patch(
         f"/admin/principals/{name}", headers=auth(admin), json={"assign_roles": True},
@@ -70,7 +76,7 @@ async def setup(client, db_pool, monkeypatch):
             assert pending.status_code == 200
             key = pending.json()
             response = await post(
-                http, "/session/claim", launcher, **fields, provider=label,
+                http, "/session/claim", launcher, **fields, provider=label.replace("-", ""),
                 holder_key_name=key["key_name"], assigned_role=role,
             )
             assert response.status_code == 200
@@ -84,7 +90,7 @@ async def setup(client, db_pool, monkeypatch):
             if mode == "wrong-nonce":
                 fields = {**fields, "session_nonce": uuid4().hex}
             died = "2000-01-01T00:00:00Z" if mode == "stale" else datetime.now(timezone.utc).isoformat()
-            return await post(http, "/session/death", parent, **fields, seat=seat, died_at=died)
+            return await post(http, "/session/death", parent, **fields, seat=seat, provider="example", died_at=died)
 
     case = Case()
     case.project = project
@@ -97,6 +103,7 @@ async def setup(client, db_pool, monkeypatch):
 async def send(client, sender, recipient, subject):
     response = await post(client, "/memory/send", sender, to=recipient, subject=subject, body=subject)
     assert response.status_code == 200
+    return response.json()["id"]
 
 
 async def transcript(client, case, db_pool, successor):
@@ -104,13 +111,18 @@ async def transcript(client, case, db_pool, successor):
     await send(client, case.admin, old[2], "received sample")
     await send(client, old[1], "example-peer", "sent sample")
     assert (await case.finish(client, old)).status_code == 200
-    _, reader, _, _ = await case.grant(client, successor)
+    _, reader, reader_seat, _ = await case.grant(client, successor)
+    summary_args = {"listen_set": [reader_seat], "reader_identity": reader_seat}
+    unread = await post(client, "/memory/inbox/unread-summary", reader, **summary_args)
+    assert unread.status_code == 200
     query = """
         SELECT key, last_used_at, metadata->'read_by' AS read_by
         FROM memories WHERE scope = 'inbox' AND value IN ('received sample', 'sent sample')
         ORDER BY key
     """
     before = await db_pool.fetch(query)
+    wake_query = "SELECT count(*) FROM memories WHERE namespace = $1 AND scope = 'wake'"
+    wakes_before = await db_pool.fetchval(wake_query, settings.primary_namespace)
     page = await post(client, "/memory/role-history", reader, query="sample", limit=1)
     assert page.status_code == 200
     data = page.json()
@@ -129,12 +141,17 @@ async def transcript(client, case, db_pool, successor):
     )
     assert fetched.status_code == 200
     assert fetched.json()["memory"]["value"] == "received sample"
+    assert fetched.json()["memory"]["owner_message"] is True
     for action in ("ack", "archive", "resolve"):
         denied = await post(client, f"/memory/inbox/{item['id']}/{action}", reader, reader_identity=old[2])
         refusal(denied, "inbox_party_required")
     listing = await post(client, "/memory/inbox", reader, listen_set=[old[2]], reader_identity=old[2])
     assert old[2] in listing.json()["refused_addresses"]
     assert before == await db_pool.fetch(query)
+    assert wakes_before == await db_pool.fetchval(wake_query, settings.primary_namespace)
+    after = await post(client, "/memory/inbox/unread-summary", reader, **summary_args)
+    assert after.status_code == 200
+    assert after.json()["total"] == unread.json()["total"]
 
 
 @pytest.mark.parametrize("successor", ["claude-code", "codex", "cursor", "grok"])
@@ -145,7 +162,7 @@ async def test_cross_harness_transcript(client, setup, db_pool, successor):
 @pytest.mark.parametrize("mode", ["live", "release", "stale", "wrong-nonce", "head-only"])
 async def test_predecessor_requires_exact_certificate(client, setup, db_pool, mode):
     old = await setup.grant(client, "old", role="product")
-    await send(client, setup.admin, old[2], "private predecessor")
+    message_id = await send(client, setup.admin, old[2], "private predecessor")
     if mode == "head-only":
         # A mutable legacy death head is not a pinned proof.
         await db_pool.execute(
@@ -162,12 +179,16 @@ async def test_predecessor_requires_exact_certificate(client, setup, db_pool, mo
     response = await post(client, "/memory/role-history", reader, query="private predecessor")
     assert response.status_code == 200
     assert response.json()["items"] == []
+    fetched = await post(
+        client, "/memory/get", reader, scope="inbox", namespace=settings.primary_namespace, key=message_id,
+    )
+    refusal(fetched, "inbox_party_required")
 
 
 @pytest.mark.parametrize("boundary", ["person", "project", "role", "worker"])
 async def test_role_boundaries(client, setup, boundary):
     old = await setup.grant(client, "old")
-    await send(client, setup.admin, old[2], "private predecessor")
+    message_id = await send(client, setup.admin, old[2], "private predecessor")
     assert (await setup.finish(client, old)).status_code == 200
     choices = {
         "person": {"person": "another-person"},
@@ -182,6 +203,10 @@ async def test_role_boundaries(client, setup, boundary):
     else:
         assert response.status_code == 200
         assert response.json()["items"] == []
+    fetched = await post(
+        client, "/memory/get", reader, scope="inbox", namespace=settings.primary_namespace, key=message_id,
+    )
+    refusal(fetched, "inbox_party_required")
 
 
 async def test_role_assignment_requires_machine_permission(client, setup):
@@ -220,3 +245,109 @@ async def test_local_http_transcript(setup, db_pool):
         finally:
             server.should_exit = True
             await task
+
+
+async def test_pinned_death_survives_a_replaced_head(client, setup, db_pool):
+    old = await setup.grant(client, "old")
+    await send(client, setup.admin, old[2], "certified message")
+    assert (await setup.finish(client, old)).status_code == 200
+    await db_pool.execute(
+        """
+        UPDATE memories SET metadata = metadata || jsonb_build_object('session_nonce', 'replacement')
+        WHERE scope = 'death' AND project = $1 AND key = 'death/old'
+        """,
+        setup.project,
+    )
+    _, reader, _, _ = await setup.grant(client, "next")
+    result = await post(client, "/memory/role-history", reader, query="certified message")
+    assert result.status_code == 200
+    assert len(result.json()["items"]) == 1
+
+async def test_history_follows_an_approved_project_alias(client, setup):
+    from server.services import project_alias
+
+    old = await setup.grant(client, "old")
+    await send(client, setup.admin, old[2], "before rename")
+    assert (await setup.finish(client, old)).status_code == 200
+    renamed = setup.project + "-renamed"
+    await project_alias.relabel([setup.project], renamed, dry_run=False)
+    try:
+        _, reader, _, _ = await setup.grant(client, "next", target=renamed)
+        result = await post(client, "/memory/role-history", reader, query="before rename")
+        assert result.status_code == 200
+        assert len(result.json()["items"]) == 1
+        await project_alias.reverse(setup.project, renamed)
+        result = await post(client, "/memory/role-history", reader, query="before rename")
+        assert result.status_code == 200
+        assert result.json()["items"] == []
+    finally:
+        await project_alias.refresh(force=True)
+
+
+async def test_certification_after_release_attaches_to_durable_occupancy(client, setup):
+    old = await setup.grant(client, "old")
+    await send(client, setup.admin, old[2], "mail before release")
+    assert (await setup.finish(client, old, mode="release")).status_code == 200
+    assert (await setup.finish(client, old)).status_code == 200
+    _, reader, _, _ = await setup.grant(client, "next")
+    result = await post(client, "/memory/role-history", reader, query="mail before release")
+    assert result.status_code == 200
+    assert len(result.json()["items"]) == 1
+
+async def test_legacy_history_requires_approved_backfill(client, setup, db_pool, tmp_path):
+    _, parent = await setup.principal("legacy")
+    fields = {"project": setup.project, "session_key": "legacy", "session_nonce": uuid4().hex}
+    claim = await post(client, "/session/claim", parent, provider="example", **fields)
+    assert claim.status_code == 200
+    seat = claim.json()["seat"]
+    grant_time = await db_pool.fetchval(
+        "SELECT created_at FROM memories WHERE scope = 'seat' AND project = $1 AND key = $2",
+        setup.project, "seat/" + seat,
+    )
+    message_id = await send(client, setup.admin, seat, "legacy message")
+    envelope_id = await db_pool.fetchval(
+        "SELECT id FROM memories WHERE scope = 'inbox' AND key = $1", message_id,
+    )
+    died_at = datetime.now(timezone.utc).isoformat()
+    death = await post(client, "/session/death", parent, **fields, seat=seat,
+                       provider="example", died_at=died_at)
+    assert death.status_code == 200
+    certificate = await db_pool.fetchval(
+        "SELECT id FROM memories WHERE project = $1 AND scope = 'death' AND key = 'death/legacy'",
+        setup.project,
+    )
+    _, reader, _, _ = await setup.grant(client, "next")
+    before = await post(client, "/memory/role-history", reader, query="legacy message")
+    assert before.status_code == 200
+    assert before.json()["items"] == []
+
+    entry = {
+        "id": str(uuid4()), "project": setup.project, "seat": seat, "session_key": fields["session_key"],
+        "nonce": fields["session_nonce"], "person": f"{setup.project}-example-person", "role": "pm",
+        "granted_at": grant_time.isoformat(), "certificate_id": certificate,
+        "certificate_revision": died_at, "evidence_ref": "example-launch-record",
+        "messages": [{"row_id": envelope_id, "direction": "to", "evidence_ref": "example-delivery"}],
+    }
+    manifest = tmp_path / "approved.json"
+    manifest.write_text(json.dumps([entry]))
+    source = Path(__file__).resolve().parents[1] / "scripts" / "role-mail-backfill.py"
+    spec = importlib.util.spec_from_file_location("role_mail_backfill", source)
+    backfill = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backfill)
+    args = Namespace(manifest=manifest, apply=None, approval=None, operator=None)
+    assert await backfill.run(args) == 0
+    assert not await db_pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM role_mail_occupancies WHERE id = $1::text::uuid)", entry["id"],
+    )
+    args.apply = sha256(manifest.read_bytes()).hexdigest()
+    args.approval = "example-approved-ref"
+    args.operator = "example-operator"
+    assert await backfill.run(args) == 0
+    assert await backfill.run(args) == 0
+    audit_rows = await db_pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action = 'role_mail.backfill' "
+        "AND detail::jsonb->>'occupancy' = $1", entry["id"],
+    )
+    assert audit_rows == 1
+    after = await post(client, "/memory/role-history", reader, query="legacy message")
+    assert [item["id"] for item in after.json()["items"]] == [message_id]

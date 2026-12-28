@@ -329,6 +329,28 @@ even after a timeout or an uncertified takeover. The steady-state role
 key contains only namespace, canonical project, person and role.
 Admin and owner bypass behavior stays on existing paths.
 
+## Implementation details
+
+The pending child credential and its exact session key are the launch
+registration for this slice. On send, record both the recipient occupancy
+and the sender occupancy when their role authority can be verified. Check
+the sender's effective person at send time as well as authenticating the
+sender binding. This also fences an old seat whose principal has since
+been assigned to another person. Ambiguous merged address heads stop
+stamping new deliveries. Existing proven envelopes retain their provenance.
+
+The shared bridge reads capabilities from `GET /session/role-capabilities`.
+History reports the actual recipient of each stored envelope. It exposes
+the server's verified owner marker and the original seat attribution.
+
+`scripts/role-mail-backfill.py` consumes an explicit manifest. Run the
+default dry run against the intended database and submit its digest and
+evidence for owner review. Applying requires the exact digest, owner
+approval reference and operator attribution. The script uses explicit
+occupancy and envelope evidence, so older envelopes without such evidence
+remain unavailable. The launcher must export the relevant records for the
+operator to prepare the manifest.
+
 ## Acceptance tests after design PASS
 
 Write the tests before implementation.
