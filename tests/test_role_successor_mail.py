@@ -3,8 +3,12 @@ from argparse import Namespace
 from hashlib import sha256
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
+import sys
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -16,6 +20,7 @@ import uvicorn
 
 from server.config import settings
 from server.services import principal_service as principals
+from server.token_format import redact_tokens
 
 pytestmark = pytest.mark.asyncio
 
@@ -179,6 +184,7 @@ async def transcript(client, case, db_pool, successor):
     after = await post(client, "/memory/inbox/unread-summary", reader, **summary_args)
     assert after.status_code == 200
     assert after.json()["total"] == unread.json()["total"]
+    return reader
 
 
 @pytest.mark.parametrize("successor", ["claude-code", "codex", "cursor", "grok"])
@@ -233,15 +239,37 @@ async def test_role_boundaries(client, setup, boundary):
     fetched = await post(
         client, "/memory/get", reader, scope="inbox", namespace=settings.primary_namespace, key=message_id,
     )
-    refusal(fetched, "inbox_party_required")
+    refusal(fetched, "role_history_disabled" if boundary == "worker" else "inbox_party_required")
 
 
-async def test_role_assignment_requires_machine_permission(client, setup):
+@pytest.mark.parametrize("mode", ["enforce", "report", "off"])
+async def test_role_assignment_requires_machine_permission(client, setup, monkeypatch, mode):
+    monkeypatch.setattr(settings, "inbox_authz_mode", mode)
     parent, child, _, fields = await setup.grant(client, "old")
     for token in (parent, child, setup.admin):
         result = await post(client, "/session/claim", token, **fields,
                             assigned_role="pm", holder_key_name="untrusted")
         refusal(result, "role_assignment_required")
+
+    permission = await client.patch(
+        f"/admin/principals/{setup.project}-old", headers=auth(setup.admin), json={"assign_roles": True},
+    )
+    assert permission.status_code == 200
+    result = await post(client, "/session/claim", child, **fields,
+                        assigned_role="pm", holder_key_name="untrusted")
+    refusal(result, "role_assignment_required")
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report", "off"])
+async def test_permitted_role_grant_and_history(client, setup, monkeypatch, mode):
+    monkeypatch.setattr(settings, "inbox_authz_mode", mode)
+    old = await setup.grant(client, "old")
+    message_id = await send(client, setup.admin, old[2], "role grant sample")
+    assert (await setup.finish(client, old)).status_code == 200
+    _, reader, _, _ = await setup.grant(client, "next")
+    history = await post(client, "/memory/role-history", reader, query="role grant sample")
+    assert history.status_code == 200
+    assert [item["id"] for item in history.json()["items"]] == [message_id]
 
 
 async def test_unassigned_claim_has_no_role(client, setup):
@@ -255,8 +283,25 @@ async def test_unassigned_claim_has_no_role(client, setup):
     refusal(history, "role_binding_required")
 
 
-async def test_local_http_transcript(setup, db_pool):
+def bridge_python():
+    if importlib.util.find_spec("mcp") is not None:
+        return sys.executable
+    pyenv = shutil.which("pyenv")
+    if pyenv:
+        result = subprocess.run(
+            [pyenv, "which", "python"], env={**os.environ, "PYENV_VERSION": "cc-memory-3.12"},
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    pytest.skip("The bridge test requires the MCP dependencies or the cc-memory-3.12 pyenv.")
+
+
+async def test_local_http_transcript(setup, db_pool, tmp_path):
     from server.main import app
+
+    python = bridge_python()
+    bridge_source = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "src"
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -268,7 +313,50 @@ async def test_local_http_transcript(setup, db_pool):
                 while not server.started:
                     await asyncio.sleep(0.01)
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
-                await transcript(client, setup, db_pool, "local")
+                reader = await transcript(client, setup, db_pool, "local")
+                # Exercise the registered MCP tool in the bridge interpreter.
+                # Pass the disposable bearer through stdin, never argv or output.
+                bridge = await asyncio.create_subprocess_exec(
+                    python, "-c", """
+import asyncio
+import json
+import os
+import sys
+
+os.environ["MEMORY_API_TOKEN"] = sys.stdin.read()
+from engram_mcp import server
+
+async def main():
+    try:
+        result = await server.mcp.call_tool("memory_role_history", {"query": "sample"})
+        if result.is_error:
+            raise RuntimeError("role history tool returned an error")
+        data = result.structured_content or json.loads(result.content[0].text)
+        print(json.dumps(data))
+    finally:
+        await server._client.close()
+
+asyncio.run(main())
+""",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, cwd=tmp_path,
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "PYTHONPATH": str(bridge_source),
+                        "MEMORY_API_URL": str(client.base_url),
+                        "ENGRAM_STANDBY_API_URL": "",
+                    },
+                )
+                try:
+                    stdout, stderr = await asyncio.wait_for(bridge.communicate(reader.encode()), timeout=30)
+                finally:
+                    if bridge.returncode is None:
+                        bridge.kill()
+                        await bridge.wait()
+                assert bridge.returncode == 0, redact_tokens(stderr.decode(errors="replace"))
+                items = json.loads(stdout)["items"]
+                assert {item["subject"] for item in items} == {"received sample", "sent sample"}
+                assert {match["direction"] for item in items for match in item["matches"]} == {"to", "from"}
         finally:
             server.should_exit = True
             await task

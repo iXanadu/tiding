@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from server.config import settings
 from server.services.inbox_authz import decision, session_report
 from server.services import project_alias, role_mail, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal

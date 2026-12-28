@@ -671,7 +671,7 @@ async def memory_get(
                             user_id = row["user_id"]
                             role_only = allowed = True
             except HTTPException as exc:
-                if exc.status_code != 403:
+                if exc.status_code != 403 or exc.detail != {"code": "role_binding_required"}:
                     raise
         if check_inbox and not allowed:
             authz.refuse("inbox_party_required", key, site="inbox.get")
