@@ -195,6 +195,10 @@ class App:
                 (int(line.split("Role mail reconciliation cleared ")[1].split()[0])
                  for line in lines if "Role mail reconciliation cleared " in line), 0,
             ),
+            "deferred_heads": next(
+                (int(line.rsplit(" deferred ", 1)[1]) for line in lines
+                 if "Role mail reconciliation cleared " in line and " deferred " in line), 0,
+            ),
         }
 
     async def stop(self):

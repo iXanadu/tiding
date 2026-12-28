@@ -344,7 +344,9 @@ The send transaction checks the exact seat tuple for both recipient and
 sender stamps and clears outdated address heads. Startup also reconciles
 those heads and logs the count. Neither cleanup rewrites older envelopes
 with verified stamps. A rollback release can leave stale address pointers,
-so forward recovery performs reconciliation before serving requests.
+so forward recovery performs reconciliation before serving requests. The
+reconciliation runs after the migration commits, skips locked rows, and
+logs both counts. A deferred head still has to pass the send-time guard.
 
 The shared bridge reads capabilities from `GET /session/role-capabilities`.
 History reports the actual recipient of each stored envelope. It exposes

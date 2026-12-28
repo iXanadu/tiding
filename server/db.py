@@ -752,6 +752,32 @@ async def clear_stale_role_mail_heads(conn, namespace=None, seats=None) -> int:
     return int(result.rsplit(" ", 1)[1])
 
 
+async def reconcile_role_mail_heads(conn) -> tuple[int, int]:
+    result = await conn.fetchrow(
+        f"""
+        WITH stale AS MATERIALIZED (
+            SELECT h.namespace, h.project, h.seat, h.role_occupancy_id
+            FROM seat_claimants h
+            WHERE h.role_occupancy_id IS NOT NULL AND NOT {CURRENT_ROLE_MAIL_HEAD}
+        ), unlocked AS MATERIALIZED (
+            SELECT h.namespace, h.project, h.seat, h.role_occupancy_id
+            FROM seat_claimants h JOIN stale
+              USING (namespace, project, seat, role_occupancy_id)
+            FOR NO KEY UPDATE OF h SKIP LOCKED
+        ), cleared AS (
+            UPDATE seat_claimants h SET role_occupancy_id = NULL
+            FROM unlocked u
+            WHERE (h.namespace, h.project, h.seat, h.role_occupancy_id)
+                = (u.namespace, u.project, u.seat, u.role_occupancy_id)
+            RETURNING h.seat
+        )
+        SELECT (SELECT count(*) FROM cleared) AS cleared,
+               (SELECT count(*) FROM stale) - (SELECT count(*) FROM unlocked) AS deferred
+        """,
+    )
+    return result["cleared"], result["deferred"]
+
+
 async def init_pool() -> asyncpg.Pool:
     global pool
     primary_pool = await asyncpg.create_pool(
@@ -764,11 +790,20 @@ async def init_pool() -> asyncpg.Pool:
         async with primary_pool.acquire() as conn, conn.transaction():
             await conn.execute(SCHEMA_SQL)
             await conn.execute(_render_migrate_sql())
-            cleared_heads = await clear_stale_role_mail_heads(conn)
+        try:
+            async with primary_pool.acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '250ms'")
+                cleared, deferred = await reconcile_role_mail_heads(conn)
+        except asyncpg.LockNotAvailableError:
+            logger.warning("Role mail reconciliation deferred because its table was locked")
+        else:
+            logger.info(
+                "Role mail reconciliation cleared %d stale seat claimant heads and deferred %d",
+                cleared, deferred,
+            )
     except BaseException:
         await primary_pool.close()
         raise
-    logger.info("Role mail reconciliation cleared %d stale seat claimant heads", cleared_heads)
     pool = primary_pool
     async with primary_pool.acquire() as conn:
         for name, status in (await role_mail_index_status(conn)).items():

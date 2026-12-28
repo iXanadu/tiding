@@ -583,3 +583,44 @@ async def test_sender_stamp_requires_current_durable_head(client, setup, db_pool
         "SELECT role_occupancy_id FROM seat_claimants WHERE project = $1 AND seat = $2",
         setup.project, other[2],
     ) is None
+
+
+async def test_boot_reconciliation_skips_locked_claimant(client, setup, db_pool, monkeypatch, caplog):
+    from server import db
+    from server.services import inbox_notify
+
+    _, _, seat, _ = await setup.grant(client, "held")
+    await db_pool.execute(
+        "UPDATE seat_claimants SET role_occupancy_id = $1 WHERE project = $2 AND seat = $3",
+        uuid4(), setup.project, seat,
+    )
+
+    reconcile = db.reconcile_role_mail_heads
+
+    async def reconcile_with_lock(conn):
+        # Acquire the competing lock at the schema/reconciliation boundary.
+        # This acquisition would wait if boot still held its DDL locks.
+        async with asyncio.timeout(1), db_pool.acquire() as locker, locker.transaction():
+            head = await locker.fetchval(
+                "SELECT role_occupancy_id FROM seat_claimants WHERE project = $1 AND seat = $2 FOR UPDATE",
+                setup.project, seat,
+            )
+            assert head is not None
+            return await reconcile(conn)
+
+    async def no_listener():
+        pass
+
+    monkeypatch.setattr(db, "reconcile_role_mail_heads", reconcile_with_lock)
+    monkeypatch.setattr(inbox_notify, "start_listener", no_listener)
+    monkeypatch.setattr(db, "pool", db_pool)
+    with caplog.at_level("INFO", logger="server.db"):
+        started = await asyncio.wait_for(db.init_pool(), timeout=10)
+    try:
+        assert "Role mail reconciliation cleared 0 stale seat claimant heads and deferred 1" in caplog.text
+        async with db_pool.acquire() as conn, conn.transaction():
+            assert await reconcile(conn) == (1, 0)
+            assert await reconcile(conn) == (0, 0)
+    finally:
+        db.pool = db_pool
+        await started.close()
