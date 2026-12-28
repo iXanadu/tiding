@@ -143,6 +143,8 @@ async def terminate(process):
 class App:
     def __init__(self, db, port, directory):
         self.directory = directory
+        self.seats_dir = directory / "seats"
+        self.seats_dir.mkdir(mode=0o700)
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.token = "engram_" + secrets.token_urlsafe(32)
@@ -214,6 +216,7 @@ class App:
         return environment(
             PYTHONPATH=str(tree / "integrations/claude-code/src"),
             MEMORY_API_URL=self.url, ENGRAM_STANDBY_API_URL="", PYTHONUNBUFFERED="1",
+            ENGRAM_SEATS_DIR=str(self.seats_dir),
         )
 
     async def bridge(self, tree, token, method, **fields):

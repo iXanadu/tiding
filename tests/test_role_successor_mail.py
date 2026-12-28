@@ -284,17 +284,51 @@ async def test_unassigned_claim_has_no_role(client, setup):
 
 
 def bridge_python():
-    if importlib.util.find_spec("mcp") is not None:
-        return sys.executable
+    failures = []
+    candidates = []
     pyenv = shutil.which("pyenv")
     if pyenv:
-        result = subprocess.run(
-            [pyenv, "which", "python"], env={**os.environ, "PYENV_VERSION": "cc-memory-3.12"},
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
-    pytest.skip("The bridge test requires the MCP dependencies or the cc-memory-3.12 pyenv.")
+        try:
+            result = subprocess.run(
+                [pyenv, "which", "python"], env={**os.environ, "PYENV_VERSION": "cc-memory-3.12"},
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            failures.append("could not resolve cc-memory-3.12")
+        else:
+            if result.returncode == 0 and result.stdout.strip():
+                candidates.append(("cc-memory-3.12", result.stdout.strip()))
+            else:
+                failures.append("cc-memory-3.12 is unavailable")
+    else:
+        failures.append("pyenv is unavailable")
+
+    candidates.append(("current interpreter", sys.executable))
+    for label, python in candidates:
+        try:
+            probe = subprocess.run(
+                [python, "-I", "-c", "import mcp; from mcp.server.mcpserver import MCPServer"],
+                env={"PATH": os.environ.get("PATH", os.defpath)}, capture_output=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            failures.append(f"could not probe {label}")
+            continue
+        if probe.returncode == 0:
+            return python
+        failures.append(f"{label} cannot import the bridge's MCP package")
+
+    reason = "Live MCP test requires a working bridge interpreter. " + ", ".join(failures)
+    if os.environ.get("CI", "").strip().lower() not in {"", "0", "false", "no"}:
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
+async def test_bridge_interpreter_probe_is_required_in_ci(monkeypatch):
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 1))
+    with pytest.raises(pytest.fail.Exception, match="current interpreter cannot import"):
+        bridge_python()
 
 
 async def test_local_http_transcript(setup, db_pool, tmp_path):
