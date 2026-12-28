@@ -4,7 +4,7 @@ import re
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from pathlib import Path
+from importlib.resources import files
 import asyncpg
 from pgvector.asyncpg import register_vector
 
@@ -55,9 +55,8 @@ CREATE TABLE IF NOT EXISTS memories (
     UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)
 );
 
--- Memories indexes are out of band: scripts/memories-indexes.sql
--- (CREATE INDEX CONCURRENTLY). Startup verifies them and builds
--- concurrently only when the table is empty.
+-- Memories indexes are out of band (server/memories_indexes.sql).
+-- Startup only verifies. scripts/memories-indexes.py builds and repairs.
 
 -- Durable claimant of a flat inbox address. Active seat rows may be deleted
 -- at release or renamed, but mail can still be addressed to the old seat.
@@ -684,16 +683,21 @@ END $$;
 
 
 ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupancy")
-MEMORIES_INDEX_SQL = Path(__file__).resolve().parents[1] / "scripts" / "memories-indexes.sql"
 _CREATE_MEMORIES_INDEX = re.compile(
     r"CREATE INDEX CONCURRENTLY IF NOT EXISTS ([A-Za-z_][A-Za-z0-9_]*)\b",
     re.I,
 )
+# Session-level lock: concurrent operator runs serialize (not a transaction).
+MEMORIES_INDEX_LOCK = (87201401, 1)
+
+
+def memories_index_sql_text() -> str:
+    return files("server").joinpath("memories_indexes.sql").read_text(encoding="utf-8")
 
 
 def memories_index_ddl() -> tuple[tuple[str, str], ...]:
     stripped = "\n".join(
-        line.split("--", 1)[0] for line in MEMORIES_INDEX_SQL.read_text().splitlines()
+        line.split("--", 1)[0] for line in memories_index_sql_text().splitlines()
     )
     statements = []
     for part in stripped.split(";"):
@@ -702,30 +706,118 @@ def memories_index_ddl() -> tuple[tuple[str, str], ...]:
             continue
         match = _CREATE_MEMORIES_INDEX.match(stmt)
         if not match:
-            raise ValueError(f"unexpected statement in memories-indexes.sql: {stmt}")
+            raise ValueError(f"unexpected statement in memories_indexes.sql: {stmt}")
         statements.append((match.group(1), stmt))
     if not statements:
-        raise ValueError("memories-indexes.sql has no CREATE INDEX statements")
+        raise ValueError("memories_indexes.sql has no CREATE INDEX statements")
     return tuple(statements)
 
 
 MEMORIES_INDEXES = tuple(name for name, _ in memories_index_ddl())
 
 
-async def index_status(conn, names: Sequence[str]) -> dict[str, str]:
+def normalize_indexdef(sql: str) -> str:
+    """Compare pg_get_indexdef with the canonical CREATE statement."""
+    s = re.sub(r"--[^\n]*", " ", sql).strip().rstrip(";")
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(
+        r"(?i)CREATE(?:\s+UNIQUE)?\s+INDEX(?:\s+CONCURRENTLY)?(?:\s+IF\s+NOT\s+EXISTS)?",
+        lambda m: "CREATE UNIQUE INDEX" if re.search(r"(?i)UNIQUE", m.group(0)) else "CREATE INDEX",
+        s,
+        count=1,
+    )
+    s = re.sub(r"(?i)\bON\s+public\.", "ON ", s)
+    s = re.sub(r"(?i)\bUSING\s+btree\s+", "", s)
+    s = re.sub(r"::[A-Za-z_]\w*", "", s)
+    s = re.sub(r"'(\d+)'", r"\1", s)
+    s = re.sub(r"\s*->>\s*", "->>", s)
+    s = re.sub(r"\s*->\s*", "->", s)
+    s = re.sub(
+        r"(?i)\bIN\s*\(([^)]*)\)",
+        lambda m: f"= ANY (ARRAY[{m.group(1).strip()}])",
+        s,
+    )
+    if (match := re.search(r"(?i)^(.*?)\s+WHERE\s+(.*)$", s)):
+        s = f"{match.group(1)} WHERE {_normalize_where(match.group(2))}"
+    s = re.sub(r"\s+", " ", s)
+    while True:
+        nxt = re.sub(r"\(\(([^()]+)\)\)", r"(\1)", s)
+        if nxt == s:
+            break
+        s = nxt
+    return s.lower().strip()
+
+
+def _unwrap_parens(expr: str) -> str:
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        wrapped = True
+        for i, char in enumerate(expr):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and i != len(expr) - 1:
+                    wrapped = False
+                    break
+        if not wrapped:
+            break
+        expr = expr[1:-1].strip()
+    return expr
+
+
+def _split_top(expr: str, op: str) -> list[str]:
+    parts = []
+    depth = 0
+    last = 0
+    needle = f" {op} "
+    i = 0
+    upper = expr.upper()
+    while i < len(expr):
+        char = expr[i]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0 and upper.startswith(needle.upper(), i):
+            parts.append(expr[last:i].strip())
+            i += len(needle)
+            last = i
+            continue
+        i += 1
+    parts.append(expr[last:].strip())
+    return parts
+
+
+def _normalize_where(where: str) -> str:
+    return " AND ".join(_unwrap_parens(part) for part in _split_top(_unwrap_parens(where), "AND"))
+
+
+async def index_status(
+    conn, names: Sequence[str], *, canonical: dict[str, str] | None = None,
+) -> dict[str, str]:
     names = tuple(names)
     if not names:
         return {}
     rows = await conn.fetch(
         """
-        SELECT c.relname, i.indisvalid
+        SELECT c.relname, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef
         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
         WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
         """,
         list(names),
     )
     status = dict.fromkeys(names, "missing")
-    status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
+    for row in rows:
+        if not row["indisvalid"]:
+            status[row["relname"]] = "invalid"
+            continue
+        expected = (canonical or {}).get(row["relname"])
+        if expected is not None and normalize_indexdef(row["indexdef"]) != normalize_indexdef(expected):
+            status[row["relname"]] = "mismatch"
+        else:
+            status[row["relname"]] = "valid"
     return status
 
 
@@ -734,7 +826,7 @@ async def role_mail_index_status(conn) -> dict[str, str]:
 
 
 async def memories_index_status(conn) -> dict[str, str]:
-    return await index_status(conn, MEMORIES_INDEXES)
+    return await index_status(conn, MEMORIES_INDEXES, canonical=dict(memories_index_ddl()))
 
 
 class MemoriesIndexError(RuntimeError):
@@ -742,37 +834,38 @@ class MemoriesIndexError(RuntimeError):
 
 
 async def apply_memories_indexes(conn) -> None:
-    """CREATE INDEX CONCURRENTLY from the operator SQL. Drop invalid, retry once."""
+    """CREATE INDEX CONCURRENTLY from the packaged SQL. Drop invalid/mismatch, retry once."""
     if conn.is_in_transaction():
         raise MemoriesIndexError("CREATE INDEX CONCURRENTLY cannot run in a transaction")
-    for name, ddl in memories_index_ddl():
-        last_error = None
-        for _attempt in range(2):
-            state = (await index_status(conn, (name,)))[name]
-            if state == "valid":
-                break
-            if state == "invalid":
-                await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
-            try:
-                await conn.execute(ddl)
-            except Exception as exc:
-                last_error = exc
-                continue
-            state = (await index_status(conn, (name,)))[name]
-            if state == "valid":
-                break
-            last_error = MemoriesIndexError(f"{name} is {state}")
-        else:
-            raise MemoriesIndexError(
-                f"memories index {name} is not valid after retry"
-            ) from last_error
+    await conn.fetchval("SELECT pg_advisory_lock($1, $2)", *MEMORIES_INDEX_LOCK)
+    try:
+        for name, ddl in memories_index_ddl():
+            last_error = None
+            for _attempt in range(2):
+                state = (await memories_index_status(conn))[name]
+                if state == "valid":
+                    break
+                if state in ("invalid", "mismatch"):
+                    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+                try:
+                    await conn.execute(ddl)
+                except Exception as exc:
+                    last_error = exc
+                    continue
+                state = (await memories_index_status(conn))[name]
+                if state == "valid":
+                    break
+                last_error = MemoriesIndexError(f"{name} is {state}")
+            else:
+                raise MemoriesIndexError(
+                    f"memories index {name} is not valid after retry"
+                ) from last_error
+    finally:
+        await conn.fetchval("SELECT pg_advisory_unlock($1, $2)", *MEMORIES_INDEX_LOCK)
 
 
 async def verify_memories_indexes(conn) -> dict[str, str]:
-    """Startup: build concurrently only on an empty memories table; otherwise verify."""
-    empty = await conn.fetchval("SELECT NOT EXISTS (SELECT 1 FROM memories)")
-    if empty:
-        await apply_memories_indexes(conn)
+    """Startup: verify only. Never CREATE or DROP memories indexes."""
     status = await memories_index_status(conn)
     for name, state in status.items():
         if state != "valid":

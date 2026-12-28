@@ -31,6 +31,8 @@ services:
 
   engram:
     build: .
+    # Operator index build once the DB is up; idempotent on later starts.
+    command: ["sh", "-c", "python /app/scripts/memories-indexes.py && python -m server"]
     depends_on:
       postgres:
         condition: service_healthy

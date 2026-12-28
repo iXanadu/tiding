@@ -27,7 +27,10 @@ RUN useradd -u 10001 -m engram && mkdir -p /home/engram/.cache/huggingface \
     && chown -R engram /home/engram/.cache
 ENV HF_HOME=/home/engram/.cache/huggingface
 COPY scripts/health_usable.py /app/scripts/health_usable.py
-COPY scripts/memories-indexes.sql /app/scripts/memories-indexes.sql
+# Memories indexes are not created at server startup. Once per fresh
+# database, after Postgres is up: python /app/scripts/memories-indexes.py
+# (the only supported operator; raw psql of the packaged SQL is unsupported).
+COPY scripts/memories-indexes.py /app/scripts/memories-indexes.py
 USER engram
 
 # Use the same readiness probe as native deployments.

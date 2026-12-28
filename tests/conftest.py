@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from acceptance._pg_guard import pg_port_error
 import server
 from server.config import settings
-from server.db import init_pool, close_pool
+from server.db import apply_memories_indexes, init_pool, close_pool
 from server.embeddings import init_client, close_client
 
 # The services fixture redirects settings.db_port to the scratch instance.
@@ -165,6 +165,8 @@ async def services(db_test_target):
     settings.api_token = ""
     settings.require_auth = False
     primary = await init_pool()
+    async with primary.acquire() as conn:
+        await apply_memories_indexes(conn)
     await init_client()
 
     # Both await and async with go through _acquire. Passing asyncpg a

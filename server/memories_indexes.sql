@@ -1,9 +1,5 @@
--- Memories indexes. Autocommit only; never --single-transaction.
--- CREATE INDEX CONCURRENTLY IF NOT EXISTS.
--- Invalid indexes: DROP INDEX CONCURRENTLY, retry once, stop on a second
--- failure — run scripts/memories-indexes.py (startup uses the same apply
--- path when memories is empty). psql -f this file builds missing indexes
--- but cannot DROP CONCURRENTLY inside a DO block.
+-- Canonical memories indexes. Input to scripts/memories-indexes.py only.
+-- Unsupported: psql -f this file (no advisory lock, no mismatch repair).
 --
 -- IDLE-CPU-1: ns_scope_uid_created lets inbox/wake `created_at > cursor`
 -- walk the index instead of sorting the reader's whole inbox.

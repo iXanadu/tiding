@@ -18,6 +18,11 @@ every path from wherever the repo actually sits — it writes the service
 definition (launchd plist on macOS, systemd unit on Linux) with *your* clone's
 absolute paths. Clone to `~/code/engram`, `/srv/engram`, wherever.
 
+`install.sh` runs `scripts/memories-indexes.py` once (the only supported
+index operator: `CREATE INDEX CONCURRENTLY`, advisory lock, mismatch
+repair). Startup never builds memories indexes. Do not `psql -f` the
+packaged SQL.
+
 You'll see `/opt/srv/engram` in examples and in the static templates
 (`launchd/com.engram.plist`, `systemd/engram.service`). That is a
 **convention, not a requirement**: a stable, user-neutral path for

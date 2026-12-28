@@ -108,6 +108,13 @@ echo "Running preflight self-check..."
 (cd "$APP_DIR" && "$VENV_PYTHON" -m server.preflight) || \
     echo "NOTE: preflight reported issues above — resolve them before/at start (start.sh will gate)."
 
+echo "Applying memories indexes (CREATE INDEX CONCURRENTLY; once per install)..."
+(cd "$APP_DIR" && "$VENV_PYTHON" "$SCRIPT_DIR/memories-indexes.py") || {
+    echo "ERROR: memories indexes failed. Re-run: $VENV_PYTHON $SCRIPT_DIR/memories-indexes.py"
+    echo "       Raw psql of the SQL resource is unsupported."
+    exit 1
+}
+
 # NOTE: engram's installer deliberately does NOT touch ~/.claude/CLAUDE.md or
 # any other provider-global agent config. Wiring engram into an agent's global
 # instructions is the operator's call — see docs/getting-started.md and

@@ -176,7 +176,7 @@ Set `ENGRAM_WARN_UNAUTHED=true` to log warnings for unauthenticated requests wit
 ```bash
 git clone https://github.com/iXanadu/tiding.git && cd tiding
 ./scripts/bootstrap-db.sh    # installs PostgreSQL 17 + pgvector (brew), creates the DB
-./scripts/install.sh         # python env, deps, .env, boot service
+./scripts/install.sh         # python env, deps, .env, memories indexes, boot service
 python3 scripts/health_usable.py http://localhost:8920/health
 ```
 
@@ -714,7 +714,7 @@ Any HTTP client can use engram. See [integrations/README.md](integrations/README
 Scripts for running engram as a system service:
 
 ```bash
-./scripts/install.sh    # Set up pyenv, deps, and launchd/systemd service
+./scripts/install.sh    # Set up pyenv, deps, memories indexes, launchd/systemd service
 ./scripts/start.sh      # Start the service
 ./scripts/stop.sh       # Stop the service
 ./scripts/restart.sh    # Restart the service

@@ -15,7 +15,7 @@
       "measured_at": "2026-11-16"
     },
     "install_commands": {
-      "display": "git clone https://github.com/iXanadu/tiding.git && cd tiding\n./scripts/bootstrap-db.sh    # installs PostgreSQL 17 + pgvector (brew), creates the DB\n./scripts/install.sh         # python env, deps, .env, boot service\npython3 scripts/health_usable.py http://localhost:8920/health",
+      "display": "git clone https://github.com/iXanadu/tiding.git && cd tiding\n./scripts/bootstrap-db.sh    # installs PostgreSQL 17 + pgvector (brew), creates the DB\n./scripts/install.sh         # python env, deps, .env, memories indexes, boot service\npython3 scripts/health_usable.py http://localhost:8920/health",
       "source": "README.md"
     },
     "intents": {
