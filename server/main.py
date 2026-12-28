@@ -8,7 +8,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server.auth import PrincipalAuthMiddleware
@@ -305,21 +305,26 @@ app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts_list()
 )
 
-# OBS-REQLOG-1: added after TrustedHost so it still sees requests that never
-# reach a route (a rejected credential, a forged Host header). It is no longer
-# the outermost layer — ClientDisconnectMiddleware wraps it, so a hangup in
-# auth or standby is 499 rather than a ServerError 500. It reads request.state
-# when the response has finished, so sitting outside auth costs no principal
-# attribution.
+# Keep request logging and disconnect handling outside all other user
+# middleware so auth, standby, and rejected hosts share the same handling.
 from server.request_logging import (  # noqa: E402
-    ClientDisconnectMiddleware,
+    HTTP_DISCONNECTED_SCOPE_KEY,
     RequestLogMiddleware,
+    caused_by_client_disconnect,
 )
 
 app.add_middleware(RequestLogMiddleware)
-# CLIENT-DISCONNECT-500-1: pure-ASGI, added last so it is outermost among
-# user middleware (outside auth, standby, seat_homes, request logging).
-app.add_middleware(ClientDisconnectMiddleware)
+
+
+async def _discard_error_response(scope, receive, send):
+    """ServerErrorMiddleware still propagates the exception for traceback logging."""
+
+
+@app.exception_handler(500)
+async def server_error_response(request: Request, exc: Exception):
+    if request.scope.get(HTTP_DISCONNECTED_SCOPE_KEY):
+        return _discard_error_response
+    return PlainTextResponse("Internal Server Error", status_code=500)
 
 
 @app.exception_handler(RequestValidationError)
@@ -332,6 +337,10 @@ async def redact_validation_error(request: Request, exc: RequestValidationError)
 
 @app.exception_handler(StarletteHTTPException)
 async def report_session_ceiling(request: Request, exc: StarletteHTTPException):
+    # FastAPI wraps body-read failures in a 400 before ExceptionMiddleware
+    # handles it. Let request logging classify the original disconnect.
+    if caused_by_client_disconnect(exc):
+        raise exc
     if isinstance(exc.detail, dict) and exc.detail.get("code") == "session_key_child_ceiling":
         route = request.scope["route"]
         policy = inbox_decision(route.path, getattr(request.state, "principal", None))

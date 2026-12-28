@@ -44,7 +44,7 @@ async def test_early_wait_log(client, db_pool, monkeypatch, status):
         assert response.json()["status_code"] == status
 
 
-@pytest.mark.parametrize("outcome", ["complete", "disconnect", "broken_pipe", "raise"])
+@pytest.mark.parametrize("outcome", ["complete", "eof", "disconnect", "broken_pipe", "raise"])
 async def test_stream_log(monkeypatch, outcome):
     clock = 0
     monkeypatch.setattr(request_logging, "time", SimpleNamespace(perf_counter=lambda: clock))
@@ -78,6 +78,9 @@ async def test_stream_log(monkeypatch, outcome):
                 await send({"type": "http.response.body", "body": b"end"})
             except BrokenPipeError:
                 pass
+        if outcome == "eof":
+            # Servers may report http.disconnect after delivering the whole response.
+            assert (await receive())["type"] == "http.disconnect"
         clock += 10  # Post-response work must not count toward duration.
 
     scope = {"type": "http", "method": "GET", "path": "/stream", "headers": []}
@@ -89,7 +92,14 @@ async def test_stream_log(monkeypatch, outcome):
         await middleware(scope, receive, send)
     record.assert_awaited_once()
     row = record.await_args.kwargs
-    assert row["status"] == (500 if outcome == "raise" else 206)
+    expected_status = {
+        "complete": 206,
+        "eof": 206,
+        "disconnect": request_logging.CLIENT_CLOSED_REQUEST,
+        "broken_pipe": 206,
+        "raise": 500,
+    }
+    assert row["status"] == expected_status[outcome]
     assert row["duration_ms"] == (2000 if outcome == "raise" else 3000)
     assert [m.get("body") for m in sent] == (
-        [None, b"part", b"end"] if outcome == "complete" else [None, b"part"])
+        [None, b"part", b"end"] if outcome in {"complete", "eof"} else [None, b"part"])
