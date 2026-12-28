@@ -97,7 +97,34 @@ async def setup(client, db_pool, monkeypatch):
     case.admin = admin
     case.principal = principal
     case.launcher = launcher
-    return case
+    yield case
+
+    prefix = project + "%"
+    async with db_pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "DELETE FROM role_mail_legacy_evidence WHERE occupancy_id IN "
+            "(SELECT id FROM role_mail_occupancies WHERE project LIKE $1)", prefix,
+        )
+        await conn.execute("DELETE FROM role_mail_occupancies WHERE project LIKE $1", prefix)
+        await conn.execute(
+            """
+            DELETE FROM memories WHERE project LIKE $1
+                OR (scope = 'inbox' AND (user_id LIKE $1 OR metadata->>'from_principal' LIKE $1))
+            """,
+            prefix,
+        )
+        await conn.execute("DELETE FROM seat_claimants WHERE project LIKE $1", prefix)
+        await conn.execute("DELETE FROM seat_homes WHERE project LIKE $1", prefix)
+        await conn.execute("DELETE FROM project_aliases WHERE old_name LIKE $1 OR new_name LIKE $1", prefix)
+        await conn.execute(
+            """
+            DELETE FROM audit_log WHERE detail::jsonb->>'project' LIKE $1 OR
+                principal_id IN (SELECT id FROM principals WHERE name LIKE $1) OR
+                target_principal_id IN (SELECT id FROM principals WHERE name LIKE $1)
+            """,
+            prefix,
+        )
+        await conn.execute("DELETE FROM principals WHERE name LIKE $1", prefix)
 
 
 async def send(client, sender, recipient, subject):

@@ -117,7 +117,7 @@ CREATE INDEX IF NOT EXISTS role_mail_inbox_sent_occupancy
     ON memories (namespace, (metadata->>'sender_role_occupancy_id'))
     WHERE scope = 'inbox' AND metadata->>'sender_role_occupancy_id' IS NOT NULL;
 
-CREATE OR REPLACE FUNCTION clear_role_mail_address() RETURNS trigger
+CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     UPDATE seat_claimants h SET role_occupancy_id = NULL
@@ -127,16 +127,10 @@ BEGIN
       AND h.seat = substr(NEW.key, 6)
       AND (NEW.metadata->>'session_nonce', NEW.metadata->>'session_key', NEW.metadata->>'session_credential_id')
           IS DISTINCT FROM (o.nonce, o.session_key, o.child_id::text);
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS role_mail_address_occupant ON memories;
-CREATE TRIGGER role_mail_address_occupant AFTER INSERT OR UPDATE OF metadata ON memories
-FOR EACH ROW WHEN (NEW.scope = 'seat') EXECUTE FUNCTION clear_role_mail_address();
-
-CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
+    IF NEW.metadata->>'claimant_principal' IS NULL
+       AND NEW.metadata->>'inherited_mail_blocked' IS DISTINCT FROM 'true' THEN
+        RETURN NEW;
+    END IF;
     -- Death stamps and unchanged claim renewals have nothing to persist.
     IF TG_OP = 'UPDATE' AND
        (OLD.namespace, OLD.key, OLD.project, OLD.metadata->>'claimant_principal',
@@ -165,9 +159,7 @@ END;
 $$;
 CREATE OR REPLACE TRIGGER remember_seat_claimant
 AFTER INSERT OR UPDATE OF metadata ON memories
-FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL
-                   AND (NEW.metadata->>'claimant_principal' IS NOT NULL
-                        OR NEW.metadata->>'inherited_mail_blocked' = 'true'))
+FOR EACH ROW WHEN (NEW.scope = 'seat' AND NEW.project IS NOT NULL)
 EXECUTE FUNCTION remember_seat_claimant();
 REVOKE EXECUTE ON FUNCTION remember_seat_claimant() FROM PUBLIC;
 
