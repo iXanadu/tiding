@@ -3200,8 +3200,7 @@ async def address_register(project: str | None = None,
         # wake stream nobody owns rendered identically to a covered one.
         # Measured 2026-08-23 on a live hub-spawned Cursor seat, which read
         # `watcher beat recently` here and `NOT COVERED` on its own status
-        # line at the same instant. Freshness uses watch_claim's own expiry
-        # so this can never drift from what watch_status would say.
+        # line at the same instant. The register reports claim ownership.
         watch_rows = await conn.fetch(
             """
             SELECT substr(key, 7) AS seat,
@@ -3217,7 +3216,7 @@ async def address_register(project: str | None = None,
         )
 
     mail_by_addr = {r["user_id"]: int(r["n"]) for r in mail_rows}
-    # Same three-valued vocabulary watch_status serves, and the same meanings:
+    # Claim ownership states for the register:
     # covered = a live holder beating inside the window; expired = a holder
     # exists and has gone silent; ABSENT here = unheld, which is NOT "dead"
     # (a session may legitimately run unheld — the store can be unreachable at

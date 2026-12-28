@@ -105,8 +105,8 @@ async def test_farewell_without_successor_still_warns(client):
 async def test_send_after_reissue_does_not_report_predecessor_exit(client):
     """S1 holds X, exits, S2 claims X, send before S2 heartbeats.
 
-    The receipt must not describe S1's observed exit, and must not tell the
-    sender nobody will wake. The name has a new occupant; mail is pending.
+    The receipt describes the new occupant and queues mail until there is
+    a covered watcher for that seat.
     """
     seat = await _claim(client, S1_KEY, S1_NONCE)
     await _beat(client, seat, S1_NONCE)
@@ -127,10 +127,7 @@ async def test_send_after_reissue_does_not_report_predecessor_exit(client):
         f"got {warns!r}"
     )
     cost = payload.get("cost_warnings") or []
-    assert not any("Woke 0" in c for c in cost), (
-        "send reported no wake for a seat that already has a successor: "
-        f"{cost!r}"
-    )
+    assert cost == ["Woke 0 agents.", "queued, no reader: 1"]
 
 
 @pytest.mark.asyncio

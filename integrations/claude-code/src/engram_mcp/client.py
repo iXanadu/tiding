@@ -787,10 +787,14 @@ class MemoryClient:
         }, headers=self._provenance_headers(None))
 
     async def watch_beat(self, seat: str, nonce: str,
-                         fetched_through: str | None = None) -> dict:
-        return await self._request("POST", "/session/watch/beat", json={
-            "seat": seat, "nonce": nonce, "fetched_through": fetched_through,
-        }, headers=self._provenance_headers(None))
+                         fetched_through: str | None = None, *,
+                         reader_attached: bool | None = None,
+                         reader_observed_at: str | None = None) -> dict:
+        payload = {"seat": seat, "nonce": nonce, "fetched_through": fetched_through}
+        if reader_attached is not None:
+            payload.update(reader_attached=reader_attached, reader_observed_at=reader_observed_at)
+        return await self._request("POST", "/session/watch/beat", json=payload,
+                                   headers=self._provenance_headers(None))
 
     async def watch_release(self, seat: str, nonce: str) -> dict:
         return await self._request("POST", "/session/watch/release", json={
@@ -798,8 +802,7 @@ class MemoryClient:
         }, headers=self._provenance_headers(None))
 
     async def watch_status(self, seat: str) -> dict:
-        """Who holds the watch for ``seat`` and whether it is fresh:
-        {"state": "covered"|"expired"|"unheld", ...}. Sensing only."""
+        """Read the seat's coverage: covered, uncovered, or unknown."""
         return await self._request("GET", "/session/watch/status",
                                    params={"seat": seat},
                                    headers=self._provenance_headers(None))

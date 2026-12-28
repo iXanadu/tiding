@@ -12,7 +12,7 @@ import shutil
 import signal
 import subprocess
 import time
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -89,36 +89,28 @@ def test_orphan_sweep_duplicate_readers_warns():
     assert any("2" in line and "stale" in line.lower() for line in logs)
 
 
-@pytest.mark.parametrize("counts, expected", [
-    pytest.param((0, 0), "NOT COVERED (store says covered, 0 readers on this box's FIFO) "
-                 "— attach with Monitor (persistent) ->", id="zero-twice"),
-    pytest.param((0, 1), "COVERED (seat demo, reader attached, last beat now) — consumer:", id="reopened"),
-    pytest.param((None,), "COVERED (seat demo, reader count unavailable, last beat now) — consumer:", id="unknown"),
-    pytest.param((1,), "COVERED (seat demo, reader attached, last beat now) — consumer:", id="single"),
-    pytest.param((2,), "COVERED (2 readers — one may be stale) "
-                 "(seat demo, reader attached, last beat now) — consumer:", id="duplicate"),
+@pytest.mark.parametrize("state, count, expected", [
+    ("covered", 1, "COVERED (seat demo, reader attached at last observation, last beat now)"),
+    ("covered", 2, "COVERED (2 readers — one may be stale)"),
+    ("covered", 0, "COVERED (seat demo, reader attached at last observation, last beat now)"),
+    ("uncovered", 0, "NOT COVERED (state=uncovered)"),
+    ("unknown", 1, "UNKNOWN (reader attachment unconfirmed)"),
 ])
-async def test_wake_reader_status(monkeypatch, counts, expected):
+async def test_wake_reader_status_matches_server(monkeypatch, state, count, expected):
     fifo = "/tmp/seat.fifo"
     monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+    watch_status = AsyncMock(return_value={"state": state, "last_beat": "now"})
+    monkeypatch.setattr(srv._client, "watch_status", watch_status)
+    monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
     monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
-    monkeypatch.setattr(srv, "_refresh_watch_state", AsyncMock())
-    srv._WATCH_STATE.update(state="covered", seat="demo", last_beat="now")
-    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": fifo, "log": "/tmp/seat.log"})
-    count = Mock(side_effect=counts)
-    wait = AsyncMock()
-    monkeypatch.setattr(iw, "count_fifo_readers", count)
-    monkeypatch.setattr(srv.asyncio, "sleep", wait)
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": fifo, "log": "/tmp/seat.log", "started": True})
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: count)
 
     status = await srv.memory_status()
     line = next(line for line in status.splitlines() if "wake stream:" in line)
-    assert line == f"  wake stream: {expected} {wake_consumer_command(fifo)}  (log: /tmp/seat.log)"
-    assert count.call_args_list == [call(fifo)] * len(counts)
-    if counts[0] == 0:
-        wait.assert_awaited_once()
-        assert 0 < wait.await_args.args[0] <= 1.5
-    else:
-        wait.assert_not_awaited()
+    assert line.startswith(f"  wake stream: {expected}")
+    assert wake_consumer_command(fifo) in line
+    watch_status.assert_awaited_once_with("demo")
 
 
 def test_list_fifo_holders_sees_live_cat(tmp_path):

@@ -978,14 +978,15 @@ def test_wait_cursor_fallback_parses_mixed_iso_offsets():
     assert _wait_cursor(result) == "2026-12-14T00:00:00.5Z"
 
 
-@pytest.mark.parametrize(("progress", "expected_beats"), [
-    pytest.param(None, [45, 90, 135, 180, 225, 270, 300], id="no-ack"),
-    pytest.param(range(30, 300, 30), [], id="healthy"),
-    pytest.param([], [60, 105, 150, 195, 240, 285], id="headers-only"),
-    pytest.param([30, 60, 150], [120, 165, 210, 255], id="stall-then-late-renewal"),
+@pytest.mark.parametrize(("progress", "expected_beats", "fifo"), [
+    pytest.param(None, [45, 90, 135, 180, 225, 270, 300], False, id="no-ack"),
+    pytest.param(range(30, 300, 30), [], False, id="healthy"),
+    pytest.param(range(30, 300, 30), [0, 60, 120, 180, 240], True, id="healthy-with-reader"),
+    pytest.param([], [60, 105, 150, 195, 240, 285], False, id="headers-only"),
+    pytest.param([30, 60, 150], [120, 165, 210, 255], False, id="stall-then-late-renewal"),
 ])
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
-async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, progress, expected_beats):
+async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, progress, expected_beats, fifo):
     clock = 1000.0
     finish = asyncio.Event()
     chunks = asyncio.Queue()
@@ -1021,6 +1022,12 @@ async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, progress
         beat_times.append(clock - 1000)
         return httpx.Response(200, json={"verdict": "holder"})
 
+    if fifo:
+        monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+        monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+        monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda _: None)
+        monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+        monkeypatch.setattr(iw, "_dying_gasp", lambda _: None)
     monkeypatch.setattr(iw, "time", SimpleNamespace(monotonic=lambda: clock))
     monkeypatch.setattr(iw.asyncio, "wait", tick)
     monkeypatch.setattr(iw, "discover_session_process", lambda: None)
@@ -1040,6 +1047,28 @@ async def test_claim_beats_per_300_second_hold(respx_mock, monkeypatch, progress
     renewals = sorted([0, *(progress or []), *beat_times, 300])
     assert all(end - start < 150 for start, end in zip(renewals, renewals[1:]))
     assert beats.call_count == len(beat_times)
+    if fifo:
+        assert all(json.loads(call.request.content)["reader_attached"] is True for call in beats.calls)
+
+
+@pytest.mark.parametrize("readers", [0, 2, None])
+@respx.mock(base_url="http://localhost:8920")
+async def test_watch_beat_reports_fifo_observation(respx_mock, monkeypatch, readers):
+    state = iw._WatchClaimState("seat")
+    monkeypatch.setattr(iw, "_FIFO_PATH", "/tmp/test.fifo")
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda path: readers)
+    route = respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    client = MemoryClient()
+    try:
+        assert await state.beat(client) == "holder"
+        payload = json.loads(route.calls.last.request.content)
+        if readers is None:
+            assert "reader_attached" not in payload and "reader_observed_at" not in payload
+        else:
+            assert payload["reader_attached"] is (readers > 0)
+            assert iw._parse_ts(payload["reader_observed_at"]) is not None
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("fallback", [404, 405, "timeout"])
@@ -1119,6 +1148,7 @@ async def test_reader_loss_closes_renewing_wait(monkeypatch):
 
     state = iw._WatchClaimState("seat")
     state.held = True
+    state.next_reader_beat = iw.time.monotonic() + iw.WATCH_READER_BEAT_SECONDS
     monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
     monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda path: None)
     monkeypatch.setattr(iw, "_fifo_has_reader", lambda path: not started.is_set())

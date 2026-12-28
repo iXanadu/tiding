@@ -74,7 +74,7 @@ async def test_partial_listen_set_is_refused_not_granted(db_pool):
     assert "partial watch is not a watch" in r["reason"]
 
     # and nothing was written — the register must not show it covered
-    assert (await watch_status(seat))["state"] == "unheld"
+    assert (await watch_status(seat))["state"] == "uncovered"
 
 
 @pytest.mark.asyncio
@@ -157,24 +157,21 @@ async def test_release_is_cas_too(db_pool):
 
     ra = await watch_release(seat, na)
     assert ra["verdict"] == "not-holder", "a displaced process released the successor's claim"
-    assert (await watch_status(seat))["state"] == "covered"
+    assert (await watch_status(seat))["state"] == "unknown"
 
     rb = await watch_release(seat, nb)
     assert rb["verdict"] == "released"
-    assert (await watch_status(seat))["state"] == "unheld"
+    assert (await watch_status(seat))["state"] == "uncovered"
 
 
 @pytest.mark.asyncio
-async def test_status_is_three_valued_and_unheld_is_not_dead(db_pool):
-    """K3/I6: unheld is a state, not a verdict. A session may be running
-    UNHELD legitimately (store unreachable at arm time); the register just
-    never shows it as covered."""
+async def test_status_unknown_for_fresh_claim_and_uncovered_after_expiry(db_pool):
     seat, seat_nonce = await _granted_seat()
-    assert (await watch_status(seat))["state"] == "unheld"
+    assert (await watch_status(seat))["state"] == "uncovered"
 
     n = mint_nonce()
     await watch_claim(seat, n, "agent", "/tmp/p", _ls(seat), seat_nonce=seat_nonce)
-    assert (await watch_status(seat))["state"] == "covered"
+    assert (await watch_status(seat))["state"] == "unknown"
 
     async with db_pool.acquire() as conn:
         await conn.execute(
@@ -183,7 +180,7 @@ async def test_status_is_three_valued_and_unheld_is_not_dead(db_pool):
                WHERE key = $1""",
             f"watch/{seat}", WATCH_EXPIRY_SECONDS + 30)
     st = await watch_status(seat)
-    assert st["state"] == "expired"
+    assert st["state"] == "uncovered"
     assert st["armed_by"] == "agent"
 
 
@@ -209,7 +206,7 @@ async def test_endpoints_roundtrip(client, db_pool):
     refusal = await claim_watch()
     assert refusal["code"] == "watch_claim_unseated"
     assert "seat" in refusal["reason"]
-    assert (await watch_status(seat))["state"] == "unheld"
+    assert (await watch_status(seat))["state"] == "uncovered"
 
     grant = await seat_claim(session_key=project, project=project, provider="codex",
                              session_nonce=seat_nonce, host="host", preferred_seat=seat)
@@ -221,11 +218,11 @@ async def test_endpoints_roundtrip(client, db_pool):
     assert r2.json()["verdict"] == "holder"
 
     r3 = await client.get(f"/session/watch/status?seat={seat}")
-    assert r3.json()["state"] == "covered"
+    assert r3.json()["state"] == "unknown"
 
     r4 = await client.post("/session/watch/release", json={"seat": seat, "nonce": watch_nonce})
     assert r4.json()["verdict"] == "released"
-    assert (await client.get(f"/session/watch/status?seat={seat}")).json()["state"] == "unheld"
+    assert (await client.get(f"/session/watch/status?seat={seat}")).json()["state"] == "uncovered"
 
     assert (await claim_watch())["verdict"] == "granted"
     await seat_release(session_key=project, project=project, evidence="performed")
@@ -436,7 +433,7 @@ async def test_status_names_the_holding_sessions_key(db_pool):
         refused = await watch_claim(seat, w, "bridge", "/tmp/p", _ls(seat),
                                     seat_nonce="another-process")
         assert refused["code"] == "watch_claim_unseated"
-        assert (await watch_status(seat))["state"] == "unheld"
+        assert (await watch_status(seat))["state"] == "uncovered"
     finally:
         await watch_release(seat, w)
 
@@ -481,7 +478,7 @@ async def test_wait_renews_on_entry_and_every_refresh(client, db_pool, monkeypat
     async def tick(gen, delay):
         nonlocal clock, before_tick
         status = await watch_status(seat)
-        assert status["state"] == "covered"
+        assert status["state"] == "unknown"
         assert status["last_beat"] != before_tick
         assert delay == 30
         await _age_watch(db_pool, seat, delay)
@@ -500,7 +497,7 @@ async def test_wait_renews_on_entry_and_every_refresh(client, db_pool, monkeypat
     assert response.json()["watch_status"] == "renewed"
     assert clock == 300
     final = await watch_status(seat)
-    assert final["state"] == "covered" and final["last_beat"] != before_tick
+    assert final["state"] == "unknown" and final["last_beat"] != before_tick
 
 
 @pytest.mark.parametrize("loss", ["expired", "released", "stolen"])
@@ -607,7 +604,7 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
     assert last and initial["last_beat"] != last["last_beat"]
     assert await watch_status(seat) == last
     await _age_watch(db_pool, seat, WATCH_EXPIRY_SECONDS + 1)
-    assert (await watch_status(seat))["state"] == "expired"
+    assert (await watch_status(seat))["state"] == "uncovered"
 
 
 @pytest.mark.asyncio

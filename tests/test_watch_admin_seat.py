@@ -108,8 +108,8 @@ async def test_beat_and_release_find_the_per_host_row(clean_admin_watch):
     # a nonce never reaches another box's row
     assert (await watch_release("admin", mint_nonce()))["verdict"] == "not-holder"
     assert (await watch_release("admin", na))["verdict"] == "released"
-    assert (await watch_status("admin", host=a))["state"] == "unheld"
-    assert (await watch_status("admin", host=b))["state"] == "covered"
+    assert (await watch_status("admin", host=a))["state"] == "uncovered"
+    assert (await watch_status("admin", host=b))["state"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -132,7 +132,7 @@ async def test_prefix_row_keeps_beating_after_deploy(clean_admin_watch):
     assert (await watch_beat("admin", n))["verdict"] == "holder"
     # and status credits it to ITS box, read from its listen set
     s = await watch_status("admin", host=a)
-    assert s["state"] == "covered" and s["host"] == a
+    assert s["state"] == "unknown" and s["host"] == a
     # while another box, deferring under the old scheme, now gets its own
     b = _host()
     assert (await watch_claim("admin", mint_nonce(), "bridge", "/m",
@@ -157,14 +157,14 @@ async def test_fqdn_listen_set_status_and_claim_agree_on_short_host(clean_admin_
     ra = await watch_claim("admin", na, "bridge", "/m", ls)
     assert ra["verdict"] == "granted"
     st = await watch_status("admin", host=short)
-    assert st["state"] == "covered", (
+    assert st["state"] == "unknown", (
         f"status for short host {short!r} missed the FQDN-keyed claim "
         f"(key={ra.get('key')}): {st}"
     )
 
     rb_live = await watch_claim("admin", nb, "bridge", "/m", ls)
     assert rb_live["verdict"] == "held"
-    assert (await watch_status("admin", host=short))["state"] != "unheld", (
+    assert (await watch_status("admin", host=short))["state"] == "unknown", (
         "claim said held (a row exists) but status said unheld — different keys"
     )
 
@@ -178,12 +178,12 @@ async def test_fqdn_listen_set_status_and_claim_agree_on_short_host(clean_admin_
         )
     st_exp = await watch_status("admin", host=short)
     rb = await watch_claim("admin", nb, "bridge", "/m", ls)
-    assert st_exp["state"] in ("expired", "unheld"), st_exp
+    assert st_exp["state"] == "uncovered", st_exp
     assert rb["verdict"] == "granted", (
         f"after expiry status={st_exp['state']} but claim={rb.get('verdict')} "
         f"(must grant when nobody live holds this box)"
     )
-    assert (await watch_status("admin", host=short))["state"] == "covered"
+    assert (await watch_status("admin", host=short))["state"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -207,16 +207,18 @@ async def test_legacy_fqdn_claim_row_is_same_box_not_a_second_holder(clean_admin
             json.dumps(md))
     r = await watch_claim("admin", mint_nonce(), "bridge", "/m", ls)
     assert r["verdict"] == "held", r
-    assert (await watch_status("admin", host=short))["state"] == "covered"
+    assert (await watch_status("admin", host=short))["state"] == "unknown"
 
 
 @pytest.mark.asyncio
 async def test_status_never_lends_another_boxs_coverage(clean_admin_watch):
     """WAKE-STATUS-1's admin half: one box read COVERED off another box's claim."""
     a, b = _host(), _host()
-    await watch_claim("admin", mint_nonce(), "bridge", "/m", _admin_ls(a))
+    nonce = mint_nonce()
+    await watch_claim("admin", nonce, "bridge", "/m", _admin_ls(a))
+    await watch_beat("admin", nonce, reader_attached=True)
     s = await watch_status("admin", host=b)
-    assert s["state"] == "unheld"
+    assert s["state"] == "uncovered"
     assert s["held_elsewhere"] == [a]
     assert (await watch_status("admin", host=a))["state"] == "covered"
     # an old caller with no host gets the pre-fix fleet-wide answer

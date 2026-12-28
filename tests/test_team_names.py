@@ -225,7 +225,7 @@ async def test_assistant_signal_send_and_reply(client, db_pool, mailboxes, monke
 
         monkeypatch.setattr(settings, "assistant_principals", bot)
         sent = await post(client, "send", headers["reader"], to=lead, body="Action", intent="action")
-        assert sent["cost_warnings"] == [f"Woke 1 agent: {bot} (relay)."]
+        assert sent["cost_warnings"] == ["Woke 0 agents.", f"Assistant relay: {bot}."]
         assert "mail relay wakes assistants" in sent["guidance"]
 
         fyi = await post(client, "send", headers["reader"], to=bot, body="FYI", intent="fyi")
@@ -234,7 +234,7 @@ async def test_assistant_signal_send_and_reply(client, db_pool, mailboxes, monke
         parent = await post(client, "send", headers["bot"], to=reader, body="Question")
         reply = await post(client, "send", headers["reader"], to=bot, body="Answer",
                            in_reply_to=parent["id"], intent="action")
-        assert reply["cost_warnings"] == [f"Woke 1 agent: {bot} (relay)."]
+        assert reply["cost_warnings"] == ["Woke 0 agents.", f"Assistant relay: {bot}."]
 
         await revoke_signal(bot)
         revoked = await post(client, "send", headers["reader"], to=bot, body="Action", intent="action")

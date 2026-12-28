@@ -127,6 +127,7 @@ def _auth_error_code(e: Exception) -> int | None:
 HELD_WAIT_TIMEOUT_SECONDS = 300.0
 # Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
 WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
+WATCH_READER_BEAT_SECONDS = 60.0  # inside the server's 150s reader freshness window
 # server WATCHER_STALE_AFTER_SECONDS = 300; keep ≥3× slack.
 WATCHER_PRESENCE_EVERY_SECONDS = 100.0
 
@@ -304,6 +305,8 @@ async def _held_wait_interruptible(
                     explicit_beats = True
                     await _require_watch_beat(client, claim_state)
                 next_beat = now + poll_interval
+            elif held and claim_state.reader_beat_due():
+                await _require_watch_beat(client, claim_state)
             if now >= next_presence:
                 await _beat(client, reader_identity, project_dir)
                 next_presence = now + WATCHER_PRESENCE_EVERY_SECONDS
@@ -1547,6 +1550,7 @@ class _WatchClaimState:
         # displaceable — the beating-but-mute monopoly cannot form.
         self.fetched_through: str | None = None
         self.reported_through: str | None = None
+        self.next_reader_beat = 0.0
         self.catch_up_after: str | None = None   # P4, set on a stolen grant
         self.seat_granted_at: _dt.datetime | None = None
 
@@ -1638,6 +1642,7 @@ class _WatchClaimState:
             if v == "granted":
                 self.held = True
                 self.reported_through = None
+                self.next_reader_beat = 0.0
                 global _ACTIVE_CLAIM
                 _ACTIVE_CLAIM = self
                 if r.get("stolen"):
@@ -1665,6 +1670,9 @@ class _WatchClaimState:
                   file=sys.stderr, flush=True)
             await _a.sleep(retry)
 
+    def reader_beat_due(self) -> bool:
+        return self.held and _fifo_mode() and time.monotonic() >= self.next_reader_beat
+
     async def beat(self, client) -> str:
         """One watch beat: 'holder' | 'displaced' | 'unknown'.
 
@@ -1678,8 +1686,13 @@ class _WatchClaimState:
         if self.unheld_mode:
             return "holder"  # no claim to defend; emission legitimate (K3)
         try:
-            r = await client.watch_beat(self.seat, self.nonce,
-                                        fetched_through=self.fetched_through)
+            readers = count_fifo_readers(_FIFO_PATH)
+            observed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            r = await client.watch_beat(
+                self.seat, self.nonce, fetched_through=self.fetched_through,
+                reader_attached=None if readers is None else readers > 0,
+                reader_observed_at=observed_at,
+            )
         except Exception:
             # OBS: log only the FIRST failed beat of a run, not every cycle —
             # a long outage otherwise floods the log with identical lines.
@@ -1690,6 +1703,7 @@ class _WatchClaimState:
             return "unknown"
         if r.get("verdict") == "holder":
             self.reported_through = self.fetched_through
+            self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_SECONDS
             # OBS (2026-08-21): the pause was logged but the resume never was,
             # so a log ending at the pause line read as a STUCK watcher when it
             # had recovered on the next beat and gone quiet. Say when emission
@@ -2050,23 +2064,25 @@ async def _run(args) -> int:
                     except Exception:
                         pass
                 return 0
-            # FALSE-COVERED-1: stop beating `covered` the moment the reader
-            # is gone, not at the next emit. Same path as EPIPE: block until
-            # a consumer re-attaches; the claim expires meanwhile, so status
-            # and the bridge banner tell the session to re-attach.
-            if _fifo_mode():
-                _maybe_sweep_fifo_orphans(_FIFO_PATH)
-                if not _fifo_has_reader(_FIFO_PATH):
-                    _reattach_fifo(reason="no reader on the FIFO (probe)")
             now_m = time.monotonic()
             if now_m - last_watcher_presence >= WATCHER_PRESENCE_EVERY_SECONDS:
                 await _beat(client, reader_identity, args.project_dir or None)
                 last_watcher_presence = now_m
             try:
-                # Wait renewals never report delivery. Only a successful
+                if _fifo_mode():
+                    _maybe_sweep_fifo_orphans(_FIFO_PATH)
+                    if not _fifo_has_reader(_FIFO_PATH):
+                        if claim_state is not None and claim_state.held:
+                            if await claim_state.beat(client) == "displaced":
+                                raise WatchDisplaced()
+                            claim_state.next_reader_beat = 0.0
+                        _reattach_fifo(reason="no reader on the FIFO (probe)")
+                # Wait renewals never report reader observations or delivery.
+                # Only a successful
                 # explicit beat can publish a newly emitted watermark.
                 if claim_state is not None and (
-                    not args.follow or claim_state.fetched_through != claim_state.reported_through
+                    not args.follow or claim_state.reader_beat_due()
+                    or claim_state.fetched_through != claim_state.reported_through
                 ):
                     await _require_watch_beat(client, claim_state)
                 fresh, wakes, wait_result, used_fallback = await _fetch_cycle(

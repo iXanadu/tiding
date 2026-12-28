@@ -542,7 +542,7 @@ def test_step6_bridge_owned_watcher_prose_skipped_seat_dm_wakes(
                        params={"seat": seat}, headers=_AUTH, timeout=10)
         return r.json().get("state")
     _time.sleep(2.0)
-    assert _watch_state() == "unheld", (
+    assert _watch_state() == "uncovered", (
         f"watch became {_watch_state()!r} with NO consumer attached — "
         "F4-with-extra-steps: coverage claimed for a stream nobody reads"
     )
