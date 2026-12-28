@@ -562,10 +562,19 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
     acknowledged = asyncio.Event()
     refreshed = asyncio.Event()
     body = bytearray()
+    disconnected = False
     clock = 0
     last = None
 
+    async def receive():
+        nonlocal disconnected
+        message = await incoming.get()
+        if message["type"] == "http.disconnect":
+            disconnected = True
+        return message
+
     async def send(message):
+        assert not disconnected
         if message["type"] == "http.response.start":
             assert dict(message["headers"])[b"x-watch-status"] == b"renewed"
             acknowledged.set()
@@ -592,9 +601,9 @@ async def test_disconnected_wait_stops_renewing(db_pool, monkeypatch):
     scope = {"type": "http", "method": "POST", "path": "/memory/inbox/wait",
              "query_string": b"", "headers": [(b"host", b"localhost"),
              (b"content-type", b"application/json"), (b"x-watch-ack", b"early")]}
-    await asyncio.wait_for(app(scope, incoming.get, send), 5)
-    assert body.startswith(b"\n{")
-    assert json.loads(body)["watch_status"] == "disconnected"
+    await asyncio.wait_for(app(scope, receive, send), 5)
+    assert disconnected
+    assert body == b"\n"
     assert last and initial["last_beat"] != last["last_beat"]
     assert await watch_status(seat) == last
     await _age_watch(db_pool, seat, WATCH_EXPIRY_SECONDS + 1)

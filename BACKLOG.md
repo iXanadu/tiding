@@ -687,14 +687,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   deliver mail for an email-style alias to the wrong principal. There is no
   open mail affected today. Closed by PRINCIPAL-RENAME-2 PR 2. Detail: project
   memory vuln/alias-domain-fold-misroute. · Status: OPEN · Root: inbox routing · Found: routing-impact preflight
-- **CLIENT-DISCONNECT-500-1** *(DEGRADING, found 2026-12-27)* A client that
-  hangs up while the server reads the request body (starlette ClientDisconnect,
-  raised from write_validation.checked's request.body()) is logged as an ERROR
-  with a traceback, and request_log records a 500. Seen 32 times in the prod
-  log; the latest was a /session/watch/release from an exiting client. The
-  server did nothing wrong, but the false 500s pollute error counts and
-  deploy checks. Wanted: map ClientDisconnect to 499 with one INFO line,
-  and test it. · Status: OPEN · Root: request handling · Found: deploy check
 - **INBOX-PLAN-TEST-GENERIC-1** *(DEGRADING, found 2026-12-27)* The inbox
   authz plan test (tests/test_inbox_authz_sql.py) EXPLAINs an outer prepared
   statement, so it checks the plan with literal binds even under
