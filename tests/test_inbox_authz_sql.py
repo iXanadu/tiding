@@ -112,9 +112,73 @@ async def test_keys_on_fresh_claim_advisory_lock_budget(
         assert response.status_code == 200, response.text
         assert response.json()["seat"] == seat
         # Each claim takes a project lock, a session lock, and one seat-name lock.
-        assert statements.count("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))") == 3
+        locks = [sql for sql in statements if sql.startswith(
+            ("SELECT pg_advisory_xact_lock(", "SELECT pg_advisory_lock(")
+        )]
+        assert len(locks) == 3
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1", project)
+
+
+@pytest.mark.asyncio
+async def test_candidate_lock_swap_uses_lock_names_ids(db_pool):
+    async def lock_ids(conn):
+        return await conn.fetch("""
+            SELECT classid, objid, objsubid FROM pg_locks
+            WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted
+        """)
+
+    previous, seat = "previous-candidate", "next-candidate"
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            await inbox_authz.lock_names(conn, "seat", [seat])
+            expected = await lock_ids(conn)
+            assert len(expected) == 1
+
+        await inbox_authz.lock_seat_candidate(conn, previous, None)
+        previous_ids = await lock_ids(conn)
+        assert len(previous_ids) == 1
+        assert previous_ids != expected
+        await inbox_authz.lock_seat_candidate(conn, seat, previous)
+        assert await lock_ids(conn) == expected
+
+
+@pytest.mark.asyncio
+async def test_keys_on_claim_sql_budget_with_multiple_skips(client, db_pool, monkeypatch):
+    monkeypatch.setattr(settings, "inbox_authz_mode", "off")
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    monkeypatch.setattr(settings, "lane_reservation_enabled", False)
+    project = f"sql-skip-{uuid4().hex[:12]}"
+    base = f"{project}-codex"
+    # The preferred name also occurs in the ordinary ordinal sequence.
+    preferred = f"{base}-2"
+    claim = {"project": project, "provider": "codex"}
+
+    await project_alias.refresh(force=True)
+    await address_roles.refresh(force=True)
+    try:
+        response = await client.post("/session/claim", json={
+            **claim, "session_key": "base-holder", "session_nonce": "base-holder",
+        })
+        assert response.is_success, response.text
+        assert response.json()["seat"] == base
+        response = await client.post("/memory/send", json={"to": preferred, "body": "Park this name"})
+        assert response.is_success, response.text
+        with record_statements(monkeypatch) as statements:
+            response = await client.post("/session/claim", json={
+                **claim, "session_key": "new-slot", "session_nonce": "new-nonce",
+                "preferred_seat": preferred, "runtime_seat": True,
+            })
+        assert response.is_success, response.text
+        assert response.json()["seat"] == f"{base}-3"
+        assert "mail" in response.json()["warning"]
+        assert len(statements) <= 21, statements  # 68876d1 issued 21.
+        assert not any(sql.startswith("SAVEPOINT") for sql in statements)
+    finally:
+        await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",
+                              project, preferred)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", project)
 
 
 @pytest.mark.asyncio
@@ -307,5 +371,43 @@ async def test_held_addresses_probes_durable_seat_indexes(db_pool, monkeypatch):
                     assert scan["Node Type"] in ("Index Scan", "Index Only Scan", "Bitmap Heap Scan"), (
                         mode, scan,
                     )
+        finally:
+            await txn.rollback()
+
+
+@pytest.mark.asyncio
+async def test_seat_candidate_root_recheck_uses_index(db_pool):
+    from server.services.session_registry import (
+        PRESENCE_SCOPE,
+        SEAT_NAMESPACE,
+        SEAT_USER_ID,
+        _LOCKED_CANDIDATE_FACTS,
+    )
+
+    async with db_pool.acquire() as conn:
+        txn = conn.transaction()
+        await txn.start()
+        try:
+            await conn.execute("""
+                INSERT INTO memories (namespace, key, value, scope, user_id, project)
+                SELECT $1, 'project/plan-root-' || n, '', 'project-root', 'global', 'plan-root-' || n
+                FROM generate_series(1, 20000) n
+            """, SEAT_NAMESPACE)
+            await conn.execute("ANALYZE memories")
+            for mode in ("force_custom_plan", "force_generic_plan"):
+                await conn.execute("SELECT set_config('plan_cache_mode', $1, true)", mode)
+                stmt = await conn.prepare("EXPLAIN (FORMAT JSON) " + _LOCKED_CANDIDATE_FACTS)
+                plan = await stmt.fetchval(
+                    SEAT_NAMESPACE, "plan-probe", SEAT_USER_ID, "plan-root-1",
+                    PRESENCE_SCOPE, settings.primary_namespace, "inbox", "open", True,
+                )
+                pending = [json.loads(plan)[0]["Plan"]]
+                used_indexes = set()
+                while pending:
+                    node = pending.pop()
+                    pending.extend(node.get("Plans", ()))
+                    if "Index Name" in node:
+                        used_indexes.add(node["Index Name"])
+                assert "idx_memories_seat_project" in used_indexes, (mode, plan)
         finally:
             await txn.rollback()

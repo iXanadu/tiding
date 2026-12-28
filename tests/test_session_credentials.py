@@ -1,4 +1,5 @@
 import asyncio
+import asyncio
 import json
 import logging
 import re
@@ -429,7 +430,7 @@ async def test_bound_child_assignment_refresh_cannot_move_seat(harness):
     assert refreshed.json()["seat"] == (await harness.row(child))["bound_seat"] == "sample-test-2"
 
 
-async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, client, db_pool):
+async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, client, db_pool, monkeypatch):
     """TOKEN-BIND-SUPERSEDE-1: a launcher slot key names the slot, not a launch.
 
     A dead bound row must not pin the next parent-key claim to that seat.
@@ -449,10 +450,35 @@ async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, clie
         """,
         harness.project,
     )
+    child_id = (await harness.row(old_child))["id"]
+    events = []
+    prelock = session_registry._prelock_occupancy_children
+    lock_names = session_registry.lock_names
+    claim_rows = session_registry._claim_rows
+
+    async def record_prelock(conn, ids):
+        assert child_id in ids
+        await prelock(conn, ids)
+        events.append("child")
+
+    async def record_seat(conn, kind, names):
+        if kind == "seat":
+            events.append("seat")
+        await lock_names(conn, kind, names)
+
+    async def record_occupancy(conn, *args, **kwargs):
+        if kwargs.get("lock"):
+            events.append("occupancy")
+        return await claim_rows(conn, *args, **kwargs)
+
+    monkeypatch.setattr(session_registry, "_prelock_occupancy_children", record_prelock)
+    monkeypatch.setattr(session_registry, "lock_names", record_seat)
+    monkeypatch.setattr(session_registry, "_claim_rows", record_occupancy)
     launched = await harness.claim(
         machine, assigned_by="launcher", preferred_seat=new_seat, session_nonce="epoch-two",
     )
     assert launched.status_code == 200, launched.text
+    assert events[:3] == ["child", "seat", "occupancy"]
     assert launched.json()["seat"] == new_seat
     assert await _slot_binding(db_pool, harness.project, old_seat) is None
     assert await _seat_row(db_pool, harness.project, old_seat)
@@ -466,6 +492,81 @@ async def test_parent_relaunch_supersedes_dead_bound_assigned_seat(harness, clie
         "SELECT count(*) FROM principal_keys WHERE principal_id = $1 AND kind = 'session' AND active",
         principal["id"],
     ) == 1
+
+
+async def test_concurrent_same_key_and_nonce_claims_share_one_projection(harness, db_pool):
+    _, machine = await harness.create_principal("parent")
+    seat = f"{harness.project}-test-2"
+    responses = await asyncio.gather(*(
+        harness.claim(machine, assigned_by="launcher", preferred_seat=seat)
+        for _ in range(8)
+    ))
+    for response in responses:
+        assert response.status_code == 200, response.text
+        assert response.json()["seat"] == seat
+
+    projections = await db_pool.fetch(
+        """
+        SELECT key, metadata->>'session_key' AS slot, metadata->>'session_nonce' AS nonce
+        FROM memories WHERE scope = 'seat' AND project = $1
+        """,
+        harness.project,
+    )
+    assert [tuple(row) for row in projections] == [(f"seat/{seat}", "test-slot", "epoch-one")]
+
+
+@pytest.mark.parametrize("assigned", [True, False], ids=["assigned", "allocator"])
+async def test_cross_slot_takeover_prelocks_displaced_child(harness, db_pool, monkeypatch, assigned):
+    _, machine = await harness.create_principal("parent")
+    seat = f"{harness.project}-codex-2"
+    first = await harness.claim(machine, assigned_by="launcher", preferred_seat=seat)
+    assert first.status_code == 200, first.text
+    child = first.json()["raw_token"]
+    child_id = (await harness.row(child))["id"]
+    await db_pool.execute(
+        """
+        UPDATE memories SET last_used_at = now() - interval '10 days'
+        WHERE scope = 'seat' AND project = $1 AND key = $2
+        """,
+        harness.project, f"seat/{seat}",
+    )
+    events = []
+    fetch = asyncpg.Connection.fetch
+    fetchrow = asyncpg.Connection.fetchrow
+    execute = asyncpg.Connection.execute
+
+    async def record_fetch(conn, sql, *args, **kwargs):
+        result = await fetch(conn, sql, *args, **kwargs)
+        if "FROM principal_keys" in sql and "ORDER BY id FOR NO KEY UPDATE" in sql:
+            assert child_id in args[0]
+            assert any(row["id"] == child_id for row in result)
+            events.append("child")
+        return result
+
+    async def record_execute(conn, sql, *args, **kwargs):
+        if ("pg_advisory_xact_lock(" in sql or "pg_advisory_lock(" in sql) and (
+            args == (f"inbox-authz:seat:{seat}",)
+        ):
+            events.append("seat")
+        return await execute(conn, sql, *args, **kwargs)
+
+    async def record_fetchrow(conn, sql, *args, **kwargs):
+        if "UPDATE memories" in sql and "RETURNING key" in sql:
+            events.append("occupancy")
+        return await fetchrow(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", record_fetch)
+    monkeypatch.setattr(asyncpg.Connection, "execute", record_execute)
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", record_fetchrow)
+    successor = await harness.claim(
+        machine, session_key="different-slot", session_nonce="epoch-two",
+        assigned_by="launcher" if assigned else None, preferred_seat=seat,
+    )
+    assert successor.status_code == 200, successor.text
+    assert successor.json()["seat"] == seat
+    assert events == ["child", "seat", "occupancy"]
+    assert not (await harness.row(child))["active"]
+    assert (await harness.row(successor.json()["raw_token"]))["bound_session_key"] == "different-slot"
 
 
 async def _age_slot(db_pool, project):
@@ -695,6 +796,8 @@ async def test_supersede_keeps_predecessor_nonce_past_history_cap(
 async def test_unassigned_allocation_serializes_with_supersede(
     harness, db_pool, monkeypatch, selective_rollout,
 ):
+    from server.services import inbox_authz
+
     parent, machine = await harness.create_principal("parent")
     _, other = await harness.create_principal("other")
     monkeypatch.setattr(settings, "session_keys_scope", parent["name"] if selective_rollout else "")
@@ -713,18 +816,19 @@ async def test_unassigned_allocation_serializes_with_supersede(
     allocator = None
     supersede = None
 
-    async def observe_lock(conn, kind, names):
+    async def observe_lock(conn, kind, names, **kwargs):
         watches_destination = kind == "seat" and new_seat in names
         allocator_lock = watches_destination and supersede is None
         if watches_destination and not allocator_lock and not supersede_pid.done():
             supersede_pid.set_result(conn.get_server_pid())
-        await lock_names(conn, kind, names)
+        await lock_names(conn, kind, names, **kwargs)
         if allocator_lock:
             assert conn.is_in_transaction()
             allocator_pid.set_result(conn.get_server_pid())
             await release_allocator.wait()
 
     monkeypatch.setattr(session_registry, "lock_names", observe_lock)
+    monkeypatch.setattr(inbox_authz, "lock_names", observe_lock)
     allocator = asyncio.create_task(harness.claim(
         other, project=f"{harness.project}-other", session_key="other-slot", preferred_seat=new_seat,
     ))
@@ -2155,3 +2259,117 @@ async def test_session_refusal_log_omits_generated_value_plus_allowed_char(
     assert value not in text
     assert entropy not in text
     assert "project=<omitted>" in text
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_claim_discovers_candidates_before_project_slot_and_key_locks(
+    harness, monkeypatch, assigned,
+):
+    principal, machine = await harness.create_principal("lock-order")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    preferred = f"{harness.project}-test-2"
+    events = []
+    discover = session_registry._discover_allocation
+    lock_project = session_credentials.lock_project
+    lock_names = session_registry.lock_names
+    lock_principal = session_credentials.lock_principal
+
+    async def record_discovery(conn, candidates, *args, **kwargs):
+        assert not conn.is_in_transaction()
+        result = await discover(conn, candidates, *args, **kwargs)
+        events.append(("discovered", candidates))
+        return result
+
+    async def record_project(conn, project):
+        events.append(("project", project))
+        return await lock_project(conn, project)
+
+    async def record_names(conn, kind, names):
+        if kind == "session":
+            events.append(("slot", tuple(names)))
+        return await lock_names(conn, kind, names)
+
+    async def record_key(conn, *args):
+        events.append(("key", None))
+        return await lock_principal(conn, *args)
+
+    monkeypatch.setattr(session_registry, "_discover_allocation", record_discovery)
+    monkeypatch.setattr(session_credentials, "lock_project", record_project)
+    monkeypatch.setattr(session_registry, "lock_names", record_names)
+    monkeypatch.setattr(session_credentials, "lock_principal", record_key)
+    options = {"assigned_by": "launcher"} if assigned else {}
+    result = await harness.claim(machine, preferred_seat=preferred, **options)
+    assert result.status_code == 200, result.text
+    assert result.json()["seat"] == preferred
+    assert [event[0] for event in events] == ["discovered", "project", "slot", "key"]
+    candidates = events[0][1]
+    assert candidates[0] == preferred
+    if assigned:
+        assert candidates == (preferred,)
+    else:
+        assert f"{harness.project}-test-3" in candidates
+
+
+async def test_claim_discovers_fallbacks_while_mint_holds_project_lock(harness, monkeypatch):
+    principal, machine = await harness.create_principal("mint-race")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    lock_project = session_credentials.lock_project
+    discover = session_registry._discover_allocation
+    mint_locked = asyncio.Event()
+    discovery_done = asyncio.Event()
+    release_mint = asyncio.Event()
+
+    async def hold_mint_lock(conn, project):
+        await lock_project(conn, project)
+        if not mint_locked.is_set():
+            mint_locked.set()
+            await release_mint.wait()
+
+    async def identify_discovery(conn, candidates, *args, **kwargs):
+        snapshot = await discover(conn, candidates, *args, **kwargs)
+        assert not conn.is_in_transaction()
+        assert len(candidates) > 1
+        discovery_done.set()
+        return snapshot
+
+    monkeypatch.setattr(session_credentials, "lock_project", hold_mint_lock)
+    monkeypatch.setattr(session_registry, "_discover_allocation", identify_discovery)
+    issuer = asyncio.create_task(harness.post("credentials", machine, session_nonce="launch"))
+    claimant = None
+    try:
+        await asyncio.wait_for(mint_locked.wait(), timeout=3)
+        claimant = asyncio.create_task(harness.claim(machine, session_nonce="launch"))
+        await asyncio.wait_for(discovery_done.wait(), timeout=3)
+        assert not claimant.done()
+        release_mint.set()
+        minted, claimed = await asyncio.wait_for(asyncio.gather(issuer, claimant), timeout=3)
+        assert minted.status_code == claimed.status_code == 200, (minted.text, claimed.text)
+        assert claimed.json()["seat"]
+        assert claimed.json()["raw_token"] != minted.json()["raw_token"]
+        stale = await harness.row(minted.json()["raw_token"])
+        assert not stale["active"]
+    finally:
+        release_mint.set()
+        for task in (issuer, claimant):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_bound_refresh_does_not_read_fallback_inventory(harness, monkeypatch):
+    principal, machine = await harness.create_principal("refresh-order")
+    monkeypatch.setattr(settings, "session_keys_scope", principal["name"])
+    first = await harness.claim(machine)
+    assert first.status_code == 200, first.text
+    calls = []
+    discover = session_registry._discover_allocation
+
+    async def observe_discovery(*args, **kwargs):
+        calls.append(True)
+        return await discover(*args, **kwargs)
+
+    monkeypatch.setattr(session_registry, "_discover_allocation", observe_discovery)
+    refreshed = await harness.claim(first.json()["raw_token"])
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["seat"] == first.json()["seat"]
+    assert not calls

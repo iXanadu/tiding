@@ -432,11 +432,25 @@ async def _resolve_routes(
     return holds
 
 
-async def lock_names(conn, kind: str, names) -> None:
-    """Acquire deterministic transaction locks for the specific records at issue."""
+async def lock_names(conn, kind: str, names, *, session=False, replace=None) -> None:
+    """Acquire advisory locks, optionally replacing a previous session lock."""
+    lock = "pg_advisory_lock" if session else "pg_advisory_xact_lock"
+    lock_id = "hashtextextended(${}, 0)"
+    key = "inbox-authz:{}:{}".format
     for name in sorted(set(names)):
-        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                           f"inbox-authz:{kind}:{name}")
+        if replace is None:
+            await conn.execute(f"SELECT {lock}({lock_id.format(1)})", key(kind, name))
+        else:
+            # Release the skipped candidate before waiting for the next one.
+            await conn.execute(
+                f"""
+                WITH released AS MATERIALIZED (
+                    SELECT pg_advisory_unlock({lock_id.format(2)})
+                )
+                SELECT {lock}({lock_id.format(1)}) FROM released
+                """,
+                key(kind, name), key(kind, replace),
+            )
 
 
 @asynccontextmanager
@@ -464,6 +478,14 @@ async def seat_attempt(conn, authz: Decision | None, names):
             await savepoint.commit()
         else:
             await savepoint.rollback()
+
+
+async def lock_seat_candidate(conn, seat, previous):
+    """Change the allocation probe's seat lock without retaining skipped locks."""
+    if previous != seat:
+        await lock_names(conn, "seat", [seat], session=True, replace=previous)
+    # After the final probe, the pool resets session locks when the connection
+    # is returned, after the claim transaction has committed or rolled back.
 
 
 async def session_report(policy: Decision, request, *, seat_proof=True,

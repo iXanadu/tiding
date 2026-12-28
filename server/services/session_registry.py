@@ -37,7 +37,9 @@ holes this implementation closes.
 import json
 import logging
 from contextlib import AsyncExitStack, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 from fastapi import HTTPException
 
@@ -47,7 +49,9 @@ from server.db import get_pool
 from server.models import MAX_ADDR
 from server.dependencies import check_namespace_access
 from server.services import project_alias, seat_homes, session_credentials, watch_claim
-from server.services.inbox_authz import PRINCIPAL_ADDRESSES_SQL, Decision, lock_names, seat_attempt
+from server.services.inbox_authz import (
+    PRINCIPAL_ADDRESSES_SQL, Decision, lock_names, lock_seat_candidate, seat_attempt,
+)
 from server.services.memory_service import (
     ASK_INTENTS,
     DEATH_SCOPE,
@@ -313,20 +317,19 @@ _PARKED_REASON_TEXT = {
 }
 
 
-async def _fetch_known_roots(conn) -> set[str]:
-    """Every project root the store knows — registered on the claim census
-    OR observed via seat rows (the Step-9 audit amendment: registered-only
-    would leave a root squattable exactly while its registry row waits for
-    the project's next claim). Exempt roles are not roots."""
+_KNOWN_ROOTS = """
+    namespace = $1 AND scope IN ('project-root', 'seat') AND project IS NOT NULL
+"""
+
+
+async def _fetch_known_roots(conn, candidates=None) -> set[str]:
+    """Roots include both registered projects and projects observed via seats."""
+    filters = "AND project = ANY($2::text[])" if candidates is not None else ""
+    args = (SEAT_NAMESPACE, candidates) if candidates is not None else (SEAT_NAMESPACE,)
     rows = await conn.fetch(
-        """
-        SELECT DISTINCT project FROM memories
-        WHERE namespace = $1 AND scope IN ($2, $3)
-          AND project IS NOT NULL
-        """,
-        SEAT_NAMESPACE, PROJECT_REGISTRY_SCOPE, SEAT_SCOPE,
+        f"SELECT DISTINCT project FROM memories WHERE {_KNOWN_ROOTS} {filters}", *args,
     )
-    return {r["project"] for r in rows} - SEAT_EXEMPT_IDENTITIES
+    return {row["project"] for row in rows} - SEAT_EXEMPT_IDENTITIES
 
 
 def is_reserved_lane(seat: str, project: str) -> bool:
@@ -358,6 +361,90 @@ def seat_candidates(project: str, provider: str, preferred: str | None = None):
     yield base
     for n in range(2, MAX_SEAT_ORDINAL + 1):
         yield f"{base}-{n}"
+
+
+@dataclass(frozen=True)
+class _ClaimIntent:
+    preferred: str | None
+    assigned: str | None
+    deliberate: bool
+    lane_notice: str | None
+
+    def candidate_names(self, project: str, provider: str) -> tuple[str, ...]:
+        if self.assigned is not None:
+            return (self.assigned,)
+        return tuple(seat_candidates(project, provider, self.preferred))
+
+
+def _claim_intent(project, provider, preferred, assigned_by, runtime_seat):
+    if assigned_by:
+        if not preferred or is_reserved_lane(preferred, project) or is_reserved_root(preferred, project):
+            raise ValueError("assignment requires a claimable seat")
+        return _ClaimIntent(preferred, preferred, False, None)
+    if not preferred or runtime_seat:
+        return _ClaimIntent(preferred, None, runtime_seat, None)
+    if is_reserved_lane(preferred, project):
+        notice = (
+            f"lane_reserved: {preferred!r} is a lane (immortal mailbox for "
+            f"this project's {provider} sessions), not a claimable seat; "
+            f"allocated an occupant seat instead. Mail to the lane still "
+            f"reaches this session — new bridges listen on the lane and are "
+            f"addressed at their occupant seat."
+        )
+        return _ClaimIntent(None, None, False, notice)
+    if is_reserved_root(preferred, project):
+        notice = (
+            f"root_reserved: {preferred!r} is this project's channel (the "
+            f"immortal root), not a claimable seat; allocated an occupant "
+            f"seat instead. Mail to the channel still reaches this session."
+        )
+        return _ClaimIntent(None, None, False, notice)
+    return _ClaimIntent(preferred, None, False, None)
+
+
+_NOTE_CLAIM_PROJECT = """
+    INSERT INTO memories (namespace, key, value, scope, user_id, project, last_used_at, metadata)
+    VALUES ($1, 'project/' || $2, 'project-root', 'project-root', $3, $2, NOW(),
+            jsonb_build_object('kind', 'project-root'))
+    ON CONFLICT (namespace, key, scope, user_id, project)
+      DO UPDATE SET last_used_at = NOW()
+"""
+
+
+@dataclass(frozen=True)
+class _ClaimInventory:
+    roots: set[str]
+    children: set[UUID]
+
+
+async def _discover_allocation(conn, candidates, project, nonce, session_key) -> _ClaimInventory:
+    """Read candidate roots and potentially displaced children before claim locks."""
+    rows = await conn.fetch(
+        f"""
+        WITH census AS ({_NOTE_CLAIM_PROJECT}),
+        continuation AS MATERIALIZED (
+            SELECT 1 FROM memories
+            WHERE namespace = $1 AND scope = 'seat' AND user_id = $3 AND project = $2
+              AND metadata->>'session_key' = $4 AND metadata->>'session_nonce' = $5
+            LIMIT 1
+        )
+        SELECT DISTINCT project AS root, NULL::uuid AS child FROM memories
+        WHERE {_KNOWN_ROOTS} AND project = ANY($6::text[])
+          AND NOT EXISTS (SELECT 1 FROM continuation)
+        UNION ALL
+        SELECT NULL, (metadata->>'session_credential_id')::uuid FROM memories
+        WHERE namespace = $1 AND scope = 'seat' AND user_id = $3 AND project = $2
+          AND metadata->>'session_credential_id' IS NOT NULL
+          AND (metadata->>'session_key' = $4 OR key = ANY(
+              ARRAY(SELECT 'seat/' || name FROM unnest($6::text[]) AS name)
+          ))
+        """,
+        SEAT_NAMESPACE, project, SEAT_USER_ID, session_key, nonce, candidates,
+    )
+    return _ClaimInventory(
+        {row["root"] for row in rows if row["root"] is not None} - SEAT_EXEMPT_IDENTITIES,
+        {row["child"] for row in rows if row["child"] is not None},
+    )
 
 
 def _md(row) -> dict:
@@ -405,11 +492,15 @@ def _join_warnings(*warnings: str | None) -> str | None:
     return "; ".join(warning for warning in warnings if warning) or None
 
 
-_OPEN_MAIL = """
-    namespace = $1 AND scope = $2
-    AND COALESCE((metadata->>'archived')::bool, false) = false
-    AND COALESCE(metadata->>'status', $4) = $4
-"""
+def _open_mail_filter(namespace, scope, state):
+    return f"""
+        namespace = {namespace} AND scope = {scope}
+        AND COALESCE((metadata->>'archived')::bool, false) = false
+        AND COALESCE(metadata->>'status', {state}) = {state}
+    """
+
+
+_OPEN_MAIL = _open_mail_filter("$1", "$2", "$4")
 
 
 async def _address_holds_mail(conn, seat: str) -> bool:
@@ -555,7 +646,7 @@ def _cert_is_for_this_occupant(row, *, exact_nonce: bool = False) -> bool:
     return died >= created
 
 
-async def _breathing_at(conn, seats: list[str], project: str,
+async def _breathing_at(conn, seats, project: str,
                         exclude_nonce: str | None = None) -> set[str]:
     """ALLOC-LIVENESS-1: which of these addresses is SOMEONE ELSE breathing at,
     with no clean release behind it? One query for the whole candidate list,
@@ -888,7 +979,7 @@ async def _try_insert(conn, seat: str, project: str, meta: dict, *, checking=Fal
 
 
 async def _try_takeover(conn, seat: str, project: str, meta: dict,
-                        older_than: datetime) -> bool:
+                        older_than: datetime, child_id: str | None) -> bool:
     """Take over an abandoned seat. True if we got it.
 
     The ``last_used_at`` guard in the WHERE clause is what makes this safe under
@@ -902,10 +993,11 @@ async def _try_takeover(conn, seat: str, project: str, meta: dict,
         SET metadata = $1::jsonb, last_used_at = NOW()
         WHERE namespace = $2 AND scope = $3 AND user_id = $4 AND project = $5
           AND key = $6 AND last_used_at < $7
+          AND metadata->>'session_credential_id' IS NOT DISTINCT FROM $8
         RETURNING key
         """,
         json.dumps(meta), SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
-        project, f"seat/{seat}", older_than,
+        project, f"seat/{seat}", older_than, child_id,
     )
     return row is not None
 
@@ -974,24 +1066,65 @@ def _meta(session_key: str, session_nonce: str | None, provider: str,
     }
 
 
+_CLAIM_ROWS = """
+    SELECT key, metadata, last_used_at{created} FROM memories
+    WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
+      AND metadata->>'session_key' = $5
+"""
+
+
 async def _claim_rows(conn, project: str, session_key: str, *, checking: bool, lock=False):
-    created = ", created_at" if checking else ""
-    locking = "ORDER BY key FOR UPDATE" if lock else ""
-    return await conn.fetch(
+    query = _CLAIM_ROWS.format(created=", created_at" if checking else "")
+    if lock:
+        query += " ORDER BY key FOR UPDATE"
+    return await conn.fetch(query, SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key)
+
+
+async def _claim_occupancy(conn, project, session_key, binding_project, *, checking):
+    """View the slot credential and its occupancy in one statement."""
+    query = _CLAIM_ROWS.format(created=", created_at" if checking else "")
+    child_query = session_credentials._SLOT_CHILD.format(project="$6", slot="$5")
+    rows = await conn.fetch(
         f"""
-        SELECT key, metadata, last_used_at{created} FROM memories
-        WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND project = $4
-          AND metadata->>'session_key' = $5
-        {locking}
+        SELECT occupants.*, child.id AS child_id, child.parent_key_id, child.principal_id,
+               child.bound_seat, child.bound_nonce, child.bound_session_key
+        FROM (VALUES (1)) AS slot(anchor)
+        LEFT JOIN LATERAL ({child_query} LIMIT 1) child ON true
+        LEFT JOIN LATERAL ({query}) occupants ON true
         """,
-        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key,
+        SEAT_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID, project, session_key, binding_project,
     )
+    first = rows[0]
+    child = None
+    if first["child_id"] is not None:
+        child = {
+            field: first[field] for field in
+            ("parent_key_id", "principal_id", "bound_seat", "bound_nonce", "bound_session_key")
+        }
+        child["id"] = first["child_id"]
+    return child, [row for row in rows if row["key"] is not None]
 
 
 async def _lock_session_occupancy(conn, project, session_key, rows, extra_seats=()):
     seats = [row["key"].removeprefix("seat/") for row in rows]
     await lock_names(conn, "seat", [*seats, *extra_seats])
     return await _claim_rows(conn, project, session_key, checking=True, lock=True)
+
+
+def _occupancy_children(rows):
+    return {
+        UUID(child)
+        for row in rows
+        if (child := _md(row).get("session_credential_id")) is not None
+    }
+
+
+async def _prelock_occupancy_children(conn, ids):
+    if ids:
+        await conn.fetch(
+            "SELECT id FROM principal_keys WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE",
+            sorted(ids),
+        )
 
 
 def _session_occupancy_live(row, cutoff):
@@ -1110,6 +1243,48 @@ async def _seat_holder(conn, project: str, seat: str):
     )
 
 
+_LOCKED_CANDIDATE_FACTS = f"""
+    WITH root AS MATERIALIZED (
+        SELECT EXISTS (SELECT 1 FROM memories WHERE {_KNOWN_ROOTS} AND project = $4) AS present
+    )
+    SELECT occupant.metadata, occupant.last_used_at, occupant.created_at,
+           presence.last_used_at AS presence_at, presence.metadata AS presence_meta,
+           root.present AS root,
+           CASE WHEN root.present AND $9 THEN false ELSE
+               EXISTS (SELECT 1 FROM memories
+                       WHERE {_open_mail_filter("$6", "$7", "$8")} AND user_id = $4)
+           END AS holds_mail
+    FROM root
+    LEFT JOIN memories occupant
+      ON NOT (root.present AND $9)
+     AND occupant.namespace = $1 AND occupant.scope = 'seat' AND occupant.user_id = $3
+     AND occupant.project = $2 AND occupant.key = 'seat/' || $4
+    LEFT JOIN memories presence
+      ON NOT (root.present AND $9)
+     AND presence.namespace = $1 AND presence.scope = $5 AND presence.user_id = $2
+     AND presence.key = 'presence/' || $4
+"""
+
+
+async def _locked_candidate_facts(conn, seat, project, nonce, *, probe_root_first):
+    facts = await conn.fetch(
+        _LOCKED_CANDIDATE_FACTS, SEAT_NAMESPACE, project, SEAT_USER_ID, seat,
+        PRESENCE_SCOPE, INBOX_NAMESPACE, INBOX_SCOPE, INBOX_OPEN, probe_root_first,
+    )
+    first = facts[0]
+    occupant = first if first["created_at"] is not None else None
+    now = datetime.now(timezone.utc)
+    fresh = [
+        {"seat": seat, "last_used_at": row["presence_at"], "metadata": row["presence_meta"]}
+        for row in facts
+        if row["presence_at"] is not None
+        and (now - row["presence_at"]).total_seconds() < SEAT_LIVE_SECONDS
+    ]
+    breathing = bool(_breathing_seats(fresh, now, nonce))
+    return occupant, first["root"] and seat not in SEAT_EXEMPT_IDENTITIES, first["holds_mail"], breathing, bool(fresh)
+
+
+
 def _assignment_conflict(seat: str, row) -> HTTPException:
     return HTTPException(status_code=409, detail={
         "reason": "assigned_seat_held",
@@ -1119,7 +1294,40 @@ def _assignment_conflict(seat: str, row) -> HTTPException:
     })
 
 
+class _ClaimPlanChanged(Exception):
+    """A newly bound child requires a fresh credential lock plan."""
+
+
+def _require_prelocked(rows, credential_ids):
+    if _occupancy_children(rows) - credential_ids:
+        raise _ClaimPlanChanged
+
+
 async def seat_claim(
+    session_key: str,
+    project: str,
+    provider: str,
+    session_nonce: str | None = None,
+    host: str | None = None,
+    preferred_seat: str | None = None,
+    runtime_seat: bool = False,
+    authz: Decision | None = None,
+    assigned_by: str | None = None,
+    principal: dict | None = None,
+    credential=None,
+) -> dict:
+    for _ in range(2):
+        try:
+            return await _seat_claim(
+                session_key, project, provider, session_nonce, host, preferred_seat,
+                runtime_seat, authz, assigned_by, principal, credential,
+            )
+        except _ClaimPlanChanged:
+            continue
+    raise session_credentials.refusal("session_key_occupancy_held", 409)
+
+
+async def _seat_claim(
     session_key: str,
     project: str,
     provider: str,
@@ -1198,39 +1406,10 @@ async def seat_claim(
             "warning": None,
         }
 
-    # LANE-1: a preferred name that is a reserved lane cannot be granted —
-    # the string is the immortal mailbox, not a person. This is the
-    # gate-(e) SAFETY NET for a straggler old bridge (whose injected
-    # identity still means "claim this seat"): it gets a working allocated
-    # occupant below plus this explicit notice — degraded-loud, never
-    # silently unseated, never a spawn error. A RUNTIME re-seat onto a lane
-    # is refused outright further down (deliberate choices get errors, not
-    # silent redirects — the ID-2 ruling).
-    assigned_seat = preferred if assigned_by else None
-    if assigned_by:
-        if not preferred or is_reserved_lane(preferred, project) or is_reserved_root(preferred, project):
-            raise ValueError("assignment requires a claimable seat")
-        runtime_seat = False
-    lane_notice = None
-    if preferred and not runtime_seat and is_reserved_lane(preferred, project):
-        lane_notice = (
-            f"lane_reserved: {preferred!r} is a lane (immortal mailbox for "
-            f"this project's {provider} sessions), not a claimable seat; "
-            f"allocated an occupant seat instead. Mail to the lane still "
-            f"reaches this session — new bridges listen on the lane and are "
-            f"addressed at their occupant seat."
-        )
-        preferred = None
-    elif preferred and not runtime_seat and is_reserved_root(preferred,
-                                                             project):
-        # Step 9: the bare project string is the CHANNEL — the immortal
-        # root — never a seat. Same degraded-loud shape as the lane net.
-        lane_notice = (
-            f"root_reserved: {preferred!r} is this project's channel (the "
-            f"immortal root), not a claimable seat; allocated an occupant "
-            f"seat instead. Mail to the channel still reaches this session."
-        )
-        preferred = None
+    intent = _claim_intent(project, provider, preferred, assigned_by, runtime_seat)
+    preferred, assigned_seat, runtime_seat = intent.preferred, intent.assigned, intent.deliberate
+    candidates = intent.candidate_names(project, lane_provider)
+    locks_claim = bool(checking or assigned_seat or protect_bindings)
 
     now = datetime.now(timezone.utc)
     live_cutoff = now - timedelta(seconds=SEAT_LIVE_SECONDS)
@@ -1238,27 +1417,21 @@ async def seat_claim(
 
     pool = await get_pool()
     async with pool.acquire() as conn, AsyncExitStack() as transaction:
-        # Step 8: the project root registers itself on first contact. Every
-        # session claims, so this IS the census; claims are heartbeat-
-        # throttled, so the upsert is cheap. Best-effort — the registry is
-        # an observation, never a gate on the claim.
+        # Census is best-effort and finishes before any claim lock is held.
+        inventory = _ClaimInventory(set(), set())
         try:
-            await conn.execute(
-                """
-                INSERT INTO memories (namespace, key, value, scope, user_id,
-                                      project, tags, tags_search, metadata,
-                                      last_used_at)
-                VALUES ($1, $2, 'project-root', $3, $4, $5, '', '',
-                        jsonb_build_object('kind', 'project-root'), NOW())
-                ON CONFLICT (namespace, key, scope, user_id, project)
-                  DO UPDATE SET last_used_at = NOW()
-                """,
-                SEAT_NAMESPACE, f"project/{project}",
-                PROJECT_REGISTRY_SCOPE, SEAT_USER_ID, project,
-            )
+            bound_refresh = binding and credential.kind == "session" and principal.get("bound_seat")
+            if not bound_refresh:
+                inventory = await _discover_allocation(
+                    conn, candidates, project, session_nonce, session_key,
+                )
+            else:
+                await conn.execute(_NOTE_CLAIM_PROJECT, SEAT_NAMESPACE, project, SEAT_USER_ID)
         except Exception:
             pass
-        if checking or assigned_seat or protect_bindings:
+        # Turning session keys off can leave a bound projection in place.
+        locks_claim = locks_claim or bool(inventory.children)
+        if locks_claim:
             await transaction.enter_async_context(conn.transaction())
             if protect_bindings:
                 binding_project = project_alias.canonical(project)
@@ -1283,7 +1456,9 @@ async def seat_claim(
         superseded_row = None
         displaced = []
         if protect_bindings:
-            claimed_child = await session_credentials.slot_claimed_child(conn, binding_project, session_key)
+            claimed_child, held_rows = await _claim_occupancy(
+                conn, project, session_key, binding_project, checking=checking or keys_enabled,
+            )
             if claimed_child:
                 if (key is None or key["kind"] != "machine"
                         or claimed_child["parent_key_id"] != key["id"]
@@ -1329,16 +1504,26 @@ async def seat_claim(
         #
         # So: read them all, prefer the row THIS PROCESS holds, and otherwise
         # take the lowest ordinal. Same input, same seat, always.
-        held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
+        if not protect_bindings:
+            held_rows = await _claim_rows(conn, project, session_key, checking=checking or keys_enabled)
         if (protect_bindings and not binding
                 and any(_md(row).get("session_parent_key_id") for row in held_rows)):
             raise session_credentials.refusal("session_key_occupancy_held", 409)
+        credential_ids = inventory.children | _occupancy_children(held_rows)
+        if claimed_child:
+            credential_ids.add(claimed_child["id"])
+        if key:
+            credential_ids.add(key["id"])
+        if credential_ids and not locks_claim:
+            raise _ClaimPlanChanged
+        await _prelock_occupancy_children(conn, credential_ids - ({key["id"]} if key else set()))
         if binding:
             if held_rows:
                 held_rows = await _lock_session_occupancy(
                     conn, project, session_key, held_rows,
                     [preferred] if preferred and (runtime_seat or assigned_seat) else (),
                 )
+                _require_prelocked(held_rows, credential_ids)
             parent_id = key["parent_key_id"] if key["kind"] == "session" else key["id"]
             live_cutoff = datetime.now(timezone.utc) - timedelta(seconds=SEAT_LIVE_SECONDS)
             for row in held_rows:
@@ -1470,7 +1655,7 @@ async def seat_claim(
 
         # A lane_reserved notice (set above) rides the same warning channel
         # every claim consumer already renders — no new field, degraded-loud.
-        warning = lane_notice
+        warning = intent.lane_notice
         if held_rows:
             held_names = [row["key"].removeprefix("seat/") for row in held_rows]
             if runtime_seat and preferred:
@@ -1478,6 +1663,7 @@ async def seat_claim(
             async with seat_attempt(conn, authz, held_names + previous_names) as keep:
                 if checking:
                     refreshed = await _claim_rows(conn, project, session_key, checking=True)
+                    _require_prelocked(refreshed, credential_ids)
                     held_rows = []
                     for row in refreshed:
                         if assigned_seat and row["key"] != target:
@@ -1691,6 +1877,7 @@ async def seat_claim(
                                                 "seat_claimant_required", preferred,
                                                 site="claim.rename_claimant",
                                             )
+                                        _require_prelocked([other], credential_ids)
                                         await conn.execute(
                                             """
                                             UPDATE memories
@@ -1826,21 +2013,10 @@ async def seat_claim(
         parked_reason = None
         base = f"{project}-{lane_provider}"
         distinct_preferred = preferred if preferred != base else None
-        # Step 9 (audit amendment): ANY known root — registered on the claim
-        # census OR merely observed via seat rows — is reserved. Registered-
-        # only would leave take_seat("engram") open exactly while engram's
-        # own registry row waits for its next claim (measured registered=
-        # false minutes before this shipped). One fetch per allocation, not
-        # per candidate.
-        known_roots = await _fetch_known_roots(conn)
-        # ALLOC-LIVENESS-1: hoisted and batched, like known_roots above —
-        # one query per allocation, not one per candidate. Materialised
-        # because the generator is bounded (MAX_SEAT_ORDINAL+1) and the
-        # lookup is a single indexed `key = ANY(...)`.
-        candidates = ([assigned_seat] if assigned_seat
-                      else list(seat_candidates(project, lane_provider, preferred)))
-        breathing = await _breathing_at(conn, candidates, project,
-                                        exclude_nonce=session_nonce)
+        if not locks_claim:
+            known_roots = await _fetch_known_roots(conn, candidates)
+            breathing = await _breathing_at(conn, candidates, project, exclude_nonce=session_nonce)
+        previous_candidate = None
         for seat in candidates:
             inherited_warning = None
             # LANE-1 + Step 9: reserved lane AND root strings are never
@@ -1851,198 +2027,213 @@ async def seat_claim(
             # lane, so first occupants allocate from `<base>-2` upward.
             if (is_reserved_lane(seat, project)
                     or is_reserved_root(seat, project)
-                    or _known_root_blocks(seat, project, known_roots, checking, root_projects)):
+                    or (not locks_claim and _known_root_blocks(
+                        seat, project, known_roots, checking, root_projects,
+                    ))):
                 if seat == distinct_preferred:
                     parked_reason = _PARKED_REASON_TEXT["reserved-root"] \
                         if not is_reserved_lane(seat, project) \
                         else _PARKED_REASON_TEXT["reserved-lane"]
                 continue
-            async with seat_attempt(conn, authz, [seat, *previous_names]) as keep:
-                if checking:
-                    reason = await _claim_home_refusal(conn, seat, project, projects)
-                    if reason and authz.refuse(reason, seat, site="claim.candidate_home", partial=True):
-                        if seat == distinct_preferred:
-                            parked_reason = f"{reason}: the requested name belongs elsewhere"
-                        continue
-                # The runtime flag marks a DELIBERATELY-CHOSEN name. It applies
-                # only when the granted candidate IS the requested name — a
-                # fallback to base/ordinal is an allocation, not a choice.
-                meta = _meta(session_key, session_nonce, provider, host, displaced,
-                             runtime=runtime_seat and seat == preferred,
-                             preferred=distinct_preferred, assigned_by=assigned_by,
-                             claimant=principal["name"] if binding else (authz.name if checking else None),
-                             claimant_principal_id=claimant_principal_id)
-
-                # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
-                # DECISION made by allocation_decision — the same function the
-                # register serves, so the two can never drift. The load-bearing
-                # history lives with the function and stays true here:
-                # R8 on the free path (a name with NO row can still hold mail;
-                # seat_release bare-DELETEs, so the clean-shutdown path once
-                # handed a stranger a dead session's unread mail — 2026-08-13);
-                # takeover on ONE condition, past the full grace window (the
-                # "same slot" shortcut was a live-address steal, dropped
-                # 2026-07-24).
-                row = await _seat_holder(conn, project, seat)
-                age = ((now - row["last_used_at"]).total_seconds()
-                       if row is not None else None)
-                holds_mail = await _address_holds_mail(conn, seat)
-                # Presence only decides at the last rung — don't pay the query
-                # on candidates the earlier rungs already park.
-                presence_fresh = False
-                if (row is not None and age is not None
-                        and age >= SEAT_GRACE_SECONDS and not holds_mail):
-                    presence_fresh = await _presence_is_fresh(conn, seat, project)
-                d = allocation_decision(
-                    root=False, lane=False, age=age, holds_mail=holds_mail,
-                    presence_fresh=presence_fresh,
-                    last_used_at=row["last_used_at"] if row is not None else None,
-                    live_at_address=(seat in breathing),
-                    # SEAT-13: death_certify already stamps this on the seat row
-                    # ("a FACT consumers may weigh") and a fresh claim rewrites
-                    # metadata without it, so it clears itself on re-occupation.
-                    # No extra query: the row is already in hand.
-                    certified_dead=_cert_is_for_this_occupant(row, exact_nonce=exact_nonce),
+            if assigned_seat and checking:
+                await lock_names(conn, "seat", [seat, *previous_names])
+            elif not assigned_seat and locks_claim:
+                await lock_seat_candidate(conn, seat, previous_candidate)
+                previous_candidate = seat
+            if locks_claim:
+                # A root hint can avoid the other probes only if the
+                # locked statement independently confirms the reservation.
+                probe_root_first = _known_root_blocks(
+                    seat, project, inventory.roots, checking, root_projects,
                 )
-                # SEAT-DEAD-HOLDER-1 (2026-10-07). R8 parks a name with open mail
-                # so a STRANGER allocated the same ordinal never reads it. A
-                # launch-declared distinctive preference is not a stranger: the
-                # launcher is restarting that chair, and the owner's labels and
-                # peers still address it. Parking it exiled the restart to an
-                # ordinal while the mail meant for it sat unread (three owner
-                # requests for ~7h, 2026-10-05; this project's own launch the
-                # same week). So when the launcher names the seat and its holder
-                # is provably gone — no row and nothing breathing at the address,
-                # a death certificate, or past the full grace window with no
-                # fresh presence — the declared successor gets the chair and its
-                # mail. Runtime picks (memory_take_seat) and ordinal allocation
-                # keep R8 unchanged.
-                #
-                # Shift change is the common case: the launcher stops a team and
-                # starts the next one seconds later. The stopped holder's row is
-                # then fresh (`live-holder`) and its last beat may still read as
-                # breathing — so a certificate for THIS occupant (SEAT-13b guard)
-                # outranks both, exactly as SEAT-13 already rules for a chair
-                # with no mail. Without a cert, breathing still parks.
-                if (d["would_skip"] and seat == distinct_preferred
-                        and not runtime_seat
-                        and d["reason"] in ("mail-parked", "grace-window",
-                                            "live-holder")):
-                    certified = _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
-                    if certified:
-                        holder_gone = True
-                    elif seat in breathing or d["reason"] == "live-holder":
-                        holder_gone = False
-                    elif row is None:
-                        holder_gone = True
-                    elif age is not None and age >= SEAT_GRACE_SECONDS:
-                        holder_gone = not await _presence_is_fresh(
-                            conn, seat, project)
-                    else:
-                        holder_gone = False
-                    if holder_gone:
-                        d = {"would_skip": False, "reason": None,
-                             "grace_expires_at": None}
-                        inherited_warning = (
-                            f"inherited_parked_mail: {seat!r} was parked holding "
-                            f"open mail; its holder is gone and the launch named "
-                            f"this seat, so it was granted with that mail — read "
-                            f"your inbox."
-                        )
-                if d["reason"] == "live-no-row":
-                    # A wrong release just proved itself. Loud by design: this
-                    # can only happen when something inferred a death that had
-                    # not occurred, and the whole point of a distinct reason is
-                    # that someone can find out which release did it.
-                    logger.warning(
-                        "live-no-row: %s has no seat row but is still "
-                        "heartbeating (project=%s). A release inferred a death "
-                        "that had not happened; the name was NOT reallocated.",
-                        seat, project,
-                    )
-                if d["would_skip"]:
-                    if assigned_seat:
-                        raise _assignment_conflict(seat, row)
+                row, root, holds_mail, live_at_address, presence_fresh = await _locked_candidate_facts(
+                    conn, seat, project, session_nonce, probe_root_first=probe_root_first,
+                )
+                if root and _known_root_blocks(seat, project, {seat}, checking, root_projects):
                     if seat == distinct_preferred:
-                        parked_reason = _PARKED_REASON_TEXT.get(
-                            d["reason"], d["reason"])
+                        parked_reason = _PARKED_REASON_TEXT["reserved-root"]
                     continue
-                report_mail_block = False
-                prior = _md(row)
-                if authz and authz.checking:
-                    if await _inheritance_would_be_refused(
-                        conn, seat, project, authz, bare_has_mail=holds_mail,
+            if checking:
+                reason = await _claim_home_refusal(conn, seat, project, projects)
+                if reason and authz.refuse(reason, seat, site="claim.candidate_home", partial=True):
+                    if seat == distinct_preferred:
+                        parked_reason = f"{reason}: the requested name belongs elsewhere"
+                    continue
+            # The runtime flag marks a DELIBERATELY-CHOSEN name. It applies
+            # only when the granted candidate IS the requested name — a
+            # fallback to base/ordinal is an allocation, not a choice.
+            meta = _meta(session_key, session_nonce, provider, host, displaced,
+                         runtime=runtime_seat and seat == preferred,
+                         preferred=distinct_preferred, assigned_by=assigned_by,
+                         claimant=principal["name"] if binding else (authz.name if checking else None),
+                         claimant_principal_id=claimant_principal_id)
+
+            # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
+            # DECISION made by allocation_decision — the same function the
+            # register serves, so the two can never drift. The load-bearing
+            # history lives with the function and stays true here:
+            # R8 on the free path (a name with NO row can still hold mail;
+            # seat_release bare-DELETEs, so the clean-shutdown path once
+            # handed a stranger a dead session's unread mail — 2026-08-13);
+            # takeover on ONE condition, past the full grace window (the
+            # "same slot" shortcut was a live-address steal, dropped
+            # 2026-07-24).
+            if not locks_claim:
+                row = await _seat_holder(conn, project, seat)
+                holds_mail = await _address_holds_mail(conn, seat)
+                live_at_address = seat in breathing
+                presence_fresh = False
+            age = ((now - row["last_used_at"]).total_seconds()
+                   if row is not None else None)
+            if not locks_claim and age is not None and age >= SEAT_GRACE_SECONDS and not holds_mail:
+                presence_fresh = await _presence_is_fresh(conn, seat, project)
+            d = allocation_decision(
+                root=False, lane=False, age=age, holds_mail=holds_mail,
+                presence_fresh=presence_fresh,
+                last_used_at=row["last_used_at"] if row is not None else None,
+                live_at_address=live_at_address,
+                # SEAT-13: death_certify already stamps this on the seat row
+                # ("a FACT consumers may weigh") and a fresh claim rewrites
+                # metadata without it, so it clears itself on re-occupation.
+                # No extra query: the row is already in hand.
+                certified_dead=_cert_is_for_this_occupant(row, exact_nonce=exact_nonce),
+            )
+            # SEAT-DEAD-HOLDER-1 (2026-10-07). R8 parks a name with open mail
+            # so a STRANGER allocated the same ordinal never reads it. A
+            # launch-declared distinctive preference is not a stranger: the
+            # launcher is restarting that chair, and the owner's labels and
+            # peers still address it. Parking it exiled the restart to an
+            # ordinal while the mail meant for it sat unread (three owner
+            # requests for ~7h, 2026-10-05; this project's own launch the
+            # same week). So when the launcher names the seat and its holder
+            # is provably gone — no row and nothing breathing at the address,
+            # a death certificate, or past the full grace window with no
+            # fresh presence — the declared successor gets the chair and its
+            # mail. Runtime picks (memory_take_seat) and ordinal allocation
+            # keep R8 unchanged.
+            #
+            # Shift change is the common case: the launcher stops a team and
+            # starts the next one seconds later. The stopped holder's row is
+            # then fresh (`live-holder`) and its last beat may still read as
+            # breathing — so a certificate for THIS occupant (SEAT-13b guard)
+            # outranks both, exactly as SEAT-13 already rules for a chair
+            # with no mail. Without a cert, breathing still parks.
+            if (d["would_skip"] and seat == distinct_preferred
+                    and not runtime_seat
+                    and d["reason"] in ("mail-parked", "grace-window",
+                                        "live-holder")):
+                certified = _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
+                if certified:
+                    holder_gone = True
+                elif live_at_address or d["reason"] == "live-holder":
+                    holder_gone = False
+                elif row is None:
+                    holder_gone = True
+                elif age is not None and age >= SEAT_GRACE_SECONDS:
+                    holder_gone = not (presence_fresh if locks_claim else
+                                       await _presence_is_fresh(conn, seat, project))
+                else:
+                    holder_gone = False
+                if holder_gone:
+                    d = {"would_skip": False, "reason": None,
+                         "grace_expires_at": None}
+                    inherited_warning = (
+                        f"inherited_parked_mail: {seat!r} was parked holding "
+                        f"open mail; its holder is gone and the launch named "
+                        f"this seat, so it was granted with that mail — read "
+                        f"your inbox."
+                    )
+            if d["reason"] == "live-no-row":
+                # A wrong release just proved itself. Loud by design: this
+                # can only happen when something inferred a death that had
+                # not occurred, and the whole point of a distinct reason is
+                # that someone can find out which release did it.
+                logger.warning(
+                    "live-no-row: %s has no seat row but is still "
+                    "heartbeating (project=%s). A release inferred a death "
+                    "that had not happened; the name was NOT reallocated.",
+                    seat, project,
+                )
+            if d["would_skip"]:
+                if assigned_seat:
+                    raise _assignment_conflict(seat, row)
+                if seat == distinct_preferred:
+                    parked_reason = _PARKED_REASON_TEXT.get(
+                        d["reason"], d["reason"])
+                continue
+            report_mail_block = False
+            prior = _md(row)
+            if authz and authz.checking:
+                if await _inheritance_would_be_refused(
+                    conn, seat, project, authz, bare_has_mail=holds_mail,
+                ):
+                    if authz.refuse(
+                        "seat_claimant_required", seat,
+                        site="claim.inheritance", partial=True,
                     ):
-                        if authz.refuse(
-                            "seat_claimant_required", seat,
-                            site="claim.inheritance", partial=True,
-                        ):
-                            parked_reason = "seat_claimant_required: that name holds mail from an unverified claimant"
-                            continue
-                        report_mail_block = True
-                        meta["inherited_mail_blocked"] = True
-                if row is None:
-                    if protect_bindings and not checking and not assigned_seat:
-                        # Out-of-scope allocations can still race an in-scope supersede.
-                        await lock_names(conn, "seat", [seat])
-                    if await _try_insert(conn, seat, project, meta, checking=checking):
-                        await seat_homes.record_grant(conn, seat, project, projects)
-                        await finish_grant(seat, previous)
-                        # LANE-4: a newly allocated occupant may inherit the
-                        # lane's read-cursor (succession) — see
-                        # _apply_lane_inheritance for the conditions.
-                        await _apply_lane_inheritance(conn, seat, project,
-                                                      provider, host, session_key)
-                        if report_mail_block:
-                            authz.record_seat_mail_block(seat)
-                        keep()
-                        return await finish_binding({
-                            "seat": seat, "is_new": True, "reclaimed_from": None,
-                            "warning": _with_park_warning(
-                                _join_warnings(warning, inherited_warning), distinct_preferred, seat,
-                                parked_reason),
-                        })
-                    # Raced: a row appeared between decision and insert. It is
-                    # by construction a fresh (live) holder — the old ladder
-                    # re-read and parked it at the live rung; next candidate.
-                    continue
-                # SEAT-13. The takeover's own age guard exists to stop us evicting
-                # a holder that heartbeats between our read and our write. A chair
-                # whose session filed a death certificate has no such holder, and
-                # the guard would otherwise veto what the ladder just allowed —
-                # a second gate silently undoing the first, which is how a fix
-                # ships and changes nothing. Certified chairs take over at any
-                # age; everything else keeps the original cutoff exactly.
-                #
-                # SEAT-13b: the same guard as the ladder, not the raw flag. The
-                # flag alone says "a cert names this seat"; the guard says "the
-                # cert is about the session sitting here". Reading the flag here
-                # while the ladder reads the guard would leave the second gate
-                # wider than the first — and this is the gate that actually
-                # performs the eviction.
-                takeover_cutoff = (now if _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
-                                   else live_cutoff)
-                if await _try_takeover(conn, seat, project, meta,
-                                       older_than=takeover_cutoff):
+                        parked_reason = "seat_claimant_required: that name holds mail from an unverified claimant"
+                        continue
+                    report_mail_block = True
+                    meta["inherited_mail_blocked"] = True
+            if row is None:
+                if await _try_insert(conn, seat, project, meta, checking=checking):
                     await seat_homes.record_grant(conn, seat, project, projects)
                     await finish_grant(seat, previous)
-                    await _apply_lane_inheritance(conn, seat, project, provider,
-                                                  host, session_key)
+                    # LANE-4: a newly allocated occupant may inherit the
+                    # lane's read-cursor (succession) — see
+                    # _apply_lane_inheritance for the conditions.
+                    await _apply_lane_inheritance(conn, seat, project,
+                                                  provider, host, session_key)
                     if report_mail_block:
                         authz.record_seat_mail_block(seat)
-                    keep()
                     return await finish_binding({
-                        "seat": seat,
-                        "is_new": True,
-                        "reclaimed_from": (
-                            prior.get("session_key")
-                            if not authz or authz.mode != "enforce" or authz.admin
-                            or prior.get("claimant_principal") == authz.name
-                            else None
-                        ),
+                        "seat": seat, "is_new": True, "reclaimed_from": None,
                         "warning": _with_park_warning(
-                            _join_warnings(warning, inherited_warning), distinct_preferred, seat, parked_reason),
+                            _join_warnings(warning, inherited_warning), distinct_preferred, seat,
+                            parked_reason),
                     })
+                # Raced: a row appeared between decision and insert. It is
+                # by construction a fresh (live) holder — the old ladder
+                # re-read and parked it at the live rung; next candidate.
+                continue
+            # SEAT-13. The takeover's own age guard exists to stop us evicting
+            # a holder that heartbeats between our read and our write. A chair
+            # whose session filed a death certificate has no such holder, and
+            # the guard would otherwise veto what the ladder just allowed —
+            # a second gate silently undoing the first, which is how a fix
+            # ships and changes nothing. Certified chairs take over at any
+            # age; everything else keeps the original cutoff exactly.
+            #
+            # SEAT-13b: the same guard as the ladder, not the raw flag. The
+            # flag alone says "a cert names this seat"; the guard says "the
+            # cert is about the session sitting here". Reading the flag here
+            # while the ladder reads the guard would leave the second gate
+            # wider than the first — and this is the gate that actually
+            # performs the eviction.
+            takeover_cutoff = (now if _cert_is_for_this_occupant(row, exact_nonce=exact_nonce)
+                               else live_cutoff)
+            _require_prelocked([row], credential_ids)
+            if await _try_takeover(conn, seat, project, meta,
+                                   older_than=takeover_cutoff,
+                                   child_id=prior.get("session_credential_id")):
+                await seat_homes.record_grant(conn, seat, project, projects)
+                await finish_grant(seat, previous)
+                await _apply_lane_inheritance(conn, seat, project, provider,
+                                              host, session_key)
+                if report_mail_block:
+                    authz.record_seat_mail_block(seat)
+                return await finish_binding({
+                    "seat": seat,
+                    "is_new": True,
+                    "reclaimed_from": (
+                        prior.get("session_key")
+                        if not authz or authz.mode != "enforce" or authz.admin
+                        or prior.get("claimant_principal") == authz.name
+                        else None
+                    ),
+                    "warning": _with_park_warning(
+                        _join_warnings(warning, inherited_warning), distinct_preferred, seat, parked_reason),
+                })
 
         if assigned_seat:
             if parked_reason:

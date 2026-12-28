@@ -199,16 +199,16 @@ async def audit_quota(exc: MintQuotaExceeded) -> HTTPException:
     return refusal("session_key_quota", 429)
 
 
+_SLOT_CHILD = """
+    SELECT id, parent_key_id, principal_id, bound_seat, bound_nonce, bound_session_key
+    FROM principal_keys
+    WHERE kind = 'session' AND active AND claimed_at IS NOT NULL
+      AND bound_project = {project} AND bound_session_key = {slot}
+"""
+
+
 async def slot_claimed_child(conn, project, session_key):
-    return await conn.fetchrow(
-        """
-        SELECT id, parent_key_id, principal_id, bound_seat, bound_nonce, bound_session_key
-        FROM principal_keys
-        WHERE kind = 'session' AND active AND claimed_at IS NOT NULL
-          AND bound_project = $1 AND bound_session_key = $2
-        """,
-        project, session_key,
-    )
+    return await conn.fetchrow(_SLOT_CHILD.format(project="$1", slot="$2"), project, session_key)
 
 
 async def issue(credential, principal, namespace, project, session_key, nonce=None):
