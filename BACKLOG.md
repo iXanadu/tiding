@@ -680,8 +680,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   entry point) the same day. Its prod preflight led to design amendment 1
   (a dotted-domain alias is its own family; the owner relay is preserved).
   PR 1c (the audit and preflight on the amended family key) merged the same
-  day. Next: PR 2 (the enforcement cutover).
-  · Status: OPEN (design amended; PR 2 next) · Root: principal rename · Found: test pass and review
+  day. PR 2 is split: 2a (rename refused with 409 until the cutover; inert
+  registry helpers) merged 2026-12-27, and 2b (the seat-claim path: discover
+  before locking, revalidate under the lock, credential prelock first, one
+  lock-id formula) the same day. Next: 2c (writer conversion, the remaining
+  writers' lock order, one Python and SQL lock-name primitive, a drained
+  activation; it needs a prod roles plan signed off by the owner).
+  · Status: OPEN (PR 2c next) · Root: principal rename · Found: test pass and review
 
 - **ALIAS-FOLD-MISROUTE-1** *(DEGRADING, found 2026-12-27)* Inbox routing can
   deliver mail for an email-style alias to the wrong principal. There is no
