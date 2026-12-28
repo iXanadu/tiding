@@ -29,6 +29,9 @@ import httpx
 from health_usable import health_usable
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from acceptance.driver import bridge_python
+
 BASELINE = "05140e2"
 NS = "fleet"
 PROJECT = "rehearsal"
@@ -103,23 +106,28 @@ def git(*args):
 
 
 @asynccontextmanager
-async def database():
-    admin = await asyncpg.connect(database="postgres", **DB)
-    name = "_".join(("engram", "test", "role", "release", uuid4().hex[:12]))
+async def connection(name, phase):
+    conn = await asyncpg.connect(
+        database=name, server_settings={"application_name": f"role-mail-rehearsal:{phase}"}, **DB,
+    )
     try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+@asynccontextmanager
+async def database():
+    name = "_".join(("engram", "test", "role", "release", uuid4().hex[:12]))
+    async with connection("postgres", "create") as admin:
         if await admin.fetchval("SHOW port") != "5433":
             raise RuntimeError("Rehearsal requires the localhost test instance on port 5433")
         await admin.execute(f'CREATE DATABASE "{name}"')
-        try:
-            conn = await asyncpg.connect(database=name, **DB)
-            try:
-                yield name, conn
-            finally:
-                await conn.close()
-        finally:
-            await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+    try:
+        yield name
     finally:
-        await admin.close()
+        async with connection("postgres", "drop") as admin:
+            await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
 
 
 def free_port(port):
@@ -143,10 +151,10 @@ async def terminate(process):
 
 
 class App:
-    def __init__(self, db, port, directory):
+    def __init__(self, db, port, directory, seats_dir, bridge_interpreter):
         self.directory = directory
-        self.seats_dir = directory / "seats"
-        self.seats_dir.mkdir(mode=0o700)
+        self.seats_dir = seats_dir
+        self.bridge_interpreter = bridge_interpreter
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.token = "engram_" + secrets.token_urlsafe(32)
@@ -231,7 +239,7 @@ class App:
 
     async def bridge(self, tree, token, method, **fields):
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", BRIDGE, cwd=self.directory, env=self.bridge_env(tree),
+            self.bridge_interpreter, "-c", BRIDGE, cwd=self.directory, env=self.bridge_env(tree),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -253,15 +261,14 @@ class App:
 
 
 class Watch:
-    def __init__(self, app, conn, tree, seat, token, nonce):
+    def __init__(self, app, tree, seat, token, nonce):
         self.app, self.tree, self.seat, self.token, self.nonce = app, tree, seat, token, nonce
         self.process = None
-        self.conn = conn
 
     async def start(self):
         env = {**self.app.bridge_env(self.tree), "ENGRAM_SEAT_NONCE": self.nonce}
         self.process = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", WATCHER, "--project-dir", str(self.app.directory),
+            self.app.bridge_interpreter, "-c", WATCHER, "--project-dir", str(self.app.directory),
             "--identity", self.seat, "--address", self.seat, "--claim", "--follow",
             "--poll-interval", "2", cwd=self.app.directory, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -279,10 +286,11 @@ class Watch:
         status = await self.app.request("GET", "/session/watch/status", self.token, params={"seat": self.seat})
         if not status.get("last_beat"):
             return None
-        return await self.conn.fetchval(
-            "SELECT metadata->>'nonce' FROM memories WHERE namespace = $1 AND scope = 'watch' AND key = $2",
-            NS, f"watch/{self.seat}",
-        )
+        async with connection(self.app.db, "watch-claim") as conn:
+            return await conn.fetchval(
+                "SELECT metadata->>'nonce' FROM memories WHERE namespace = $1 AND scope = 'watch' AND key = $2",
+                NS, f"watch/{self.seat}",
+            )
 
     async def wake(self, label):
         start = perf_counter()
@@ -410,12 +418,11 @@ async def sample_inserts(name, action, *, index_pid=None, until=None):
     return result, metrics
 
 
-async def index_rehearsal(conn, name, sql_path):
+async def index_rehearsal(conn, name, sql_path, results):
     script = sql_path.read_text()
     precheck, tail = script.split("$$;", 1)
     builds = [command.strip() for command in tail.split(";") if command.strip()]
     await conn.execute(precheck + "$$;")
-    results = {}
     for (index, field), command in zip(INDEXES.items(), builds, strict=True):
         contender = await asyncpg.connect(database=name, **DB)
         try:
@@ -456,7 +463,6 @@ async def index_rehearsal(conn, name, sql_path):
                             "WHERE relname = ANY($1::text[]) ORDER BY indexrelid", list(INDEXES))
     if oids != again or len(oids) != len(INDEXES) or not all(row["indisvalid"] for row in again):
         raise RuntimeError("Out-of-band indexes did not survive idempotence check")
-    return results
 
 
 def fields(slot):
@@ -503,7 +509,7 @@ async def force_overlap(app, conn, active):
     return {"renewal_wait_observed": True, "beat_ms_while_renewal_waited": beat_ms}
 
 
-async def benchmark(app, conn, machine, active, cadence, rounds, *, candidate_worker=None):
+async def benchmark(app, machine, active, cadence, rounds, *, candidate_worker=None):
     targets = [f"fixture-seat-{number}" for number in range(39)] + [active["seat"]]
     if candidate_worker:
         targets[0] = candidate_worker
@@ -540,7 +546,6 @@ async def benchmark(app, conn, machine, active, cadence, rounds, *, candidate_wo
         "p50_ms": statistics.median(ordered),
         "p95_ms": ordered[(95 * len(ordered) + 99) // 100 - 1],
         "p99_ms": ordered[(99 * len(ordered) + 99) // 100 - 1],
-        "database_seat_rows": await conn.fetchval("SELECT count(*) FROM memories WHERE scope = 'seat'"),
     }
 
 
@@ -622,7 +627,17 @@ def worktree(stack, directory, ref):
     return tree
 
 
-async def run(args):
+async def beat_report(report, label, app, machine, active, args, *, candidate_worker=None):
+    report[label] = await benchmark(
+        app, machine, active, args.beat_interval, args.rounds, candidate_worker=candidate_worker,
+    )
+    async with connection(app.db, f"{label}-count") as conn:
+        report[label]["database_seat_rows"] = await conn.fetchval(
+            "SELECT count(*) FROM memories WHERE scope = 'seat'",
+        )
+
+
+async def run(args, report):
     task = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     async with AsyncExitStack() as stack:
@@ -630,38 +645,52 @@ async def run(args):
         baseline = worktree(stack, directory, git("rev-parse", BASELINE))
         candidate_ref = git("rev-parse", args.candidate) if args.candidate != "WORKTREE" else "worktree-smoke"
         candidate = ROOT if args.candidate == "WORKTREE" else worktree(stack, directory, candidate_ref)
-        name, conn = await stack.enter_async_context(database())
+        report.update(baseline=git("rev-parse", BASELINE), candidate=candidate_ref)
+        name = await stack.enter_async_context(database())
         port = free_port(args.port)
-        app = App(name, port, directory)
+        seats_dir = directory / "seats"
+        seats_dir.mkdir(mode=0o700)
+        app = App(name, port, directory, seats_dir, bridge_python())
         stack.push_async_callback(app.close)
-        report = {"baseline": git("rev-parse", BASELINE), "candidate": candidate_ref, "port": port}
+        report.update(port=port, scratch_database=name, phase="baseline_boot")
         print("Booting baseline", file=sys.stderr, flush=True)
         report["old_boot"] = await app.boot(baseline)
         machine = await app.principal("rehearsal-machine")
         launcher = await app.principal("rehearsal-launcher")
-        await seed(conn, args.inbox_rows, args.rows)
-        report["seed_counts"] = await counts(conn)
+        report["phase"] = "seed"
+        async with connection(name, "seed") as conn:
+            await seed(conn, args.inbox_rows, args.rows)
+            report["seed_counts"] = await counts(conn)
 
         async def start_watch(tree, slot):
             claim = fields(slot)
             granted = await app.bridge(tree, machine, "session_claim", **claim)
             if "assigned_role" in granted or "raw_token" not in granted:
                 raise RuntimeError("Expected an ordinary session-bound claim")
-            watch = Watch(app, conn, tree, granted["seat"], granted["raw_token"], claim["session_nonce"])
+            watch = Watch(app, tree, granted["seat"], granted["raw_token"], claim["session_nonce"])
             stack.push_async_callback(watch.close)
             await watch.start()
             return watch, {"token": granted["raw_token"], "seat": granted["seat"], "fields": claim}
 
+        report["phase"] = "baseline_bridge"
         print("Exercising baseline bridge and watcher", file=sys.stderr, flush=True)
         original, active = await start_watch(baseline, "continuity")
         first_claim = await original.claim()
         report["initial_wake_ms"] = await original.wake("initial-wake")
-        await seed_seats(conn, 27, 38)
-        report["old_lock_overlap"] = await force_overlap(app, conn, active)
-        report["old_beats"] = await benchmark(app, conn, machine, active, args.beat_interval, args.rounds)
+        report["phase"] = "baseline_beats"
+        async with connection(name, "baseline-overlap") as conn:
+            await seed_seats(conn, 27, 38)
+            report["old_lock_overlap"] = await force_overlap(app, conn, active)
+        await beat_report(report, "old_beats", app, machine, active, args)
+
+        report["phase"] = "index_builds"
         print("Measuring inbox index builds", file=sys.stderr, flush=True)
-        report["index_builds"] = await index_rehearsal(conn, name, candidate / "scripts/role-mail-indexes.sql")
-        report["before_migration"] = await counts(conn)
+        report["index_builds"] = {}
+        async with connection(name, "index-builds") as conn:
+            await index_rehearsal(conn, name, candidate / "scripts/role-mail-indexes.sql", report["index_builds"])
+            report["before_migration"] = await counts(conn)
+
+        report["phase"] = "upgrade"
         print("Booting candidate and probing migration", file=sys.stderr, flush=True)
         await app.stop()
         app.migration_finished.clear()
@@ -670,11 +699,13 @@ async def run(args):
         )
         if not report["migration_insert_probe"]["probes"]:
             raise RuntimeError("No live INSERT samples were collected during candidate startup")
-        report["after_migration"] = await counts(conn)
+        async with connection(name, "after-migration") as conn:
+            report["after_migration"] = await counts(conn)
         if await original.claim() != first_claim:
             raise RuntimeError("Original watcher claim changed during upgrade")
         report["upgrade_wake_ms"] = await original.wake("upgrade-wake")
 
+        report["phase"] = "candidate_bridges_and_role"
         for tree, label in ((candidate, "current"), (baseline, "old")):
             watch, _ = await start_watch(tree, label + "-bridge")
             report[label + "_bridge_wake_ms"] = await watch.wake(label + "-bridge-wake")
@@ -682,10 +713,11 @@ async def run(args):
         await app.request("PATCH", "/admin/principals/rehearsal-launcher", json={"assign_roles": True})
         worker, turnover = await role_path(app, launcher, machine)
         report["role_path"] = "accepted echo, certified history and exact worker refusal"
-        report["candidate_lock_overlap"] = await force_overlap(app, conn, worker)
-        report["candidate_beats"] = await benchmark(
-            app, conn, machine, active, args.beat_interval, args.rounds, candidate_worker=worker["seat"],
-        )
+
+        report["phase"] = "candidate_beats"
+        async with connection(name, "candidate-overlap") as conn:
+            report["candidate_lock_overlap"] = await force_overlap(app, conn, worker)
+        await beat_report(report, "candidate_beats", app, machine, active, args, candidate_worker=worker["seat"])
 
         # Leave the earlier envelope open during the concurrent claims so
         # the allocator parks its original address until the turnover step.
@@ -693,21 +725,29 @@ async def run(args):
             "POST", f"/memory/inbox/{turnover['prior_message']}/resolve",
             json={"reader_identity": turnover["seat"]},
         )
-        if await role_head(conn, turnover["seat"]) is None:
-            raise RuntimeError("Role head disappeared before rollback")
+        async with connection(name, "pre-rollback") as conn:
+            if await role_head(conn, turnover["seat"]) is None:
+                raise RuntimeError("Role head disappeared before rollback")
+
+        report["phase"] = "rollback"
         print("Exercising rollback and return to candidate", file=sys.stderr, flush=True)
         report["rollback_boot"] = await app.boot(baseline)
         if await original.claim() != first_claim:
             raise RuntimeError("Original watcher claim changed during rollback")
         report["rollback_wake_ms"] = await original.wake("rollback-wake")
-        await rollback_turnover(app, conn, machine, turnover)
+        async with connection(name, "rollback-turnover") as conn:
+            await rollback_turnover(app, conn, machine, turnover)
+
+        report["phase"] = "forward"
         report["forward_boot"] = await app.boot(candidate)
         if await original.claim() != first_claim:
             raise RuntimeError("Original watcher claim changed during return to candidate")
         report["forward_wake_ms"] = await original.wake("forward-wake")
-        await verify_turnover(app, conn, turnover)
+        async with connection(name, "verify-turnover") as conn:
+            await verify_turnover(app, conn, turnover)
         report["rollback_turnover"] = "ordinary replacement held the address, prior transcript retained"
-    return report
+        report["phase"] = "cleanup"
+    report["phase"] = "complete"
 
 
 def main():
@@ -721,7 +761,14 @@ def main():
     args = parser.parse_args()
     if args.rows < args.inbox_rows + 100 or args.inbox_rows < 1 or args.rounds < 2 or args.beat_interval < 0:
         parser.error("invalid row counts or beat schedule")
-    print(json.dumps(asyncio.run(run(args)), indent=2), flush=True)
+    report = {"phase": "setup"}
+    try:
+        asyncio.run(run(args, report))
+    except BaseException as exc:
+        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
+        raise
+    finally:
+        print(json.dumps(report, indent=2), flush=True)
 
 
 if __name__ == "__main__":
