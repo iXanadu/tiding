@@ -1121,7 +1121,7 @@ async def test_a_runtime_seat_is_declared_and_the_server_grant_keeps_it(
 
 @pytest.mark.asyncio
 async def test_a_renamed_launch_identity_is_announced_not_silent(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, inject_probe,
 ):
     """A LAUNCH-declared identity that allocation renames must tell the
     session — once.
@@ -1299,7 +1299,7 @@ async def test_admin_fallback_is_announced_once_then_quiet(monkeypatch, tmp_path
 
 @pytest.mark.asyncio
 async def test_admin_fallback_banner_silent_for_project_and_seated_sessions(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, inject_probe,
 ):
     from engram_mcp import identity, server as srv
 

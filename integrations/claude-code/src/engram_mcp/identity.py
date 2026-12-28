@@ -23,6 +23,7 @@ inside this subprocess, which is unreliable (see commit 223b17b).
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import os
 import re
 import sys
@@ -376,29 +377,158 @@ def _ps_stable_env() -> dict:
     return env
 
 
-def _proc_info(pid: int) -> tuple[int, str] | None:
-    """``(ppid, start_time)`` for ``pid`` via POSIX ps, or None.
+@dataclass(frozen=True)
+class Same:
+    """``ps`` found this pid; ``token`` is the stable ``lstart`` string."""
 
-    ``ps`` rather than /proc so one implementation covers macOS and Linux. The
-    start time is opaque — we only need it to be stable for a process's
-    lifetime and different after a PID is recycled. Stability REQUIRES the
-    pinned rendering env (see ``_ps_stable_env``): without it the token
-    changes under the process's feet on any tz or locale change.
+    ppid: int
+    token: str
+    legacy_token: str | None = None
+
+
+class Absent:
+    """``ps`` exited 1 with empty stdout and empty stderr — no such process."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "Absent"
+
+
+class Unknown:
+    """Could not ask — PermissionError, timeout, other status, or unparseable."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "Unknown"
+
+
+ABSENT = Absent()
+UNKNOWN = Unknown()
+
+
+_PINNED_LSTART = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$"
+)
+
+
+def _clock_in_range(hour: int, minute: int, second: int) -> bool:
+    return 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 60
+
+
+def _year_in_range(year: int) -> bool:
+    return 1970 <= year <= 2100
+
+
+def _valid_lstart(value: str, *, pinned: bool = True) -> bool:
+    """Pinned C ``lstart``: English weekday/month regex plus ranges."""
+    match = _PINNED_LSTART.fullmatch(value)
+    if not match:
+        return False
+    day, hour, minute, second, year = (int(match.group(i)) for i in (3, 4, 5, 6, 7))
+    return 1 <= day <= 31 and _clock_in_range(hour, minute, second) and _year_in_range(year)
+
+
+def _classify_ps(out) -> Same | Absent | Unknown:
+    """Map the pinned ``ppid,lstart`` ``ps`` completion to Same, Absent, or Unknown.
+
+    Absent: status 1 AND empty stdout AND empty stderr.
+    Same: status 0 AND exactly one fully parsed C-locale lstart row.
+    Unknown: everything else, including a truncated or junk lstart.
+    """
+    stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
+    stderr = out.stderr if getattr(out, "stderr", None) is not None else ""
+    if out.returncode == 1 and stdout == "" and stderr == "":
+        return ABSENT
+    if out.returncode != 0:
+        return UNKNOWN
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return UNKNOWN
+    parts = lines[0].split()
+    if len(parts) != 6:
+        return UNKNOWN
+    try:
+        ppid = int(parts[0])
+    except ValueError:
+        return UNKNOWN
+    token = " ".join(parts[1:6])
+    if not _valid_lstart(token, pinned=True):
+        return UNKNOWN
+    return Same(ppid=ppid, token=token)
+
+
+def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
+    """c40e4f0 comparison: ``' '.join(stdout.split()[:5])`` versus stored.
+
+    Gates: exit 0, empty stderr, and non-empty stdout. Then equal is Same
+    and not equal is reuse. No shape, regex, or clock check on this path.
+    """
+    stdout = out.stdout if getattr(out, "stdout", None) is not None else ""
+    stderr = out.stderr if getattr(out, "stderr", None) is not None else ""
+    if out.returncode != 0 or stderr != "":
+        return UNKNOWN
+    parts = stdout.split()
+    if not parts:
+        return UNKNOWN
+    token = " ".join(parts[:5])
+    return Same(ppid=0, token=token, legacy_token=token)
+
+
+def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
+    """One ``ps`` probe for arming and death checks. Token format is unchanged.
+
+    Same: status 0 and exactly one fully parsed ``ppid,lstart`` row (TZ=UTC
+    LC_ALL=C) whose lstart passes ``_valid_lstart``. Absent: status 1 and
+    empty stdout and empty stderr. Unknown: everything else, including a
+    truncated year, junk text, UnicodeDecodeError, or any exception here.
+    Unknown never yields replaced, gone, or farewell.
+
+    When ``stored`` is set and the stable token differs, the unpinned ``lstart``
+    re-ask uses c40e4f0's ``' '.join(split()[:5])`` compare: equal is Same,
+    not equal is reuse. Failed gates (nonzero exit, stderr, empty stdout) are
+    Unknown.
     """
     try:
-        out = subprocess.run(
-            ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
+        return _probe(pid, stored)
+    except Exception:
+        return UNKNOWN
+
+
+def _probe(pid: int, stored: str | None) -> Same | Absent | Unknown:
+    out = subprocess.run(
+        ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
+        capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
+    )
+    stable = _classify_ps(out)
+    if not isinstance(stable, Same):
+        return stable
+    if stored is None or stored == stable.token:
+        return stable
+    legacy = subprocess.run(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        capture_output=True, text=True, timeout=5,
+    )
+    classified = _classify_legacy_reask(legacy, stored)
+    if not isinstance(classified, Same):
+        return UNKNOWN
+    return Same(ppid=stable.ppid, token=stable.token,
+                legacy_token=classified.legacy_token or classified.token)
+
+
+def _proc_info(pid: int) -> tuple[int, str] | None:
+    """``(ppid, start_time)`` for ``pid`` via the shared probe, or None.
+
+    ``None`` covers both Absent and Unknown — arming has no identity to record
+    either way. Death checks call ``probe`` so Unknown stays distinct.
+    """
+    result = probe(pid)
+    if not isinstance(result, Same):
         return None
-    parts = out.stdout.split()
-    if len(parts) < 6:
-        return None
-    try:
-        return int(parts[0]), " ".join(parts[1:6])
-    except ValueError:
-        return None
+    return result.ppid, result.token
 
 
 def auto_session_key_for(pid: int, start: str, host: str | None = None) -> str:
@@ -700,55 +830,28 @@ def discover_session_process() -> tuple[int, str] | None:
 def process_is_gone(pid: int, start: str) -> bool:
     """POSITIVE evidence that the process which was ``(pid, start)`` has exited.
 
+    Unknown never yields replaced, gone or farewell.
+
     Asks the question in the direction that fails safe, which is the whole
     point. The obvious spelling — ``not process_is_alive(...)`` over
     ``_proc_info`` — has a hole we have now hit at three different layers:
-    ``_proc_info`` returns None BOTH when the process is genuinely absent and
-    when ``ps`` ITSELF FAILED (timeout, OSError, fork pressure). Reading that
-    None as "gone" turns a transient hiccup into a death notice for a live
-    session. ABSENT IS NOT DEAD, and "I could not ask" is not an answer.
+    a failed probe (timeout, PermissionError, unparseable ``ps``) is Unknown,
+    not Absent. Reading Unknown as "gone" turns a sandbox or a transient
+    hiccup into a death notice for a live session. ABSENT IS NOT DEAD, and
+    "I could not ask" is not an answer.
 
-    So: True only on a definite negative — ``ps`` ran and reported no such
-    process, or reported a DIFFERENT process under a recycled pid. Every other
-    outcome, including every failure to ask, returns False. Uncertainty can
-    never produce a farewell.
+    True only on a definite negative — ``probe`` returned Absent, or Same
+    with a DIFFERENT token under a recycled pid (stable and legacy ``lstart``
+    both mismatch). Every other outcome, including Unknown, returns False.
     """
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, env=_ps_stable_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False  # could not ask — not evidence of anything
-    parts = out.stdout.split()
-    if len(parts) >= 6:
-        # Something is running under this pid. It is OUR process only if the
-        # start time matches; otherwise the pid was recycled and ours is gone.
-        if " ".join(parts[1:6]) == start:
-            return False
-        # MIGRATION GUARD (same incident, other edge): a proc file written by
-        # a pre-fix bridge stored the LOCAL-tz rendering. Comparing it against
-        # the pinned-UTC rendering above mismatches for a LIVE process — the
-        # exact false death this fix exists to end, reintroduced by the fix.
-        # So before ruling "recycled", ask once more the way the old code did
-        # (current tz/locale). A match there means: same process, old-format
-        # file — alive. Files migrate as sessions restart; a mismatch under
-        # BOTH renderings is a genuine recycle. Uncertainty still never
-        # produces a farewell.
-        try:
-            legacy = subprocess.run(
-                ["ps", "-o", "lstart=", "-p", str(pid)],
-                capture_output=True, text=True, timeout=5,
-            )
-            if legacy.stdout.split() and \
-                    " ".join(legacy.stdout.split()[:5]) == start:
-                return False
-        except (OSError, subprocess.SubprocessError):
-            return False  # could not double-check — not evidence
+    result = probe(pid, stored=start)
+    if result is UNKNOWN:
+        return False
+    if result is ABSENT:
         return True
-    if out.returncode == 1:
-        return True  # ps ran and found nothing: the one definite answer
-    return False  # ps failed some other way — still not an answer
+    if result.token == start or result.legacy_token == start:
+        return False
+    return True
 
 
 def read_seat_file() -> str | None:

@@ -616,11 +616,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   on another's seat. Production runs enforce. Fix: make seat authorization
   independent of the inbox mode (always enforced), keep report/off for mail
   only. Found: SESSION-WATCH-ISOLATION-1 review.
-- **PROC-PROBE-1** The bridge's process-identity probe has separate `ps`
-  fallbacks for arming and death checks; a sandbox that denies `ps` fails 4
-  bridge tests, and mixing backends could misread a live process as
-  replaced. Fix: one harness-neutral probe with a stable representation.
-
 - **SEAT-ACT-CHECK-1** *(admin 2026-12-28; this week)* DEGRADING
   (security monitor). Until the isolation fix ships, add a read-only
   scheduled check inside the service. Every 15 minutes it looks for seat
