@@ -660,12 +660,14 @@ async def run(args):
         print("Measuring inbox index builds", file=sys.stderr, flush=True)
         report["index_builds"] = await index_rehearsal(conn, name, candidate / "scripts/role-mail-indexes.sql")
         report["before_migration"] = await counts(conn)
-        start_lsn = await conn.fetchval("SELECT pg_current_wal_lsn()::text")
         print("Booting candidate and probing migration", file=sys.stderr, flush=True)
+        await app.stop()
+        app.migration_finished.clear()
         report["candidate_boot"], report["migration_insert_probe"] = await sample_inserts(
             name, lambda: app.boot(candidate), until=app.migration_finished,
         )
-        report["migration_wal_bytes"] = await wal_delta(conn, start_lsn)
+        if not report["migration_insert_probe"]["probes"]:
+            raise RuntimeError("No live INSERT samples were collected during candidate startup")
         report["after_migration"] = await counts(conn)
         if await original.claim() != first_claim:
             raise RuntimeError("Original watcher claim changed during upgrade")
