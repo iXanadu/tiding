@@ -419,6 +419,7 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
             "RESET ALL",
             "BEGIN",
             "COMMIT",
+            "ROLLBACK",
             "SET LOCAL QUOTE_ALL_IDENTIFIERS = OFF",
             "SET LOCAL SEARCH_PATH = PG_CATALOG, PUBLIC",
         ):

@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from server.config import settings
-from server.db import get_pool, memories_index_status, role_mail_index_status
+from server.db import all_index_status, get_pool
 from server.embeddings import check_health as check_embeddings
 
 logger = logging.getLogger(__name__)
@@ -81,22 +81,31 @@ async def health():
 
     role_indexes = None
     mem_indexes = None
+    role_reason = None
+    mem_reason = None
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
             await conn.fetchval("SELECT 1")
-            role_indexes = await role_mail_index_status(conn)
-            mem_indexes = await memories_index_status(conn)
         checks["postgres"] = True
     except Exception:
         if settings.standby_mode:
             raise
 
-    checks["role_mail_indexes"] = role_indexes is not None and all(
-        status == "valid" for status in role_indexes.values()
+    if checks["postgres"]:
+        try:
+            role_indexes, mem_indexes = await all_index_status()
+        except Exception as exc:
+            logger.exception("index verification failed")
+            role_reason = mem_reason = f"{type(exc).__name__}: {exc}"
+
+    checks["role_mail_indexes"] = (
+        role_indexes is not None
+        and all(status == "valid" for status in role_indexes.values())
     )
-    checks["memories_indexes"] = mem_indexes is not None and all(
-        status == "valid" for status in mem_indexes.values()
+    checks["memories_indexes"] = (
+        mem_indexes is not None
+        and all(status == "valid" for status in mem_indexes.values())
     )
     checks["embeddings"] = await check_embeddings()
 
@@ -119,4 +128,6 @@ async def health():
         "inbox_authz_mode": settings.inbox_authz_mode,
         **({"role_mail_indexes": role_indexes} if role_indexes is not None else {}),
         **({"memories_indexes": mem_indexes} if mem_indexes is not None else {}),
+        **({"role_mail_indexes_reason": role_reason} if role_reason else {}),
+        **({"memories_indexes_reason": mem_reason} if mem_reason else {}),
     }

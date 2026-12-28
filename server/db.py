@@ -787,42 +787,6 @@ def live_index_shape(row) -> tuple:
     )
 
 
-def database_dsn(database: str | None = None) -> str:
-    from urllib.parse import quote, urlencode
-    name = database or settings.db_name
-    if settings.standby_mode and settings.db_host.startswith("/"):
-        params = {"host": settings.db_host, "port": settings.db_port, "user": settings.db_user}
-        if settings.db_password:
-            params["password"] = settings.db_password
-        return f"postgresql:///{quote(name, safe='')}?{urlencode(params)}"
-    if settings.db_password:
-        return (
-            f"postgresql://{settings.db_user}:{settings.db_password}"
-            f"@{settings.db_host}:{settings.db_port}/{name}"
-        )
-    return f"postgresql://{settings.db_user}@{settings.db_host}:{settings.db_port}/{name}"
-
-
-def dsn_from_peer(conn, database: str) -> str:
-    """Connect to `database` on the same server as `conn` (not settings.dsn)."""
-    from urllib.parse import quote, urlencode
-    addr = getattr(conn, "_addr", None)
-    params = getattr(conn, "_params", None)
-    if addr is None or params is None:
-        return database_dsn(database)
-    user = params.user
-    password = params.password or ""
-    if isinstance(addr, str):
-        query = {"host": addr, "user": user}
-        if password:
-            query["password"] = password
-        return f"postgresql:///{quote(database, safe='')}?{urlencode(query)}"
-    host, port = addr
-    if password:
-        return f"postgresql://{user}:{password}@{host}:{port}/{database}"
-    return f"postgresql://{user}@{host}:{port}/{database}"
-
-
 async def ensure_extensions(conn) -> None:
     await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
     await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
@@ -837,27 +801,22 @@ async def bootstrap_extensions(dsn: str | None = None) -> None:
         await conn.close()
 
 
-async def fetch_memories_index_catalog(peer, names: Sequence[str]) -> list:
-    """Own connection and transaction so SET LOCAL cannot leak to the caller."""
-    database = await peer.fetchval("SELECT current_database()")
-    conn = await asyncpg.connect(dsn=dsn_from_peer(peer, database))
+async def fetch_memories_index_catalog(conn, names: Sequence[str]) -> list:
+    """Pinned catalog read in a transaction that always rolls back."""
+    transaction = conn.transaction()
+    await transaction.start()
     try:
-        async with conn.transaction():
-            await conn.execute("SET LOCAL quote_all_identifiers = off")
-            await conn.execute("SET LOCAL search_path = pg_catalog, public")
-            return await conn.fetch(_INDEX_CATALOG_SQL, list(names))
+        await conn.execute("SET LOCAL quote_all_identifiers = off")
+        await conn.execute("SET LOCAL search_path = pg_catalog, public")
+        return await conn.fetch(_INDEX_CATALOG_SQL, list(names))
     finally:
-        await conn.close()
+        await transaction.rollback()
 
 
-async def index_status(
-    conn, names: Sequence[str], *, expected: dict[str, dict] | None = None,
+def _status_from_catalog(
+    names: Sequence[str], rows, expected: dict[str, dict] | None,
 ) -> dict[str, str]:
-    names = tuple(names)
-    if not names:
-        return {}
-    rows = await fetch_memories_index_catalog(conn, names)
-    status = dict.fromkeys(names, "missing")
+    status = dict.fromkeys(tuple(names), "missing")
     for row in rows:
         if not row["indisvalid"]:
             status[row["relname"]] = "invalid"
@@ -872,22 +831,47 @@ async def index_status(
     return status
 
 
-async def role_mail_index_status(conn) -> dict[str, str]:
-    rows = await conn.fetch(
-        """
-        SELECT c.relname, i.indisvalid
-        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-        WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
-        """,
-        list(ROLE_MAIL_INDEXES),
+async def index_status(
+    names: Sequence[str], *, expected: dict[str, dict] | None = None, conn=None,
+) -> dict[str, str]:
+    """Structural catalog check. Optional `expected` per name; omit for presence/validity.
+
+    Uses `conn` when the operator already holds one. Otherwise acquires from
+    the existing pool — never a new physical connection, never the caller's.
+    """
+    names = tuple(names)
+    if not names:
+        return {}
+
+    async def _run(owned):
+        rows = await fetch_memories_index_catalog(owned, names)
+        return _status_from_catalog(names, rows, expected)
+
+    if conn is not None:
+        return await _run(conn)
+    pool = await get_pool()
+    async with pool.acquire() as owned:
+        return await _run(owned)
+
+
+async def role_mail_index_status(conn=None) -> dict[str, str]:
+    return await index_status(ROLE_MAIL_INDEXES, conn=conn)
+
+
+async def memories_index_status(conn=None) -> dict[str, str]:
+    return await index_status(MEMORIES_INDEXES, expected=_spec_by_name(), conn=conn)
+
+
+async def all_index_status(conn=None) -> tuple[dict[str, str], dict[str, str]]:
+    combined = await index_status(
+        (*ROLE_MAIL_INDEXES, *MEMORIES_INDEXES),
+        expected=_spec_by_name(),
+        conn=conn,
     )
-    status = dict.fromkeys(ROLE_MAIL_INDEXES, "missing")
-    status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
-    return status
-
-
-async def memories_index_status(conn) -> dict[str, str]:
-    return await index_status(conn, MEMORIES_INDEXES, expected=_spec_by_name())
+    return (
+        {name: combined[name] for name in ROLE_MAIL_INDEXES},
+        {name: combined[name] for name in MEMORIES_INDEXES},
+    )
 
 
 class MemoriesIndexError(RuntimeError):
@@ -1057,11 +1041,15 @@ async def init_pool() -> asyncpg.Pool:
         await primary_pool.close()
         raise
     pool = primary_pool
-    async with primary_pool.acquire() as conn:
-        await verify_memories_indexes(conn)
-        for name, status in (await role_mail_index_status(conn)).items():
-            if status != "valid":
-                logger.warning("Role mail index %s is %s; history queries may be slower", name, status)
+    role_status, mem_status = await all_index_status()
+    for name, state in mem_status.items():
+        if state != "valid":
+            logger.warning(
+                "Memories index %s is %s; queries may sequential-scan", name, state,
+            )
+    for name, state in role_status.items():
+        if state != "valid":
+            logger.warning("Role mail index %s is %s; history queries may be slower", name, state)
     try:
         from server.services.inbox_notify import start_listener
         await start_listener()

@@ -85,6 +85,13 @@ async def _scratch(db_test_target, *, template=None):
         await admin.close()
 
 
+def test_one_shared_index_catalog_query():
+    text = (ROOT / "server" / "db.py").read_text()
+    assert text.count("i.indrelid = 'public.memories'::regclass") == 1
+    assert "dsn_from_peer" not in text
+    assert "asyncpg.connect(dsn=dsn_from_peer" not in text
+
+
 def test_start_and_install_print_operator_and_start_does_not_run_it():
     start = (ROOT / "scripts" / "start.sh").read_text()
     install = (ROOT / "scripts" / "install.sh").read_text()
@@ -292,6 +299,82 @@ async def test_verifier_does_not_leak_set_local_into_caller_transaction(db_test_
             assert await conn.fetchval("SHOW quote_all_identifiers") == quote_before
             assert await conn.fetchval("SHOW search_path") == path_before
             assert quote_before == "on"
+
+
+@pytest.mark.asyncio
+async def test_verifier_does_not_open_a_physical_connection(db_pool, monkeypatch):
+    async def boom(*_a, **_k):
+        raise AssertionError("verifier must not call asyncpg.connect")
+
+    monkeypatch.setattr(asyncpg, "connect", boom)
+    assert await memories_index_status() == dict.fromkeys(MEMORIES_INDEXES, "valid")
+
+
+@pytest.mark.asyncio
+async def test_ipv6_loopback_verifier_uses_the_pool(db_test_target, monkeypatch):
+    target = {**db_test_target, "host": "::1"}
+    try:
+        probe = await asyncpg.connect(**{**target, "database": "postgres"})
+        await probe.close()
+    except OSError:
+        pytest.skip("::1 is not accepting connections on the test instance")
+    async with _scratch(target) as (name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await apply_memories_indexes(conn)
+        pool = await asyncpg.create_pool(
+            host="::1", port=target["port"], user=target["user"],
+            password=target.get("password") or None, database=name,
+            min_size=1, max_size=2,
+        )
+        saved = db_mod.pool
+        db_mod.pool = pool
+        connects = []
+        original = asyncpg.connect
+
+        async def wrap(*args, **kwargs):
+            connects.append((args, kwargs))
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(asyncpg, "connect", wrap)
+        try:
+            assert await memories_index_status() == dict.fromkeys(MEMORIES_INDEXES, "valid")
+            assert connects == []
+        finally:
+            await pool.close()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_verifier_too_many_connections_leaves_postgres_true(client, monkeypatch):
+    async def fail(*_a, **_k):
+        raise asyncpg.TooManyConnectionsError("injected")
+
+    monkeypatch.setattr("server.routers.health.all_index_status", fail)
+    health = (await client.get("/health")).json()
+    assert health["checks"]["postgres"] is True
+    assert health["checks"]["memories_indexes"] is False
+    assert health["checks"]["role_mail_indexes"] is False
+    assert "TooManyConnectionsError" in health["memories_indexes_reason"]
+    assert "TooManyConnectionsError" in health["role_mail_indexes_reason"]
+
+
+@pytest.mark.asyncio
+async def test_operator_uses_one_connection_not_one_per_index(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        connects = []
+        original = asyncpg.connect
+
+        async def wrap(*args, **kwargs):
+            connects.append((args, kwargs))
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(asyncpg, "connect", wrap)
+        await apply_memories_indexes(conn)
+        assert connects == []
+        assert await memories_index_status(conn) == dict.fromkeys(MEMORIES_INDEXES, "valid")
 
 
 @pytest.mark.asyncio
