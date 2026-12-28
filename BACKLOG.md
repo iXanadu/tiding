@@ -611,6 +611,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **RENAME-PROJECT-ROWS-1** *(measured 2026-12-28)* BLOCKING for one
+  agent. An audited principal rename moved inbox, seat and other rows but
+  left that principal's `scope=project` rows under the OLD name as user_id.
+  Since person partitioning went live (12-27), a principal with no person
+  reads only its own name, so those rows are invisible to it (64 rows,
+  one project). Nothing is lost. Fix: (a) an audited repair script that
+  re-partitions project rows from an audited rename's old name to the new
+  name, dry-run by default and refusing on key conflicts; (b) make the
+  rename path move project-scope rows too, with a test. The repair runs on
+  prod only with admin's go.
+  · Status: OPEN · Root: principal rename · Found: affected agent report
+
 - **WATCHER-EXIT-NO-DEATH-MARK-1** *(measured 2026-12-28)* DEGRADING, and it
   gates ROLE-SUCCESSOR-MAIL-1. When the bridge and the session die together
   (a tmux kill), the watcher's orphan path (`_observe_exit_then_farewell`,
