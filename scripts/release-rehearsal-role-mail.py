@@ -543,30 +543,31 @@ async def benchmark(app, conn, machine, active, cadence, rounds, *, candidate_wo
 
 
 async def role_path(app, launcher, machine):
-    async def grant(slot, role):
+    async def grant(slot, role, ordinal):
         claim = fields(slot)
+        preferred = f"{PROJECT}-example-{ordinal}"
         pending = await app.request("POST", "/session/credentials", machine, json=claim)
         response = await app.request("POST", "/session/claim", launcher, json={
-            **claim, "assigned_role": role, "holder_key_name": pending["key_name"],
+            **claim, "preferred_seat": preferred, "assigned_by": "launcher",
+            "assigned_role": role, "holder_key_name": pending["key_name"],
         })
-        if response.get("assigned_role") != role:
+        if response.get("assigned_role") != role or response["seat"] != preferred:
             raise RuntimeError("Launcher did not receive the accepted role echo")
         return claim, response["seat"], pending["raw_token"]
 
-    predecessor, seat, _ = await grant("role-first", "pm")
+    predecessor, seat, _ = await grant("role-first", "pm", 90)
     sent = await app.request("POST", "/memory/send", json={"to": seat, "body": "Synthetic PM handoff"})
     await app.request("POST", "/session/death", machine, json={
         **predecessor, "seat": seat, "died_at": datetime.now(timezone.utc).isoformat(),
     })
-    _, _, successor = await grant("role-next", "pm")
+    _, _, successor = await grant("role-next", "pm", 91)
     history = await app.request("POST", "/memory/role-history", successor, json={})
     if [item["body"] for item in history["items"]] != ["Synthetic PM handoff"]:
         raise RuntimeError("Wrong PM predecessor history")
-    worker_fields, worker_seat, worker = await grant("role-worker", "worker")
+    worker_fields, worker_seat, worker = await grant("role-worker", "worker", 92)
     denied = await app.request("POST", "/memory/role-history", worker, status=403, json={})
     if denied["detail"]["code"] != "role_history_disabled":
         raise RuntimeError("Wrong worker refusal")
-    await app.request("POST", f"/memory/inbox/{sent['id']}/resolve", json={"reader_identity": seat})
     return (
         {"seat": worker_seat, "fields": worker_fields, "token": worker},
         {"seat": seat, "prior_message": sent["id"], "successor": successor},
@@ -682,6 +683,14 @@ async def run(args):
             app, conn, machine, active, args.beat_interval, args.rounds, candidate_worker=worker["seat"],
         )
 
+        # Leave the earlier envelope open during the concurrent claims so
+        # the allocator parks its original address until the turnover step.
+        await app.request(
+            "POST", f"/memory/inbox/{turnover['prior_message']}/resolve",
+            json={"reader_identity": turnover["seat"]},
+        )
+        if await role_head(conn, turnover["seat"]) is None:
+            raise RuntimeError("Role head disappeared before rollback")
         print("Exercising rollback and return to candidate", file=sys.stderr, flush=True)
         report["rollback_boot"] = await app.boot(baseline)
         if await original.claim() != first_claim:
