@@ -1,5 +1,6 @@
 """Tests for the MCP inbox tools."""
 
+import asyncio
 import json
 
 import httpx
@@ -1100,7 +1101,7 @@ def test_clean_body_untouched():
 
 def _mail_views(message, capsys):
     inbox = _format_inbox_message(message)
-    _emit(message)
+    asyncio.run(_emit(message))
     wake = json.loads(capsys.readouterr().out)
     heading, body = inbox.split("\n\n", 1)
     assert wake["body"] == body

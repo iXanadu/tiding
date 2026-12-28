@@ -166,9 +166,12 @@ crew hears each other while the store is sick.
 
 P1: **Beat and steal are one nonce-CAS statement**
 (`... WHERE nonce=$expected OR last_beat < expiry`), copied from
-seat-claim's tested pattern. A beat whose response is lost = holder-unknown
-→ STOP EMITTING until a verdict. Nonce is RANDOM, never pid (pid reuse
-inside expiry reincarnates ghosts).
+seat-claim's tested pattern. The bridge keeps delivering when a beat fails
+and reclaims the watch on an explicit displaced verdict from a regular beat
+or held wait. If a server rejects a beat containing FIFO reader observations
+with HTTP 422, the bridge retries once without those fields and omits them
+for the rest of that client's lifetime. Nonce is RANDOM, never pid (pid
+reuse inside expiry reincarnates ghosts).
 P2: claim row carries **project_dir + listen_set**; mismatch on either →
 displace. (Kills the neighbor's-watcher class server-side; subsumes F10.)
 P3: expiry **150s**, floor 90 / ceiling 180. Stampede after a store outage

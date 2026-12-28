@@ -12,14 +12,18 @@ stream is not covered.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
 import time
 
+import httpx
 import pytest
+import respx
 
 from engram_mcp import inbox_wait as iw
+from engram_mcp.client import MemoryClient
 
 
 @pytest.fixture
@@ -71,7 +75,7 @@ def test_emit_survives_consumer_detach_and_resends_the_lost_line(fifo):
     r1 = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
     f = iw._open_fifo_for_write(fifo)
     iw._FIFO_FILE = f; iw._FIFO_FD = f.fileno()
-    iw._out('{"id":"inbox/1"}')
+    asyncio.run(iw._out('{"id":"inbox/1"}'))
     assert json.loads(_read_line(r1))["id"] == "inbox/1"
 
     # reader #1 dies (the Monitor cat-loop vanished). Next emit must NOT raise
@@ -79,7 +83,7 @@ def test_emit_survives_consumer_detach_and_resends_the_lost_line(fifo):
     os.close(r1)
     done = threading.Event()
     def emit_two():
-        iw._out('{"id":"inbox/2"}')
+        asyncio.run(iw._out('{"id":"inbox/2"}'))
         done.set()
     th = threading.Thread(target=emit_two, daemon=True); th.start()
     time.sleep(0.5)
@@ -87,9 +91,76 @@ def test_emit_survives_consumer_detach_and_resends_the_lost_line(fifo):
     r2 = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
     assert done.wait(5), "emit completes once a new reader attaches"
     assert json.loads(_read_line(r2))["id"] == "inbox/2", "the line that hit EPIPE is re-sent"
-    iw._out('{"id":"inbox/3"}')
+    asyncio.run(iw._out('{"id":"inbox/3"}'))
     assert json.loads(_read_line(r2))["id"] == "inbox/3"
     os.close(r2)
+
+
+@pytest.mark.parametrize("response", ["holder", "connection error", "slow fallback"])
+@respx.mock(base_url="http://localhost:8920")
+async def test_epipe_reports_detach_before_reattaching(
+    respx_mock, fifo, monkeypatch, response,
+):
+    state = iw._WatchClaimState("seat")
+    state.held = True
+    monkeypatch.setattr(iw, "_ACTIVE_CLAIM", state)
+    # The write error is evidence of detach and needs no platform reader scan.
+    def unexpected_scan(_):
+        pytest.fail("an EPIPE detach report must not count FIFO readers")
+
+    monkeypatch.setattr(iw, "count_fifo_readers", unexpected_scan)
+    events = []
+
+    async def beat(request):
+        payload = json.loads(request.content)
+        if "reader_attached" in payload:
+            assert payload["reader_attached"] is False
+            assert iw._parse_ts(payload["reader_observed_at"]) is not None
+            events.append("false beat")
+            if response == "slow fallback":
+                await asyncio.sleep(0.2)
+                return httpx.Response(422, json={"detail": "unexpected fields"})
+        else:
+            events.append("legacy retry")
+            await asyncio.sleep(10)
+        if response == "connection error":
+            raise httpx.ConnectError("unreachable")
+        return httpx.Response(200, json={"verdict": "holder"})
+
+    respx_mock.post("/session/watch/beat").mock(side_effect=beat)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    writer = iw._open_fifo_for_write(fifo)
+    os.close(reader)
+    monkeypatch.setattr(iw, "_FIFO_FILE", writer)
+    monkeypatch.setattr(iw, "_FIFO_FD", writer.fileno())
+    reattach = iw._reattach_fifo
+    readers = []
+    reattached_at = []
+
+    def replace_reader():
+        events.append("reattach")
+        reattached_at.append(time.monotonic())
+        readers.append(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+        reattach()
+
+    monkeypatch.setattr(iw, "_reattach_fifo", replace_reader)
+    client = MemoryClient()
+    try:
+        start = time.monotonic()
+        await iw._out('{"id":"inbox/1"}', client=client)
+        expected = ["false beat"]
+        if response == "slow fallback":
+            expected.append("legacy retry")
+        assert events == [*expected, "reattach"]
+        assert reattached_at[0] - start < 1.1
+        assert json.loads(_read_line(readers[0]))["id"] == "inbox/1"
+        assert state.reader_beat_due()
+    finally:
+        await client.close()
+        for fd in readers:
+            os.close(fd)
+        iw._FIFO_FILE.close()
+        writer.close()
 
 
 def test_open_for_write_exits_instead_of_orphaning(fifo, monkeypatch):

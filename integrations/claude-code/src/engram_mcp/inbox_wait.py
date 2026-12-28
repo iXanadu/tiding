@@ -33,6 +33,7 @@ import shlex
 import signal
 import sys
 import time
+from contextlib import suppress
 from urllib.parse import urlparse
 
 import httpx
@@ -128,6 +129,7 @@ HELD_WAIT_TIMEOUT_SECONDS = 300.0
 # Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
 WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
 WATCH_READER_BEAT_SECONDS = 60.0  # inside the server's 150s reader freshness window
+WATCH_DETACH_BEAT_TIMEOUT_SECONDS = 0.9
 # server WATCHER_STALE_AFTER_SECONDS = 300; keep ≥3× slack.
 WATCHER_PRESENCE_EVERY_SECONDS = 100.0
 
@@ -197,12 +199,14 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set) -> li
         if not wid or wid in seen:
             continue
         seen.add(wid)
-        _emit_wake(w)
+        await _emit_wake(w, client=client)
         wakes.append(w)
     return wakes
 
 
-def _ingest_wait_payload(result: dict, seen: set, reader_identity: str) -> tuple[list, list]:
+async def _ingest_wait_payload(
+    result: dict, seen: set, reader_identity: str, *, client,
+) -> tuple[list, list]:
     """Apply seen/self-echo/fyi to a held-wait body. Returns (fresh, wakes)."""
     own = _own_addresses(reader_identity)
     fresh = []
@@ -227,7 +231,7 @@ def _ingest_wait_payload(result: dict, seen: set, reader_identity: str) -> tuple
         if not wid or wid in seen:
             continue
         seen.add(wid)
-        _emit_wake(w)
+        await _emit_wake(w, client=client)
         wakes.append(w)
     return fresh, wakes
 
@@ -236,16 +240,11 @@ class WatchDisplaced(Exception):
     """Watch claim lost while a held wait was in flight."""
 
 
-class WatchUnknown(Exception):
-    """Pause delivery until the next confirmed beat."""
-
-
-async def _require_watch_beat(client, claim_state):
+async def _check_watch_beat(client, claim_state):
     verdict = await claim_state.beat(client)
     if verdict == "displaced":
+        claim_state.log_displacement()
         raise WatchDisplaced()
-    if verdict == "unknown":
-        raise WatchUnknown()
 
 
 async def _held_wait_interruptible(
@@ -297,16 +296,16 @@ async def _held_wait_interruptible(
                         claim_state.log_displacement()
                         raise WatchDisplaced()
                     if status != "renewed":
-                        await _require_watch_beat(client, claim_state)
+                        await _check_watch_beat(client, claim_state)
                 return result
             now = time.monotonic()
             if poll_interval and now >= next_beat:
                 if held:
                     explicit_beats = True
-                    await _require_watch_beat(client, claim_state)
+                    await _check_watch_beat(client, claim_state)
                 next_beat = now + poll_interval
             elif held and claim_state.reader_beat_due():
-                await _require_watch_beat(client, claim_state)
+                await _check_watch_beat(client, claim_state)
             if now >= next_presence:
                 await _beat(client, reader_identity, project_dir)
                 next_presence = now + WATCHER_PRESENCE_EVERY_SECONDS
@@ -339,7 +338,7 @@ async def _fetch_cycle(
                 poll_interval=poll_interval, claim_state=claim_state,
                 project_dir=project_dir, watched=watched,
             )
-        except (WatchDisplaced, WatchUnknown):
+        except WatchDisplaced:
             raise
         except Exception as e:
             if _auth_error_code(e) or not _wait_fallback_error(e):
@@ -347,12 +346,13 @@ async def _fetch_cycle(
             print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
                   file=sys.stderr, flush=True)
             if claim_state is not None and claim_state.held:
-                await _require_watch_beat(client, claim_state)
+                await _check_watch_beat(client, claim_state)
             fresh = await _poll(client, listen_set, reader_identity, seen)
             wakes = await _wake_poll_cycle(
                 client, listen_set, reader_identity, seen)
             return fresh, wakes, None, True
-        fresh, wakes = _ingest_wait_payload(result or {}, seen, reader_identity)
+        fresh, wakes = await _ingest_wait_payload(
+            result or {}, seen, reader_identity, client=client)
         return fresh, wakes, result, False
 
     fresh = await _poll(client, listen_set, reader_identity, seen)
@@ -923,40 +923,33 @@ def _fifo_has_reader(path: str | None) -> bool:
     return True
 
 
-def _out(line: str, *, block_on_detach: bool = True) -> None:
-    """Emit one line on the wake stream.
-
-    Plain stdout when not in FIFO mode (one-shot / legacy / tests). In FIFO
-    mode the line goes straight to fd 1 with os.write — no TextIOWrapper
-    buffer to leave half-flushed across an EPIPE — and a detached consumer
-    means: re-attach (blocking) and send the SAME line again, so the wake
-    that found the consumer gone is the first thing the next consumer sees.
-    `block_on_detach=False` is for last words (the dying gasp): if nobody is
-    listening there is nobody to block for.
-    """
-    # GASP-FD-CRASH-1: stream mode is decided by the PATH but the write needs
-    # the DESCRIPTOR, and they are set at different moments. In the window
-    # between them (and after a failed re-attach) the descriptor is None, and
-    # os.write(None, ...) raises TypeError — which killed the dying gasp, the
-    # one message whose job is to explain a death. Fall back to stderr, which
-    # is where the log already goes, rather than taking the process down.
-    if not _fifo_mode() or _FIFO_FD is None:
-        if _FIFO_FD is None and _fifo_mode():
-            print(f"inbox-wait: (stream not open) {line}", file=sys.stderr, flush=True)
-            return
+def _write_line(line: str) -> None:
+    """Write directly to the FIFO so EPIPE leaves no buffered output."""
+    # The FIFO path and descriptor are set at different moments. Log to
+    # stderr if the stream was selected but its descriptor is unavailable.
+    if not _fifo_mode():
         print(line, flush=True)
         return
-    data = (line + "\n").encode("utf-8", "replace")
+    if _FIFO_FD is None:
+        print(f"inbox-wait: (stream not open) {line}", file=sys.stderr, flush=True)
+        return
+    view = memoryview((line + "\n").encode("utf-8", "replace"))
+    while view:
+        n = os.write(_FIFO_FD, view)
+        view = view[n:]
+
+
+async def _out(line: str, *, client=None) -> None:
+    """On EPIPE, report the detach and resend the line after reattach."""
     while True:
         try:
-            view = memoryview(data)
-            while view:
-                n = os.write(_FIFO_FD, view)
-                view = view[n:]
+            _write_line(line)
             return
         except BrokenPipeError:
-            if not block_on_detach:
-                return
+            if not _fifo_mode():
+                raise
+            if client is not None and _ACTIVE_CLAIM is not None:
+                await _ACTIVE_CLAIM.report_reader_detached(client)
             _reattach_fifo()
 
 
@@ -1016,7 +1009,9 @@ def _dying_gasp(reason: str) -> None:
     )
     # The log always gets the last word; the stream gets it if anyone is there.
     print(f"inbox-wait: dying — {reason}", file=sys.stderr, flush=True)
-    _out(line, block_on_detach=False)
+    # Last words have no consumer to wait for on EPIPE.
+    with suppress(BrokenPipeError):
+        _write_line(line)
 
 
 def _sender_binding(event: dict) -> dict:
@@ -1027,10 +1022,10 @@ def _sender_binding(event: dict) -> dict:
     return {field: event[field] for field in fields if field in event}
 
 
-def _emit_wake(w: dict) -> None:
+async def _emit_wake(w: dict, *, client=None) -> None:
     """One JSON line per wake — an utterance's ping, never a letter (O6).
     `ref` is where the record lives; nothing landed in the inbox."""
-    _out(
+    await _out(
         json.dumps(
             {
                 "event": "wake",
@@ -1048,6 +1043,7 @@ def _emit_wake(w: dict) -> None:
             },
             separators=(",", ":"),
         ),
+        client=client,
     )
 
 
@@ -1077,11 +1073,11 @@ def _mail_wake_header(msg: dict) -> dict:
     return header
 
 
-def _emit(msg: dict) -> None:
+async def _emit(msg: dict, *, client=None) -> None:
     """Print one compact JSON line per new message (Monitor → one wake each)."""
     raw = msg.get("body") or ""
     truncated = len(raw) > WAKE_BODY_CAP
-    _out(
+    await _out(
         json.dumps(
             {
                 **_mail_wake_header(msg),
@@ -1097,6 +1093,7 @@ def _emit(msg: dict) -> None:
             },
             separators=(",", ":"),
         ),
+        client=client,
     )
 
 
@@ -1125,7 +1122,7 @@ def _is_immortal_address(to: str, occupant: str, project: str) -> bool:
     return True
 
 
-def _emit_estate_survey(entries: list, project: str) -> int:
+async def _emit_estate_survey(entries: list, project: str, *, client=None) -> int:
     """Build-plan Step 6: the project-subtree's OPEN mail, surveyed at arm
     time — grouped by node, owner liveness split from register FACTS.
 
@@ -1175,7 +1172,7 @@ def _emit_estate_survey(entries: list, project: str) -> int:
         total += n
     if not nodes:
         return 0
-    _out(
+    await _out(
         json.dumps(
             {
                 "event": "estate-survey",
@@ -1191,6 +1188,7 @@ def _emit_estate_survey(entries: list, project: str) -> int:
             },
             separators=(",", ":"),
         ),
+        client=client,
     )
     return len(nodes)
 
@@ -1207,9 +1205,10 @@ def _utc_day_key(now: _dt.datetime | None = None) -> str:
     return n.astimezone(_dt.timezone.utc).date().isoformat()
 
 
-def emit_estate_survey_if_due(entries: list, project: str,
-                              fifo_path: str | None = None,
-                              now: _dt.datetime | None = None) -> int:
+async def emit_estate_survey_if_due(
+    entries: list, project: str, fifo_path: str | None = None,
+    now: _dt.datetime | None = None, *, client=None,
+) -> int:
     """Emit the estate-survey at most once per seat per UTC day.
 
     Marker is ``{fifo}.estate-survey-day``. No FIFO (hand-armed watcher) →
@@ -1226,7 +1225,7 @@ def emit_estate_survey_if_due(entries: list, project: str,
                     return 0
         except OSError:
             pass
-    n = _emit_estate_survey(entries, project)
+    n = await _emit_estate_survey(entries, project, client=client)
     if n and marker:
         try:
             with open(marker, "w", encoding="utf-8") as f:
@@ -1237,7 +1236,9 @@ def emit_estate_survey_if_due(entries: list, project: str,
     return n
 
 
-def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
+async def _emit_backlog_digest(
+    backlog: list, occupant: str, project: str, *, client=None,
+) -> int:
     """LANE-3: ONE digest line for pre-arm backlog on immortal addresses,
     plus at most ONE individual wake for an unread authority-directive.
 
@@ -1292,7 +1293,7 @@ def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
             if (m.get("intent") or "").strip().lower()
             in _DIGEST_DIRECTIVE_INTENTS
         )
-        _out(
+        await _out(
             json.dumps(
                 {
                     "event": "backlog-digest",
@@ -1317,11 +1318,12 @@ def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
                 },
                 separators=(",", ":"),
             ),
+            client=client,
         )
         emitted = len(immortal)
     if authority:
         newest = max(authority, key=lambda m: m.get("created_at") or "")
-        _out(
+        await _out(
             json.dumps(
                 {
                     "event": "authority-directive-queued",
@@ -1336,6 +1338,7 @@ def _emit_backlog_digest(backlog: list, occupant: str, project: str) -> int:
                 },
                 separators=(",", ":"),
             ),
+            client=client,
         )
         emitted += len(authority)
     return emitted
@@ -1522,10 +1525,10 @@ class _WatchClaimState:
 
     The contract this implements, in the reviewer's words: refused launchers
     RE-CLAIM ON A TIMER (exit-forever meant mail died with whichever process
-    claimed first); a beat whose response is LOST means holder-unknown — stop
-    emitting until a verdict, because emitting while unsure is how two
-    watchers deliver the same mail twice; and when the claim API itself is
-    unreachable, the watcher RUNS UNCLAIMED and loudly UNHELD — the repair
+    claimed first); a displaced verdict stops emission until reacquisition.
+    Failed beats leave coverage unconfirmed while delivery continues.
+    When the claim API itself is unreachable, the watcher RUNS UNCLAIMED
+    and loudly UNHELD — the repair
     crew hears each other while the store is sick (K3), the register just
     never shows the seat as covered.
     """
@@ -1542,8 +1545,7 @@ class _WatchClaimState:
         self.seat_nonce = (os.environ.get("ENGRAM_SEAT_NONCE") or "").strip() or None
         self.held = False
         self.unheld_mode = False             # K3: running without a claim
-        self._emission_paused = False        # OBS: True between a lost beat and
-        #                                      its recovery, so the log says both
+        self._beat_failed = False
         # K2 delivery-liveness: the newest mail created_at this process has
         # actually EMITTED. Beating proves existence; THIS proves delivery,
         # and a holder that beats without advancing it while mail waits is
@@ -1673,49 +1675,47 @@ class _WatchClaimState:
     def reader_beat_due(self) -> bool:
         return self.held and _fifo_mode() and time.monotonic() >= self.next_reader_beat
 
-    async def beat(self, client) -> str:
-        """One watch beat: 'holder' | 'displaced' | 'unknown'.
+    async def report_reader_detached(self, client) -> str:
+        """Report a known detach before reattach, within one timeout budget."""
+        if not self.held:
+            return "unknown"
+        try:
+            async with asyncio.timeout(WATCH_DETACH_BEAT_TIMEOUT_SECONDS):
+                return await self.beat(client, reader_attached=False)
+        except TimeoutError:
+            return "unknown"
+        finally:
+            # Publish a fresh observation immediately after reattachment.
+            self.next_reader_beat = 0.0
 
-        Three outcomes, three behaviors — conflating any two recreates a
-        tonight-bug: displaced -> EXIT (a successor holds; emitting doubles
-        delivery); unknown (lost response) -> PAUSE emission this cycle only
-        (a server blip must not kill a long-lived watcher, but emitting
-        while holder-unknown is how two watchers deliver the same mail
-        twice); holder -> proceed.
-        """
+    async def beat(self, client, *, reader_attached: bool | None = None) -> str:
+        """Return holder, displaced, or unknown. Only displacement gates delivery."""
         if self.unheld_mode:
             return "holder"  # no claim to defend; emission legitimate (K3)
+        self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_SECONDS
         try:
-            readers = count_fifo_readers(_FIFO_PATH)
+            if reader_attached is None:
+                readers = count_fifo_readers(_FIFO_PATH)
+                reader_attached = None if readers is None else readers > 0
             observed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
             r = await client.watch_beat(
                 self.seat, self.nonce, fetched_through=self.fetched_through,
-                reader_attached=None if readers is None else readers > 0,
+                reader_attached=reader_attached,
                 reader_observed_at=observed_at,
             )
         except Exception:
-            # OBS: log only the FIRST failed beat of a run, not every cycle —
-            # a long outage otherwise floods the log with identical lines.
-            if not self._emission_paused:
-                self._emission_paused = True
-                print("inbox-wait: watch beat lost — pausing emission until a "
-                      "verdict", file=sys.stderr, flush=True)
+            if not self._beat_failed:
+                self._beat_failed = True
+                print("inbox-wait: watch beat failed — coverage unconfirmed",
+                      file=sys.stderr, flush=True)
             return "unknown"
         if r.get("verdict") == "holder":
             self.reported_through = self.fetched_through
-            self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_SECONDS
-            # OBS (2026-08-21): the pause was logged but the resume never was,
-            # so a log ending at the pause line read as a STUCK watcher when it
-            # had recovered on the next beat and gone quiet. Say when emission
-            # comes back, once, so "paused then silent" is distinguishable from
-            # "paused then resumed".
-            if self._emission_paused:
-                self._emission_paused = False
-                print("inbox-wait: watch beat recovered — emission resumed",
-                      file=sys.stderr, flush=True)
+            if self._beat_failed:
+                self._beat_failed = False
+                print("inbox-wait: watch beat recovered", file=sys.stderr, flush=True)
             return "holder"
-        self.log_displacement()
-        return "displaced"
+        return "displaced" if r.get("verdict") == "displaced" else "unknown"
 
     @staticmethod
     def log_displacement():
@@ -1944,23 +1944,24 @@ async def _run(args) -> int:
                         wake = bool(cua and created > cua)
                         gap_count += wake
                     if wake:
-                        _emit(m)
+                        await _emit(m, client=client)
                         claim_state.record_delivery(m, reader_identity)
                     else:
                         remaining.append(m)
                 if gap_count:
                     print(f"inbox-wait: P4 catch-up emitted {gap_count} "
                           f"gap message(s) newer than {cua}", file=sys.stderr, flush=True)
-                digest_hits = _emit_backlog_digest(remaining, occupant, anchor_project)
+                digest_hits = await _emit_backlog_digest(
+                    remaining, occupant, anchor_project, client=client)
                 # Step 6: the subtree estate, own try — informational, never
                 # a wake, and a register hiccup must not cost the digest or
                 # the arm (an old server without ADDR-REG 404s here).
                 try:
                     reg = await client.session_addresses(
                         project=anchor_project)
-                    emit_estate_survey_if_due(
+                    await emit_estate_survey_if_due(
                         reg.get("entries") or [], anchor_project,
-                        fifo_path=getattr(args, "fifo", "") or None)
+                        fifo_path=getattr(args, "fifo", "") or None, client=client)
                 except Exception as se:
                     print(f"inbox-wait: estate survey skipped ({se})",
                           file=sys.stderr, flush=True)
@@ -2025,11 +2026,7 @@ async def _run(args) -> int:
                             # the watch follows the seat: release the old
                             # claim (best-effort; expiry covers a lost
                             # release) and acquire under the new name
-                            try:
-                                await client.watch_release(
-                                    claim_state.seat, claim_state.nonce)
-                            except Exception:
-                                pass
+                            await claim_state.release(client)
                             claim_state = _WatchClaimState(
                                 reader_identity.split("@", 1)[0])
                             code = await claim_state.acquire(
@@ -2073,9 +2070,9 @@ async def _run(args) -> int:
                     _maybe_sweep_fifo_orphans(_FIFO_PATH)
                     if not _fifo_has_reader(_FIFO_PATH):
                         if claim_state is not None and claim_state.held:
-                            if await claim_state.beat(client) == "displaced":
+                            if await claim_state.report_reader_detached(client) == "displaced":
+                                claim_state.log_displacement()
                                 raise WatchDisplaced()
-                            claim_state.next_reader_beat = 0.0
                         _reattach_fifo(reason="no reader on the FIFO (probe)")
                 # Wait renewals never report reader observations or delivery.
                 # Only a successful
@@ -2084,7 +2081,7 @@ async def _run(args) -> int:
                     not args.follow or claim_state.reader_beat_due()
                     or claim_state.fetched_through != claim_state.reported_through
                 ):
-                    await _require_watch_beat(client, claim_state)
+                    await _check_watch_beat(client, claim_state)
                 fresh, wakes, wait_result, used_fallback = await _fetch_cycle(
                     client, listen_set, reader_identity, seen, since,
                     follow=bool(args.follow), deadline=deadline,
@@ -2093,9 +2090,6 @@ async def _run(args) -> int:
                     project_dir=args.project_dir or None,
                     watched=watched,
                 )
-            except WatchUnknown:
-                await _sleep_unless_orphaned(args.poll_interval)
-                continue
             except WatchDisplaced:
                 if _orphaned():
                     return EXIT_DISPLACED
@@ -2130,7 +2124,7 @@ async def _run(args) -> int:
             if nxt:
                 since = nxt
             for m in fresh:
-                _emit(m)
+                await _emit(m, client=client)
                 if claim_state is not None:
                     claim_state.record_delivery(m, reader_identity)
             if (args.follow and not used_fallback
