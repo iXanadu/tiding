@@ -28,13 +28,18 @@ and display names are presentation. The reserved `admin` principal uses
 its existing path. `unseated` is reserved for the later working-state
 resolver.
 
-Add principal permission `assign_roles` (operator-managed Boolean, default
-false). Require it explicitly on an authenticated launcher machine
-credential plus write access to the seat namespace, even in observe or
-legacy inbox modes. Child keys never inherit assignment authority. An
-admin flag alone does not imply this permission. Reject a self-asserted
-role with 403 `role_assignment_required`, and give a sanitized 422 for an
-unknown, null or non-exact role. `assigned_by` retains its existing
+Add `principals.assign_roles BOOLEAN NOT NULL DEFAULT false`. Principal
+scope lets operators manage the dedicated launcher authority through
+existing provisioning and key rotation. Set or clear the flag with
+`PATCH /admin/principals/{name}` and audit the actor, target and old and
+new values through the existing principal update audit. Only an
+authenticated credential with `credential.kind == "machine"`, whose
+principal has `assign_roles = true` and write access to the seat
+namespace, may assign roles. The same check applies in enforce, observe
+and legacy inbox modes. `is_admin` never implies `assign_roles`. Reject
+role requests from session children and any other unauthorized caller
+with 403 `role_assignment_required`. Give an authorized launcher a
+sanitized 422 for an unknown, null or non-exact role. `assigned_by` retains its existing
 allocation meaning and is never proof of who assigned the role.
 
 The proposed launcher contract uses the existing pending session key
@@ -79,7 +84,33 @@ principal, ordinal or namespace override. Use the seat and inbox services'
 server-selected namespace. A grant returns the usual seat confirmation
 and accepted `assigned_role`. The response never returns a holder bearer.
 The child can renew its exact binding with the normal claim contract
-without either new field.
+without either new field. On an accepted launcher grant (including a
+matching retry), the response adds exactly one field to the ordinary
+claim response, `assigned_role`. The minimum success fields the launcher
+must validate are:
+
+```json
+{
+  "status": "ok",
+  "seat": "example-project-example-provider-2",
+  "assigned_role": "pm"
+}
+```
+
+Keep the current response fields and their semantics. An ordinary claim
+or child renewal omits the acceptance echo. The launcher records a role
+grant only when the response succeeds, has a granted seat and echoes the
+exact requested `assigned_role`. A missing or mismatched echo is a
+failed role grant. A 200 alone does not authorize using or recording a
+role. Report the failed role grant to the launch caller. If an ordinary
+launch is desired, handle it explicitly as unassigned.
+
+| Server | Launcher claim | Result |
+| --- | --- | --- |
+| New | Sends both role fields | Authorized, valid grant returns the accepted `assigned_role`. The launcher validates the echo before recording the role. Invalid grants are refused. |
+| New | Omits both role fields | Ordinary claim or renewal without an acceptance echo. A new occupancy has no role. |
+| Old | Sends both role fields | The old request model ignores extra fields and can return 200 for an ordinary claim. The missing echo fails the role-grant check. The occupancy has no role. |
+| Old | Omits both role fields | Ordinary legacy claim, with no role. |
 
 Take the existing project rewrite and lifecycle locks in their established
 order before writing the seat row, binding the child, storing the durable
@@ -116,14 +147,18 @@ bindings and has no working-state write dependency.
 On certification, link the server-accepted death certificate to the exact
 occupancy under lifecycle locks. Require the same seat, namespace,
 canonical project, session key and nonce, a death time at or after grant,
-and authority from the existing exact-close policy. Release or expiry
-alone never qualifies. Pin the certificate identity and revision for
-that occupancy so a later death under a reused session key cannot replace
-the proof. A release that removes the live row still leaves the durable
-occupancy available to validate a later certificate with the same close
-authority and exact evidence. A missing, stale, mismatched or unverified
-certificate confers no access. Heartbeats and watcher state supply no
-death evidence.
+and authority from the existing exact-close policy. Under the same
+lifecycle locks, pin the certificate ID and exact revision on the
+durable occupancy row and retain that verified revision immutably.
+Eligibility uses only the pinned proof. Never consult the replaceable
+death head keyed by session key, even as fallback. A later certificate
+at that head cannot qualify an earlier occupancy or invalidate its
+independently retained, valid pinned proof. A release that removes the
+live row still leaves the durable occupancy available for validation of
+an exact certificate under the same close authority. Nonce-less, missing,
+stale, mismatched or unverified certificates, and certificates known
+only from the replaced or current mutable head, confer no access.
+Release, expiry, heartbeats and watcher state supply no death evidence.
 
 Use the original per-recipient inbox rows as the source of truth.
 
@@ -173,7 +208,10 @@ Respect the existing admin and owner permissions on existing endpoints.
 This endpoint has no override for listing another role or person.
 
 History is on for `senior_staff`, `product` and `pm` in the proposed
-initial policy. Store `worker` assignments but disable worker history
+initial policy. Concurrent `product` sessions for the same tuple share
+the eligible predecessor history, as do concurrent `senior_staff`
+sessions for their tuple. Neither sees a still-live peer's mail through
+this grant. Store `worker` assignments but disable worker history
 centrally, including get by ID. Builders and reviewers share `worker`, so
 enabling it would give every reviewer the builders' correspondence and
 vice versa. The stored roles have no defensible finer distinction today.
@@ -206,25 +244,28 @@ existing renderer. Render the source seat in each match as “to …” or
 “from …”. Include retained resolved, archived and superseded messages
 as history. Exclude expired, deletion-requested and purged rows.
 
-Share the eligibility predicate with `POST /memory/get` for an inbox
-message by exact ID. Use the inbox namespace and message ID to locate
-the actual row; a legacy address selector, if supplied, must agree with
-that row and cannot grant access. Try the new predicate only for a role
-read, preserving existing direct sender, address-holder and operator
-access. Both the history endpoint and a role-only get perform no mail
-writes, including `last_used_at`, read flags, claim refresh or signal
-updates. Other memory scopes, reply helpers and mutation routes cannot
-use the additional party check.
+Use one eligibility helper, called only by `POST /memory/role-history`
+and the read-only fallback in `POST /memory/get` for an inbox message
+by exact ID. The get fallback loads the candidate row by inbox namespace
+and message ID. Any supplied legacy address selector must agree with its
+delivery address. Preserve existing direct sender, address-holder and
+operator reads. History and a role-only get perform no mail writes,
+including updates to `last_used_at` or `read_by`, claim refresh and
+signal changes. `_change_inbox`, reply-as, ack, archive, resolve and
+resolve-thread stay on existing `held_addresses` and sender authority.
 
 Implement one `memory_role_history` tool in the shared MCP bridge with
 the same filters, cursor and attribution across every harness. Use the
 ordinary scoped session credential and HTTP client without invoking the
 inbox polling, ack or watcher path. Plain HTTP uses the same server
-endpoint. Advertise support and report an unavailable endpoint clearly
-on older servers. The launcher app may surface this API using equivalent
-authorization and the same stored role; its own project/role grouping
-does not authorize access to server-held mail. No new third-party
-dependency is required.
+endpoint. The shared bridge advertises claim-grant support together with
+history endpoint support from server capabilities and reports unavailable
+support clearly on older servers. The launcher can use the capability to
+avoid sending an unsupported role grant. The response echo is mandatory
+even when support was advertised. The launcher app may surface this API
+using equivalent authorization and the same stored role; its own
+project/role grouping does not authorize access to server-held mail.
+No new third-party dependency is required.
 
 ## Resolve and archive decision
 
@@ -233,8 +274,8 @@ deletion and any successor-based expansion of inbox, thread or bulk
 mutation authority.
 
 - **A, read only.** Refuse resolve and archive when role succession is
-  the only source of authority. This is the shipping default while the
-  owner decision is open.
+  the only source of authority. Enable only A until the owner explicitly
+  chooses B.
 - **B, explicit open-message actions.** Allow resolve and archive for one
   authorized open envelope via a dedicated history action with a message
   ID. Recheck current holder, certificate, eligibility and open state in
@@ -296,14 +337,26 @@ Write the tests before implementation.
   principals. Switch principal, model, provider and box and verify the
   same person/project/role gets the same received and sent records through
   the shared bridge and direct HTTP. Exercise a verified owner DM.
-- Deny live, released-only, stale-certified, wrong-nonce and uncertified
-  predecessors. Certify the exact death and verify both history and get
-  by ID. Reuse the address with a new occupant and test historical,
-  post-certification and ambiguous delivery cases.
+- Deny live, released-only and uncertified predecessors. Assert nonce-less,
+  stale and mismatched certificates fail through both read paths. Replace
+  the mutable death head under a reused session key and prove it cannot
+  confer access. Prove an exact, pinned ID and revision continues to
+  authorize its original occupancy independently of the new head. Reuse
+  the address with a new occupant and test historical, post-certification
+  and ambiguous delivery cases.
 - Deny different role, namespace, canonical project and person. Exercise
   fallback person, person reassignment, an alias chain and a rename or
   reversal. Deny worker history even when a builder and reviewer share
-  an assignment.
+  an assignment. Verify concurrent same-tuple product and senior staff
+  sessions each share eligible certified history within their role.
+- Test all four old/new server and launcher combinations. Exercise an
+  old-server 200 that silently drops the unknown role fields, and assert
+  the launcher records no role and neither read path grants successor
+  access. Require an exact echo on success, including when capability
+  discovery advertises support. Test the shared bridge on both versions.
+- Verify the audited principal PATCH grants and revokes `assign_roles`.
+  Require machine credential kind and namespace write access even in
+  observe and legacy mode. An admin flag alone confers no grant authority.
 - Refuse self-assigned roles, invalid labels, launcher keys without
   `assign_roles`, child-key grants and forged or stale pending bindings.
   Verify idempotent grant and renewal, conflicting retries, transactional
