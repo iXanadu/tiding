@@ -43,10 +43,14 @@ from engram_mcp.config import settings
 from engram_mcp.session_token import watcher_token_source
 from engram_mcp.fence import _defang, _fence_body, _owner_badge
 from engram_mcp.identity import (
+    ABSENT,
+    UNKNOWN,
+    Same,
     compute_identity,
     derive_project_name,
     identity_matches_project,
     discover_session_process,
+    probe,
     process_is_gone,
     reader_to_address,
     assert_local_seat,
@@ -314,7 +318,7 @@ async def _held_wait_interruptible(
             if now >= next_presence:
                 await _beat(client, reader_identity, project_dir)
                 next_presence = now + WATCHER_PRESENCE_EVERY_SECONDS
-            if watched and process_is_gone(*watched):
+            if watched and _session_gone(watched):
                 # Let the outer loop count consecutive observations; just
                 # don't block the full hold when the session is already gone.
                 pass
@@ -590,7 +594,8 @@ def _sweep_wake_dir(fd: int, directory: str, own: str) -> None:
     def snapshot(key: str) -> dict[str, os.stat_result]:
         result = {}
         for suffix, check in ((".fifo", stat.S_ISFIFO), (".log", stat.S_ISREG),
-                              (".fifo.seat-wakes", stat.S_ISREG)):
+                              (".fifo.seat-wakes", stat.S_ISREG),
+                              (".fifo.probe", stat.S_ISREG)):
             name = key + suffix
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -1472,12 +1477,13 @@ async def _observe_exit_then_farewell(
         return False
     window = FAREWELL_ON_SIGNAL_WINDOW if window is None else window
     poll = FAREWELL_ON_SIGNAL_POLL if poll is None else poll
-    probe = is_gone or process_is_gone
+    probe_fn = is_gone or process_is_gone
     deadline = time.monotonic() + window
     gone_seen = 0
     while True:
+        _note_probe(watched)
         try:
-            gone = probe(*watched)
+            gone = probe_fn(*watched)
         except Exception:
             gone = False
         gone_seen = gone_seen + 1 if gone else 0
@@ -1523,6 +1529,132 @@ FAREWELL_ON_SIGNAL_POLL = 0.5
 
 def _seat_wake_opener(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+
+
+# Latest probe for the watched process. Same directory and permission rules as
+# ``<fifo>.seat-wakes``. Atomic replace so a reader never sees a half write.
+_PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed")
+_PROBE_WRITE_FAIL = None  # last logged failure state; None = last write ok
+
+
+def _probe_sidecar_path(fifo: str | None = None) -> str | None:
+    path = fifo if fifo is not None else _FIFO_PATH
+    return (path + ".probe") if path else None
+
+
+def _probe_label(result) -> str:
+    if result is ABSENT:
+        return "Absent"
+    if result is UNKNOWN:
+        return "Unknown"
+    if isinstance(result, Same):
+        return "Same"
+    return "Unknown"
+
+
+def _write_probe_sidecar(label: str) -> None:
+    """Persist one probe observation. Log a failed write once per failure state."""
+    global _PROBE_WRITE_FAIL
+    path = _probe_sidecar_path()
+    if not path:
+        return
+    tmp = f"{path}.tmp{os.getpid()}"
+    payload = json.dumps({
+        "result": label,
+        "at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "pid": os.getpid(),
+    }, separators=(",", ":")) + "\n"
+    try:
+        with open(tmp, "w", encoding="utf-8", opener=_seat_wake_opener) as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as exc:
+        with suppress(OSError):
+            os.unlink(tmp)
+        state = (exc.errno, type(exc).__name__)
+        if state != _PROBE_WRITE_FAIL:
+            _PROBE_WRITE_FAIL = state
+            print(f"inbox-wait: cannot save probe ({exc})", file=sys.stderr, flush=True)
+        return
+    _PROBE_WRITE_FAIL = None
+
+
+def _note_probe(watched: "tuple[int, str] | None") -> None:
+    """Record what probe() / arming saw. Never infers a liveness verdict."""
+    if watched is None:
+        _write_probe_sidecar("not armed")
+        return
+    pid, start = watched
+    try:
+        result = probe(pid, stored=start)
+    except Exception:
+        result = UNKNOWN
+    _write_probe_sidecar(_probe_label(result))
+
+
+def _session_gone(watched: "tuple[int, str] | None") -> bool:
+    """Death check: record the probe, then the existing fail-safe gone test."""
+    if not watched:
+        return False
+    _note_probe(watched)
+    return process_is_gone(*watched)
+
+
+def format_probe_age(seconds: float) -> str:
+    """Relative age for the probe line. Same bands as ``_age_line`` once past a minute."""
+    if seconds < 0:
+        seconds = 0.0
+    if seconds < 60:
+        return f"{int(seconds)}s ago"
+    minutes = seconds / 60.0
+    if minutes < 60:
+        return f"{int(minutes)}m ago"
+    hours = seconds / 3600.0
+    if hours < 48:
+        return f"{hours:.1f}h ago"
+    return f"{int(hours // 24)}d ago"
+
+
+def watcher_probe_status_line(
+    fifo: str | None, *, now: _dt.datetime | None = None,
+) -> str:
+    """Harness-neutral ``memory_status`` line: measured result, time, and watcher pid."""
+    path = _probe_sidecar_path(fifo)
+    if not path:
+        return "  watcher probe: not reported"
+    try:
+        with open(path, encoding="utf-8", opener=_seat_wake_opener) as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return "  watcher probe: not reported"
+    except OSError:
+        return "  watcher probe: unreadable"
+    try:
+        data = json.loads(raw)
+        result = data["result"]
+        at = str(data["at"])
+        pid = data["pid"]
+        if result not in _PROBE_RESULTS or not isinstance(pid, int):
+            raise ValueError("malformed probe sidecar")
+        stamp = _dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=_dt.timezone.utc)
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return "  watcher probe: unreadable"
+    clock = now or _dt.datetime.now(_dt.timezone.utc)
+    if clock.tzinfo is None:
+        clock = clock.replace(tzinfo=_dt.timezone.utc)
+    age = format_probe_age((clock - stamp).total_seconds())
+    when = stamp.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = (
+        f"  watcher probe: {result} at {when} ({age}) "
+        f"— measured by watcher pid {pid}"
+    )
+    if result == "Unknown":
+        line += " — this watcher cannot observe this session's exit"
+    return line
 
 
 class _WatchClaimState:
@@ -1902,6 +2034,7 @@ async def _run(args) -> int:
     _WATCHED = watched
     _WATCHED_READER_IDENTITY = reader_identity
     _WATCHED_PROJECT_DIR = args.project_dir or None
+    _note_probe(watched)
     if watched is None:
         print(
             "inbox-wait: no session process identified — wake still works, "
@@ -2163,7 +2296,7 @@ async def _run(args) -> int:
             # group-directed kill aimed at the session never reaches us and an
             # exit hook would simply not fire on the commonest death. Being
             # alive is what makes this reportable at all.
-            if watched and process_is_gone(*watched):
+            if watched and _session_gone(watched):
                 # Confirm on a second poll before reporting. `process_is_gone`
                 # already refuses to answer when it could not ask, so this is
                 # belt-and-braces — but a false farewell is the expensive
@@ -2252,6 +2385,7 @@ def _farewell_after_signal(
     deadline = time.monotonic() + window
     gone_seen = 0
     while True:
+        _note_probe(watched)
         try:
             gone = process_is_gone(*watched)
         except Exception:
