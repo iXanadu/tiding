@@ -354,8 +354,30 @@ async def test_verifier_too_many_connections_leaves_postgres_true(client, monkey
     assert health["checks"]["postgres"] is True
     assert health["checks"]["memories_indexes"] is False
     assert health["checks"]["role_mail_indexes"] is False
-    assert "TooManyConnectionsError" in health["memories_indexes_reason"]
-    assert "TooManyConnectionsError" in health["role_mail_indexes_reason"]
+    assert health["memories_indexes_reason"] == "verify_unavailable"
+    assert health["role_mail_indexes_reason"] == "verify_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_health_index_failure_does_not_leak_exception_path(client, monkeypatch):
+    path = "/opt/internal/engram/server/db.py"
+    async def fail(*_a, **_k):
+        raise RuntimeError(f"catalog query failed in {path}")
+
+    monkeypatch.setattr("server.routers.health.all_index_status", fail)
+    response = await client.get("/health")
+    health = response.json()
+    assert health["checks"]["postgres"] is True
+    assert health["checks"]["memories_indexes"] is False
+    assert health["memories_indexes_reason"] == "verify_unavailable"
+    assert health["role_mail_indexes_reason"] == "verify_unavailable"
+    assert path not in response.text
+    assert "catalog query failed" not in response.text
+    for reason in (
+        health.get("memories_indexes_reason"),
+        health.get("role_mail_indexes_reason"),
+    ):
+        assert reason in {"verify_unavailable", "missing", "invalid", "mismatch"}
 
 
 @pytest.mark.asyncio

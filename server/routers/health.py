@@ -95,9 +95,9 @@ async def health():
     if checks["postgres"]:
         try:
             role_indexes, mem_indexes = await all_index_status()
-        except Exception as exc:
+        except Exception:
             logger.exception("index verification failed")
-            role_reason = mem_reason = f"{type(exc).__name__}: {exc}"
+            role_reason = mem_reason = "verify_unavailable"
 
     checks["role_mail_indexes"] = (
         role_indexes is not None
