@@ -19,6 +19,7 @@ from server.db import (
     SCHEMA_SQL,
     _render_migrate_sql,
     apply_memories_indexes,
+    close_pool,
     ensure_extensions,
     fetch_memories_index_catalog,
     init_pool,
@@ -498,13 +499,15 @@ async def test_init_pool_on_existing_indexes_issues_no_memories_index_ddl(
             monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
         monkeypatch.setattr(settings, "db_name", name)
         saved = db_mod.pool
+        saved_writer = db_mod.request_log_writer_pool
         db_mod.pool = None
+        db_mod.request_log_writer_pool = None
         try:
             await init_pool()
         finally:
-            if db_mod.pool is not None:
-                await db_mod.pool.close()
+            await close_pool()
             db_mod.pool = saved
+            db_mod.request_log_writer_pool = saved_writer
         hits = [hit for query in executed for hit in _memories_index_ddl(query)]
         assert hits == []
 
@@ -531,15 +534,17 @@ async def test_init_pool_on_empty_db_does_not_build_indexes(
             monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
         monkeypatch.setattr(settings, "db_name", name)
         saved = db_mod.pool
+        saved_writer = db_mod.request_log_writer_pool
         db_mod.pool = None
+        db_mod.request_log_writer_pool = None
         try:
             pool = await init_pool()
             async with pool.acquire() as check:
                 status = await memories_index_status(check)
         finally:
-            if db_mod.pool is not None:
-                await db_mod.pool.close()
+            await close_pool()
             db_mod.pool = saved
+            db_mod.request_log_writer_pool = saved_writer
         hits = [hit for query in executed for hit in _memories_index_ddl(query)]
         assert hits == []
         assert status == dict.fromkeys(MEMORIES_INDEXES, "missing")
