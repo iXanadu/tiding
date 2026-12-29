@@ -652,6 +652,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   after a move an old bridge runs a new watcher until the seat restarts.
   · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
 
+- **WRAPPER-LINKS-CLAIM-1** *(admin 2026-12-29)* DEGRADING. When the
+  installer can't create its /usr/local/bin command links (sudo needs a
+  password), it warns, then still ends by listing those commands as
+  installed. Fix: the closing summary names only the links that exist, and
+  says how to run each missing command from the venv instead.
+  · Status: OPEN · Root: scripts/install-mcp-wrapper.sh summary · Found: bridge canary
+
 - **PREFLIGHT-NEW-STMT-1** *(admin 2026-12-29)* DEGRADING (standing risk).
   The startup preflight decides by catalog checks whether each startup
   statement is a no-op. A future migration that the check wrongly calls
