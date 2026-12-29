@@ -677,6 +677,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   lacks its object, so a new statement cannot ship without that proof.
   · Status: OPEN · Root: server/db.py startup classifier · Found: release review
 
+- **REEMBED-LONG-1** *(pinned 2026-12-29)* DEGRADING. Once embedding
+  truncates at 2048 tokens (SLOW-WRITE-DUMP-1), the roughly 1,000 memories
+  longer than about 11k characters keep vectors built with the old full
+  window, which ranked worse in measurement. Re-embed them once, as a
+  counted, throttled job outside startup, and record the before and after
+  counts.
+  · Status: OPEN · Root: encoder change leaves old long vectors · Found: SLOW-WRITE-DUMP-1 design
+
 - **SLOW-WRITE-DUMP-1** *(measured 2026-12-28/29; owner PM@Engram)* DEGRADING.
   Some writes take 1-5 s. Not locks, not the dump, not box load, and not
   queueing: the slow calls rarely overlap another embedding call. They are
