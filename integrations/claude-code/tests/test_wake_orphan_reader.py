@@ -96,6 +96,22 @@ def _fixed_utc(moment: datetime):
     return _now
 
 
+def _pg_now_text(dt: datetime) -> str:
+    """ISO DateStyle timestamptz::text — watch_claim last_beat is NOW()::text."""
+    offset = dt.utcoffset()
+    if dt.tzinfo is None or offset is None:
+        raise ValueError("NOW()::text last_beat is timezone-aware")
+    total = int(offset.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    hours, rem = divmod(abs(total), 3600)
+    minutes, seconds = divmod(rem, 60)
+    if seconds:
+        raise ValueError("offset must be whole minutes")
+    frac = f".{dt.microsecond:06d}" if dt.microsecond else ""
+    tz = f"{sign}{hours:02d}:{minutes:02d}" if minutes else f"{sign}{hours:02d}"
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} {dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}{frac}{tz}"
+
+
 @pytest.mark.parametrize("state, count, expected", [
     ("covered", 1, "COVERED (seat demo, reader attached at last observation, last beat 14:02:07Z (0s ago))"),
     ("covered", 2, "COVERED (2 readers — one may be stale)"),
@@ -233,6 +249,12 @@ def _patch_status_watch(monkeypatch, last_beat, *, state="covered", count=1):
     return watch_status
 
 
+_PG_BEAT_UTC = _pg_now_text(datetime(2026, 12, 28, 14, 2, 7, 123456, tzinfo=timezone.utc))
+_PG_BEAT_MINUS_FIVE = _pg_now_text(
+    datetime(2026, 12, 28, 14, 2, 7, 123456, tzinfo=timezone(timedelta(hours=-5))),
+)
+
+
 @pytest.mark.parametrize("last_beat, beat_fragment", [
     ("2026-12-28T14:02:07Z", "last beat 14:02:07Z (0s ago)"),
     ("2026-12-28T09:02:07-05:00", "last beat 14:02:07Z (0s ago)"),
@@ -253,6 +275,36 @@ async def test_memory_status_coverage_survives_last_beat(
     line = next(line for line in status.splitlines() if "wake stream:" in line)
     assert line.startswith("  wake stream: COVERED (seat demo,")
     assert beat_fragment in line
+
+
+def test_pg_now_text_matches_watch_claim_now_text():
+    assert _PG_BEAT_UTC == "2026-12-28 14:02:07.123456+00"
+    assert _PG_BEAT_MINUS_FIVE == "2026-12-28 14:02:07.123456-05"
+
+
+@pytest.mark.parametrize("last_beat, now, clock", [
+    (
+        _PG_BEAT_UTC,
+        datetime(2026, 12, 28, 14, 2, 7, 123456, tzinfo=timezone.utc),
+        "14:02:07Z",
+    ),
+    (
+        _PG_BEAT_MINUS_FIVE,
+        datetime(2026, 12, 28, 19, 2, 7, 123456, tzinfo=timezone.utc),
+        "19:02:07Z",
+    ),
+])
+async def test_memory_status_accepts_watch_claim_now_text(
+    monkeypatch, last_beat, now, clock,
+):
+    _patch_status_watch(monkeypatch, last_beat)
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(now))
+    status = await srv.memory_status()
+    assert "Memory service unreachable" not in status
+    line = next(line for line in status.splitlines() if "wake stream:" in line)
+    assert line.startswith("  wake stream: COVERED (seat demo,")
+    assert f"last beat {clock} (0s ago)" in line
+    assert "unparseable" not in line
 
 
 def test_list_fifo_holders_sees_live_cat(tmp_path):

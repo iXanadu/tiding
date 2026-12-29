@@ -1277,15 +1277,16 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# Store last_beat is datetime.isoformat() (claim) or an equivalent ISO stamp:
-# YYYY-MM-DDTHH:MM:SS[.ffffff]Z or ±HH:MM, hours 00-23, minutes 00-59.
+# Claim last_beat is datetime.isoformat(); beats are PostgreSQL NOW()::text
+# (watch_claim.py). YYYY-MM-DD, T or space, HH:MM:SS[.ffffff], then Z / ±HH /
+# ±HH:MM / ±HHMM; hours 00-23, minutes 00-59.
 _WATCH_LAST_BEAT_RE = re.compile(
     r"\A"
     r"\d{4}-\d{2}-\d{2}"
-    r"T"
+    r"[T ]"
     r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
     r"(?:\.\d{1,6})?"
-    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+    r"(?:Z|[+-](?:[01]\d|2[0-3])(?::[0-5]\d|[0-5]\d)?)"
     r"\Z"
 )
 
