@@ -1,10 +1,15 @@
 """PROBE-VISIBLE: record the decision's probe; status reports it without a verdict."""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -115,7 +120,6 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
 
 
 def test_record_probe_does_no_file_io(monkeypatch, tmp_path):
-    import inspect
     src = inspect.getsource(iw._record_probe)
     for banned in ("open(", "os.replace", "os.write", "unlink", "mkdir"):
         assert banned not in src
@@ -577,7 +581,6 @@ def test_publisher_start_failure_writes_nothing_and_no_stderr(
 
 
 def test_fifo_order_records_not_armed_before_reader_wait():
-    import inspect
     src = inspect.getsource(iw._run)
     rec = src.find("_record_probe(None)")
     pub = src.find("_ensure_probe_publisher()")
@@ -630,7 +633,6 @@ def test_temp_unlink_only_if_created(tmp_path, monkeypatch):
 
 
 def test_flush_hands_last_slot_to_publisher(tmp_path, monkeypatch):
-    import inspect
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
@@ -649,15 +651,14 @@ def test_flush_hands_last_slot_to_publisher(tmp_path, monkeypatch):
     data = json.loads((tmp_path / "seat.fifo.probe").read_text())
     assert data["result"] == "Unknown"
     assert data["probed_pid"] == 77
-    src = inspect.getsource(iw._run)
-    farewells = [src.find("_farewell("), src.find("await _farewell(")]
-    flush = src.find("_flush_probe_publisher()")
-    assert flush > 0
-    assert all(f < flush for f in farewells if f >= 0)
+    assert "_flush_probe_publisher" not in inspect.getsource(iw._run)
     main_src = inspect.getsource(iw.main)
-    assert main_src.find("_farewell_after_signal()") < main_src.find(
-        "_flush_probe_publisher()",
-    )
+    assert main_src.count("_flush_probe_publisher()") == 1
+    inner_try = main_src.find("try:\n        try:")
+    flush_at = main_src.find("_flush_probe_publisher()")
+    assert 0 <= inner_try < flush_at
+    assert main_src.find("_farewell_after_signal()") < flush_at
+    assert main_src.find("_release_after_signal()") < flush_at
 
 
 def test_failed_arming_records_unknown_of_probed_pid(monkeypatch):
@@ -709,4 +710,168 @@ def test_not_armed_only_when_no_pid_was_probed(monkeypatch):
     iw._record_probe(None)
     assert iw._PROBE_MEASUREMENT[0] == "not armed"
     assert iw._PROBE_MEASUREMENT[1] is None
+
+
+def _reset_publisher(monkeypatch, fifo):
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
+    monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    monkeypatch.setattr(iw, "PROBE_PUBLISH_EVERY", 60.0)
+    iw._PROBE_PUBLISHER_STOP.clear()
+
+
+def _main_under_signal(monkeypatch, tmp_path, sig):
+    fifo = str(tmp_path / "seat.fifo")
+    _reset_publisher(monkeypatch, fifo)
+    real_replace = iw.os.replace
+
+    def slow_replace(*a, **k):
+        time.sleep(0.6)
+        return real_replace(*a, **k)
+
+    monkeypatch.setattr(iw.os, "replace", slow_replace)
+    times = {}
+    ready = threading.Event()
+
+    async def stub_run(args):
+        identity.LAST_PROBE = UNKNOWN
+        identity.LAST_PROBE_PID = 42
+        iw._record_probe(None)
+        iw._ensure_probe_publisher()
+        ready.set()
+        while True:
+            await asyncio.sleep(0.05)
+
+    def release():
+        times["release"] = time.monotonic()
+
+    def farewell(*a, **k):
+        times["farewell"] = time.monotonic()
+        identity.LAST_PROBE = ABSENT
+        identity.LAST_PROBE_PID = 99
+        iw._record_probe((99, _TOKEN))
+        return False
+
+    monkeypatch.setattr(iw, "_run", stub_run)
+    monkeypatch.setattr(iw, "_release_after_signal", release)
+    monkeypatch.setattr(iw, "_farewell_after_signal", farewell)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *a, **k: None)
+    monkeypatch.setattr(iw.sys, "argv", ["engram-inbox-wait", "--follow"])
+
+    def killer():
+        ready.wait(timeout=5)
+        times["kill"] = time.monotonic()
+        os.kill(os.getpid(), sig)
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    threading.Thread(target=killer, daemon=True).start()
+    try:
+        iw.main()
+    except SystemExit:
+        pass
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+    return times, tmp_path / "seat.fifo.probe"
+
+
+def test_sigint_through_main_flush_after_farewell(monkeypatch, tmp_path):
+    times, probe = _main_under_signal(monkeypatch, tmp_path, signal.SIGINT)
+    assert "farewell" in times and "release" in times
+    assert times["release"] - times["kill"] < 0.35
+    assert times["farewell"] - times["kill"] < 0.35
+    data = json.loads(probe.read_text())
+    assert data["result"] == "Absent"
+    assert data["probed_pid"] == 99
+
+
+def test_sigterm_through_main_flush_after_farewell(monkeypatch, tmp_path):
+    times, probe = _main_under_signal(monkeypatch, tmp_path, signal.SIGTERM)
+    assert "farewell" in times and "release" in times
+    assert times["release"] - times["kill"] < 0.35
+    assert times["farewell"] - times["kill"] < 0.35
+    data = json.loads(probe.read_text())
+    assert data["result"] == "Absent"
+    assert data["probed_pid"] == 99
+
+
+def test_claim_refusal_exit_leaves_probe_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(identity, "_IDENTITY_ANCHOR", identity._IDENTITY_ANCHOR)
+    fifo = str(tmp_path / "seat.fifo")
+    _reset_publisher(monkeypatch, fifo)
+    monkeypatch.setattr(iw, "_MIRROR_TO_STDOUT", False)
+    monkeypatch.setattr(iw, "compute_identity",
+                        lambda d: ("engram-cursor-7@host", ["engram-cursor-7"]))
+    monkeypatch.setattr(iw, "_identity_conflict", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_warn_plaintext_url", lambda *a, **k: None)
+
+    class Fifo:
+        def fileno(self):
+            return 1
+
+    monkeypatch.setattr(iw, "_open_fifo_for_write", lambda path: Fifo())
+
+    class Client:
+        async def close(self):
+            pass
+
+        async def watch_claim(self, **kw):
+            return {"verdict": "held"}
+
+    monkeypatch.setattr(iw, "_watcher_client", lambda: Client())
+
+    async def refuse(self, *a, **k):
+        return iw.EXIT_DISPLACED
+
+    monkeypatch.setattr(iw._WatchClaimState, "acquire", refuse)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *a, **k: None)
+    monkeypatch.setattr(iw.sys, "argv", [
+        "engram-inbox-wait", "--follow", "--claim", "--fifo", fifo,
+        "--project-dir", str(tmp_path),
+    ])
+    try:
+        iw.main()
+    except SystemExit as e:
+        assert e.code == iw.EXIT_DISPLACED
+    data = json.loads((tmp_path / "seat.fifo.probe").read_text())
+    assert data["result"] == "not armed"
+
+
+def test_fifo_orphan_exit_leaves_probe_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(identity, "_IDENTITY_ANCHOR", identity._IDENTITY_ANCHOR)
+    fifo = str(tmp_path / "seat.fifo")
+    _reset_publisher(monkeypatch, fifo)
+    monkeypatch.setattr(iw, "_MIRROR_TO_STDOUT", False)
+    monkeypatch.setattr(iw, "compute_identity",
+                        lambda d: ("engram-cursor-7@host", ["engram-cursor-7"]))
+    monkeypatch.setattr(iw, "_identity_conflict", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_warn_plaintext_url", lambda *a, **k: None)
+
+    class Client:
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(iw, "_watcher_client", lambda: Client())
+
+    def orphan_open(path):
+        raise SystemExit(0)
+
+    monkeypatch.setattr(iw, "_open_fifo_for_write", orphan_open)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *a, **k: None)
+    monkeypatch.setattr(iw.sys, "argv", [
+        "engram-inbox-wait", "--follow", "--fifo", fifo,
+        "--project-dir", str(tmp_path),
+    ])
+    try:
+        iw.main()
+    except SystemExit as e:
+        assert e.code == 0
+    data = json.loads((tmp_path / "seat.fifo.probe").read_text())
+    assert data["result"] == "not armed"
 

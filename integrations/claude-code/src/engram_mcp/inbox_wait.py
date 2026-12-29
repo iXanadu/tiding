@@ -1696,7 +1696,7 @@ def _ensure_probe_publisher() -> None:
 
 
 def _flush_probe_publisher(timeout: float = PROBE_FLUSH_JOIN_SECONDS) -> None:
-    """After farewell/release: let the publisher write the last slot, then join."""
+    """Outermost main() finally: publish the last slot, then join (1 s)."""
     if _PROBE_PUBLISH_DISABLED:
         return
     worker = _PROBE_PUBLISHER
@@ -2184,7 +2184,6 @@ async def _run(args) -> int:
             file=sys.stderr, flush=True,
         )
     gone_seen = 0  # consecutive polls that positively observed the exit
-    signalled = False
 
     try:
         # A supervised seat starts receiving DMs at grant, even if its FIFO
@@ -2465,7 +2464,6 @@ async def _run(args) -> int:
     except WatchDisplacedOnDetach:
         return EXIT_DISPLACED
     except (KeyboardInterrupt, SystemExit):
-        signalled = True
         raise  # signal paths gasp in main(), where the reason is known
     except Exception as e:
         # WATCH-2: an unexpected crash is the least excusable silent death —
@@ -2483,8 +2481,6 @@ async def _run(args) -> int:
             except BaseException:
                 pass
         await client.close()
-        if not signalled:
-            _flush_probe_publisher()
 
 
 def _release_after_signal() -> None:
@@ -2633,24 +2629,25 @@ def main() -> None:
     _install_signal_handlers()
 
     try:
-        sys.exit(asyncio.run(_run(args)))
-    except KeyboardInterrupt:
-        _release_after_signal()
-        # Observe before announcing: if the session is gone, this is its
-        # exit, not a deafening — farewell, and no gasp (WATCH-2: nobody
-        # left to tell). Only a session that is still alive gets the gasp.
-        if not _farewell_after_signal():
-            _dying_gasp("interrupted (SIGINT) with the session possibly alive")
-        _flush_probe_publisher()
-        sys.exit(0)
-    except SystemExit as e:
-        name = _SIGNAL_EXIT_CODES.get(e.code)
-        if name:
+        try:
+            sys.exit(asyncio.run(_run(args)))
+        except KeyboardInterrupt:
             _release_after_signal()
+            # Observe before announcing: if the session is gone, this is its
+            # exit, not a deafening — farewell, and no gasp (WATCH-2: nobody
+            # left to tell). Only a session that is still alive gets the gasp.
             if not _farewell_after_signal():
-                _dying_gasp(f"killed ({name}) with the session possibly alive")
-            _flush_probe_publisher()
-        raise
+                _dying_gasp("interrupted (SIGINT) with the session possibly alive")
+            sys.exit(0)
+        except SystemExit as e:
+            name = _SIGNAL_EXIT_CODES.get(e.code)
+            if name:
+                _release_after_signal()
+                if not _farewell_after_signal():
+                    _dying_gasp(f"killed ({name}) with the session possibly alive")
+            raise
+    finally:
+        _flush_probe_publisher()
 
 
 if __name__ == "__main__":
