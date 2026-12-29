@@ -665,16 +665,66 @@ async def test_startup_seat_home_pass_skips_busy_lock(
             monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
             monkeypatch.setattr(settings, "standby_mode", False)
             async with asyncio.timeout(8):
-                await seat_homes.prepare_mode(startup=True)
-            assert seat_homes._retry_task is not None
-            seat_homes._retry_task.cancel()
-            try:
-                await seat_homes._retry_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            seat_homes._retry_task = None
+                skipped = await seat_homes.prepare_mode(startup=True)
+            assert seat in skipped
         finally:
             if holder is not None:
                 await holder.execute("ROLLBACK")
                 await holder.close()
             await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_completes_while_seat_lock_held(
+    db_test_target, monkeypatch,
+):
+    from server.services import inbox_authz
+
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            seat = "sdl-shutdown-cursor-2"
+            await conn.execute(
+                """
+                INSERT INTO memories (namespace, key, value, scope, project)
+                VALUES ($1, $2, 'v', 'seat', 'sdl-shut')
+                """,
+                settings.primary_namespace, f"seat/{seat}",
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await inbox_authz.lock_names(holder, "seat", [seat])
+            monkeypatch.setattr(main, "init_pool", AsyncMock())
+            monkeypatch.setattr(main, "close_pool", AsyncMock())
+            monkeypatch.setattr(main, "init_client", AsyncMock())
+            monkeypatch.setattr(main, "close_client", AsyncMock())
+            monkeypatch.setattr(main, "_bootstrap_admin", AsyncMock())
+            monkeypatch.setattr(main, "install_signal_hook", lambda: None)
+            monkeypatch.setattr(main.project_alias, "refresh", AsyncMock())
+            monkeypatch.setattr(main.address_roles, "refresh", AsyncMock())
+            monkeypatch.setattr(main, "validate_display_aliases", AsyncMock())
+            monkeypatch.setattr(main.settings, "inbox_authz_mode", "enforce")
+            monkeypatch.setattr(main.settings, "standby_mode", False)
+
+            async def _idle():
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(main, "seat_sweep_loop", _idle)
+            monkeypatch.setattr(main, "_project_alias_refresh_loop", _idle)
+            for flag in (
+                "cleanup_enabled", "inbox_autoresolve_enabled",
+                "inbox_janitor_enabled", "request_log_enabled",
+            ):
+                monkeypatch.setattr(main.settings, flag, False)
+            async with asyncio.timeout(15):
+                async with main.lifespan(main.app):
+                    pass
+        finally:
+            if holder is not None:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved

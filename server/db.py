@@ -508,8 +508,17 @@ CREATE INDEX IF NOT EXISTS idx_principals_token_lookup
 -- get created_at as their honest floor: we know they have not been
 -- touched since we started recording, and we must not invent a date we
 -- never observed.
-ALTER TABLE principals ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
-UPDATE principals SET updated_at = created_at WHERE updated_at IS NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'principals'
+          AND column_name = 'updated_at'
+    ) THEN
+        ALTER TABLE principals ADD COLUMN updated_at TIMESTAMPTZ;
+        UPDATE principals SET updated_at = created_at WHERE updated_at IS NULL;
+    END IF;
+END $$;
 
 -- Add the new 5-tuple unique constraint (NULLS NOT DISTINCT so NULL
 -- projects collide with each other — required for back-compat with
@@ -776,8 +785,9 @@ def live_index_shape(row) -> tuple:
 #   DROP NOT NULL / DROP DEFAULT when already applied; DROP CONSTRAINT
 #   when absent; ADD CONSTRAINT / 5-tuple unique DO when
 #   pg_get_constraintdef matches; CREATE OR REPLACE FUNCTION when
-#   pg_get_functiondef matches; CREATE OR REPLACE TRIGGER when
-#   pg_get_triggerdef matches and the trigger is enabled; REVOKE when
+#   prosrc equals the SCHEMA body and proargtypes/prorettype/prolang/
+#   provolatile/prosecdef/proconfig match; CREATE OR REPLACE TRIGGER when
+#   pg_get_triggerdef matches (literals unlowercased) and enabled; REVOKE when
 #   public already lacks EXECUTE; LOCK TABLE + default-key copy DO when
 #   the copy has nothing to do.
 # Out of scope: other drift the statement would not repair (a dropped
@@ -837,6 +847,7 @@ _ADD_COLUMN = re.compile(
     re.I,
 )
 _ALTER_TABLE = re.compile(r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.I)
+_FUNC_BODY = re.compile(r"\bAS\s+(\$[A-Za-z0-9_]*\$)(.*?)\1", re.I | re.S)
 _WS = re.compile(r"\s+")
 
 
@@ -948,19 +959,42 @@ async def _copy_pending(conn) -> bool:
         raise
 
 
-def _canon_sql(text: str) -> str:
-    return _WS.sub(" ", text.strip().rstrip(";")).lower()
+def _fold_ws(text: str) -> str:
+    return _WS.sub(" ", text.strip().rstrip(";"))
 
 
-def _canon_functiondef(text: str) -> str:
-    t = text.strip().rstrip(";")
-    t = re.sub(
-        r"(?i)create\s+or\s+replace\s+function\s+(public\.)?",
-        "CREATE OR REPLACE FUNCTION ",
-        t,
-    )
-    t = re.sub(r"\$\w+\$", "$$", t)
-    return _canon_sql(t)
+def _fold_unquoted(text: str) -> str:
+    """Lowercase unquoted SQL; leave string literals byte-for-byte."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"":
+            q = ch
+            j = i + 1
+            while j < n:
+                if text[j] == q:
+                    if j + 1 < n and text[j + 1] == q:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        j = i + 1
+        while j < n and text[j] not in "'\"":
+            j += 1
+        out.append(text[i:j].lower())
+        i = j
+    return "".join(out)
+
+
+def _function_body(stmt: str) -> str | None:
+    m = _FUNC_BODY.search(stmt)
+    return None if m is None else m.group(2)
 
 
 def _sql_in_to_any(text: str) -> str:
@@ -972,24 +1006,77 @@ def _sql_in_to_any(text: str) -> str:
     )
 
 
-def _canon_triggerdef(text: str) -> str:
+def _trigger_cmp(text: str) -> str:
     t = _sql_in_to_any(text)
-    t = _canon_sql(t)
-    t = re.sub(r"create or replace trigger", "create trigger", t)
-    t = t.replace("public.", "")
-    t = t.replace("::text", "")
+    t = _fold_ws(t)
+    t = re.sub(r"(?i)create or replace trigger", "CREATE TRIGGER", t)
+    t = re.sub(r"(?i)\bpublic\.", "", t)
+    t = re.sub(r"::text", "", t, flags=re.I)
     t = re.sub(r"\s*->>\s*", " ->> ", t)
     t = re.sub(
-        r"(after|before) update of ([a-z0-9_, ]+) or delete",
-        r"\1 delete or update of \2",
+        r"(?i)(after|before) update of ([A-Za-z0-9_, ]+) or delete",
+        lambda m: f"{m.group(1)} DELETE OR UPDATE OF {m.group(2)}",
         t,
     )
     t = t.replace("(", " ").replace(")", " ")
-    return _WS.sub(" ", t).strip()
+    return _fold_ws(_fold_unquoted(t))
 
 
-def _canon_constraintdef(text: str) -> str:
-    return _canon_sql(text)
+def _constraint_cmp(text: str) -> str:
+    return _fold_ws(_fold_unquoted(text))
+
+
+async def _function_is_noop(conn, stmt: str, name: str) -> bool:
+    """Skip only when prosrc equals the SCHEMA body and catalog fields match."""
+    body = _function_body(stmt)
+    if body is None:
+        return False
+    ret = re.search(r"(?i)\bRETURNS\s+([A-Za-z_][A-Za-z0-9_]*)", stmt)
+    lang = re.search(r"(?i)\bLANGUAGE\s+([A-Za-z_][A-Za-z0-9_]*)", stmt)
+    if ret is None or lang is None:
+        return False
+    header = stmt.split("AS", 1)[0]
+    if re.search(r"(?i)\bSET\b", header):
+        return False
+    volatile = "v"
+    if re.search(r"\bIMMUTABLE\b", stmt, re.I):
+        volatile = "i"
+    elif re.search(r"\bSTABLE\b", stmt, re.I):
+        volatile = "s"
+    secdef = bool(re.search(r"(?i)\bSECURITY\s+DEFINER\b", stmt))
+    row = await conn.fetchrow(
+        """
+        SELECT p.prosrc, p.proargtypes::text AS proargtypes, p.prorettype,
+               p.prolang, p.provolatile, p.prosecdef, p.proconfig,
+               p.prorettype::regtype::text AS retname, l.lanname
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_language l ON l.oid = p.prolang
+        WHERE n.nspname = 'public' AND p.proname = $1
+          AND pg_get_function_identity_arguments(p.oid) = ''
+        """,
+        name,
+    )
+    if row is None:
+        return False
+    if row["prosrc"] != body:
+        return False
+    if row["proargtypes"] not in ("", " "):
+        return False
+    if row["retname"] != ret.group(1).lower():
+        return False
+    if row["lanname"] != lang.group(1).lower():
+        return False
+    vol = row["provolatile"]
+    if isinstance(vol, (bytes, bytearray)):
+        vol = vol.decode()
+    if vol != volatile:
+        return False
+    if bool(row["prosecdef"]) != secdef:
+        return False
+    if row["proconfig"] is not None:
+        return False
+    return True
 
 
 async def startup_statement_is_noop(conn, stmt: str) -> bool:
@@ -1018,7 +1105,22 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
             expected = (
                 "UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)"
             )
-            return _canon_constraintdef(live) == _canon_constraintdef(expected)
+            return _constraint_cmp(live) == _constraint_cmp(expected)
+        if "updated_at = created_at" in stmt:
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relname = 'principals'
+                          AND a.attname = 'updated_at' AND a.attnum > 0
+                          AND NOT a.attisdropped
+                    )
+                    """
+                )
+            )
         if "memories_namespace_key_scope_user_id_key" in stmt:
             n = await conn.fetchval(
                 """
@@ -1071,18 +1173,7 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
         )
     m = _CREATE_FUNC.match(stmt)
     if m:
-        name = m.group(1)
-        live = await conn.fetchval(
-            """
-            SELECT pg_get_functiondef(p.oid)
-            FROM pg_proc p
-            JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public' AND p.proname = $1
-              AND pg_get_function_identity_arguments(p.oid) = ''
-            """,
-            name,
-        )
-        return live is not None and _canon_functiondef(live) == _canon_functiondef(stmt)
+        return await _function_is_noop(conn, stmt, m.group(1))
     m = _CREATE_TRIGGER.match(stmt)
     if m:
         name, table = m.group(1), m.group(2).lower()
@@ -1105,7 +1196,7 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
             enabled = enabled.decode()
         if enabled != "O":
             return False
-        return _canon_triggerdef(row["def"]) == _canon_triggerdef(stmt)
+        return _trigger_cmp(row["def"]) == _trigger_cmp(stmt)
     m = _REVOKE_FN.match(stmt)
     if m:
         name = m.group(1)
@@ -1162,7 +1253,7 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
         if live is None:
             return False
         body = stmt[m.end() :].strip()
-        return _canon_constraintdef(live) == _canon_constraintdef(body)
+        return _constraint_cmp(live) == _constraint_cmp(body)
     m = _DROP_NOT_NULL.match(stmt)
     if m:
         table, col = m.group(1).lower(), m.group(2)
@@ -1316,12 +1407,29 @@ async def fetch_blocking_xacts(conn, age_s: int):
     return await conn.fetch(_LONG_XACT_SQL, age_s)
 
 
+def _deadline_remaining(deadline: float) -> float:
+    return max(0.001, deadline - time.monotonic())
+
+
 async def wait_blocking_xacts(
     conn, *, age_s: int = RESTART_XACT_AGE_S, wait_s: float = RESTART_XACT_WAIT_S,
+    deadline: float | None = None,
 ) -> list:
-    deadline = time.monotonic() + wait_s
+    if deadline is None:
+        deadline = time.monotonic() + wait_s
+    probed = False
+    rows: list = []
     while True:
-        rows = await fetch_blocking_xacts(conn, age_s)
+        rem = deadline - time.monotonic()
+        if rem <= 0 and probed:
+            return list(rows)
+        if rem > 0.05:
+            ms = max(1, int(rem * 1000))
+            await conn.execute(f"SET statement_timeout = '{ms}ms'", timeout=rem)
+            rows = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=rem)
+        else:
+            rows = await fetch_blocking_xacts(conn, age_s)
+        probed = True
         if not rows:
             return []
         remaining = deadline - time.monotonic()
@@ -1330,7 +1438,7 @@ async def wait_blocking_xacts(
         await asyncio.sleep(min(1.0, remaining))
 
 
-async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: int = 2):
+async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: float = 2):
     conn = await asyncpg.connect(
         dsn=settings.dsn,
         timeout=RESTART_CONNECT_TIMEOUT_S if timeout is None else timeout,
@@ -1338,7 +1446,8 @@ async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: int
     )
     await conn.execute("SET default_transaction_read_only = on")
     await conn.execute("SET lock_timeout = '2s'")
-    await conn.execute(f"SET statement_timeout = '{statement_timeout_s}s'")
+    ms = max(1, int(float(statement_timeout_s) * 1000))
+    await conn.execute(f"SET statement_timeout = '{ms}ms'")
     return conn
 
 
@@ -1366,12 +1475,25 @@ async def wait_xact_main() -> int:
         "ENGRAM_RESTART_CONNECT_TIMEOUT_S", str(RESTART_CONNECT_TIMEOUT_S),
     ))
     deadline = time.monotonic() + connect_s + wait_s
-    conn = await _cli_connect(timeout=connect_s, statement_timeout_s=2)
+    rem = _deadline_remaining(deadline)
+    conn = await asyncpg.connect(
+        dsn=settings.dsn, timeout=rem, command_timeout=rem,
+    )
     try:
-        remaining = max(0.0, deadline - time.monotonic())
-        rows = await wait_blocking_xacts(conn, age_s=age_s, wait_s=remaining)
+        rem = _deadline_remaining(deadline)
+        await conn.execute("SET default_transaction_read_only = on", timeout=rem)
+        rem = _deadline_remaining(deadline)
+        await conn.execute("SET lock_timeout = '2s'", timeout=rem)
+        rows = await wait_blocking_xacts(conn, age_s=age_s, deadline=deadline)
     finally:
-        await conn.close()
+        rem = _deadline_remaining(deadline)
+        try:
+            await asyncio.wait_for(conn.close(), timeout=rem)
+        except (asyncio.TimeoutError, Exception):
+            try:
+                conn.terminate()
+            except Exception:
+                pass
     if not rows:
         print("wait-xact: no long transactions holding locks on memories or request_log")
         return 0

@@ -60,12 +60,7 @@ def test_service_scripts_wait_for_core_health(script, arguments, tmp_path, healt
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stubs = {
-        "git": (
-            'for a in "$@"; do\n'
-            '  if [ "$a" = rev-parse ]; then echo example-sha; exit 0; fi\n'
-            '  if [ "$a" = checkout ]; then exit 0; fi\n'
-            'done\n'
-        ),
+        "git": "exit 1",
         "psql": "exit 0",
         "uname": "echo Linux",
         "sudo": "exit 0",
@@ -104,29 +99,18 @@ def test_service_scripts_wait_for_core_health(script, arguments, tmp_path, healt
     assert "still unhealthy" not in result.stdout
 
 
-def test_restart_sh_rolls_back_on_health_timeout(tmp_path, health_endpoint):
+def test_restart_sh_exits_nonzero_on_health_timeout(tmp_path, health_endpoint):
     url, replies, _requests = health_endpoint
-    replies.extend([
-        (503, {"status": "down"}),
-        (503, {"status": "down"}),
-        (200, DEGRADED),
-    ])
+    replies.extend([(503, {"status": "down"})])
     app_scripts = tmp_path / "scripts"
     app_scripts.mkdir()
     for name in ("restart.sh", "health_usable.py"):
         shutil.copy(SCRIPTS / name, app_scripts / name)
-    (tmp_path / ".engram-running-sha").write_text("old-sha\n")
     git_log = tmp_path / "git.log"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stubs = {
-        "git": (
-            f'printf "%s\\n" "$*" >> "{git_log}"\n'
-            'for a in "$@"; do\n'
-            '  if [ "$a" = rev-parse ]; then echo new-sha; exit 0; fi\n'
-            '  if [ "$a" = checkout ]; then exit 0; fi\n'
-            'done\n'
-        ),
+        "git": f'printf "%s\\n" "$*" >> "{git_log}"; exit 1\n',
         "uname": "echo Linux",
         "sudo": "exit 0",
         "systemctl": "exit 0",
@@ -156,9 +140,9 @@ def test_restart_sh_rolls_back_on_health_timeout(tmp_path, health_endpoint):
         capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "rolling back to old-sha" in result.stdout
-    assert "checkout --force old-sha" in git_log.read_text()
+    assert "Health check failed after 2s" in result.stdout
     assert "WARNING" not in result.stdout
+    assert not git_log.exists() or git_log.read_text() == ""
 
 
 def test_host_doctor_keeps_degraded_diagnostics(health_endpoint):

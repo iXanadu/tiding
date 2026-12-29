@@ -93,23 +93,29 @@ serves):
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
-   `request_log`. The check's end-to-end deadline is
-   `ENGRAM_RESTART_CONNECT_TIMEOUT_S` (default 5) plus that wait, and covers
-   connect plus each statement (`connect_timeout` and `statement_timeout`).
-   On timeout it prints `pid`, `age_s`, and `application_name` — never
-   query text — and refuses to stop.
+   `request_log`. One deadline covers connect, each probe, and close:
+   `ENGRAM_RESTART_CONNECT_TIMEOUT_S` (default 5) plus that wait. Each
+   connect and each statement uses the time remaining (`connect_timeout`
+   and `statement_timeout`). On timeout it prints `pid`, `age_s`, and
+   `application_name` — never query text — and refuses to stop.
 
 **If preflight or wait-xact fails:** the old process is still serving. Fix
 the needed DDL or wait for the writer, then rerun `restart.sh`.
 
 **If those pass and the new process then fails to start:** `restart.sh`
-recorded the last healthy sha in `.engram-running-sha` before this switch.
-After `ENGRAM_HEALTH_TIMEOUT` seconds (default 45) without a usable
-`/health`, it checks that sha out, restarts, waits for ready, and **exits
-non-zero**. A failed start costs at most that health timeout plus the old
-start time; the old tree comes back automatically. Logs:
-`tail -f <clone>/logs/engram.err` (macOS) or `journalctl -u engram -f`
-(Linux).
+exits 1 after `ENGRAM_HEALTH_TIMEOUT` seconds (default 45) without a
+usable `/health`. It does not change the git tree. Manual rollback:
+
+1. **Before** `git pull`, record the current sha
+   (`git rev-parse HEAD`).
+2. On a failed start, on a **clean** tree run `git checkout <old sha>`
+   (a detached HEAD is expected).
+3. Run `python -m server.db --preflight` from that old tree, then
+   `./scripts/restart.sh`.
+4. Afterwards return with `git checkout main && git pull --ff-only`.
+
+Logs: `tail -f <clone>/logs/engram.err` (macOS) or
+`journalctl -u engram -f` (Linux).
 
 **Optional second unit — the inbox janitor** (`scripts/inbox-janitor.sh` +
 `launchd/com.engram.inbox-janitor.plist`): an hourly climb+sweep pass so

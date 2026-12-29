@@ -20,7 +20,6 @@ _ORDINAL = re.compile(r"[0-9]+")
 _mode = "off"
 _alias_revision = 0
 _transition_lock = asyncio.Lock()
-_retry_task: asyncio.Task | None = None
 
 
 def lane_provider(provider: str) -> str:
@@ -202,9 +201,9 @@ async def _prepare_name(conn, seat: str, *, try_lock=False) -> bool:
             if len(rows) > 1 or (set(retained) | {rows[0]["project"]}) - {canonical}:
                 await _merge_family(conn, seat, canonical, rows, retained)
         if spelled_project(seat) or "@" in seat or seat.startswith("machine:"):
-            return
+            return True
         if await principal_addresses(conn, [seat]):
-            return
+            return True
         projects = set(by_family) | set(history_by_family)
         if projects:
             await conn.execute(
@@ -217,30 +216,41 @@ async def _prepare_name(conn, seat: str, *, try_lock=False) -> bool:
     return True
 
 
-async def _retry_skipped_seats(seats: list[str]) -> None:
-    pool = await get_pool()
-    for seat in seats:
-        async with pool.acquire() as conn:
-            await _prepare_name(conn, seat)
+async def retry_skipped_seats(seats: list[str]) -> None:
+    """Retry skipped seats with try-lock only. Cancelled on lifespan shutdown."""
+    pending = list(seats)
+    while pending:
+        still = []
+        pool = await get_pool()
+        for seat in pending:
+            async with pool.acquire() as conn:
+                if not await _prepare_name(conn, seat, try_lock=True):
+                    logger.warning(
+                        "startup seat-home retry still busy: %s", seat,
+                    )
+                    still.append(seat)
+        pending = still
+        if pending:
+            await asyncio.sleep(1)
 
 
-async def prepare_mode(*, startup=False) -> None:
+async def prepare_mode(*, startup=False) -> list[str]:
     global _mode, _alias_revision
     if settings.standby_mode:
-        return
+        return []
     mode = settings.inbox_authz_mode
     if mode == "off":
         _mode = "off"
-        return
+        return []
     if not startup and mode == _mode and _alias_revision == project_alias.revision():
-        return
+        return []
     async with _transition_lock:
         mode = settings.inbox_authz_mode
         if mode == "off":
             _mode = "off"
-            return
+            return []
         if not startup and mode == _mode and _alias_revision == project_alias.revision():
-            return
+            return []
         await project_alias.refresh(force=True)
         revision = project_alias.revision()
         pool = await get_pool()
@@ -267,9 +277,7 @@ async def prepare_mode(*, startup=False) -> None:
                 else:
                     await _prepare_name(conn, row["seat"])
         _mode, _alias_revision = mode, revision
-        if skipped:
-            global _retry_task
-            _retry_task = asyncio.create_task(_retry_skipped_seats(skipped))
+        return skipped
 
 
 class SeatHomeTransitionMiddleware:
