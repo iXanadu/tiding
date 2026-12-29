@@ -3,7 +3,9 @@
 One test per r2 finding. Probe SELECTs are forbidden.
 """
 import asyncio
+import contextlib
 import inspect
+import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -521,6 +523,8 @@ async def test_health_fields_do_not_affect_status(client, monkeypatch):
     sac = data["checks"]["seat_act_check"]
     assert "notify_configured" in sac
     assert "evidence_columns" in sac
+    assert "farewell_blind" in sac
+    assert sac["farewell_blind"] is (cfg.inbox_authz_mode == "off")
     assert set(sac["blind"]) == {
         "header_only", "no_seat", "same_principal", "missing_evidence",
     }
@@ -785,7 +789,7 @@ async def test_r5_farewell_off_handoff_stamps_nothing(db_pool, monkeypatch):
     tag = uuid.uuid4().hex[:10]
     ident = f"fw-{tag}"
     project = f"p-{tag}"
-    first, second = uuid.uuid4(), uuid.uuid4()
+    first = uuid.uuid4()
     await presence_update(ident, project, "running", provider="codex",
                           session_nonce="n1")
     async with db_pool.acquire() as conn:
@@ -797,28 +801,6 @@ async def test_r5_farewell_off_handoff_stamps_nothing(db_pool, monkeypatch):
             INBOX_NAMESPACE, f"seat/{ident}", SEAT_SCOPE, SEAT_USER_ID, project,
             '{"claimant_principal_id": "' + str(first) + '", "session_nonce": "n1"}',
         )
-    original = asyncpg.Connection.fetchrow
-
-    async def fetchrow(self, query, *args, **kwargs):
-        row = await original(self, query, *args, **kwargs)
-        sql = query if isinstance(query, str) else ""
-        if (args and str(args[-1]) == f"presence/{ident}"
-                and "SELECT" in sql.upper() and "UPDATE" not in sql.upper()):
-            async with db_pool.acquire() as other:
-                await other.execute(
-                    """
-                    UPDATE memories
-                    SET metadata = jsonb_set(
-                            COALESCE(metadata, '{}'::jsonb),
-                            '{claimant_principal_id}',
-                            to_jsonb($1::text), true)
-                    WHERE key = $2 AND scope = $3
-                    """,
-                    str(second), f"seat/{ident}", SEAT_SCOPE,
-                )
-        return row
-
-    monkeypatch.setattr(asyncpg.Connection, "fetchrow", fetchrow)
     published = []
     monkeypatch.setattr(
         "server.request_logging.report_observed_seat",
@@ -844,3 +826,96 @@ async def test_r5_indexes_present_startup_takes_no_request_log_lock(db_pool):
     finally:
         await locker.execute("ROLLBACK")
         await locker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["report", "enforce"])
+async def test_r6_checking_handoff_after_row_lock_wait_not_old_claimant(
+        db_pool, monkeypatch, mode):
+    from server.services.inbox_authz import Decision
+    from server.services.memory_service import presence_farewell, presence_update
+
+    monkeypatch.setattr(cfg, "inbox_authz_mode", mode)
+    tag = uuid.uuid4().hex[:10]
+    ident = f"fw-{tag}"
+    project = f"p-{tag}"
+    owner = f"owner-{tag}"
+    first, second = uuid.uuid4(), uuid.uuid4()
+    await presence_update(ident, project, "running", provider="codex",
+                          session_nonce="n1")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+            VALUES ($1, $2, '', $3, $4, $5, $6::jsonb)
+            """,
+            INBOX_NAMESPACE, f"seat/{ident}", SEAT_SCOPE, SEAT_USER_ID, project,
+            json.dumps({
+                "claimant_principal_id": str(first),
+                "claimant_principal": owner,
+                "session_nonce": "n1",
+            }),
+        )
+    published = []
+    monkeypatch.setattr(
+        "server.request_logging.report_observed_seat",
+        lambda *a, **k: published.append((a, k)),
+    )
+    target = resolve_test_db_target()
+    locker = await asyncpg.connect(**target)
+    task = None
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(
+            "SELECT 1 FROM memories WHERE key = $1 AND scope = 'presence' FOR UPDATE",
+            f"presence/{ident}",
+        )
+        authz = Decision(
+            endpoint="/memory/presence/farewell",
+            principal={"name": owner, "is_admin": False},
+            mode=mode,
+        )
+        task = asyncio.create_task(
+            presence_farewell(ident, project, authz=authz, session_nonce="n1"),
+        )
+        waited = False
+        for _ in range(80):
+            waiting = await db_pool.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE pid <> pg_backend_pid()
+                      AND wait_event_type = 'Lock'
+                      AND query ILIKE '%farewell_at%'
+                )
+                """
+            )
+            if waiting:
+                waited = True
+                break
+            await asyncio.sleep(0.05)
+        assert waited, "farewell UPDATE never entered a row-lock wait"
+        await locker.execute(
+            """
+            UPDATE memories
+            SET metadata = jsonb_set(
+                    COALESCE(metadata, '{}'::jsonb),
+                    '{claimant_principal_id}', to_jsonb($1::text), true)
+            WHERE key = $2 AND scope = $3
+            """,
+            str(second), f"seat/{ident}", SEAT_SCOPE,
+        )
+        await locker.execute("COMMIT")
+        assert await asyncio.wait_for(task, timeout=10) is True
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        try:
+            await locker.execute("ROLLBACK")
+        except Exception:
+            pass
+        await locker.close()
+    stamped = [str(args[1]) for args, _kw in published if len(args) > 1]
+    assert str(first) not in stamped

@@ -135,6 +135,9 @@ def health_snapshot() -> dict:
         "notify_configured": notify_configured(),
         "evidence_columns": request_log_evidence_columns_ready(),
         "enabled": interval > 0,
+        # Off-mode only: farewell writes no seat-act evidence. Production
+        # runs inbox_authz_mode=enforce, where this limit does not apply.
+        "farewell_blind": settings.inbox_authz_mode == "off",
     }
 
 
