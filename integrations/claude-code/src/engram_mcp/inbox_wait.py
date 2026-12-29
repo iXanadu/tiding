@@ -1625,23 +1625,28 @@ def _write_probe_sidecar(measurement: tuple) -> bool:
         tfd = os.open(tmp_name, flags, 0o600, dir_fd=dirfd)
         created = True
         _write_fully(tfd, payload.encode("utf-8"))
-        os.close(tfd)
+        to_close = tfd
         tfd = -1
+        os.close(to_close)
         os.replace(tmp_name, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
         tmp_name = None
         return True
     except Exception:
         if tfd >= 0:
+            to_close = tfd
+            tfd = -1
             with suppress(Exception):
-                os.close(tfd)
+                os.close(to_close)
         if created and tmp_name is not None and dirfd >= 0:
             with suppress(Exception):
                 os.unlink(tmp_name, dir_fd=dirfd)
         return False
     finally:
         if dirfd >= 0:
+            to_close = dirfd
+            dirfd = -1
             with suppress(Exception):
-                os.close(dirfd)
+                os.close(to_close)
 
 
 def _publish_probe_if_changed() -> None:

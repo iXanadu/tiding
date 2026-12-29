@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import fcntl
 import inspect
 import json
 import os
@@ -426,6 +428,43 @@ async def test_memory_status_probe_line_all_five_states(monkeypatch, tmp_path):
         assert "written by watcher pid 7" in probe_line
 
 
+@pytest.mark.asyncio
+async def test_memory_status_probe_line_on_standby_and_unreachable(monkeypatch, tmp_path):
+    fifo = str(tmp_path / "seat.fifo")
+    _write_sidecar(fifo + ".probe", "Unknown")
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {
+        "fifo": fifo, "log": str(tmp_path / "seat.log"), "started": True,
+    })
+    frozen = datetime(2026, 12, 29, 13, 40, 5, tzinfo=timezone.utc)
+    real = iw.watcher_probe_status_line
+    monkeypatch.setattr(
+        iw, "watcher_probe_status_line",
+        lambda path, now=None, **k: real(path, now=frozen),
+    )
+    expected = (
+        "  watcher probe: Unknown of pid 4242 at 2026-12-29T13:40:00Z (5s ago) "
+        "— written by watcher pid 7"
+    )
+    stamp = "2026-01-01T00:00:00Z"
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={
+        "standby": True, "data_as_of": stamp, "status": "ok",
+    }))
+    monkeypatch.setattr(srv._client, "whoami", AsyncMock(return_value={
+        "standby": True, "data_as_of": stamp, "name": "reader",
+    }))
+    standby = await srv.memory_status()
+    assert expected in standby.splitlines()
+    assert "Read from standby" in standby
+
+    monkeypatch.setattr(
+        srv._client, "health",
+        AsyncMock(side_effect=Exception("Connection refused")),
+    )
+    unreachable = await srv.memory_status()
+    assert "unreachable" in unreachable
+    assert expected in unreachable.splitlines()
+
+
 def test_renderer_never_raises(tmp_path):
     fifo = str(tmp_path / "seat.fifo")
     path = tmp_path / "seat.fifo.probe"
@@ -628,6 +667,30 @@ def test_temp_unlink_only_if_created(tmp_path, monkeypatch):
     monkeypatch.setattr(iw.os, "open", fail_tmp)
     iw._write_probe_sidecar(("Same", 1, "2026-12-29T13:40:00Z", 7))
     assert unlinks == []
+
+
+def test_temp_close_eio_after_release_leaves_reused_fifo_fd(tmp_path, monkeypatch):
+    fifo = tmp_path / "seat.fifo"
+    os.mkfifo(fifo)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    monkeypatch.setattr(iw, "_FIFO_PATH", str(fifo))
+    real_close = os.close
+    reused = {}
+
+    def close_eio(fd):
+        if "fifo" not in reused:
+            real_close(fd)
+            reused["fifo"] = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            raise OSError(errno.EIO, "close failed after release")
+        real_close(fd)
+
+    monkeypatch.setattr(iw.os, "close", close_eio)
+    iw._write_probe_sidecar(("Same", 1, "2026-12-29T13:40:00Z", 7))
+    fifo_fd = reused["fifo"]
+    fcntl.fcntl(fifo_fd, fcntl.F_GETFD)
+    os.write(fifo_fd, b"x")
+    real_close(fifo_fd)
+    real_close(reader)
 
 
 def test_flush_hands_last_slot_to_publisher(tmp_path, monkeypatch):
@@ -872,36 +935,24 @@ def test_fifo_orphan_exit_leaves_probe_file(monkeypatch, tmp_path):
     assert data["result"] == "not armed"
 
 
+def _load_inbox_wait_at(sha):
+    src = subprocess.check_output(
+        ["git", "show", f"{sha}:integrations/claude-code/src/engram_mcp/inbox_wait.py"],
+        cwd=_REPO,
+    )
+    name = f"inbox_wait_{sha[:8]}"
+    mod = types.ModuleType(name)
+    sys.modules[name] = mod
+    exec(compile(src, f"{name}.py", "exec"), mod.__dict__)
+    return mod
+
+
 def test_stalled_stderr_failed_replace_matches_5fba628_fifo_claim(
     monkeypatch, tmp_path,
 ):
-    """Publisher must not hold stderr: a stalled write + failed replace
-    cannot delay FIFO attach or claim relative to 5fba628."""
-    stall_s = 0.15
-    inner = sys.stderr
-
-    class StallStderr:
-        def write(self, s):
-            time.sleep(stall_s)
-            return inner.write(s)
-
-        def flush(self):
-            return inner.flush()
-
-        def fileno(self):
-            return inner.fileno()
-
-        @property
-        def encoding(self):
-            return getattr(inner, "encoding", "utf-8")
-
-    monkeypatch.setattr(iw.sys, "stderr", StallStderr())
-    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
-    monkeypatch.setattr(iw, "_orphaned", lambda: False)
-    monkeypatch.setattr(
-        iw.os, "replace",
-        lambda *a, **k: (_ for _ in ()).throw(OSError(1, "replace failed")),
-    )
+    """Shared stderr lock: wait until the publisher is inside write, then
+    FIFO-attach. Fails on 1da0e3b (publisher logged); passes now."""
+    stall_s = 0.4
 
     def with_reader(name):
         path = tmp_path / name
@@ -911,7 +962,7 @@ def test_stalled_stderr_failed_replace_matches_5fba628_fifo_claim(
         def _read():
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             ready.set()
-            time.sleep(4)
+            time.sleep(6)
             os.close(fd)
 
         threading.Thread(target=_read, daemon=True).start()
@@ -926,46 +977,78 @@ def test_stalled_stderr_failed_replace_matches_5fba628_fifo_claim(
         st = iw._WatchClaimState("proj-claude-2")
         assert await st.acquire(Client(), str(tmp_path), ["proj-claude-2"]) is None
 
-    def fifo_then_claim(path):
+    def fifo_then_claim(mod, path):
         t0 = time.monotonic()
-        f = iw._open_fifo_for_write(path)
+        f = mod._open_fifo_for_write(path)
         t_open = time.monotonic()
         asyncio.run(claim())
         t_claim = time.monotonic()
         f.close()
         return t_open - t0, t_claim - t0
 
+    def run_with_publisher(mod, path):
+        lock = threading.Lock()
+        inside = threading.Event()
+        publisher = []
+
+        class LockedStderr:
+            encoding = "utf-8"
+
+            def write(self, s):
+                with lock:
+                    if publisher and threading.current_thread() is publisher[0]:
+                        inside.set()
+                        time.sleep(stall_s)
+                    return len(s)
+
+            def flush(self):
+                with lock:
+                    return None
+
+            def fileno(self):
+                return sys.stderr.fileno()
+
+        monkeypatch.setattr(mod.sys, "stderr", LockedStderr())
+        monkeypatch.setattr(mod, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+        monkeypatch.setattr(mod, "_orphaned", lambda: False)
+        monkeypatch.setattr(
+            mod.os, "replace",
+            lambda *a, **k: (_ for _ in ()).throw(OSError(1, "replace failed")),
+        )
+        mod._FIFO_PATH = path
+        mod._PROBE_WRITTEN = None
+        mod._PROBE_MEASUREMENT = None
+        identity.LAST_PROBE = UNKNOWN
+        identity.LAST_PROBE_PID = 7
+        mod._record_probe(None)
+        stop = threading.Event()
+
+        def hammer():
+            while not stop.wait(0.01):
+                mod._PROBE_WRITTEN = None
+                mod._publish_probe_if_changed()
+
+        worker = threading.Thread(target=hammer, daemon=True)
+        publisher.append(worker)
+        worker.start()
+        inside.wait(timeout=0.2)
+        try:
+            return fifo_then_claim(mod, path)
+        finally:
+            stop.set()
+            worker.join(timeout=1)
+
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
     blob_fifo = with_reader("blob.fifo")
-    open_blob, claim_blob = fifo_then_claim(blob_fifo)
+    open_blob, claim_blob = fifo_then_claim(iw, blob_fifo)
 
-    live = with_reader("live.fifo")
-    _reset_publisher(monkeypatch, live)
-    identity.LAST_PROBE = UNKNOWN
-    identity.LAST_PROBE_PID = 7
-    iw._record_probe(None)
-    stop = threading.Event()
+    old = _load_inbox_wait_at("1da0e3b")
+    open_old, claim_old = run_with_publisher(old, with_reader("old.fifo"))
+    assert open_old - open_blob >= stall_s * 0.5
+    assert claim_old - claim_blob >= stall_s * 0.5
 
-    def hammer():
-        while not stop.wait(0.01):
-            iw._PROBE_WRITTEN = None
-            iw._publish_probe_if_changed()
-
-    worker = threading.Thread(target=hammer, daemon=True)
-    worker.start()
-    try:
-        open_now, claim_now = fifo_then_claim(live)
-    finally:
-        stop.set()
-        worker.join(timeout=1)
-
-    assert abs(open_now - open_blob) < stall_s
-    assert abs(claim_now - claim_blob) < stall_s
-    blob_src = subprocess.check_output(
-        ["git", "show", "5fba628:integrations/claude-code/src/engram_mcp/inbox_wait.py"],
-        cwd=_REPO, text=True,
-    )
-    cur = inspect.getsource(iw._open_fifo_for_write)
-    start = blob_src.index("def _open_fifo_for_write")
-    end = blob_src.index("\ndef _watcher_client", start)
-    assert cur.strip() == blob_src[start:end].strip()
+    open_now, claim_now = run_with_publisher(iw, with_reader("live.fifo"))
+    assert abs(open_now - open_blob) < stall_s * 0.4
+    assert abs(claim_now - claim_blob) < stall_s * 0.4
 

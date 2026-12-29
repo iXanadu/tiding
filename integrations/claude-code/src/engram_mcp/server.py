@@ -2508,6 +2508,11 @@ def _health_lines(health: dict) -> list[str]:
     return lines
 
 
+def _watcher_probe_line() -> str:
+    from engram_mcp.inbox_wait import watcher_probe_status_line
+    return watcher_probe_status_line(_WATCHER_SUP.get("fifo"))
+
+
 def _standby_status(health: dict, identity: dict | None, identity_error: Exception | None) -> str:
     lines = [
         standby_line(health).rstrip("\n"),
@@ -2523,6 +2528,7 @@ def _standby_status(health: dict, identity: dict | None, identity_error: Excepti
         if source != lines[0]:
             lines.append(source)
         lines.append(f"Principal: {identity.get('name')}")
+    lines.append(_watcher_probe_line())
     return "\n".join(lines)
 
 
@@ -2638,8 +2644,7 @@ async def memory_status() -> str:
             wake_line = ("  wake stream: bridge watcher not started "
                          "(ENGRAM_BRIDGE_WATCHER=off, or no tool call yet)")
         rename_line = await _project_rename_line(os.getcwd())
-        from engram_mcp.inbox_wait import watcher_probe_status_line
-        probe_line = watcher_probe_status_line(_WATCHER_SUP.get("fifo"))
+        probe_line = _watcher_probe_line()
         if not _watcher_allowed():
             lines.extend((session_identity.ASSIGNMENT_REFUSAL, _WAKE_UNSEATED_LINE, probe_line))
         else:
@@ -2653,13 +2658,16 @@ async def memory_status() -> str:
             lines.append(warning)
         return "\n".join(lines)
     except StandbyReadError as e:
+        probe = _watcher_probe_line()
+        text = f"{e}\n{probe}"
         if warning:
-            raise StandbyReadError(f"{e}\n{warning}") from None
-        raise
+            raise StandbyReadError(f"{text}\n{warning}") from None
+        raise StandbyReadError(text) from None
     except Exception as e:
         message = (
             f"Memory service unreachable: {_server_guidance(str(e))}\n"
-            f"Bridge build: {VERSION} (this process)"
+            f"Bridge build: {VERSION} (this process)\n"
+            f"{_watcher_probe_line()}"
         )
         if warning:
             message += f"\n{warning}"
