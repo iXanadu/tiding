@@ -1541,15 +1541,17 @@ def _seat_wake_opener(path: str, flags: int) -> int:
 # Latest probe for the watched process. Decision paths only assign
 # ``_PROBE_MEASUREMENT``; a daemon thread publishes ``<fifo>.probe``.
 _PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed")
+_PROBE_AT_FMT = "%Y-%m-%dT%H:%M:%SZ"
 _PROBE_AT_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _PROBE_WRITE_FAIL = None  # last logged failure state; None = last write ok
 _PROBE_SIDECAR_MAX = 4096
 PROBE_STALE_AFTER_SECONDS = 3 * WATCHER_PRESENCE_EVERY_SECONDS
 PROBE_PUBLISH_EVERY = 2.0
-_PROBE_MEASUREMENT = None  # (result, at_z, pid) or None
+_PROBE_MEASUREMENT = None  # (result, probed_pid|None, at_z, writer_pid)
 _PROBE_WRITTEN = None
 _PROBE_PUBLISHER = None
 _PROBE_PUBLISHER_STOP = threading.Event()
+_PROBE_PUBLISH_DISABLED = False
 
 
 def _probe_sidecar_path(fifo: str | None = None) -> str | None:
@@ -1568,7 +1570,7 @@ def _probe_label(result) -> str:
 
 
 def _utc_z() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _dt.datetime.now(_dt.timezone.utc).strftime(_PROBE_AT_FMT)
 
 
 def _log_probe_write_fail(exc: BaseException) -> None:
@@ -1586,30 +1588,47 @@ def _log_probe_write_fail(exc: BaseException) -> None:
 def _record_probe(watched: "tuple[int, str] | None") -> None:
     """Decision-path record: in-memory slot only. No file I/O, no lock wait."""
     global _PROBE_MEASUREMENT
-    pid = os.getpid()
+    writer = os.getpid()
     at = _utc_z()
     if watched is None:
-        _PROBE_MEASUREMENT = ("not armed", at, pid)
+        _PROBE_MEASUREMENT = ("not armed", None, at, writer)
         return
     result = _identity.LAST_PROBE
     if result is None:
         return
-    _PROBE_MEASUREMENT = (_probe_label(result), at, pid)
+    _PROBE_MEASUREMENT = (
+        _probe_label(result), _identity.LAST_PROBE_PID, at, writer,
+    )
 
 
-def _write_probe_sidecar(measurement: tuple) -> None:
+def _write_fully(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write")
+        view = view[n:]
+
+
+def _write_probe_sidecar(measurement: tuple) -> bool:
     """Publish one measurement via dir_fd open/replace. Never raises."""
     global _PROBE_WRITE_FAIL
     dirfd = -1
     tfd = -1
     tmp_name = None
+    created = False
     try:
         path = _probe_sidecar_path()
         if not path:
-            return
-        result, at, pid = measurement
+            return True
+        result, probed_pid, at, writer_pid = measurement
         payload = json.dumps(
-            {"result": result, "at": at, "pid": pid},
+            {
+                "result": result,
+                "probed_pid": probed_pid,
+                "at": at,
+                "writer_pid": writer_pid,
+            },
             separators=(",", ":"),
         ) + "\n"
         directory, name = os.path.split(path)
@@ -1619,20 +1638,23 @@ def _write_probe_sidecar(measurement: tuple) -> None:
         tmp_name = f".{name}.tmp{os.getpid()}.{time.time_ns()}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
         tfd = os.open(tmp_name, flags, 0o600, dir_fd=dirfd)
-        os.write(tfd, payload.encode("utf-8"))
+        created = True
+        _write_fully(tfd, payload.encode("utf-8"))
         os.close(tfd)
         tfd = -1
         os.replace(tmp_name, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
         tmp_name = None
         _PROBE_WRITE_FAIL = None
+        return True
     except Exception as exc:
         _log_probe_write_fail(exc)
         if tfd >= 0:
             with suppress(Exception):
                 os.close(tfd)
-        if tmp_name is not None and dirfd >= 0:
+        if created and tmp_name is not None and dirfd >= 0:
             with suppress(Exception):
                 os.unlink(tmp_name, dir_fd=dirfd)
+        return False
     finally:
         if dirfd >= 0:
             with suppress(Exception):
@@ -1645,8 +1667,8 @@ def _publish_probe_if_changed() -> None:
         slot = _PROBE_MEASUREMENT
         if slot is None or slot == _PROBE_WRITTEN:
             return
-        _write_probe_sidecar(slot)
-        _PROBE_WRITTEN = slot
+        if _write_probe_sidecar(slot):
+            _PROBE_WRITTEN = slot
     except Exception as exc:
         _log_probe_write_fail(exc)
 
@@ -1657,14 +1679,21 @@ def _probe_publisher_loop() -> None:
 
 
 def _ensure_probe_publisher() -> None:
-    global _PROBE_PUBLISHER
+    global _PROBE_PUBLISHER, _PROBE_PUBLISH_DISABLED
+    if _PROBE_PUBLISH_DISABLED:
+        return
     if _PROBE_PUBLISHER is not None and _PROBE_PUBLISHER.is_alive():
         return
-    _PROBE_PUBLISHER_STOP.clear()
-    _PROBE_PUBLISHER = threading.Thread(
-        target=_probe_publisher_loop, name="engram-probe-publisher", daemon=True,
-    )
-    _PROBE_PUBLISHER.start()
+    try:
+        _PROBE_PUBLISHER_STOP.clear()
+        worker = threading.Thread(
+            target=_probe_publisher_loop, name="engram-probe-publisher", daemon=True,
+        )
+        worker.start()
+        _PROBE_PUBLISHER = worker
+    except Exception as exc:
+        _PROBE_PUBLISH_DISABLED = True
+        _log_probe_write_fail(exc)
 
 
 def format_probe_age(seconds: float) -> str:
@@ -1682,10 +1711,43 @@ def format_probe_age(seconds: float) -> str:
     return f"{int(hours // 24)}d ago"
 
 
+def _valid_probe_at(at) -> _dt.datetime | None:
+    if type(at) is not str or _PROBE_AT_Z.fullmatch(at) is None:
+        return None
+    try:
+        stamp = _dt.datetime.strptime(at, _PROBE_AT_FMT).replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+    if stamp.strftime(_PROBE_AT_FMT) != at:
+        return None
+    return stamp
+
+
+def _validated_probe_sidecar(data: dict):
+    """Return (result, probed_pid, stamp, writer_pid) or None if unreadable."""
+    result = data["result"]
+    at = data["at"]
+    probed = data["probed_pid"]
+    writer = data["writer_pid"]
+    if result not in _PROBE_RESULTS:
+        return None
+    stamp = _valid_probe_at(at)
+    if stamp is None:
+        return None
+    if type(writer) is not int or writer <= 0:
+        return None
+    if result == "not armed":
+        if probed is not None:
+            return None
+    elif type(probed) is not int or probed <= 0:
+        return None
+    return result, probed, stamp, writer
+
+
 def watcher_probe_status_line(
-    fifo: str | None, *, now: _dt.datetime | None = None, watcher_pid: int | None = None,
+    fifo: str | None, *, now: _dt.datetime | None = None,
 ) -> str:
-    """Harness-neutral ``memory_status`` line: measured result, time, and watcher pid."""
+    """Harness-neutral ``memory_status`` line: measured result, pids, and time."""
     try:
         path = _probe_sidecar_path(fifo)
         if not path:
@@ -1694,20 +1756,10 @@ def watcher_probe_status_line(
             raw = fh.read(_PROBE_SIDECAR_MAX + 1)
         if len(raw) > _PROBE_SIDECAR_MAX:
             return "  watcher probe: unreadable"
-        data = json.loads(raw.decode("utf-8"))
-        result = data["result"]
-        at = data["at"]
-        pid = data["pid"]
-        if result not in _PROBE_RESULTS:
+        parsed = _validated_probe_sidecar(json.loads(raw.decode("utf-8")))
+        if parsed is None:
             return "  watcher probe: unreadable"
-        if type(at) is not str or _PROBE_AT_Z.fullmatch(at) is None:
-            return "  watcher probe: unreadable"
-        if type(pid) is not int or pid <= 0:
-            return "  watcher probe: unreadable"
-        if watcher_pid is not None and pid != watcher_pid:
-            return f"  watcher probe: not reported (previous watcher pid {pid})"
-        stamp = _dt.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=_dt.timezone.utc)
+        result, probed, stamp, writer = parsed
         clock = now or _dt.datetime.now(_dt.timezone.utc)
         if clock.tzinfo is None:
             clock = clock.replace(tzinfo=_dt.timezone.utc)
@@ -1715,18 +1767,15 @@ def watcher_probe_status_line(
         age = format_probe_age(age_s)
         stale = age_s > PROBE_STALE_AFTER_SECONDS
         prefix = "STALE: " if stale else ""
-        line = (
-            f"  watcher probe: {prefix}{result} at {at} ({age}) "
-            f"— measured by watcher pid {pid}"
+        at = stamp.strftime(_PROBE_AT_FMT)
+        if result == "not armed":
+            head = f"{prefix}not armed (no process identified)"
+        else:
+            head = f"{prefix}{result} of pid {probed}"
+        return (
+            f"  watcher probe: {head} at {at} ({age}) "
+            f"— written by watcher pid {writer}"
         )
-        if age_s < 0:
-            return line
-        if result == "Unknown":
-            if stale:
-                line += f" — this watcher could not observe this session's exit as of {at}"
-            else:
-                line += " — this watcher cannot observe this session's exit"
-        return line
     except FileNotFoundError:
         return "  watcher probe: not reported"
     except Exception:
@@ -2076,6 +2125,8 @@ async def _run(args) -> int:
         global _FIFO_PATH, _FIFO_FILE, _FIFO_FD
         _FIFO_PATH = args.fifo
         _maybe_sweep_fifo_orphans(_FIFO_PATH, force=True)
+        _record_probe(None)
+        _ensure_probe_publisher()
         fifo_f = _open_fifo_for_write(args.fifo)
         if _MIRROR_TO_STDOUT:
             os.dup2(fifo_f.fileno(), 1)  # stray prints ride the FIFO too;
@@ -2084,7 +2135,6 @@ async def _run(args) -> int:
             #                              died silently behind exactly that)
         _FIFO_FILE = fifo_f
         _FIFO_FD = fifo_f.fileno()
-        _ensure_probe_publisher()
     claim_state = None
     if getattr(args, "claim", False):
         # Re-resolve NOW, not at process start: this watcher is typically

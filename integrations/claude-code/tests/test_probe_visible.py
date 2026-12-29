@@ -23,8 +23,13 @@ _TOKEN = "Wed Dec 29 13:00:00 2026"
 _STABLE = "  1 Wed Dec 29 13:00:00 2026\n"
 
 
-def _write_sidecar(path, result, at="2026-12-29T13:40:00Z", pid=4242):
-    payload = {"result": result, "at": at, "pid": pid}
+def _write_sidecar(path, result, at="2026-12-29T13:40:00Z", probed_pid=4242, writer_pid=7):
+    if result == "not armed":
+        probed_pid = None
+    payload = {
+        "result": result, "at": at,
+        "probed_pid": probed_pid, "writer_pid": writer_pid,
+    }
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
@@ -96,25 +101,29 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     ]
     for result, label in cases:
         monkeypatch.setattr(identity, "LAST_PROBE", result)
+        monkeypatch.setattr(identity, "LAST_PROBE_PID", 1234)
         monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
         iw._record_probe((1234, _TOKEN))
         iw._publish_probe_if_changed()
         data = json.loads((tmp_path / "seat.fifo.probe").read_text())
         assert data["result"] == label
-        assert data["pid"] == os.getpid()
+        assert data["probed_pid"] == 1234
+        assert data["writer_pid"] == os.getpid()
         assert data["at"].endswith("Z")
 
 
 def test_record_probe_does_no_file_io(monkeypatch, tmp_path):
     import inspect
     src = inspect.getsource(iw._record_probe)
-    for banned in ("open(", "replace", "write", "unlink", "mkdir"):
+    for banned in ("open(", "os.replace", "os.write", "unlink", "mkdir"):
         assert banned not in src
     monkeypatch.setattr(iw, "_FIFO_PATH", str(tmp_path / "seat.fifo"))
     monkeypatch.setattr(identity, "LAST_PROBE", UNKNOWN)
+    monkeypatch.setattr(identity, "LAST_PROBE_PID", 1234)
     monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(AssertionError("I/O")))
-    iw._record_probe((1234, _TOKEN))
+    iw._record_probe((9999, _TOKEN))
     assert iw._PROBE_MEASUREMENT[0] == "Unknown"
+    assert iw._PROBE_MEASUREMENT[1] == 1234
     assert not (tmp_path / "seat.fifo.probe").exists()
 
 
@@ -134,7 +143,10 @@ def test_death_check_sidecar_uses_one_ps(tmp_path, monkeypatch):
     iw._publish_probe_if_changed()
     assert gone is False
     assert len(calls) == 1
-    assert json.loads((tmp_path / "seat.fifo.probe").read_text())["result"] == "Same"
+    data = json.loads((tmp_path / "seat.fifo.probe").read_text())
+    assert data["result"] == "Same"
+    assert data["probed_pid"] == 1234
+    assert data["writer_pid"] == os.getpid()
 
 
 def test_ps_traces_match_5fba628_blob(monkeypatch):
@@ -321,7 +333,7 @@ def test_failed_probe_write_logs_once_and_never_raises(tmp_path, monkeypatch, ca
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
-    meas = ("Same", "2026-12-29T13:40:00Z", os.getpid())
+    meas = ("Same", 1234, "2026-12-29T13:40:00Z", os.getpid())
     denied = OSError(1, "Operation not permitted")
     denied.errno = 1
     monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(denied))
@@ -335,10 +347,10 @@ def test_failed_probe_write_logs_once_and_never_raises(tmp_path, monkeypatch, ca
 
     monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError(13, "Permission denied")))
     monkeypatch.setattr("builtins.print", boom_print)
-    iw._write_probe_sidecar(("Absent", "2026-12-29T13:40:00Z", 1))
+    iw._write_probe_sidecar(("Absent", 1, "2026-12-29T13:40:00Z", 1))
 
     monkeypatch.setattr(iw.json, "dumps", lambda *a, **k: (_ for _ in ()).throw(ValueError("serialize")))
-    iw._write_probe_sidecar(("Unknown", "2026-12-29T13:40:00Z", 1))
+    iw._write_probe_sidecar(("Unknown", 1, "2026-12-29T13:40:00Z", 1))
 
 
 def test_probe_write_has_no_fsync():
@@ -353,9 +365,8 @@ def test_probe_status_line_reports_measurement_not_verdict(tmp_path):
     _write_sidecar(fifo + ".probe", "Unknown")
     line = iw.watcher_probe_status_line(fifo, now=now)
     assert line == (
-        "  watcher probe: Unknown at 2026-12-29T13:40:00Z (5s ago) "
-        "— measured by watcher pid 4242"
-        " — this watcher cannot observe this session's exit"
+        "  watcher probe: Unknown of pid 4242 at 2026-12-29T13:40:00Z (5s ago) "
+        "— written by watcher pid 7"
     )
     _write_sidecar(fifo + ".probe", "Same")
     text = iw.watcher_probe_status_line(fifo, now=now).lower()
@@ -376,9 +387,7 @@ async def test_memory_status_probe_line_all_five_states(monkeypatch, tmp_path):
     frozen = now
     monkeypatch.setattr(
         iw, "watcher_probe_status_line",
-        lambda path, now=None, watcher_pid=None, **k: real(
-            path, now=frozen, watcher_pid=watcher_pid,
-        ),
+        lambda path, now=None, **k: real(path, now=frozen),
     )
     monkeypatch.setattr(srv, "_WATCHER_SUP", {
         "fifo": fifo, "log": str(tmp_path / "seat.log"), "started": True,
@@ -395,9 +404,16 @@ async def test_memory_status_probe_line_all_five_states(monkeypatch, tmp_path):
         lines = status.splitlines()
         wake_i = next(i for i, line in enumerate(lines) if "wake stream:" in line)
         probe_line = lines[wake_i + 1]
-        assert probe_line.startswith(f"  watcher probe: {result} at 2026-12-29T13:40:00Z")
-        if result == "Unknown":
-            assert "this watcher cannot observe this session's exit" in probe_line
+        if result == "not armed":
+            assert probe_line.startswith(
+                "  watcher probe: not armed (no process identified) at 2026-12-29T13:40:00Z"
+            )
+        else:
+            assert probe_line.startswith(
+                f"  watcher probe: {result} of pid 4242 at 2026-12-29T13:40:00Z"
+            )
+        assert "cannot observe" not in probe_line
+        assert "written by watcher pid 7" in probe_line
 
 
 def test_renderer_never_raises(tmp_path):
@@ -427,9 +443,9 @@ def test_future_and_stale_wording(tmp_path):
         "%Y-%m-%dT%H:%M:%SZ")
     _write_sidecar(fifo + ".probe", "Unknown", at=stale_at)
     line = iw.watcher_probe_status_line(fifo, now=now)
-    assert line.startswith("  watcher probe: STALE: Unknown")
-    assert "could not observe this session's exit as of " in line
+    assert line.startswith("  watcher probe: STALE: Unknown of pid 4242")
     assert "cannot observe" not in line
+    assert "could not observe" not in line
 
 
 def test_probe_age_matches_age_line_bands_past_a_minute():
@@ -460,21 +476,20 @@ def test_strict_parse_rejects_non_iso_z_and_bad_pid(tmp_path):
     fifo = str(tmp_path / "seat.fifo")
     _write_sidecar(fifo + ".probe", "Same", at="2026-12-29T13:40:00+00:00")
     assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
-    _write_sidecar(fifo + ".probe", "Same", pid=0)
+    _write_sidecar(fifo + ".probe", "Same", probed_pid=0)
     assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
-    _write_sidecar(fifo + ".probe", "Same", pid=-3)
+    _write_sidecar(fifo + ".probe", "Same", writer_pid=-3)
     assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
-
-
-def test_previous_watcher_pid_is_not_reported_as_this_one(tmp_path):
-    fifo = str(tmp_path / "seat.fifo")
-    _write_sidecar(fifo + ".probe", "Same", pid=99)
-    assert iw.watcher_probe_status_line(fifo, watcher_pid=100) == (
-        "  watcher probe: not reported (previous watcher pid 99)"
-    )
-    now = datetime(2026, 12, 29, 13, 40, 5, tzinfo=timezone.utc)
-    line = iw.watcher_probe_status_line(fifo, now=now, watcher_pid=99)
-    assert line.startswith("  watcher probe: Same at 2026-12-29T13:40:00Z")
+    _write_sidecar(fifo + ".probe", "Same", at="2026-02-30T13:40:00Z")
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    _write_sidecar(fifo + ".probe", "not armed", probed_pid=1)
+    # helper forces probed_pid None for not armed; write raw
+    path = fifo + ".probe"
+    Path(path).write_text(json.dumps({
+        "result": "not armed", "probed_pid": 1,
+        "at": "2026-12-29T13:40:00Z", "writer_pid": 7,
+    }))
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
 
 
 def test_symlinked_wake_dir_does_not_write(tmp_path, monkeypatch, capsys):
@@ -484,7 +499,7 @@ def test_symlinked_wake_dir_does_not_write(tmp_path, monkeypatch, capsys):
     link.symlink_to(real)
     monkeypatch.setattr(iw, "_FIFO_PATH", str(link / "seat.fifo"))
     monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
-    iw._write_probe_sidecar(("Same", "2026-12-29T13:40:00Z", 7))
+    iw._write_probe_sidecar(("Same", 4242, "2026-12-29T13:40:00Z", 7))
     err = capsys.readouterr().err
     assert err.count("cannot save probe") == 1
     assert not (real / "seat.fifo.probe").exists()
@@ -503,8 +518,12 @@ def test_ancestor_fallback_records_same(monkeypatch):
         lambda path: None if path == "/tmp/own.proc" else (4242, _TOKEN),
     )
 
+    probed = []
+
     def proc_info(pid, observer=None):
+        probed.append(pid)
         identity.LAST_PROBE = Same(ppid=1, token=_TOKEN)
+        identity.LAST_PROBE_PID = pid
         if observer is not None:
             observer(identity.LAST_PROBE)
         return 1, _TOKEN
@@ -514,6 +533,8 @@ def test_ancestor_fallback_records_same(monkeypatch):
     assert watched == (4242, _TOKEN)
     iw._record_probe(watched)
     assert iw._PROBE_MEASUREMENT[0] == "Same"
+    assert iw._PROBE_MEASUREMENT[1] == probed[-1]
+    assert iw._PROBE_MEASUREMENT[1] != 4242
 
 
 def test_own_proc_file_arm_does_not_publish_stale_probe(monkeypatch):
@@ -524,4 +545,73 @@ def test_own_proc_file_arm_does_not_publish_stale_probe(monkeypatch):
     watched = identity.discover_session_process()
     iw._record_probe(watched)
     assert iw._PROBE_MEASUREMENT is None
+
+
+def test_publisher_start_failure_disables_and_does_not_raise(monkeypatch, capsys):
+    monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
+    monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(iw.threading, "Thread", boom)
+    iw._ensure_probe_publisher()
+    assert iw._PROBE_PUBLISH_DISABLED is True
+    assert "cannot save probe" in capsys.readouterr().err
+    iw._ensure_probe_publisher()  # disabled: no second log, no raise
+    assert capsys.readouterr().err == ""
+
+
+def test_fifo_order_records_not_armed_before_reader_wait():
+    import inspect
+    src = inspect.getsource(iw._run)
+    rec = src.find("_record_probe(None)")
+    pub = src.find("_ensure_probe_publisher()")
+    attach = src.find("_open_fifo_for_write(args.fifo)")
+    claim = src.find("claim_state.acquire")
+    assert 0 < rec < pub < attach < claim
+
+
+def test_short_write_is_failure_and_retries(tmp_path, monkeypatch):
+    fifo = str(tmp_path / "seat.fifo")
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    iw._PROBE_MEASUREMENT = ("Same", 1234, "2026-12-29T13:40:00Z", 7)
+    real_write = iw._write_fully
+    monkeypatch.setattr(iw, "_write_fully", lambda fd, data: (_ for _ in ()).throw(OSError("short write")))
+    iw._publish_probe_if_changed()
+    assert iw._PROBE_WRITTEN is None
+    assert not (tmp_path / "seat.fifo.probe").exists()
+    monkeypatch.setattr(iw, "_write_fully", real_write)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    iw._publish_probe_if_changed()
+    assert iw._PROBE_WRITTEN == iw._PROBE_MEASUREMENT
+    assert (tmp_path / "seat.fifo.probe").exists()
+
+
+def test_temp_unlink_only_if_created(tmp_path, monkeypatch):
+    fifo = str(tmp_path / "seat.fifo")
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    unlinks = []
+    real_unlink = os.unlink
+    real_open = os.open
+
+    def tracking_unlink(path, *a, dir_fd=None, **k):
+        unlinks.append(path)
+        if dir_fd is not None:
+            return real_unlink(path, *a, dir_fd=dir_fd, **k)
+        return real_unlink(path, *a, **k)
+
+    def fail_tmp(path, flags, mode=0o777, dir_fd=None, **k):
+        if dir_fd is not None:
+            raise OSError(1, "create failed")
+        return real_open(path, flags, mode, **k)
+
+    monkeypatch.setattr(iw.os, "unlink", tracking_unlink)
+    monkeypatch.setattr(iw.os, "open", fail_tmp)
+    iw._write_probe_sidecar(("Same", 1, "2026-12-29T13:40:00Z", 7))
+    assert unlinks == []
 

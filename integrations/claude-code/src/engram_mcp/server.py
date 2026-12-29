@@ -2639,11 +2639,7 @@ async def memory_status() -> str:
                          "(ENGRAM_BRIDGE_WATCHER=off, or no tool call yet)")
         rename_line = await _project_rename_line(os.getcwd())
         from engram_mcp.inbox_wait import watcher_probe_status_line
-        watcher_child = _WATCHER_SUP.get("proc")
-        watcher_pid = getattr(watcher_child, "pid", None)
-        probe_line = watcher_probe_status_line(
-            _WATCHER_SUP.get("fifo"), watcher_pid=watcher_pid,
-        )
+        probe_line = watcher_probe_status_line(_WATCHER_SUP.get("fifo"))
         if not _watcher_allowed():
             lines.extend((session_identity.ASSIGNMENT_REFUSAL, _WAKE_UNSEATED_LINE, probe_line))
         else:

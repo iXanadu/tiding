@@ -478,9 +478,11 @@ def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
     return Same(ppid=0, token=token, legacy_token=token)
 
 
-# Last result returned by ``probe``. Watchers persist this AFTER the gone /
-# arming decision so a status sidecar never issues a second ``ps``.
+# Last result returned by ``probe``, and the pid that call asked about.
+# Watchers persist this AFTER the gone / arming decision so a status sidecar
+# never issues a second ``ps``.
 LAST_PROBE: Same | Absent | Unknown | None = None
+LAST_PROBE_PID: int | None = None
 
 
 def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
@@ -497,12 +499,13 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     not equal is reuse. Failed gates (nonzero exit, stderr, empty stdout) are
     Unknown.
     """
-    global LAST_PROBE
+    global LAST_PROBE, LAST_PROBE_PID
     try:
         result = _probe(pid, stored)
     except Exception:
         result = UNKNOWN
     LAST_PROBE = result
+    LAST_PROBE_PID = pid
     return result
 
 
