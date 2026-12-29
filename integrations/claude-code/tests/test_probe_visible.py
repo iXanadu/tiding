@@ -396,7 +396,7 @@ def test_probe_status_line_reports_measurement_not_verdict(tmp_path):
     line = iw.watcher_probe_status_line(fifo, now=now)
     assert line == (
         "  watcher probe: identified pid 4242 from its .proc record "
-        "at 2026-12-29T13:40:00Z (not probed) — written by watcher pid 7"
+        "at 2026-12-29T13:40:00Z (5s ago; not probed) — written by watcher pid 7"
     )
     assert "not armed" not in line
 
@@ -511,6 +511,34 @@ def test_future_and_stale_wording(tmp_path):
     assert line.startswith("  watcher probe: STALE: Unknown of pid 4242")
     assert "cannot observe" not in line
     assert "could not observe" not in line
+
+
+def test_identified_status_line_keeps_age_stale_and_future(tmp_path):
+    fifo = str(tmp_path / "seat.fifo")
+    now = datetime(2026, 12, 29, 13, 40, 5, tzinfo=timezone.utc)
+    _write_sidecar(fifo + ".probe", "identified")
+    line = iw.watcher_probe_status_line(fifo, now=now)
+    assert line == (
+        "  watcher probe: identified pid 4242 from its .proc record "
+        "at 2026-12-29T13:40:00Z (5s ago; not probed) — written by watcher pid 7"
+    )
+    assert "liveness" not in line.lower()
+
+    _write_sidecar(fifo + ".probe", "identified", at="2026-12-29T13:41:00Z")
+    future = iw.watcher_probe_status_line(fifo, now=now)
+    assert "in the future (clock skew?); not probed" in future
+    assert "0s ago" not in future
+    assert not future.startswith("  watcher probe: STALE:")
+
+    stale_at = (now - timedelta(seconds=iw.PROBE_STALE_AFTER_SECONDS + 1)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    _write_sidecar(fifo + ".probe", "identified", at=stale_at)
+    stale = iw.watcher_probe_status_line(fifo, now=now)
+    assert stale.startswith(
+        "  watcher probe: STALE: identified pid 4242 from its .proc record"
+    )
+    assert "; not probed" in stale
+    assert "in the future (clock skew?)" not in stale
 
 
 def test_probe_age_matches_age_line_bands_past_a_minute():
@@ -787,7 +815,7 @@ async def test_direct_proc_arm_through_fifo_and_claim_is_identified(
     assert data["probed_pid"] == 4242
     line = iw.watcher_probe_status_line(fifo)
     assert "identified pid 4242 from its .proc record" in line
-    assert "(not probed)" in line
+    assert "; not probed)" in line
     assert "not armed" not in line
 
 

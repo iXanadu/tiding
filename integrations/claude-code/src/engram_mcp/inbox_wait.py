@@ -1833,7 +1833,7 @@ def watcher_probe_status_line(
             when = age
         elif result == "identified":
             head = f"{prefix}identified pid {probed} from its .proc record"
-            when = "not probed"
+            when = f"{age}; not probed"
         else:
             head = f"{prefix}{result} of pid {probed}"
             when = age
