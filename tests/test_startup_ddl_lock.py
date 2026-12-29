@@ -17,6 +17,7 @@ from server.config import settings
 from server.db import (
     MIGRATE_SQL,
     SCHEMA_SQL,
+    STARTUP_BACKFILL_COUNT_SQL,
     SchemaSnapshot,
     _LONG_XACT_SQL,
     _is_dml,
@@ -184,7 +185,6 @@ def test_startup_sql_inventory_names_skip_or_bounded():
     empty = SchemaSnapshot()
     skipped_if_current = []
     bounded = []
-    always = []
     full = SchemaSnapshot(
         tables={"memories", "request_log", "principals", "principal_keys"},
         indexes={"idx_request_log_created"},
@@ -193,7 +193,6 @@ def test_startup_sql_inventory_names_skip_or_bounded():
     )
     for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(MIGRATE_SQL):
         if _is_dml(stmt):
-            always.append(stmt.split()[0].upper())
             assert startup_ddl_is_current(stmt, empty) is False
             continue
         if startup_ddl_is_current(stmt, empty):
@@ -207,7 +206,6 @@ def test_startup_sql_inventory_names_skip_or_bounded():
     assert "LOCK" in skipped_if_current
     assert "CREATE" in bounded
     assert "ALTER" in bounded
-    assert "INSERT" in always or "UPDATE" in always
 
 
 @pytest.mark.asyncio
@@ -395,8 +393,7 @@ async def test_preflight_current_missing_column_and_altered_trigger(
                 )
                 async with asyncio.timeout(10):
                     rows = await preflight_startup_ddl(conn)
-                assert {status for _p, status in rows} <= {"current", "dml"}
-                assert "needed" not in {status for _p, status in rows}
+                assert {status for _p, status in rows} == {"current"}
                 proc = _run_db_cli(["--preflight"], db_test_target, name)
                 assert proc.returncode == 0, proc.stdout + proc.stderr
                 assert "preflight: all startup DDL current" in proc.stdout
@@ -528,3 +525,47 @@ def test_restart_sh_refuses_on_failed_preflight(tmp_path):
     assert "old process is still serving" in result.stdout
     assert "STOPPED" not in result.stderr
     assert "SHOULD_NOT_REACH" not in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_backfill_wheres_are_empty_on_current_db(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await conn.execute(
+                "INSERT INTO memories (namespace, key, value) VALUES ('sdl', 'k1', 'v')"
+            )
+            for sql in STARTUP_BACKFILL_COUNT_SQL:
+                assert await conn.fetchval(sql) == 0, sql
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_init_pool_with_for_update_on_memories_row(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            row_id = await conn.fetchval(
+                "INSERT INTO memories (namespace, key, value) "
+                "VALUES ('sdl-lock', 'k', 'v') RETURNING id"
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute(
+                    "SELECT id FROM memories WHERE id = $1 FOR UPDATE", row_id
+                )
+                async with asyncio.timeout(15):
+                    await _init_on(name, db_test_target, monkeypatch)
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved

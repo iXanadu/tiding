@@ -777,8 +777,11 @@ def live_index_shape(row) -> tuple:
 #   TRIGGER, REVOKE EXECUTE, LOCK TABLE (default-key copy).
 # bounded (lock_timeout 2s, fail naming the statement): those same
 #   statements when the catalog says they still have to run.
-# always-run (ROW EXCLUSIVE DML, does not conflict with ROW EXCLUSIVE):
-#   INSERT/UPDATE backfills; the read-only duplicate-lookup DO block.
+# skipped-if-current DML: INSERT/UPDATE backfills, when every non-DML
+#   statement in the same SCHEMA/MIGRATE blob is already current. Their
+#   WHERE clauses match zero rows on a current DB; skipping avoids a
+#   scan that would wait on FOR UPDATE. The duplicate-lookup DO still
+#   skips via default_key_copy_pending.
 
 _DOLLAR_TAG = re.compile(r"\$[A-Za-z0-9_]*\$")
 _CREATE_TABLE = re.compile(
@@ -1149,10 +1152,19 @@ async def _execute_bounded_ddl(conn, stmt: str) -> None:
         ) from exc
 
 
+def _all_non_dml_current(snap: SchemaSnapshot, sql: str) -> bool:
+    stmts = split_sql_statements(sql)
+    ddl = [s for s in stmts if not _is_dml(s)]
+    return bool(ddl) and all(startup_ddl_is_current(s, snap) for s in ddl)
+
+
 async def execute_startup_sql(conn, sql: str) -> None:
     """Apply schema/migrate SQL. Skip current relation locks; bound the rest."""
     snap = await load_schema_snapshot(conn)
+    skip_dml = _all_non_dml_current(snap, sql)
     for stmt in split_sql_statements(sql):
+        if _is_dml(stmt) and skip_dml:
+            continue
         if startup_ddl_is_current(stmt, snap):
             continue
         if _is_dml(stmt):
@@ -1162,9 +1174,41 @@ async def execute_startup_sql(conn, sql: str) -> None:
         snap = await load_schema_snapshot(conn)
 
 
-def _startup_status(stmt: str, snap: SchemaSnapshot) -> str:
+# Predicates of the one-time backfills. On a current DB each count is 0, so
+# skipping them (when non-DML is current) touches no row a writer may hold.
+STARTUP_BACKFILL_COUNT_SQL = (
+    """
+    SELECT count(*) FROM memories
+    WHERE scope = 'seat' AND project IS NOT NULL
+      AND metadata->>'inherited_mail_blocked' = 'true'
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE owner IS NULL AND metadata->>'principal' IS NOT NULL
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE scope = 'inbox' AND user_id != LOWER(user_id)
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE namespace = 'claude-code'
+      AND scope IN ('shared', 'machine', 'project')
+      AND (owner IS NULL OR owner = 'claude-code')
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE scope = 'project' AND project IS NULL
+    """,
+    """
+    SELECT count(*) FROM principals WHERE updated_at IS NULL
+    """,
+)
+
+
+def _startup_status(stmt: str, snap: SchemaSnapshot, *, skip_dml: bool) -> str:
     if _is_dml(stmt):
-        return "dml"
+        return "current" if skip_dml else "dml"
     if startup_ddl_is_current(stmt, snap):
         return "current"
     return "needed"
@@ -1173,12 +1217,13 @@ def _startup_status(stmt: str, snap: SchemaSnapshot) -> str:
 async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
     """Classify every startup statement from one catalog snapshot. No DDL."""
     snap = await load_schema_snapshot(conn)
+    migrate = _render_migrate_sql()
+    skip_dml = _all_non_dml_current(snap, SCHEMA_SQL) and _all_non_dml_current(
+        snap, migrate
+    )
     rows = []
-    for stmt in (
-        split_sql_statements(SCHEMA_SQL)
-        + split_sql_statements(_render_migrate_sql())
-    ):
-        rows.append((_stmt_preview(stmt), _startup_status(stmt, snap)))
+    for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
+        rows.append((_stmt_preview(stmt), _startup_status(stmt, snap, skip_dml=skip_dml)))
     return rows
 
 
