@@ -647,6 +647,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   only bridge rollout on every box.
   · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning
 
+- **PREFLIGHT-NEW-STMT-1** *(admin 2026-12-29)* DEGRADING (standing risk).
+  The startup preflight decides by catalog checks whether each startup
+  statement is a no-op. A future migration that the check wrongly calls
+  "current" would be skipped silently. Fix: a test that walks every startup
+  statement and proves preflight reports it "needed" on a database that
+  lacks its object, so a new statement cannot ship without that proof.
+  · Status: OPEN · Root: server/db.py startup classifier · Found: release review
+
 - **SLOW-WRITE-DUMP-1** *(measured 2026-12-28; owner PM@Engram)* DEGRADING.
   Ordinary writes (memory set, send, search, ack) take 1-5 s at times, and
   cluster in the minutes after the 30-minute database dump. They happened
