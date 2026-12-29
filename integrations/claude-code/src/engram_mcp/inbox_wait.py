@@ -1543,7 +1543,6 @@ def _seat_wake_opener(path: str, flags: int) -> int:
 _PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed")
 _PROBE_AT_FMT = "%Y-%m-%dT%H:%M:%SZ"
 _PROBE_AT_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-_PROBE_WRITE_FAIL = None  # last logged failure state; None = last write ok
 _PROBE_SIDECAR_MAX = 4096
 PROBE_STALE_AFTER_SECONDS = 3 * WATCHER_PRESENCE_EVERY_SECONDS
 PROBE_PUBLISH_EVERY = 2.0
@@ -1574,18 +1573,6 @@ def _utc_z() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime(_PROBE_AT_FMT)
 
 
-def _log_probe_write_fail(exc: BaseException) -> None:
-    global _PROBE_WRITE_FAIL
-    state = (getattr(exc, "errno", None), type(exc).__name__)
-    if state == _PROBE_WRITE_FAIL:
-        return
-    _PROBE_WRITE_FAIL = state
-    try:
-        print(f"inbox-wait: cannot save probe ({exc})", file=sys.stderr, flush=True)
-    except Exception:
-        pass
-
-
 def _record_probe(watched: "tuple[int, str] | None") -> None:
     """Decision-path record: in-memory slot only. No file I/O, no lock wait."""
     global _PROBE_MEASUREMENT
@@ -1610,8 +1597,7 @@ def _write_fully(fd: int, data: bytes) -> None:
 
 
 def _write_probe_sidecar(measurement: tuple) -> bool:
-    """Publish one measurement via dir_fd open/replace. Never raises."""
-    global _PROBE_WRITE_FAIL
+    """Publish one measurement via dir_fd open/replace. Never raises. Silent on failure."""
     dirfd = -1
     tfd = -1
     tmp_name = None
@@ -1643,10 +1629,8 @@ def _write_probe_sidecar(measurement: tuple) -> bool:
         tfd = -1
         os.replace(tmp_name, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
         tmp_name = None
-        _PROBE_WRITE_FAIL = None
         return True
-    except Exception as exc:
-        _log_probe_write_fail(exc)
+    except Exception:
         if tfd >= 0:
             with suppress(Exception):
                 os.close(tfd)
@@ -1668,8 +1652,8 @@ def _publish_probe_if_changed() -> None:
             return
         if _write_probe_sidecar(slot):
             _PROBE_WRITTEN = slot
-    except Exception as exc:
-        _log_probe_write_fail(exc)
+    except Exception:
+        pass
 
 
 def _probe_publisher_loop() -> None:

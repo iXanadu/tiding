@@ -84,7 +84,6 @@ def _trace(identity_mod, monkeypatch, runner):
 def _publish(tmp_path, monkeypatch, fifo_name="seat.fifo"):
     fifo = str(tmp_path / fifo_name)
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
     iw._publish_probe_if_changed()
     return tmp_path / f"{fifo_name}.probe"
@@ -93,7 +92,6 @@ def _publish(tmp_path, monkeypatch, fifo_name="seat.fifo"):
 def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
     monkeypatch.setattr(identity, "LAST_PROBE", None)
     monkeypatch.setattr(identity, "LAST_PROBE_PID", None)
@@ -335,28 +333,34 @@ async def test_slow_replace_does_not_change_orphan_farewell(monkeypatch):
     assert clock["t"] == slow_t
 
 
-def test_failed_probe_write_logs_once_and_never_raises(tmp_path, monkeypatch, capsys):
+def test_failed_probe_write_is_silent_and_retries(tmp_path, monkeypatch, capsys):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     meas = ("Same", 1234, "2026-12-29T13:40:00Z", os.getpid())
     denied = OSError(1, "Operation not permitted")
     denied.errno = 1
-    monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(denied))
-    iw._write_probe_sidecar(meas)
-    iw._write_probe_sidecar(meas)
-    err = capsys.readouterr().err
-    assert err.count("cannot save probe") == 1
+    n = {"n": 0}
 
-    def boom_print(*a, **k):
-        raise RuntimeError("log failed")
+    def boom(*a, **k):
+        n["n"] += 1
+        raise denied
 
-    monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError(13, "Permission denied")))
-    monkeypatch.setattr("builtins.print", boom_print)
-    iw._write_probe_sidecar(("Absent", 1, "2026-12-29T13:40:00Z", 1))
+    monkeypatch.setattr(iw.os, "replace", boom)
+    assert iw._write_probe_sidecar(meas) is False
+    assert iw._write_probe_sidecar(meas) is False
+    assert n["n"] == 2
+    assert capsys.readouterr().err == ""
+    for fn in (
+        iw._write_probe_sidecar, iw._publish_probe_if_changed,
+        iw._probe_publisher_loop, iw._ensure_probe_publisher,
+        iw._flush_probe_publisher,
+    ):
+        src = inspect.getsource(fn)
+        assert "print(" not in src and "stderr" not in src
 
     monkeypatch.setattr(iw.json, "dumps", lambda *a, **k: (_ for _ in ()).throw(ValueError("serialize")))
     iw._write_probe_sidecar(("Unknown", 1, "2026-12-29T13:40:00Z", 1))
+    assert capsys.readouterr().err == ""
 
 
 def test_probe_write_has_no_fsync():
@@ -504,10 +508,8 @@ def test_symlinked_wake_dir_does_not_write(tmp_path, monkeypatch, capsys):
     link = tmp_path / "link"
     link.symlink_to(real)
     monkeypatch.setattr(iw, "_FIFO_PATH", str(link / "seat.fifo"))
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     iw._write_probe_sidecar(("Same", 4242, "2026-12-29T13:40:00Z", 7))
-    err = capsys.readouterr().err
-    assert err.count("cannot save probe") == 1
+    assert capsys.readouterr().err == ""
     assert not (real / "seat.fifo.probe").exists()
     assert not (link / "seat.fifo.probe").exists()
 
@@ -560,7 +562,6 @@ def test_publisher_start_failure_writes_nothing_and_no_stderr(
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
     monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
 
     def boom(*a, **k):
@@ -593,7 +594,6 @@ def test_short_write_is_failure_and_retries(tmp_path, monkeypatch):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     iw._PROBE_MEASUREMENT = ("Same", 1234, "2026-12-29T13:40:00Z", 7)
     real_write = iw._write_fully
     monkeypatch.setattr(iw, "_write_fully", lambda fd, data: (_ for _ in ()).throw(OSError("short write")))
@@ -601,7 +601,6 @@ def test_short_write_is_failure_and_retries(tmp_path, monkeypatch):
     assert iw._PROBE_WRITTEN is None
     assert not (tmp_path / "seat.fifo.probe").exists()
     monkeypatch.setattr(iw, "_write_fully", real_write)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     iw._publish_probe_if_changed()
     assert iw._PROBE_WRITTEN == iw._PROBE_MEASUREMENT
     assert (tmp_path / "seat.fifo.probe").exists()
@@ -610,7 +609,6 @@ def test_short_write_is_failure_and_retries(tmp_path, monkeypatch):
 def test_temp_unlink_only_if_created(tmp_path, monkeypatch):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     unlinks = []
     real_unlink = os.unlink
     real_open = os.open
@@ -639,7 +637,6 @@ def test_flush_hands_last_slot_to_publisher(tmp_path, monkeypatch):
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
     monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     monkeypatch.setattr(iw, "PROBE_PUBLISH_EVERY", 60.0)
     iw._PROBE_PUBLISHER_STOP.clear()
     identity.LAST_PROBE = UNKNOWN
@@ -718,7 +715,6 @@ def _reset_publisher(monkeypatch, fifo):
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
     monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
-    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     monkeypatch.setattr(iw, "PROBE_PUBLISH_EVERY", 60.0)
     iw._PROBE_PUBLISHER_STOP.clear()
 
@@ -874,4 +870,102 @@ def test_fifo_orphan_exit_leaves_probe_file(monkeypatch, tmp_path):
         assert e.code == 0
     data = json.loads((tmp_path / "seat.fifo.probe").read_text())
     assert data["result"] == "not armed"
+
+
+def test_stalled_stderr_failed_replace_matches_5fba628_fifo_claim(
+    monkeypatch, tmp_path,
+):
+    """Publisher must not hold stderr: a stalled write + failed replace
+    cannot delay FIFO attach or claim relative to 5fba628."""
+    stall_s = 0.15
+    inner = sys.stderr
+
+    class StallStderr:
+        def write(self, s):
+            time.sleep(stall_s)
+            return inner.write(s)
+
+        def flush(self):
+            return inner.flush()
+
+        def fileno(self):
+            return inner.fileno()
+
+        @property
+        def encoding(self):
+            return getattr(inner, "encoding", "utf-8")
+
+    monkeypatch.setattr(iw.sys, "stderr", StallStderr())
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    monkeypatch.setattr(
+        iw.os, "replace",
+        lambda *a, **k: (_ for _ in ()).throw(OSError(1, "replace failed")),
+    )
+
+    def with_reader(name):
+        path = tmp_path / name
+        os.mkfifo(path)
+        ready = threading.Event()
+
+        def _read():
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            ready.set()
+            time.sleep(4)
+            os.close(fd)
+
+        threading.Thread(target=_read, daemon=True).start()
+        assert ready.wait(timeout=2)
+        return str(path)
+
+    async def claim():
+        class Client:
+            async def watch_claim(self, **kw):
+                return {"verdict": "granted"}
+
+        st = iw._WatchClaimState("proj-claude-2")
+        assert await st.acquire(Client(), str(tmp_path), ["proj-claude-2"]) is None
+
+    def fifo_then_claim(path):
+        t0 = time.monotonic()
+        f = iw._open_fifo_for_write(path)
+        t_open = time.monotonic()
+        asyncio.run(claim())
+        t_claim = time.monotonic()
+        f.close()
+        return t_open - t0, t_claim - t0
+
+    blob_fifo = with_reader("blob.fifo")
+    open_blob, claim_blob = fifo_then_claim(blob_fifo)
+
+    live = with_reader("live.fifo")
+    _reset_publisher(monkeypatch, live)
+    identity.LAST_PROBE = UNKNOWN
+    identity.LAST_PROBE_PID = 7
+    iw._record_probe(None)
+    stop = threading.Event()
+
+    def hammer():
+        while not stop.wait(0.01):
+            iw._PROBE_WRITTEN = None
+            iw._publish_probe_if_changed()
+
+    worker = threading.Thread(target=hammer, daemon=True)
+    worker.start()
+    try:
+        open_now, claim_now = fifo_then_claim(live)
+    finally:
+        stop.set()
+        worker.join(timeout=1)
+
+    assert abs(open_now - open_blob) < stall_s
+    assert abs(claim_now - claim_blob) < stall_s
+    blob_src = subprocess.check_output(
+        ["git", "show", "5fba628:integrations/claude-code/src/engram_mcp/inbox_wait.py"],
+        cwd=_REPO, text=True,
+    )
+    cur = inspect.getsource(iw._open_fifo_for_write)
+    start = blob_src.index("def _open_fifo_for_write")
+    end = blob_src.index("\ndef _watcher_client", start)
+    assert cur.strip() == blob_src[start:end].strip()
 
