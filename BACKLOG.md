@@ -650,7 +650,17 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   releases behind without anyone noticing.
   Running bridges also respawn their watcher from the current files, so
   after a move an old bridge runs a new watcher until the seat restarts.
+  The box's bridge tree is whatever the venv's editable mapping names;
+  read that mapping, never a clone's HEAD.
   · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
+
+- **PROBE-VISIBLE-1** *(2026-12-29)* DEGRADING. Nothing reports what the
+  watcher's own process probe returns (Same, Absent or Unknown). A
+  harness that sandboxes the bridge and blocks `ps` would leave the
+  watcher at Unknown forever, never observing an exit, and no status line
+  would show it. Fix: memory_status prints the watcher's last probe
+  result for its watched process, so a seat can prove it from inside.
+  · Status: OPEN · Root: engram_mcp/inbox_wait.py watched-process checks · Found: bridge canary
 
 - **WRAPPER-LINKS-CLAIM-1** *(admin 2026-12-29)* DEGRADING. When the
   installer can't create its /usr/local/bin command links (sudo needs a
