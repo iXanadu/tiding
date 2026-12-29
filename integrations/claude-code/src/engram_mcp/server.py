@@ -1277,20 +1277,33 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Store last_beat is datetime.isoformat() (claim) or an equivalent ISO stamp:
+# YYYY-MM-DDTHH:MM:SS[.ffffff]Z or ±HH:MM, hours 00-23, minutes 00-59.
+_WATCH_LAST_BEAT_RE = re.compile(
+    r"\A"
+    r"\d{4}-\d{2}-\d{2}"
+    r"T"
+    r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+    r"(?:\.\d{1,6})?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+    r"\Z"
+)
+
+
 def _parse_watch_last_beat(ts) -> datetime | None:
-    """Parse watch last_beat to UTC. Malformed values are None."""
+    """Parse watch last_beat to UTC. Anything else is None."""
     text = str(ts).strip()
-    if not text:
+    if not _WATCH_LAST_BEAT_RE.match(text):
         return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _beat_age_text(seconds: float) -> str:
@@ -1315,20 +1328,23 @@ def _format_watch_last_beat() -> str:
     """
     from engram_mcp.inbox_wait import WATCHER_PRESENCE_EVERY_SECONDS
 
-    last = _WATCH_STATE.get("last_beat")
-    if last is None or str(last).strip() == "":
+    try:
+        last = _WATCH_STATE.get("last_beat")
+        if last is None or str(last).strip() == "":
+            return "last beat unparseable"
+        parsed = _parse_watch_last_beat(last)
+        if parsed is None:
+            return "last beat unparseable"
+        age = (_utc_now() - parsed).total_seconds()
+        clock = parsed.strftime("%H:%M:%SZ")
+        if age < 0:
+            return f"last beat {clock} (in the future (clock skew?))"
+        age_text = _beat_age_text(age)
+        if age > WATCHER_PRESENCE_EVERY_SECONDS * 3:
+            return f"last beat {clock} stale ({age_text})"
+        return f"last beat {clock} ({age_text})"
+    except (ValueError, OverflowError):
         return "last beat unparseable"
-    parsed = _parse_watch_last_beat(last)
-    if parsed is None:
-        return "last beat unparseable"
-    age = (_utc_now() - parsed).total_seconds()
-    clock = parsed.strftime("%H:%M:%SZ")
-    if age < 0:
-        return f"last beat {clock} (in the future (clock skew?))"
-    age_text = _beat_age_text(age)
-    if age > WATCHER_PRESENCE_EVERY_SECONDS * 3:
-        return f"last beat {clock} stale ({age_text})"
-    return f"last beat {clock} ({age_text})"
 
 
 def _wake_covered_line(attach: str) -> str:

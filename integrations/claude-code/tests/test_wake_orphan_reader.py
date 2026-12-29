@@ -206,6 +206,55 @@ def test_watch_last_beat_future_is_clock_skew(monkeypatch):
     assert "0s ago" not in srv._format_watch_last_beat()
 
 
+@pytest.mark.parametrize("last_beat", [
+    "0001-01-01T00:00:00+00:01",
+    "9999-12-31T23:59:59-00:01",
+    "2026-12-28T14:02:07+00:99",
+    "2026-12-28",
+    "not-a-time",
+    "",
+])
+def test_watch_last_beat_strict_unparseable(monkeypatch, last_beat):
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"last_beat": last_beat})
+    assert srv._format_watch_last_beat() == "last beat unparseable"
+
+
+def _patch_status_watch(monkeypatch, last_beat, *, state="covered", count=1):
+    fifo = "/tmp/seat.fifo"
+    now = datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(now))
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+    watch_status = AsyncMock(return_value={"state": state, "last_beat": last_beat})
+    monkeypatch.setattr(srv._client, "watch_status", watch_status)
+    monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": fifo, "log": "/tmp/seat.log", "started": True})
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: count)
+    return watch_status
+
+
+@pytest.mark.parametrize("last_beat, beat_fragment", [
+    ("2026-12-28T14:02:07Z", "last beat 14:02:07Z (0s ago)"),
+    ("2026-12-28T09:02:07-05:00", "last beat 14:02:07Z (0s ago)"),
+    ("2026-12-25T14:02:07Z", "last beat 14:02:07Z stale (3d ago)"),
+    ("2026-12-28T14:02:08Z", "last beat 14:02:08Z (in the future (clock skew?))"),
+    ("0001-01-01T00:00:00+00:01", "last beat unparseable"),
+    ("9999-12-31T23:59:59-00:01", "last beat unparseable"),
+    ("2026-12-28T14:02:07+00:99", "last beat unparseable"),
+    ("2026-12-28", "last beat unparseable"),
+    ("not-a-time", "last beat unparseable"),
+])
+async def test_memory_status_coverage_survives_last_beat(
+    monkeypatch, last_beat, beat_fragment,
+):
+    _patch_status_watch(monkeypatch, last_beat)
+    status = await srv.memory_status()
+    assert "Memory service unreachable" not in status
+    line = next(line for line in status.splitlines() if "wake stream:" in line)
+    assert line.startswith("  wake stream: COVERED (seat demo,")
+    assert beat_fragment in line
+
+
 def test_list_fifo_holders_sees_live_cat(tmp_path):
     """F1: lsof-by-path is empty for a FIFO on macOS; listing must still
     report the live cat. No mocks — a real cat, a real writer, the real OS."""
