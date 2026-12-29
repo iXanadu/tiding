@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import subprocess
@@ -675,6 +676,70 @@ async def test_startup_seat_home_pass_skips_busy_lock(
         finally:
             if holder is not None:
                 await holder.execute("ROLLBACK")
+                await holder.close()
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_startup_seat_home_retry_logs_are_bounded(
+    db_test_target, monkeypatch, caplog,
+):
+    from server.services import inbox_authz, seat_homes
+
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        released = False
+        caplog.set_level(logging.INFO, logger="server.services.seat_homes")
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            seat = "sdl-retry-log-cursor-2"
+            await conn.execute(
+                """
+                INSERT INTO memories (namespace, key, value, scope, project)
+                VALUES ($1, $2, 'v', 'seat', 'sdl-retry-log')
+                """,
+                settings.primary_namespace, f"seat/{seat}",
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await inbox_authz.lock_names(holder, "seat", [seat])
+            monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+            monkeypatch.setattr(settings, "standby_mode", False)
+            monkeypatch.setattr(seat_homes, "_mode", "off")
+            clock = 0.0
+            real_sleep = asyncio.sleep
+
+            async def fake_sleep(delay):
+                nonlocal clock, released
+                clock += delay
+                if clock >= 130 and not released:
+                    await holder.execute("ROLLBACK")
+                    released = True
+                await real_sleep(0)
+
+            monkeypatch.setattr(seat_homes, "_monotonic", lambda: clock)
+            monkeypatch.setattr(seat_homes.asyncio, "sleep", fake_sleep)
+            async with asyncio.timeout(30):
+                skipped = await seat_homes.prepare_mode(startup=True)
+                assert seat in skipped
+                await seat_homes.retry_skipped_seats([seat])
+            messages = [
+                r for r in caplog.records
+                if r.name == "server.services.seat_homes" and seat in r.getMessage()
+            ]
+            skips = [r for r in messages if "startup seat-home skip" in r.getMessage()]
+            busy = [r for r in messages if "retry still busy" in r.getMessage()]
+            prepared = [r for r in messages if "retry prepared" in r.getMessage()]
+            assert len(skips) == 1 and skips[0].levelno == logging.WARNING
+            assert 1 <= len(busy) <= 3
+            assert all(r.levelno == logging.WARNING for r in busy)
+            assert len(prepared) == 1 and prepared[0].levelno == logging.INFO
+            assert str(int(clock)) in prepared[0].getMessage()
+        finally:
+            if holder is not None:
+                if not released:
+                    await holder.execute("ROLLBACK")
                 await holder.close()
             await _close_init(saved)
 

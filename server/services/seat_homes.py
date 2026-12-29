@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections import defaultdict
 
 from fastapi import HTTPException
@@ -13,6 +14,8 @@ from server.db import get_pool
 from server.services import project_alias
 
 logger = logging.getLogger(__name__)
+_RETRY_BUSY_LOG_INTERVAL_S = 60
+_monotonic = time.monotonic
 
 LANE_PROVIDERS = {"claude", "grok", "codex", "cursor", "gpt"}
 PROVIDER_TOKEN = re.compile(r"[a-z0-9]+")
@@ -219,16 +222,27 @@ async def _prepare_name(conn, seat: str, *, try_lock=False) -> bool:
 async def retry_skipped_seats(seats: list[str]) -> None:
     """Retry skipped seats with try-lock only. Cancelled on lifespan shutdown."""
     pending = list(seats)
+    started_at = {seat: _monotonic() for seat in pending}
+    last_busy_log = {seat: float("-inf") for seat in pending}
     while pending:
         still = []
         pool = await get_pool()
         for seat in pending:
             async with pool.acquire() as conn:
                 if not await _prepare_name(conn, seat, try_lock=True):
-                    logger.warning(
-                        "startup seat-home retry still busy: %s", seat,
-                    )
+                    now = _monotonic()
+                    if now - last_busy_log[seat] >= _RETRY_BUSY_LOG_INTERVAL_S:
+                        logger.warning(
+                            "startup seat-home retry still busy: %s (%ss)",
+                            seat, int(now - started_at[seat]),
+                        )
+                        last_busy_log[seat] = now
                     still.append(seat)
+                else:
+                    logger.info(
+                        "startup seat-home retry prepared: %s after %ss",
+                        seat, int(_monotonic() - started_at[seat]),
+                    )
         pending = still
         if pending:
             await asyncio.sleep(1)
