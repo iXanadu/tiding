@@ -476,6 +476,13 @@ async def test_finding_migration_own_txn_lock_timeout(db_pool, monkeypatch):
     stripped_idx = dbmod.strip_request_log_indexes(dbmod.MIGRATE_SQL)
     assert "idx_request_log_machine" not in stripped_idx
     assert "idx_request_log_public" not in stripped_idx
+    stripped_schema = dbmod.strip_request_log_indexes(dbmod.SCHEMA_SQL)
+    for name in dbmod.REQUEST_LOG_INDEX_NAMES:
+        assert f"CREATE INDEX IF NOT EXISTS {name}" not in stripped_schema
+        assert f"CREATE INDEX IF NOT EXISTS {name}" not in stripped_idx
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_created" not in dbmod.SCHEMA_SQL
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_principal" not in dbmod.SCHEMA_SQL
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_path" not in dbmod.SCHEMA_SQL
     assert "ADD COLUMN IF NOT EXISTS seat_source" in inspect.getsource(
         dbmod.ensure_request_log_evidence_columns
     )
@@ -728,3 +735,112 @@ def test_r4_farewell_computes_nonce_once():
     assert "effective_nonce" in src
     assert src.count("effective_nonce") >= 3
     assert "WITH seat AS" not in src
+
+
+@pytest.mark.asyncio
+async def test_r5_page2_timeout_drops_tick_retry_counts_page1_once(db_pool, monkeypatch):
+    await _wipe_watch_log(db_pool)
+    _seed_past()
+    monkeypatch.setattr(seat_act_check, "PAGE_SIZE", 1)
+    monkeypatch.setattr(seat_act_check, "MAX_PAGES_PER_TICK", 8)
+    actor, claimant = uuid.uuid4(), uuid.uuid4()
+    async with db_pool.acquire() as conn:
+        page1 = await _log(
+            conn, principal="a", seat="s", seat_source="resolved",
+            seat_claimant_principal_id=claimant, actor_principal_id=actor,
+            actor_is_admin=False, age_seconds=180,
+        )
+        await _log(
+            conn, principal="b", seat="s", seat_source="resolved",
+            seat_claimant_principal_id=claimant, actor_principal_id=actor,
+            actor_is_admin=False, age_seconds=180,
+        )
+    pages = {"n": 0}
+    real = seat_act_check._with_scan_connection
+
+    async def once_then_timeout(handler):
+        pages["n"] += 1
+        if pages["n"] == 2:
+            raise asyncio.TimeoutError()
+        return await real(handler)
+
+    monkeypatch.setattr(seat_act_check, "_with_scan_connection", once_then_timeout)
+    with pytest.raises(asyncio.TimeoutError):
+        await apply_seat_act_check()
+    assert health_snapshot()["total_hits"] == 0
+    assert seat_act_check._seen_ids == {}
+    monkeypatch.setattr(seat_act_check, "_with_scan_connection", real)
+    retry = await apply_seat_act_check()
+    assert [h.id for h in retry.hits].count(page1) == 1
+    assert page1 in [h.id for h in retry.hits]
+    assert health_snapshot()["total_hits"] == 2
+
+
+@pytest.mark.asyncio
+async def test_r5_farewell_off_handoff_stamps_nothing(db_pool, monkeypatch):
+    from server.services.inbox_authz import Decision
+    from server.services.memory_service import presence_farewell, presence_update
+
+    monkeypatch.setattr(cfg, "inbox_authz_mode", "off")
+    tag = uuid.uuid4().hex[:10]
+    ident = f"fw-{tag}"
+    project = f"p-{tag}"
+    first, second = uuid.uuid4(), uuid.uuid4()
+    await presence_update(ident, project, "running", provider="codex",
+                          session_nonce="n1")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+            VALUES ($1, $2, '', $3, $4, $5, $6::jsonb)
+            """,
+            INBOX_NAMESPACE, f"seat/{ident}", SEAT_SCOPE, SEAT_USER_ID, project,
+            '{"claimant_principal_id": "' + str(first) + '", "session_nonce": "n1"}',
+        )
+    original = asyncpg.Connection.fetchrow
+
+    async def fetchrow(self, query, *args, **kwargs):
+        row = await original(self, query, *args, **kwargs)
+        sql = query if isinstance(query, str) else ""
+        if (args and str(args[-1]) == f"presence/{ident}"
+                and "SELECT" in sql.upper() and "UPDATE" not in sql.upper()):
+            async with db_pool.acquire() as other:
+                await other.execute(
+                    """
+                    UPDATE memories
+                    SET metadata = jsonb_set(
+                            COALESCE(metadata, '{}'::jsonb),
+                            '{claimant_principal_id}',
+                            to_jsonb($1::text), true)
+                    WHERE key = $2 AND scope = $3
+                    """,
+                    str(second), f"seat/{ident}", SEAT_SCOPE,
+                )
+        return row
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", fetchrow)
+    published = []
+    monkeypatch.setattr(
+        "server.request_logging.report_observed_seat",
+        lambda *a, **k: published.append((a, k)),
+    )
+    off = Decision(endpoint="/memory/presence/farewell", principal={"name": "x"},
+                   mode="off")
+    assert await presence_farewell(ident, project, authz=off, session_nonce="n1") is True
+    assert published == []
+
+
+@pytest.mark.asyncio
+async def test_r5_indexes_present_startup_takes_no_request_log_lock(db_pool):
+    async with db_pool.acquire() as conn:
+        existing = await dbmod.request_log_index_names(conn)
+    assert set(dbmod.REQUEST_LOG_INDEX_NAMES) <= existing
+    target = resolve_test_db_target()
+    locker = await asyncpg.connect(**target)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute("LOCK TABLE request_log IN ACCESS EXCLUSIVE MODE")
+        await asyncio.wait_for(dbmod.ensure_request_log_indexes(db_pool), timeout=2)
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()

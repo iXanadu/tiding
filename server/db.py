@@ -14,8 +14,20 @@ pool: asyncpg.Pool | None = None
 request_log_writer_pool: asyncpg.Pool | None = None
 _role_mail_backlog_task: asyncio.Task[None] | None = None
 _request_log_evidence_columns = False
-REQUEST_LOG_INDEX_NAMES = ("idx_request_log_machine", "idx_request_log_public")
+REQUEST_LOG_INDEX_NAMES = (
+    "idx_request_log_created",
+    "idx_request_log_principal",
+    "idx_request_log_path",
+    "idx_request_log_machine",
+    "idx_request_log_public",
+)
 REQUEST_LOG_INDEX_SQL = {
+    "idx_request_log_created":
+        "CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at)",
+    "idx_request_log_principal":
+        "CREATE INDEX IF NOT EXISTS idx_request_log_principal ON request_log (principal, created_at)",
+    "idx_request_log_path":
+        "CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at)",
     "idx_request_log_machine":
         "CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at)",
     "idx_request_log_public":
@@ -26,7 +38,8 @@ REQUEST_LOG_WRITER_SERVER_SETTINGS = {
     "idle_in_transaction_session_timeout": "5s",
 }
 _REQUEST_LOG_INDEX_RE = re.compile(
-    r"\nCREATE INDEX IF NOT EXISTS idx_request_log_(?:machine|public)[^;]+;",
+    r"\nCREATE INDEX IF NOT EXISTS idx_request_log_"
+    r"(?:created|principal|path|machine|public)[^;]+;",
     re.IGNORECASE,
 )
 
@@ -469,14 +482,9 @@ CREATE TABLE IF NOT EXISTS request_log (
     seat          TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at);
--- idx_request_log_public lives in MIGRATE_SQL: on an existing DB this block
--- runs BEFORE the via_public column is added, and an index on a column that
--- does not exist yet aborts the whole SCHEMA_SQL transaction. Same class as
--- idx_principals_token_lookup above — the upgrade-ordering bug, repeated
--- once (2026-08-25) and caught by the test DB before it reached prod.
-CREATE INDEX IF NOT EXISTS idx_request_log_principal ON request_log (principal, created_at);
-CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at);
+-- request_log indexes are created in ensure_request_log_indexes after a
+-- pg_class/pg_index catalog check, behind lock_timeout 2s. CREATE INDEX
+-- here would lock request_log on every boot even when the indexes exist.
 
 -- LESSON-TREE-1: who read which shared lesson, and how. `memories.last_used_at`
 -- keeps only the latest touch, so one bulk crawl (2026-11-28: 2,376 gets in
@@ -953,7 +961,7 @@ async def init_pool() -> asyncpg.Pool:
         async with primary_pool.acquire() as probe:
             existing_rl = await request_log_column_names(probe)
         async with primary_pool.acquire() as conn, conn.transaction():
-            await conn.execute(SCHEMA_SQL)
+            await conn.execute(strip_request_log_indexes(SCHEMA_SQL))
             migrate = _render_migrate_sql()
             if REQUEST_LOG_LEGACY_ALTER_COLUMNS <= existing_rl:
                 migrate = strip_request_log_alters(migrate)

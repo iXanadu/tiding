@@ -510,7 +510,6 @@ async def _scan_arm_pages(
         _merge_chunk(combined, chunk)
         for row_id, created_at in chunk.observed:
             seen.add(row_id)
-            _seen_ids[row_id] = created_at
         if chunk.scanned == 0 or chunk.scanned < PAGE_SIZE:
             combined.drained = True
             if chunk.last_created_at is not None:
@@ -529,10 +528,38 @@ async def _scan_arm_pages(
     return combined, pages_used
 
 
-async def apply_seat_act_check() -> SeatActCheckResult:
-    global _pending, _next_batch, _cursor, _seed_at
+def _publish_tick(
+    *,
+    seen: dict[int, datetime],
+    cursor: tuple[datetime, int] | None,
+    replay_cursor: tuple[datetime, int] | None,
+    window_end: datetime | None,
+    replay_start: datetime | None,
+    forward_drained: bool,
+    replay_drained: bool,
+    result: SeatActCheckResult,
+    pending: SeatActCheckResult | None,
+    nxt: SeatActCheckResult | None,
+) -> None:
+    """One assignment of scan + notify state after a successful tick."""
+    global _pending, _next_batch, _cursor
     global _window_end, _replay_start, _replay_cursor
     global _forward_drained, _replay_drained
+    _seen_ids.clear()
+    _seen_ids.update(seen)
+    _cursor = cursor
+    _replay_cursor = replay_cursor
+    _window_end = window_end
+    _replay_start = replay_start
+    _forward_drained = forward_drained
+    _replay_drained = replay_drained
+    _record_health(result)
+    _pending = pending
+    _next_batch = nxt
+
+
+async def apply_seat_act_check() -> SeatActCheckResult:
+    global _pending, _next_batch
     if not request_log_evidence_columns_ready():
         return SeatActCheckResult()
     if _pending is not None:
@@ -544,70 +571,107 @@ async def apply_seat_act_check() -> SeatActCheckResult:
     now = _clock()
     if _cursor is None:
         seed_frontier(now)
-    if _window_end is None:
-        _window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
-        cursor_at, _cid = _cursor
+    window_end = _window_end
+    cursor = _cursor
+    replay_cursor = _replay_cursor
+    replay_start = _replay_start
+    forward_drained = _forward_drained
+    replay_drained = _replay_drained
+    seen = dict(_seen_ids)
+    pending = _pending
+    nxt = _next_batch
+    if window_end is None:
+        window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
+        cursor_at, _cid = cursor
         overlap_start = cursor_at - timedelta(seconds=SCAN_OVERLAP_SECONDS)
         if _seed_at is not None and overlap_start < _seed_at:
             overlap_start = _seed_at
-        _replay_start = overlap_start
-        _replay_cursor = (_replay_start, 0)
-        _forward_drained = False
-        _replay_drained = False
-    window_end = _window_end
-    cursor_at, cursor_id = _cursor
-    overlap_start = _replay_start
-    replay_at, replay_id = _replay_cursor
-    stale = [i for i, ts in _seen_ids.items() if ts < overlap_start]
+        replay_start = overlap_start
+        replay_cursor = (replay_start, 0)
+        forward_drained = False
+        replay_drained = False
+    cursor_at, cursor_id = cursor
+    overlap_start = replay_start
+    replay_at, replay_id = replay_cursor
+    stale = [i for i, ts in seen.items() if ts < overlap_start]
     for i in stale:
-        del _seen_ids[i]
-    seen = set(_seen_ids)
+        del seen[i]
+    seen_set = set(seen)
     remaining = MAX_PAGES_PER_TICK
-    if _forward_drained:
+    if forward_drained:
         forward = SeatActCheckResult(window_end=window_end, drained=True)
         used = 0
     else:
         forward, used = await _scan_arm_pages(
             window_end=window_end, overlap_start=overlap_start,
             cursor_at=cursor_at, cursor_id=cursor_id, arm="forward",
-            max_pages=remaining, seen=seen,
+            max_pages=remaining, seen=seen_set,
         )
         remaining -= used
-        _forward_drained = forward.drained
-    if _replay_drained:
+        forward_drained = forward.drained
+    if replay_drained:
         replay = SeatActCheckResult(window_end=window_end, drained=True)
     else:
         replay, _used_r = await _scan_arm_pages(
             window_end=window_end, overlap_start=overlap_start,
             cursor_at=replay_at, cursor_id=replay_id, arm="replay",
-            max_pages=remaining, seen=seen,
+            max_pages=remaining, seen=seen_set,
         )
-        _replay_drained = replay.drained
+        replay_drained = replay.drained
     result = SeatActCheckResult(window_end=window_end)
     _merge_chunk(result, forward)
     _merge_chunk(result, replay)
-    result.drained = _forward_drained and _replay_drained
+    result.drained = forward_drained and replay_drained
+    for row_id, created_at in result.observed:
+        seen[row_id] = created_at
     if forward.last_created_at is not None:
         last_at, last_id = forward.last_created_at, forward.last_id
         if last_at > cursor_at or (last_at == cursor_at and last_id > cursor_id):
-            _cursor = (last_at, last_id)
+            cursor = (last_at, last_id)
     if replay.last_created_at is not None:
-        _replay_cursor = (replay.last_created_at, replay.last_id)
+        replay_cursor = (replay.last_created_at, replay.last_id)
     if result.drained:
-        _window_end = None
-        _replay_start = None
-        _replay_cursor = None
-        _forward_drained = False
-        _replay_drained = False
-    _record_health(result)
+        window_end = None
+        replay_start = None
+        replay_cursor = None
+        forward_drained = False
+        replay_drained = False
     if notify_configured() and result.hits:
         frozen = _freeze(result)
-        if _pending is None:
-            _pending = frozen
-            if await _try_notify(_pending):
-                _pending = None
+        if pending is None:
+            pending = frozen
+        elif nxt is None:
+            nxt = SeatActCheckResult(
+                hits=list(frozen.hits[:NOTIFY_HIT_LIMIT]),
+                hit_count=frozen.hit_count,
+                scanned=frozen.scanned,
+                no_seat=frozen.no_seat,
+                header_only=frozen.header_only,
+                same_principal=frozen.same_principal,
+                missing_evidence=frozen.missing_evidence,
+            )
         else:
-            _accumulate_next(frozen)
+            room = NOTIFY_HIT_LIMIT - len(nxt.hits)
+            if room > 0:
+                nxt.hits.extend(frozen.hits[:room])
+            nxt.hit_count += frozen.hit_count
+            nxt.scanned += frozen.scanned
+            nxt.no_seat += frozen.no_seat
+            nxt.header_only += frozen.header_only
+            nxt.same_principal += frozen.same_principal
+            nxt.missing_evidence += frozen.missing_evidence
+    _publish_tick(
+        seen=seen, cursor=cursor, replay_cursor=replay_cursor,
+        window_end=window_end, replay_start=replay_start,
+        forward_drained=forward_drained, replay_drained=replay_drained,
+        result=result, pending=pending, nxt=nxt,
+    )
+    if pending is not None and notify_configured():
+        if await _try_notify(pending):
+            _pending = None
+            if _next_batch is not None and _next_batch.hit_count:
+                _pending = _freeze(_next_batch)
+                _next_batch = None
     return result
 
 

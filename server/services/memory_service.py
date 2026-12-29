@@ -2673,11 +2673,16 @@ async def presence_farewell(identity: str, project: str,
         seat_nonce = ((smd or {}).get("session_nonce") or "").strip() or None
         if seat_nonce and effective_nonce and seat_nonce != effective_nonce:
             return False
+        guard_claimant = (smd or {}).get("claimant_principal_id") if seat_row else None
+        seat_key = f"seat/{identity}"
+        projects = [canonical_project(project), project]
+        canon = canonical_project(project)
         # Merge only the farewell keys. Never write back the blob we read —
         # a heartbeat can update `sessions`/`last_seen` between the occupant
-        # check and this UPDATE (SEND-ADVISORY-STALE-1 F1).
+        # check and this UPDATE (SEND-ADVISORY-STALE-1 F1). RETURNING reads
+        # the joined seat claimant from this statement's snapshot.
         if effective_nonce:
-            updated = await conn.execute(
+            row = await conn.fetchrow(
                 """
                 UPDATE memories
                 SET metadata = COALESCE(metadata, '{}'::jsonb)
@@ -2685,25 +2690,50 @@ async def presence_farewell(identity: str, project: str,
                            'farewell_at', $1::text,
                            'farewell_nonce', $2::text)
                 WHERE namespace = $3 AND scope = $4 AND user_id = $5 AND key = $6
+                RETURNING (
+                    SELECT s.metadata->>'claimant_principal_id'
+                    FROM memories s
+                    WHERE s.namespace = $7 AND s.scope = $8 AND s.key = $9
+                      AND s.project = ANY($10::text[])
+                    ORDER BY (s.project = $11) DESC
+                    LIMIT 1
+                ) AS claimant_id
                 """,
                 now.isoformat(), effective_nonce,
                 PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
                 f"presence/{identity}",
+                INBOX_NAMESPACE, SEAT_SCOPE, seat_key, projects, canon,
             )
         else:
-            updated = await conn.execute(
+            row = await conn.fetchrow(
                 """
                 UPDATE memories
                 SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'farewell_nonce')
                     || jsonb_build_object('farewell_at', $1::text)
                 WHERE namespace = $2 AND scope = $3 AND user_id = $4 AND key = $5
+                RETURNING (
+                    SELECT s.metadata->>'claimant_principal_id'
+                    FROM memories s
+                    WHERE s.namespace = $6 AND s.scope = $7 AND s.key = $8
+                      AND s.project = ANY($9::text[])
+                    ORDER BY (s.project = $10) DESC
+                    LIMIT 1
+                ) AS claimant_id
                 """,
                 now.isoformat(),
                 PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
                 f"presence/{identity}",
+                INBOX_NAMESPACE, SEAT_SCOPE, seat_key, projects, canon,
             )
-        if updated != "UPDATE 0" and seat_row is not None:
-            staged = (identity, (smd or {}).get("claimant_principal_id"))
+        updated = "UPDATE 0" if row is None else "UPDATE 1"
+        observed = None if row is None else row["claimant_id"]
+        if (
+            row is not None
+            and seat_row is not None
+            and observed is not None
+            and str(observed) == str(guard_claimant)
+        ):
+            staged = (identity, observed)
     if staged:
         from server.request_logging import report_observed_seat
         report_observed_seat(*staged)
