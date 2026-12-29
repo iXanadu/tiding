@@ -363,6 +363,10 @@ def test_failed_probe_write_is_silent_and_retries(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(iw.json, "dumps", lambda *a, **k: (_ for _ in ()).throw(ValueError("serialize")))
     iw._write_probe_sidecar(("Unknown", 1, "2026-12-29T13:40:00Z", 1))
     assert capsys.readouterr().err == ""
+    src = inspect.getsource(iw._probe_publisher_loop)
+    except_at = src.find("except BaseException")
+    close_at = src.find("_close_probe_dirfd()")
+    assert 0 < close_at < except_at
 
 
 def test_probe_write_has_no_fsync():
@@ -383,6 +387,13 @@ def test_probe_status_line_reports_measurement_not_verdict(tmp_path):
     _write_sidecar(fifo + ".probe", "Same")
     text = iw.watcher_probe_status_line(fifo, now=now).lower()
     assert "liveness" not in text and "alive" not in text and "dead" not in text
+    _write_sidecar(fifo + ".probe", "identified")
+    line = iw.watcher_probe_status_line(fifo, now=now)
+    assert line == (
+        "  watcher probe: identified pid 4242 from its .proc record "
+        "at 2026-12-29T13:40:00Z (not probed) — written by watcher pid 7"
+    )
+    assert "not armed" not in line
 
 
 @pytest.mark.asyncio
@@ -628,14 +639,98 @@ def test_ancestor_fallback_records_same(monkeypatch):
     assert iw._PROBE_MEASUREMENT[1] != 4242
 
 
-def test_own_proc_file_arm_does_not_publish_stale_probe(monkeypatch):
+def test_own_proc_file_arm_records_identified_not_a_probe(monkeypatch):
     identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/own.proc")
     monkeypatch.setattr(identity, "_read_proc_at", lambda path: (4242, _TOKEN))
+    monkeypatch.setattr(
+        identity, "_proc_info",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("ps")),
+    )
     watched = identity.discover_session_process()
     iw._record_probe(watched)
-    assert iw._PROBE_MEASUREMENT is None
+    assert watched == (4242, _TOKEN)
+    assert iw._PROBE_MEASUREMENT[0] == "identified"
+    assert iw._PROBE_MEASUREMENT[1] == 4242
+
+
+@pytest.mark.asyncio
+async def test_direct_proc_arm_through_fifo_and_claim_is_identified(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setattr(identity, "_IDENTITY_ANCHOR", identity._IDENTITY_ANCHOR)
+    fifo = str(tmp_path / "seat.fifo")
+    os.mkfifo(fifo)
+    ready = threading.Event()
+
+    def _read():
+        fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        ready.set()
+        time.sleep(8)
+        os.close(fd)
+
+    threading.Thread(target=_read, daemon=True).start()
+    assert ready.wait(timeout=2)
+    _reset_publisher(monkeypatch, fifo)
+    monkeypatch.setattr(iw, "_MIRROR_TO_STDOUT", False)
+    monkeypatch.setattr(
+        iw, "compute_identity",
+        lambda d: ("engram-cursor-7@host", ["engram-cursor-7"]),
+    )
+    monkeypatch.setattr(iw, "_identity_conflict", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_warn_plaintext_url", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "process_is_gone", lambda *a, **k: False)
+    monkeypatch.setattr(iw, "_poll", AsyncMock(return_value=[]))
+    monkeypatch.setattr(iw, "_emit_backlog_digest", AsyncMock(return_value=0))
+    monkeypatch.setattr(iw, "emit_estate_survey_if_due", AsyncMock())
+    monkeypatch.setattr(
+        iw, "_fetch_cycle", AsyncMock(return_value=([], [], None, True)),
+    )
+    monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/own.proc")
+    monkeypatch.setattr(identity, "_read_proc_at", lambda path: (4242, _TOKEN))
+    monkeypatch.setattr(
+        identity, "_proc_info",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("ps")),
+    )
+
+    class Client:
+        async def close(self):
+            pass
+
+        async def watch_claim(self, **kw):
+            return {"verdict": "granted"}
+
+        async def watch_beat(self, **kw):
+            return {"verdict": "holder"}
+
+        async def watch_release(self, *a, **k):
+            return {"verdict": "released"}
+
+        async def session_addresses(self, **kw):
+            return {"entries": []}
+
+    monkeypatch.setattr(iw, "_watcher_client", lambda: Client())
+    identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
+    args = types.SimpleNamespace(
+        fifo=fifo, claim=True, follow=True, project_dir=str(tmp_path),
+        identity="", address="", timeout=0.05, poll_interval=0.01,
+        include_existing=False,
+    )
+    await iw._run(args)
+    assert iw._PROBE_MEASUREMENT[0] == "identified"
+    assert iw._PROBE_MEASUREMENT[1] == 4242
+    iw._flush_probe_publisher()
+    data = json.loads((tmp_path / "seat.fifo.probe").read_text())
+    assert data["result"] == "identified"
+    assert data["probed_pid"] == 4242
+    line = iw.watcher_probe_status_line(fifo)
+    assert "identified pid 4242 from its .proc record" in line
+    assert "(not probed)" in line
+    assert "not armed" not in line
 
 
 def test_publisher_start_failure_writes_nothing_and_no_stderr(

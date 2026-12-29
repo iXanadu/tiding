@@ -1541,7 +1541,7 @@ def _seat_wake_opener(path: str, flags: int) -> int:
 
 # Latest probe for the watched process. Decision paths only assign
 # ``_PROBE_MEASUREMENT``; a daemon thread publishes ``<fifo>.probe``.
-_PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed")
+_PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed", "identified")
 _PROBE_SIDECAR_KEYS = frozenset({"result", "probed_pid", "at", "writer_pid"})
 _PROBE_AT_FMT = "%Y-%m-%dT%H:%M:%SZ"
 _PROBE_AT_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -1588,6 +1588,8 @@ def _record_probe(watched: "tuple[int, str] | None") -> None:
         return
     if watched is None:
         _PROBE_MEASUREMENT = ("not armed", None, at, writer)
+        return
+    _PROBE_MEASUREMENT = ("identified", watched[0], at, writer)
 
 
 def _write_fully(fd: int, data: bytes) -> None:
@@ -1697,14 +1699,15 @@ def _publish_probe_if_changed() -> None:
 
 def _probe_publisher_loop() -> None:
     try:
-        _open_probe_dirfd()
-        while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
+        try:
+            _open_probe_dirfd()
+            while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
+                _publish_probe_if_changed()
             _publish_probe_if_changed()
-        _publish_probe_if_changed()
+        finally:
+            _close_probe_dirfd()
     except BaseException:
         return
-    finally:
-        _close_probe_dirfd()
 
 
 def _ensure_probe_publisher() -> None:
@@ -1824,10 +1827,15 @@ def watcher_probe_status_line(
         at = stamp.strftime(_PROBE_AT_FMT)
         if result == "not armed":
             head = f"{prefix}not armed (no process identified)"
+            when = age
+        elif result == "identified":
+            head = f"{prefix}identified pid {probed} from its .proc record"
+            when = "not probed"
         else:
             head = f"{prefix}{result} of pid {probed}"
+            when = age
         return (
-            f"  watcher probe: {head} at {at} ({age}) "
+            f"  watcher probe: {head} at {at} ({when}) "
             f"— written by watcher pid {writer}"
         )
     except FileNotFoundError:
