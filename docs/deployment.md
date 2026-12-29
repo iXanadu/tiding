@@ -67,6 +67,8 @@ cd <your-clone>
 ./scripts/start.sh      # sudo under the hood (LaunchDaemon / systemd)
 ./scripts/stop.sh
 ./scripts/restart.sh    # after every git pull that touches server/ code
+                          # (schema preflight + long-transaction check first;
+                          #  a fail leaves the old process serving)
 ./scripts/uninstall.sh  # removes the service definition, leaves your data
 ```
 
@@ -74,6 +76,35 @@ macOS gets a **LaunchDaemon** (starts at boot, no login needed — correct for
 a headless box; this is why it needs `sudo`, unlike a LaunchAgent). Linux
 gets a **systemd unit** ordered after PostgreSQL. Logs land in
 `<clone>/logs/`.
+
+### Restart preflight and a failed start
+
+`restart.sh` does not stop the running process until two checks from the
+**new** tree succeed against the live database (the old process still
+serves):
+
+1. `python -m server.db --preflight` — the same catalog checks `init_pool`
+   uses, no relation-locking DDL. Each startup statement prints as `current`
+   or `needed` (`dml` backfills are restart-safe). Exit 0 only when nothing
+   is `needed`. A needed migration is a separate, deliberate step, never a
+   side effect of restart.
+2. `python -m server.db --wait-xact` — wait up to
+   `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
+   `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
+   `request_log`. On timeout it prints `pid`, `age_s`, and
+   `application_name` — never query text — and refuses to stop.
+
+**If preflight or wait-xact fails:** the old process is still serving. Fix
+the needed DDL or wait for the writer, then rerun `restart.sh`.
+
+**If those pass and the new process then fails to start:** the old process
+is already gone. On macOS, launchd `KeepAlive` respawns **this clone's tree
+(the sha on disk now)**, not the previous git sha. On Linux, systemd
+`Restart=` does the same. Restore service by checking out a known-good sha
+in this clone and rerunning `restart.sh`, or wait until writers release
+locks (preflight already confirmed the schema is current) and let the
+supervisor retry. Logs: `tail -f <clone>/logs/engram.err` (macOS) or
+`journalctl -u engram -f` (Linux).
 
 **Optional second unit — the inbox janitor** (`scripts/inbox-janitor.sh` +
 `launchd/com.engram.inbox-janitor.plist`): an hourly climb+sweep pass so

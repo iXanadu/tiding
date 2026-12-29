@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -17,10 +18,13 @@ from server.db import (
     MIGRATE_SQL,
     SCHEMA_SQL,
     SchemaSnapshot,
+    _LONG_XACT_SQL,
     _is_dml,
     init_pool,
+    preflight_startup_ddl,
     split_sql_statements,
     startup_ddl_is_current,
+    wait_blocking_xacts,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -244,7 +248,7 @@ async def test_init_pool_and_lifespan_with_row_exclusive(db_test_target, monkeyp
                 await holder.execute("ROLLBACK")
                 await holder.close()
         finally:
-            if db_mod.pool is not None:
+            if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()
             db_mod.pool = saved
 
@@ -349,3 +353,178 @@ async def test_current_schema_skips_relation_locking_ddl(db_test_target, monkeyp
             assert locking == []
         finally:
             await _close_init(saved)
+
+
+def _cli_env(db_test_target, name):
+    env = {
+        **os.environ,
+        "ENGRAM_DB_HOST": str(db_test_target["host"]),
+        "ENGRAM_DB_PORT": str(db_test_target["port"]),
+        "ENGRAM_DB_USER": str(db_test_target["user"]),
+        "ENGRAM_DB_NAME": name,
+        "ENGRAM_DB_PASSWORD": str(db_test_target.get("password") or ""),
+    }
+    return env
+
+
+def _run_db_cli(args, db_test_target, name, extra_env=None):
+    env = _cli_env(db_test_target, name)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [sys.executable, "-m", "server.db", *args],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_current_missing_column_and_altered_trigger(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute(
+                    "LOCK TABLE memories, request_log IN ROW EXCLUSIVE MODE"
+                )
+                async with asyncio.timeout(10):
+                    rows = await preflight_startup_ddl(conn)
+                assert {status for _p, status in rows} <= {"current", "dml"}
+                assert "needed" not in {status for _p, status in rows}
+                proc = _run_db_cli(["--preflight"], db_test_target, name)
+                assert proc.returncode == 0, proc.stdout + proc.stderr
+                assert "preflight: all startup DDL current" in proc.stdout
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+
+            await conn.execute("ALTER TABLE memories DROP COLUMN written_at")
+            missing = await preflight_startup_ddl(conn)
+            needed = [p for p, s in missing if s == "needed"]
+            assert any("written_at" in p for p in needed)
+            proc = _run_db_cli(["--preflight"], db_test_target, name)
+            assert proc.returncode == 1
+            assert "needed" in proc.stdout
+            assert "written_at" in proc.stdout
+
+            await conn.execute(
+                "ALTER TABLE memories ADD COLUMN IF NOT EXISTS written_at TIMESTAMPTZ"
+            )
+            await conn.execute(
+                """
+                CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'tampered-trigger-body';
+                END;
+                $$
+                """
+            )
+            altered = await preflight_startup_ddl(conn)
+            needed = [p for p, s in altered if s == "needed"]
+            assert any("remember_seat_claimant" in p for p in needed)
+            proc = _run_db_cli(["--preflight"], db_test_target, name)
+            assert proc.returncode == 1
+            assert "remember_seat_claimant" in proc.stdout
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_wait_xact_refuses_long_lock_without_query_text(db_test_target, monkeypatch):
+    assert re.search(r"\ba\.query\b", _LONG_XACT_SQL) is None
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            holder = await asyncpg.connect(
+                **{**db_test_target, "database": name},
+                server_settings={"application_name": "engram-ddl-lock-test"},
+            )
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute("LOCK TABLE memories IN ROW EXCLUSIVE MODE")
+                await asyncio.sleep(1.2)
+                rows = await wait_blocking_xacts(conn, age_s=1, wait_s=0)
+                assert rows
+                assert rows[0]["pid"] == holder.get_server_pid()
+                assert rows[0]["application_name"] == "engram-ddl-lock-test"
+                proc = _run_db_cli(
+                    ["--wait-xact"], db_test_target, name,
+                    extra_env={
+                        "ENGRAM_RESTART_XACT_AGE_S": "1",
+                        "ENGRAM_RESTART_XACT_WAIT_S": "0",
+                    },
+                )
+                assert proc.returncode == 1
+                assert f"pid={holder.get_server_pid()}" in proc.stdout
+                assert "application_name=engram-ddl-lock-test" in proc.stdout
+                assert "LOCK TABLE" not in proc.stdout
+                assert "SELECT" not in proc.stdout.split("wait-xact", 1)[-1]
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+def test_restart_sh_refuses_on_failed_preflight(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "restart.sh").write_text(
+        (ROOT / "scripts" / "restart.sh").read_text()
+    )
+    (scripts / "health_usable.py").write_text("# unused\n")
+    (scripts / "resolve-venv-python.sh").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$TEST_PYTHON_WRAPPER"\n'
+    )
+    (scripts / "resolve-venv-python.sh").chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "python-stub"
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'for a in "$@"; do\n'
+        '  if [ "$a" = --preflight ]; then\n'
+        '    echo "needed   ALTER TABLE memories ADD COLUMN IF NOT EXISTS written_at"\n'
+        '    echo "preflight: 1 needed statement(s); refusing a restart that would stop the running process"\n'
+        '    exit 1\n'
+        '  fi\n'
+        'done\n'
+        'echo SHOULD_NOT_REACH\n'
+        'exit 0\n'
+    )
+    wrapper.chmod(0o755)
+    for name, body in {
+        "uname": "echo Linux",
+        "sudo": 'echo STOPPED >&2; exit 1',
+        "systemctl": 'echo STOPPED >&2; exit 1',
+    }.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(scripts / "restart.sh")],
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            "TEST_PYTHON_WRAPPER": str(wrapper),
+        },
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert "Refusing to stop the running service" in result.stdout
+    assert "old process is still serving" in result.stdout
+    assert "STOPPED" not in result.stderr
+    assert "SHOULD_NOT_REACH" not in result.stdout

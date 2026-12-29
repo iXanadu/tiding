@@ -1,7 +1,10 @@
+import argparse
 import asyncio
 import json
 import logging
+import os
 import re
+import sys
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
@@ -32,6 +35,22 @@ class StandbyPool:
 _standby_pool: ContextVar[StandbyPool | None] = ContextVar("standby_pool", default=None)
 
 STARTUP_DDL_LOCK_TIMEOUT = "2s"
+RESTART_XACT_AGE_S = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", "30"))
+RESTART_XACT_WAIT_S = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", "60"))
+_LONG_XACT_SQL = """
+SELECT DISTINCT a.pid,
+       COALESCE(NULLIF(btrim(a.application_name), ''), '-') AS application_name,
+       EXTRACT(EPOCH FROM (now() - a.xact_start))::bigint AS age_s
+FROM pg_stat_activity a
+JOIN pg_locks l ON l.pid = a.pid AND l.granted
+JOIN pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('memories', 'request_log')
+  AND a.datname = current_database()
+  AND a.pid <> pg_backend_pid()
+  AND a.xact_start IS NOT NULL
+  AND a.xact_start < now() - ($1 * interval '1 second')
+ORDER BY age_s DESC, a.pid
+"""
 
 
 class StartupDdlTimeout(RuntimeError):
@@ -981,7 +1000,7 @@ async def load_schema_snapshot(conn) -> SchemaSnapshot:
         """
     ):
         snap.constraints.setdefault(row["table_name"], set()).add(row["conname"])
-        if row["contype"] == "u":
+        if str(row["contype"]).startswith("u"):
             snap.unique_count[row["table_name"]] = (
                 snap.unique_count.get(row["table_name"], 0) + 1
             )
@@ -1043,7 +1062,11 @@ def startup_ddl_is_current(stmt: str, snap: SchemaSnapshot) -> bool:
                 "memories", set()
             )
         if "memories_namespace_key_scope_user_id_key" in stmt:
-            return snap.unique_count.get("memories", 0) > 0
+            names = snap.constraints.get("memories", set())
+            return (
+                snap.unique_count.get("memories", 0) > 0
+                or "memories_namespace_key_scope_user_id_project_key" in names
+            )
         if "k.name = 'default'" in stmt or "name = 'default'" in stmt:
             return not snap.default_key_copy_pending
         return False
@@ -1137,6 +1160,104 @@ async def execute_startup_sql(conn, sql: str) -> None:
             continue
         await _execute_bounded_ddl(conn, stmt)
         snap = await load_schema_snapshot(conn)
+
+
+def _startup_status(stmt: str, snap: SchemaSnapshot) -> str:
+    if _is_dml(stmt):
+        return "dml"
+    if startup_ddl_is_current(stmt, snap):
+        return "current"
+    return "needed"
+
+
+async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
+    """Classify every startup statement from one catalog snapshot. No DDL."""
+    snap = await load_schema_snapshot(conn)
+    rows = []
+    for stmt in (
+        split_sql_statements(SCHEMA_SQL)
+        + split_sql_statements(_render_migrate_sql())
+    ):
+        rows.append((_stmt_preview(stmt), _startup_status(stmt, snap)))
+    return rows
+
+
+async def fetch_blocking_xacts(conn, age_s: int):
+    return await conn.fetch(_LONG_XACT_SQL, age_s)
+
+
+async def wait_blocking_xacts(
+    conn, *, age_s: int = RESTART_XACT_AGE_S, wait_s: int = RESTART_XACT_WAIT_S,
+) -> list:
+    deadline = time.monotonic() + wait_s
+    while True:
+        rows = await fetch_blocking_xacts(conn, age_s)
+        if not rows:
+            return []
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return list(rows)
+        await asyncio.sleep(min(1.0, remaining))
+
+
+async def _cli_connect():
+    conn = await asyncpg.connect(dsn=settings.dsn)
+    await conn.execute("SET default_transaction_read_only = on")
+    return conn
+
+
+async def preflight_main() -> int:
+    conn = await _cli_connect()
+    try:
+        rows = await preflight_startup_ddl(conn)
+    finally:
+        await conn.close()
+    needed = 0
+    for preview, status in rows:
+        print(f"{status:8} {preview}")
+        needed += status == "needed"
+    if needed:
+        print(f"preflight: {needed} needed statement(s); refusing a restart that would stop the running process")
+        return 1
+    print("preflight: all startup DDL current")
+    return 0
+
+
+async def wait_xact_main() -> int:
+    age_s = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", str(RESTART_XACT_AGE_S)))
+    wait_s = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", str(RESTART_XACT_WAIT_S)))
+    conn = await _cli_connect()
+    try:
+        rows = await wait_blocking_xacts(conn, age_s=age_s, wait_s=wait_s)
+    finally:
+        await conn.close()
+    if not rows:
+        print("wait-xact: no long transactions holding locks on memories or request_log")
+        return 0
+    print("wait-xact: refusing to stop; long transactions still hold locks:")
+    for row in rows:
+        print(
+            f"  pid={row['pid']} age_s={row['age_s']} "
+            f"application_name={row['application_name']}"
+        )
+    return 1
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m server.db")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--preflight", action="store_true",
+        help="classify startup DDL as current or needed; exit 0 only if none needed",
+    )
+    group.add_argument(
+        "--wait-xact", action="store_true",
+        help="wait, then refuse if old transactions hold locks on memories or request_log",
+    )
+    args = parser.parse_args(argv)
+    if args.preflight:
+        return asyncio.run(preflight_main())
+    return asyncio.run(wait_xact_main())
 
 
 async def ensure_extensions(conn) -> None:
@@ -1484,3 +1605,7 @@ def use_standby_pool(current: asyncpg.Pool):
         yield
     finally:
         _standby_pool.reset(token)
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli())
