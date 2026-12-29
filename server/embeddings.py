@@ -110,7 +110,7 @@ async def embed(text: str) -> np.ndarray:
 
     The forward pass truncates at ``embed_max_seq_length`` (default 2048 tokens,
     about the first 11k characters). Content past that window is not in the
-    vector; trigram scoring still uses the full stored ``search_text``.
+    vector, so search will not find a memory by text that only appears later.
     """
     if _model is None:
         raise RuntimeError("Embedding client not initialized")

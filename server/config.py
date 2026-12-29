@@ -81,8 +81,7 @@ class Settings(BaseSettings):
     # Token window for one encode. Uncapped, nomic runs at 8192 and a 50k-character
     # write took ~3.75 s on CPU (SLOW-WRITE-DUMP-1). 2048 tokens is about 11k
     # characters: the whole of all but the longest memories, and a 50k write
-    # measured 0.56 s. Semantic search covers that prefix; trigram scoring still
-    # uses the full stored value.
+    # measured 0.56 s. Search finds a memory by about that prefix.
     embed_max_seq_length: int = 2048
 
     # Server

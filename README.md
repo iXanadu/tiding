@@ -26,8 +26,9 @@ where the last one stopped.
 
 - **Semantic recall, not exact-key lookup.** Hybrid vector + trigram search
   over Postgres/pgvector — ask "where did we land on auth?" and get the decision,
-  however it was keyed. Vector search covers about the first 11k characters of
-  a memory (2048 tokens); trigram scoring still uses the whole stored value.
+  however it was keyed. Search finds a memory by about its first 11,000
+  characters; the whole value is stored and returned in full by get. Put the
+  key facts near the start of a long memory.
 - **Scoped the way work is.** `shared` knowledge, `project` state, `machine`
   facts, `user` preferences — each isolated, each searchable on its own.
 - **Durable by default.** Nothing expires unless you say so; memory is curated,

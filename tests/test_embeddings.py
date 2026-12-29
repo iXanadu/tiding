@@ -104,11 +104,10 @@ async def test_50k_embed_completes_within_one_second(services):
 
 @pytest.mark.asyncio
 async def test_long_memory_recall_inside_2048_window(services):
-    """Semantic search covers about the first 11k characters (2048 tokens).
+    """Search finds a memory by about its first 11k characters (2048 tokens).
 
-    Last-third content is out of the vector by design; trigram still scores
-    the whole value. Case 2 sits at 6-8k characters: 512 tokens would drop
-    it (~2.8k chars) and 2048 keeps it.
+    Last-third content is out of the vector by design. Case 2 sits at 6-8k
+    characters: 512 tokens would drop it (~2.8k chars) and 2048 keeps it.
     """
     from server import embeddings
     from server.config import settings

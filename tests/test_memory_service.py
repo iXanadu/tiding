@@ -37,7 +37,7 @@ def test_build_search_text_no_tags():
 
 
 def test_build_search_text_keeps_the_whole_value():
-    """Trigram scoring uses this full string (similarity(search_text, $2))."""
+    """The stored search string includes the whole value, not a prefix."""
     tail = "UNIQUE_TAIL_TOKEN_cobalt-orchid-417"
     value = ("routine warehouse notes. " * 2000) + tail
     assert len(value) > 40_000

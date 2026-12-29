@@ -41,10 +41,9 @@ curl -s -H "Content-Type: application/json" \
 
 Two roundtrips, two halves of engram. **Store → search** is durable memory an
 agent recovers across sessions — you asked "is engram up?" and got back a note
-keyed `hello`, matched by meaning. Semantic (vector) search covers about the
-first 11k characters of a memory; keyword (trigram) scoring still uses the
-whole value (`_build_search_text` joins `value` in full;
-`similarity(search_text, $2)` in `memory_search`). **Send → receive** is one
+keyed `hello`, matched by meaning. Search finds a memory by about its first
+11,000 characters; the whole value is stored and returned in full by get. Put
+the key facts near the start of a long memory. **Send → receive** is one
 identity reaching another — the coordination model in miniature. Everything
 else refines these two.
 
