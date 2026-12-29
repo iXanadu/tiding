@@ -90,9 +90,9 @@ def test_orphan_sweep_duplicate_readers_warns():
 
 
 @pytest.mark.parametrize("state, count, expected", [
-    ("covered", 1, "COVERED (seat demo, reader attached at last observation, last beat now)"),
+    ("covered", 1, "COVERED (seat demo, reader attached at last observation, last beat now (observed 0s ago))"),
     ("covered", 2, "COVERED (2 readers — one may be stale)"),
-    ("covered", 0, "COVERED (seat demo, reader attached at last observation, last beat now)"),
+    ("covered", 0, "COVERED (seat demo, reader attached at last observation, last beat now (observed 0s ago))"),
     ("uncovered", 0, "NOT COVERED (state=uncovered)"),
     ("unknown", 1, "UNKNOWN (reader attachment unconfirmed)"),
 ])
@@ -111,6 +111,33 @@ async def test_wake_reader_status_matches_server(monkeypatch, state, count, expe
     assert line.startswith(f"  wake stream: {expected}")
     assert wake_consumer_command(fifo) in line
     watch_status.assert_awaited_once_with("demo")
+
+
+def test_cached_last_beat_fresh(monkeypatch):
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-28T14:02:07Z",
+        "observed_at": time.time(),
+    })
+    assert srv._format_cached_last_beat() == "last beat 14:02:07Z (observed 0s ago)"
+
+
+def test_cached_last_beat_aged_is_stale_cache(monkeypatch):
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-28T14:02:07Z",
+        "observed_at": time.time() - 3 * 86400,
+    })
+    assert srv._format_cached_last_beat() == (
+        "stale cache (last beat 14:02:07Z observed 3d ago)"
+    )
+
+
+def test_cached_last_beat_missing_cache(monkeypatch):
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"state": "covered", "seat": "demo"})
+    assert srv._format_cached_last_beat() == "stale cache"
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-28T14:02:07Z",
+    })
+    assert srv._format_cached_last_beat() == "stale cache"
 
 
 def test_list_fifo_holders_sees_live_cat(tmp_path):

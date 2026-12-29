@@ -1273,6 +1273,46 @@ _WAKE_UNSEATED_LINE = "  wake stream: unavailable because this process is unseat
 _NO_WAKE_READERS = "store says covered, 0 readers on this box's FIFO"
 
 
+def _short_beat_clock(ts) -> str:
+    """Watch last_beat → 'HH:MM:SSZ'; unrecognised values print as-is."""
+    t = str(ts)
+    if len(t) >= 19 and t[10:11] == "T":
+        return t[11:19] + "Z"
+    return t
+
+
+def _observed_age_text(seconds: float) -> str:
+    age = max(0.0, seconds)
+    if age < 60:
+        return f"{int(age)}s ago"
+    if age < 3600:
+        return f"{int(age // 60)}m ago"
+    if age < 86400:
+        return f"{int(age // 3600)}h ago"
+    return f"{int(age // 86400)}d ago"
+
+
+def _format_cached_last_beat() -> str:
+    """Render the cached watch last_beat as an observation, never as live.
+
+    STATUS-LASTBEAT-STALE-1: while covered, _refresh_watch_state skips the
+    store (polling cut). Printing the cached beat alone implied the watcher
+    had just pulsed. Age the cache; past 3× the watch heartbeat, call it
+    stale instead of implying liveness.
+    """
+    from engram_mcp.inbox_wait import WATCHER_PRESENCE_EVERY_SECONDS
+
+    last = _WATCH_STATE.get("last_beat")
+    observed_at = _WATCH_STATE.get("observed_at")
+    if not last or observed_at is None:
+        return "stale cache"
+    age = max(0.0, time.time() - float(observed_at))
+    beat = _short_beat_clock(last)
+    if age > WATCHER_PRESENCE_EVERY_SECONDS * 3:
+        return f"stale cache (last beat {beat} observed {_observed_age_text(age)})"
+    return f"last beat {beat} (observed {_observed_age_text(age)})"
+
+
 def _wake_covered_line(attach: str) -> str:
     from engram_mcp.inbox_wait import count_fifo_readers
 
@@ -1282,7 +1322,7 @@ def _wake_covered_line(attach: str) -> str:
         covered += f" ({n_readers} readers — one may be stale)"
     return (
         f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
-        f"reader attached at last observation, last beat {_WATCH_STATE.get('last_beat')}) "
+        f"reader attached at last observation, {_format_cached_last_beat()}) "
         f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
     )
 
@@ -1511,6 +1551,7 @@ async def _refresh_watch_state(project_dir: str | None, *, force: bool = False) 
         _WATCH_STATE["seat"] = seat
         _WATCH_STATE["last_beat"] = r.get("last_beat")
         _WATCH_STATE["armed_by"] = r.get("armed_by")
+        _WATCH_STATE["observed_at"] = time.time()
     except Exception:
         pass  # a sensing failure is not a coverage verdict; keep the last one
 
@@ -2614,8 +2655,9 @@ async def memory_status() -> str:
         attach = _watcher_attach_command()
         if attach:
             # Measure, don't assume: a FIFO with a dead reader looks armed
-            # from here and is deaf (2026-08-21). Force a fresh store read.
-            await _refresh_watch_state(None, force=True)
+            # from here and is deaf (2026-08-21). Honor the polling cut —
+            # last beat is labeled with cache age, not fetched extra.
+            await _refresh_watch_state(None)
             st = _WATCH_STATE.get("state") or "unknown"
             if st == "covered":
                 wake_line = _wake_covered_line(attach)
