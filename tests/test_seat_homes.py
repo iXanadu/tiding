@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 
 import asyncpg
 import pytest
@@ -519,8 +520,9 @@ async def test_retry_skipped_seats_bounds_busy_warnings(
         monkeypatch.setattr(seat_homes.asyncio, "sleep", fake_sleep)
         async with asyncio.timeout(30):
             skipped = await seat_homes.prepare_mode(startup=True)
-            assert seat in skipped
-            await seat_homes.retry_skipped_seats([seat])
+            assert any(name == seat for name, _ in skipped)
+            clock += 7  # embedding/bootstrap gap after the skip
+            await seat_homes.retry_skipped_seats(skipped)
         messages = [
             r for r in caplog.records
             if r.name == "server.services.seat_homes" and seat in r.getMessage()
@@ -529,11 +531,15 @@ async def test_retry_skipped_seats_bounds_busy_warnings(
         busy = [r for r in messages if "retry still busy" in r.getMessage()]
         prepared = [r for r in messages if "retry prepared" in r.getMessage()]
         assert len(skips) == 1 and skips[0].levelno == logging.WARNING
-        assert 1 <= len(busy) <= 3
+        busy_secs = [
+            int(re.search(r"\((\d+)s\)", r.getMessage()).group(1)) for r in busy
+        ]
+        assert busy_secs == [60, 120]
         assert all(r.levelno == logging.WARNING for r in busy)
-        assert all("(" in r.getMessage() and "s)" in r.getMessage() for r in busy)
         assert len(prepared) == 1 and prepared[0].levelno == logging.INFO
-        assert str(int(clock)) in prepared[0].getMessage()
+        total = int(re.search(r"after (\d+)s", prepared[0].getMessage()).group(1))
+        assert total == 130
+        assert clock == 130
     finally:
         if holder is not None:
             if not released:

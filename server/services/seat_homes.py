@@ -219,36 +219,35 @@ async def _prepare_name(conn, seat: str, *, try_lock=False) -> bool:
     return True
 
 
-async def retry_skipped_seats(seats: list[str]) -> None:
+async def retry_skipped_seats(seats: list[tuple[str, float]]) -> None:
     """Retry skipped seats with try-lock only. Cancelled on lifespan shutdown."""
     pending = list(seats)
-    started_at = {seat: _monotonic() for seat in pending}
-    last_busy_log = {seat: float("-inf") for seat in pending}
+    last_busy_log = {seat: skipped_at for seat, skipped_at in pending}
     while pending:
         still = []
         pool = await get_pool()
-        for seat in pending:
+        for seat, skipped_at in pending:
             async with pool.acquire() as conn:
                 if not await _prepare_name(conn, seat, try_lock=True):
                     now = _monotonic()
                     if now - last_busy_log[seat] >= _RETRY_BUSY_LOG_INTERVAL_S:
                         logger.warning(
                             "startup seat-home retry still busy: %s (%ss)",
-                            seat, int(now - started_at[seat]),
+                            seat, int(now - skipped_at),
                         )
                         last_busy_log[seat] = now
-                    still.append(seat)
+                    still.append((seat, skipped_at))
                 else:
                     logger.info(
                         "startup seat-home retry prepared: %s after %ss",
-                        seat, int(_monotonic() - started_at[seat]),
+                        seat, int(_monotonic() - skipped_at),
                     )
         pending = still
         if pending:
             await asyncio.sleep(1)
 
 
-async def prepare_mode(*, startup=False) -> list[str]:
+async def prepare_mode(*, startup=False) -> list[tuple[str, float]]:
     global _mode, _alias_revision
     if settings.standby_mode:
         return []
@@ -283,11 +282,12 @@ async def prepare_mode(*, startup=False) -> list[str]:
             for row in names:
                 if startup:
                     if not await _prepare_name(conn, row["seat"], try_lock=True):
+                        skipped_at = _monotonic()
                         logger.warning(
                             "startup seat-home skip (busy advisory lock): %s",
                             row["seat"],
                         )
-                        skipped.append(row["seat"])
+                        skipped.append((row["seat"], skipped_at))
                 else:
                     await _prepare_name(conn, row["seat"])
         _mode, _alias_revision = mode, revision
