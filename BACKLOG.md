@@ -633,6 +633,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the public front door. Detail: project memory vuln/SESSION-WATCH-ISOLATION-1.
   · Status: OPEN · Root: session route authorization · Found: isolation test suite
 
+- **SLOW-WRITE-DUMP-1** *(measured 2026-12-28; owner PM@Engram)* DEGRADING.
+  Ordinary writes (memory set, send, search, ack) take 1-5 s at times, and
+  cluster in the minutes after the 30-minute database dump. They happened
+  before and after the 2026-12-28 release, so it is not that release. The
+  blocker is not yet identified: lock and wait samples across two dumps
+  are the next step, and the fix may sit on the backup side.
+  · Status: OPEN · Root: unknown (dump or embedding contention) · Found: release watch
+
 - **STATUS-LASTBEAT-STALE-1** *(found 2026-12-28)* DEGRADING (misleading
   text). The bridge's memory_status wake-stream line prints "last beat" from
   its own cached watch status. While the stream is covered and the watcher
