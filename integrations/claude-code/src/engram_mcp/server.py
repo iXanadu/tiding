@@ -1273,6 +1273,81 @@ _WAKE_UNSEATED_LINE = "  wake stream: unavailable because this process is unseat
 _NO_WAKE_READERS = "store says covered, 0 readers on this box's FIFO"
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# Claim last_beat is datetime.isoformat(); beats are PostgreSQL NOW()::text
+# (watch_claim.py). YYYY-MM-DD, T or space, HH:MM:SS[.ffffff], then Z / ±HH /
+# ±HH:MM / ±HHMM; hours 00-23, minutes 00-59.
+_WATCH_LAST_BEAT_RE = re.compile(
+    r"\A"
+    r"\d{4}-\d{2}-\d{2}"
+    r"[T ]"
+    r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+    r"(?:\.\d{1,6})?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3])(?::[0-5]\d|[0-5]\d)?)"
+    r"\Z"
+)
+
+
+def _parse_watch_last_beat(ts) -> datetime | None:
+    """Parse watch last_beat to UTC. Anything else is None."""
+    text = str(ts).strip()
+    if not _WATCH_LAST_BEAT_RE.match(text):
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _beat_age_text(seconds: float) -> str:
+    if seconds < 0:
+        return "in the future (clock skew?)"
+    if seconds < 60:
+        return f"{int(seconds)}s ago"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)}d ago"
+
+
+def _format_watch_last_beat() -> str:
+    """Render the store watch row's last_beat with its age.
+
+    STATUS-LASTBEAT-STALE-1: memory_status already force-reads watch_status.
+    The printed beat is that row's last_beat field, not a bridge cache skip
+    and not a server-side cache. Age the timestamp; past 3× the watch
+    heartbeat, label it stale. Coverage is unchanged.
+    """
+    from engram_mcp.inbox_wait import WATCHER_PRESENCE_EVERY_SECONDS
+
+    try:
+        last = _WATCH_STATE.get("last_beat")
+        if last is None or str(last).strip() == "":
+            return "last beat unparseable"
+        parsed = _parse_watch_last_beat(last)
+        if parsed is None:
+            return "last beat unparseable"
+        age = (_utc_now() - parsed).total_seconds()
+        clock = parsed.strftime("%H:%M:%SZ")
+        if age < 0:
+            return f"last beat {clock} (in the future (clock skew?))"
+        age_text = _beat_age_text(age)
+        if age > WATCHER_PRESENCE_EVERY_SECONDS * 3:
+            return f"last beat {clock} stale ({age_text})"
+        return f"last beat {clock} ({age_text})"
+    except (ValueError, OverflowError):
+        return "last beat unparseable"
+
+
 def _wake_covered_line(attach: str) -> str:
     from engram_mcp.inbox_wait import count_fifo_readers
 
@@ -1282,7 +1357,7 @@ def _wake_covered_line(attach: str) -> str:
         covered += f" ({n_readers} readers — one may be stale)"
     return (
         f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
-        f"reader attached at last observation, last beat {_WATCH_STATE.get('last_beat')}) "
+        f"reader attached at last observation, {_format_watch_last_beat()}) "
         f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
     )
 

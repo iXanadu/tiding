@@ -687,15 +687,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the service's CPU per slow request.
   · Status: OPEN · Root: unknown (not locks; embedding or CPU suspected) · Found: release watch
 
-- **STATUS-LASTBEAT-STALE-1** *(found 2026-12-28)* DEGRADING (misleading
-  text). The bridge's memory_status wake-stream line prints "last beat" from
-  its own cached watch status. While the stream is covered and the watcher
-  child lives, the bridge stops re-reading that status (a polling cut), so the
-  value can be days old while the store's watch row beats every few seconds.
-  Coverage itself is unaffected. Fix: label it as the last observed value with
-  its age, or refresh it on the existing heartbeat without an extra call.
-  · Status: OPEN · Root: bridge status rendering · Found: post-restart check
-
 - **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
   proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a
   stream truncated mid-hold) raises out of the watcher's held path instead

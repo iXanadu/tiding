@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import time
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -89,17 +90,43 @@ def test_orphan_sweep_duplicate_readers_warns():
     assert any("2" in line and "stale" in line.lower() for line in logs)
 
 
+def _fixed_utc(moment: datetime):
+    def _now() -> datetime:
+        return moment
+    return _now
+
+
+def _pg_now_text(dt: datetime) -> str:
+    """ISO DateStyle timestamptz::text — watch_claim last_beat is NOW()::text."""
+    offset = dt.utcoffset()
+    if dt.tzinfo is None or offset is None:
+        raise ValueError("NOW()::text last_beat is timezone-aware")
+    total = int(offset.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    hours, rem = divmod(abs(total), 3600)
+    minutes, seconds = divmod(rem, 60)
+    if seconds:
+        raise ValueError("offset must be whole minutes")
+    frac = f".{dt.microsecond:06d}" if dt.microsecond else ""
+    tz = f"{sign}{hours:02d}:{minutes:02d}" if minutes else f"{sign}{hours:02d}"
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} {dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}{frac}{tz}"
+
+
 @pytest.mark.parametrize("state, count, expected", [
-    ("covered", 1, "COVERED (seat demo, reader attached at last observation, last beat now)"),
+    ("covered", 1, "COVERED (seat demo, reader attached at last observation, last beat 14:02:07Z (0s ago))"),
     ("covered", 2, "COVERED (2 readers — one may be stale)"),
-    ("covered", 0, "COVERED (seat demo, reader attached at last observation, last beat now)"),
+    ("covered", 0, "COVERED (seat demo, reader attached at last observation, last beat 14:02:07Z (0s ago))"),
     ("uncovered", 0, "NOT COVERED (state=uncovered)"),
     ("unknown", 1, "UNKNOWN (reader attachment unconfirmed)"),
 ])
 async def test_wake_reader_status_matches_server(monkeypatch, state, count, expected):
     fifo = "/tmp/seat.fifo"
+    now = datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(now))
     monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
-    watch_status = AsyncMock(return_value={"state": state, "last_beat": "now"})
+    watch_status = AsyncMock(return_value={
+        "state": state, "last_beat": "2026-12-28T14:02:07Z",
+    })
     monkeypatch.setattr(srv._client, "watch_status", watch_status)
     monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
     monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
@@ -111,6 +138,173 @@ async def test_wake_reader_status_matches_server(monkeypatch, state, count, expe
     assert line.startswith(f"  wake stream: {expected}")
     assert wake_consumer_command(fifo) in line
     watch_status.assert_awaited_once_with("demo")
+
+
+async def test_old_store_last_beat_on_fresh_watch_row(monkeypatch):
+    """memory_status force-reads watch_status; last_beat is the store field.
+
+    A covered (fresh) watch row can still carry an old last_beat timestamp.
+    Render that field's age, not cache-fetch age. The 200s covered throttle
+    must not skip this read.
+    """
+    fifo = "/tmp/seat.fifo"
+    now = datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)
+    old = now - timedelta(days=3)
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(now))
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+    watch_status = AsyncMock(return_value={
+        "state": "covered",
+        "last_beat": old.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    })
+    monkeypatch.setattr(srv._client, "watch_status", watch_status)
+    monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": fifo, "log": "/tmp/seat.log", "started": True})
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "state": "covered",
+        "checked": time.monotonic(),
+        "seat": "demo",
+        "last_beat": "1999-01-01T00:00:00Z",
+    })
+
+    status = await srv.memory_status()
+    line = next(line for line in status.splitlines() if "wake stream:" in line)
+    watch_status.assert_awaited_once_with("demo")
+    assert "last beat 14:02:07Z stale (3d ago)" in line
+    assert "1999" not in line
+    assert "observed" not in line
+
+
+def test_watch_last_beat_fresh(monkeypatch):
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(
+        datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)))
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-28T14:02:07Z",
+    })
+    assert srv._format_watch_last_beat() == "last beat 14:02:07Z (0s ago)"
+
+
+def test_watch_last_beat_offset_converts_to_utc(monkeypatch):
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(
+        datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)))
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-28T09:02:07-05:00",
+    })
+    assert srv._format_watch_last_beat() == "last beat 14:02:07Z (0s ago)"
+
+
+def test_watch_last_beat_aged_is_stale(monkeypatch):
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(
+        datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)))
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-25T14:02:07Z",
+    })
+    assert srv._format_watch_last_beat() == "last beat 14:02:07Z stale (3d ago)"
+
+
+def test_watch_last_beat_unparseable(monkeypatch):
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"last_beat": "not-a-time"})
+    assert srv._format_watch_last_beat() == "last beat unparseable"
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"state": "covered", "seat": "demo"})
+    assert srv._format_watch_last_beat() == "last beat unparseable"
+
+
+def test_watch_last_beat_future_is_clock_skew(monkeypatch):
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(
+        datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)))
+    monkeypatch.setattr(srv, "_WATCH_STATE", {
+        "last_beat": "2026-12-28T14:02:08Z",
+    })
+    assert srv._format_watch_last_beat() == (
+        "last beat 14:02:08Z (in the future (clock skew?))"
+    )
+    assert "0s ago" not in srv._format_watch_last_beat()
+
+
+@pytest.mark.parametrize("last_beat", [
+    "0001-01-01T00:00:00+00:01",
+    "9999-12-31T23:59:59-00:01",
+    "2026-12-28T14:02:07+00:99",
+    "2026-12-28",
+    "not-a-time",
+    "",
+])
+def test_watch_last_beat_strict_unparseable(monkeypatch, last_beat):
+    monkeypatch.setattr(srv, "_WATCH_STATE", {"last_beat": last_beat})
+    assert srv._format_watch_last_beat() == "last beat unparseable"
+
+
+def _patch_status_watch(monkeypatch, last_beat, *, state="covered", count=1):
+    fifo = "/tmp/seat.fifo"
+    now = datetime(2026, 12, 28, 14, 2, 7, tzinfo=timezone.utc)
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(now))
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+    watch_status = AsyncMock(return_value={"state": state, "last_beat": last_beat})
+    monkeypatch.setattr(srv._client, "watch_status", watch_status)
+    monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": fifo, "log": "/tmp/seat.log", "started": True})
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: count)
+    return watch_status
+
+
+_PG_BEAT_UTC = _pg_now_text(datetime(2026, 12, 28, 14, 2, 7, 123456, tzinfo=timezone.utc))
+_PG_BEAT_MINUS_FIVE = _pg_now_text(
+    datetime(2026, 12, 28, 14, 2, 7, 123456, tzinfo=timezone(timedelta(hours=-5))),
+)
+
+
+@pytest.mark.parametrize("last_beat, beat_fragment", [
+    ("2026-12-28T14:02:07Z", "last beat 14:02:07Z (0s ago)"),
+    ("2026-12-28T09:02:07-05:00", "last beat 14:02:07Z (0s ago)"),
+    ("2026-12-25T14:02:07Z", "last beat 14:02:07Z stale (3d ago)"),
+    ("2026-12-28T14:02:08Z", "last beat 14:02:08Z (in the future (clock skew?))"),
+    ("0001-01-01T00:00:00+00:01", "last beat unparseable"),
+    ("9999-12-31T23:59:59-00:01", "last beat unparseable"),
+    ("2026-12-28T14:02:07+00:99", "last beat unparseable"),
+    ("2026-12-28", "last beat unparseable"),
+    ("not-a-time", "last beat unparseable"),
+])
+async def test_memory_status_coverage_survives_last_beat(
+    monkeypatch, last_beat, beat_fragment,
+):
+    _patch_status_watch(monkeypatch, last_beat)
+    status = await srv.memory_status()
+    assert "Memory service unreachable" not in status
+    line = next(line for line in status.splitlines() if "wake stream:" in line)
+    assert line.startswith("  wake stream: COVERED (seat demo,")
+    assert beat_fragment in line
+
+
+def test_pg_now_text_matches_watch_claim_now_text():
+    assert _PG_BEAT_UTC == "2026-12-28 14:02:07.123456+00"
+    assert _PG_BEAT_MINUS_FIVE == "2026-12-28 14:02:07.123456-05"
+
+
+@pytest.mark.parametrize("last_beat, now, clock", [
+    (
+        _PG_BEAT_UTC,
+        datetime(2026, 12, 28, 14, 2, 7, 123456, tzinfo=timezone.utc),
+        "14:02:07Z",
+    ),
+    (
+        _PG_BEAT_MINUS_FIVE,
+        datetime(2026, 12, 28, 19, 2, 7, 123456, tzinfo=timezone.utc),
+        "19:02:07Z",
+    ),
+])
+async def test_memory_status_accepts_watch_claim_now_text(
+    monkeypatch, last_beat, now, clock,
+):
+    _patch_status_watch(monkeypatch, last_beat)
+    monkeypatch.setattr(srv, "_utc_now", _fixed_utc(now))
+    status = await srv.memory_status()
+    assert "Memory service unreachable" not in status
+    line = next(line for line in status.splitlines() if "wake stream:" in line)
+    assert line.startswith("  wake stream: COVERED (seat demo,")
+    assert f"last beat {clock} (0s ago)" in line
+    assert "unparseable" not in line
 
 
 def test_list_fifo_holders_sees_live_cat(tmp_path):
