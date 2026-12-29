@@ -54,6 +54,7 @@ class DisposableDatabases:
         conn = await self.connect(name, control=True)
         try:
             await conn.execute(db.SCHEMA_SQL)
+            await db.apply_memories_indexes(conn)
             for token, principal, is_admin, enabled in (
                 ("fixture-reader", "reader", False, active),
                 ("fixture-legacy", "legacy", False, True),
@@ -414,7 +415,14 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         uncommented = re.sub(r"--[^\n]*", "", sql)
         statement = " ".join(uncommented.upper().split()).rstrip(";")
         assert ";" not in statement, sql
-        if statement == "RESET ALL":
+        if statement in (
+            "RESET ALL",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SET LOCAL QUOTE_ALL_IDENTIFIERS = OFF",
+            "SET LOCAL SEARCH_PATH = PG_CATALOG, PUBLIC",
+        ):
             continue
         assert statement.startswith(("SELECT ", "WITH VECTOR_RESULTS ", "WITH RECURSIVE ")), sql
     print(f"Recorded {len(queries)} standby SQL statements at the asyncpg protocol boundary")

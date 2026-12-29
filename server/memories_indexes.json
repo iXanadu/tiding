@@ -1,0 +1,350 @@
+{
+  "indexes": [
+    {
+      "name": "idx_memories_embedding_hnsw",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_embedding_hnsw ON memories USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64)",
+      "amname": "hnsw",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "embedding",
+          "opclass": "vector_cosine_ops",
+          "collation": null,
+          "indoption": 0,
+          "opclass_schema": "public",
+          "collation_schema": null
+        }
+      ],
+      "predicate": null,
+      "reloptions": [
+        "m=16",
+        "ef_construction=64"
+      ]
+    },
+    {
+      "name": "idx_memories_key",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_key ON memories (key)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "key",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_scope",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_scope ON memories (scope)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_seat_project",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_seat_project ON memories (namespace, project) WHERE scope IN ('project-root', 'seat') AND project IS NOT NULL",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "project",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": "(scope = ANY (ARRAY['project-root'::text, 'seat'::text])) AND project IS NOT NULL",
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_user_id",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_user_id ON memories (user_id)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "user_id",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_namespace",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_namespace ON memories (namespace)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_ns_scope_uid",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, scope, user_id)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "user_id",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_ns_scope_uid_base",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid_base ON memories (namespace, scope, lower(split_part(user_id, '@', 1)))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "lower(split_part(user_id, '@'::text, 1))",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_ns_scope_uid_created",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid_created ON memories (namespace, scope, user_id, created_at DESC)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "user_id",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "created_at",
+          "opclass": "timestamptz_ops",
+          "collation": null,
+          "indoption": 3,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": null
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_ns_scope_in_reply_to",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_in_reply_to ON memories (namespace, scope, (metadata->>'in_reply_to'))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "(metadata ->> 'in_reply_to'::text)",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_ns_scope_thread",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_thread ON memories (namespace, scope, (metadata->>'thread_id'))",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "(metadata ->> 'thread_id'::text)",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_search_text_trgm",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_search_text_trgm ON memories USING gin (search_text gin_trgm_ops)",
+      "amname": "gin",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "search_text",
+          "opclass": "gin_trgm_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "public",
+          "collation_schema": "pg_catalog"
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
+    },
+    {
+      "name": "idx_memories_expires_at",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_expires_at ON memories (expires_at) WHERE expires_at IS NOT NULL",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "expires_at",
+          "opclass": "timestamptz_ops",
+          "collation": null,
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": null
+        }
+      ],
+      "predicate": "expires_at IS NOT NULL",
+      "reloptions": []
+    }
+  ]
+}

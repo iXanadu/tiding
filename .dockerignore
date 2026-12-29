@@ -13,6 +13,7 @@ integrations/
 docs/
 scripts/*
 !scripts/health_usable.py
+!scripts/memories-indexes.py
 launchd/
 systemd/
 BACKLOG.md

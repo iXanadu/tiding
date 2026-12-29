@@ -1,8 +1,12 @@
 import asyncio
+import json
 import logging
 import re
+import time
+from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from importlib.resources import files
 import asyncpg
 from pgvector.asyncpg import register_vector
 
@@ -53,9 +57,8 @@ CREATE TABLE IF NOT EXISTS memories (
     UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)
 );
 
-CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw ON memories
-    USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64);
-CREATE INDEX IF NOT EXISTS idx_memories_key ON memories (key);
+-- Memories indexes are out of band (server/memories_indexes.json).
+-- Startup only verifies. scripts/memories-indexes.py builds and repairs.
 
 -- Durable claimant of a flat inbox address. Active seat rows may be deleted
 -- at release or renamed, but mail can still be addressed to the old seat.
@@ -194,31 +197,6 @@ CREATE TABLE IF NOT EXISTS seat_merge_snapshots (
     survivor JSONB NOT NULL,
     history JSONB
 );
-
-CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (scope);
-CREATE INDEX IF NOT EXISTS idx_memories_seat_project ON memories (namespace, project)
-    WHERE scope IN ('project-root', 'seat') AND project IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories (user_id);
-CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories (namespace);
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid ON memories (namespace, scope, user_id);
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_base
-    ON memories (namespace, scope, lower(split_part(user_id, '@', 1)));
--- IDLE-CPU-1: lets the inbox/wake long-poll's `created_at > cursor` range
--- predicate walk the index instead of sorting the reader's whole inbox.
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_uid_created
-    ON memories (namespace, scope, user_id, created_at DESC);
--- INBOX-HANDLED-SCAN-1: the handled verdict on every inbox listing looks up
--- replies by in_reply_to and, for legacy asks, by thread_id. Without these
--- each lookup scanned the whole table (measured 2026-12-11: 55-90 ms apiece,
--- about two thirds of the owner's 320 ms listing).
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_in_reply_to
-    ON memories (namespace, scope, (metadata->>'in_reply_to'));
-CREATE INDEX IF NOT EXISTS idx_memories_ns_scope_thread
-    ON memories (namespace, scope, (metadata->>'thread_id'));
-CREATE INDEX IF NOT EXISTS idx_memories_search_text_trgm ON memories
-    USING gin (search_text gin_trgm_ops);
-CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories (expires_at)
-    WHERE expires_at IS NOT NULL;
 
 -- Principals: identity & access control
 CREATE TABLE IF NOT EXISTS principals (
@@ -707,19 +685,254 @@ END $$;
 
 
 ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupancy")
+MEMORIES_INDEX_LOCK = (87201401, 1)
+MEMORIES_INDEX_LOCK_WAIT_S = 600
+MEMORIES_INDEX_LOCK_POLL_S = 1
+_INDEX_CATALOG_SQL = """
+SELECT ic.relname,
+       i.indisvalid,
+       i.indisunique,
+       am.amname,
+       tc.relname AS table_name,
+       COALESCE(ic.reloptions, '{}'::text[]) AS reloptions,
+       pg_get_expr(i.indpred, i.indrelid, true) AS predicate,
+       (
+           SELECT jsonb_agg(j.obj ORDER BY j.ord)
+           FROM (
+               SELECT k.k AS ord,
+                      jsonb_build_object(
+                          'expr', pg_get_indexdef(i.indexrelid, k.k + 1, true),
+                          'opclass', opc.opcname,
+                          'opclass_schema', nsp.nspname,
+                          'indoption', i.indoption[k.k],
+                          'collation', CASE WHEN i.indcollation[k.k] = 0 THEN NULL ELSE col.collname END,
+                          'collation_schema', CASE WHEN i.indcollation[k.k] = 0 THEN NULL ELSE cn.nspname END
+                      ) AS obj
+               FROM generate_series(0, i.indnkeyatts - 1) AS k(k)
+               JOIN pg_opclass opc ON opc.oid = i.indclass[k.k]
+               JOIN pg_namespace nsp ON nsp.oid = opc.opcnamespace
+               LEFT JOIN pg_collation col ON col.oid = i.indcollation[k.k]
+               LEFT JOIN pg_namespace cn ON cn.oid = col.collnamespace
+           ) j
+       ) AS keys
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+JOIN pg_class tc ON tc.oid = i.indrelid
+JOIN pg_am am ON am.oid = ic.relam
+WHERE i.indrelid = 'public.memories'::regclass AND ic.relname = ANY($1::text[])
+"""
 
 
-async def role_mail_index_status(conn) -> dict[str, str]:
-    rows = await conn.fetch(
-        """
-        SELECT c.relname, i.indisvalid
-        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-        WHERE i.indrelid = 'public.memories'::regclass AND c.relname = ANY($1::text[])
-        """,
-        list(ROLE_MAIL_INDEXES),
+def memories_index_spec() -> list[dict]:
+    payload = json.loads(
+        files("server").joinpath("memories_indexes.json").read_text(encoding="utf-8")
     )
-    status = dict.fromkeys(ROLE_MAIL_INDEXES, "missing")
-    status.update((row["relname"], "valid" if row["indisvalid"] else "invalid") for row in rows)
+    return list(payload["indexes"])
+
+
+def memories_index_ddl() -> tuple[tuple[str, str], ...]:
+    return tuple((item["name"], item["create"]) for item in memories_index_spec())
+
+
+MEMORIES_INDEXES = tuple(name for name, _ in memories_index_ddl())
+
+
+def _spec_by_name() -> dict[str, dict]:
+    return {item["name"]: item for item in memories_index_spec()}
+
+
+def _key_shape(key) -> tuple:
+    if isinstance(key, str):
+        key = json.loads(key)
+    return (
+        key["expr"],
+        key["opclass"],
+        key["opclass_schema"],
+        int(key["indoption"]),
+        key.get("collation"),
+        key.get("collation_schema"),
+    )
+
+
+def _parse_keys(keys) -> list[tuple]:
+    if not keys:
+        return []
+    if isinstance(keys, str):
+        keys = json.loads(keys)
+    return [_key_shape(key) for key in keys]
+
+
+def _index_shape(amname, indisunique, table_name, keys, predicate, reloptions) -> tuple:
+    return (
+        amname,
+        bool(indisunique),
+        table_name,
+        _parse_keys(keys),
+        predicate,
+        tuple(sorted(reloptions or ())),
+    )
+
+
+def spec_index_shape(spec: dict) -> tuple:
+    return _index_shape(
+        spec["amname"], spec["indisunique"], spec["table"],
+        spec["keys"], spec.get("predicate"), spec.get("reloptions") or [],
+    )
+
+
+def live_index_shape(row) -> tuple:
+    return _index_shape(
+        row["amname"], row["indisunique"], row["table_name"],
+        row["keys"], row["predicate"], row["reloptions"],
+    )
+
+
+async def ensure_extensions(conn) -> None:
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+
+
+async def bootstrap_extensions(dsn: str | None = None) -> None:
+    """Plain connection: CREATE EXTENSION before any codec registration."""
+    conn = await asyncpg.connect(dsn=dsn or settings.dsn)
+    try:
+        await ensure_extensions(conn)
+    finally:
+        await conn.close()
+
+
+async def fetch_memories_index_catalog(conn, names: Sequence[str]) -> list:
+    """Pinned catalog read in a transaction that always rolls back."""
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        await conn.execute("SET LOCAL quote_all_identifiers = off")
+        await conn.execute("SET LOCAL search_path = pg_catalog, public")
+        return await conn.fetch(_INDEX_CATALOG_SQL, list(names))
+    finally:
+        await transaction.rollback()
+
+
+def _status_from_catalog(
+    names: Sequence[str], rows, expected: dict[str, dict] | None,
+) -> dict[str, str]:
+    status = dict.fromkeys(tuple(names), "missing")
+    for row in rows:
+        if not row["indisvalid"]:
+            status[row["relname"]] = "invalid"
+            continue
+        spec = (expected or {}).get(row["relname"])
+        if spec is None:
+            status[row["relname"]] = "valid"
+            continue
+        status[row["relname"]] = (
+            "valid" if live_index_shape(row) == spec_index_shape(spec) else "mismatch"
+        )
+    return status
+
+
+async def index_status(
+    names: Sequence[str], *, expected: dict[str, dict] | None = None, conn=None,
+) -> dict[str, str]:
+    """Structural catalog check. Optional `expected` per name; omit for presence/validity.
+
+    Uses `conn` when the operator already holds one. Otherwise acquires from
+    the existing pool — never a new physical connection, never the caller's.
+    """
+    names = tuple(names)
+    if not names:
+        return {}
+
+    async def _run(owned):
+        rows = await fetch_memories_index_catalog(owned, names)
+        return _status_from_catalog(names, rows, expected)
+
+    if conn is not None:
+        return await _run(conn)
+    pool = await get_pool()
+    async with pool.acquire() as owned:
+        return await _run(owned)
+
+
+async def role_mail_index_status(conn=None) -> dict[str, str]:
+    return await index_status(ROLE_MAIL_INDEXES, conn=conn)
+
+
+async def memories_index_status(conn=None) -> dict[str, str]:
+    return await index_status(MEMORIES_INDEXES, expected=_spec_by_name(), conn=conn)
+
+
+async def all_index_status(conn=None) -> tuple[dict[str, str], dict[str, str]]:
+    combined = await index_status(
+        (*ROLE_MAIL_INDEXES, *MEMORIES_INDEXES),
+        expected=_spec_by_name(),
+        conn=conn,
+    )
+    return (
+        {name: combined[name] for name in ROLE_MAIL_INDEXES},
+        {name: combined[name] for name in MEMORIES_INDEXES},
+    )
+
+
+class MemoriesIndexError(RuntimeError):
+    pass
+
+
+async def _acquire_memories_index_lock(
+    conn, *, wait_s: float = MEMORIES_INDEX_LOCK_WAIT_S, poll_s: float = MEMORIES_INDEX_LOCK_POLL_S,
+) -> None:
+    if conn.is_in_transaction():
+        raise MemoriesIndexError("memories index lock requires autocommit")
+    deadline = time.monotonic() + wait_s
+    while True:
+        if await conn.fetchval("SELECT pg_try_advisory_lock($1, $2)", *MEMORIES_INDEX_LOCK):
+            return
+        if time.monotonic() >= deadline:
+            raise MemoriesIndexError(
+                f"could not acquire memories index lock after {wait_s:.0f}s; another operator is running"
+            )
+        await asyncio.sleep(poll_s)
+
+
+async def apply_memories_indexes(conn) -> None:
+    """CREATE INDEX CONCURRENTLY from the packaged spec. Drop invalid/mismatch, retry once."""
+    if conn.is_in_transaction():
+        raise MemoriesIndexError("CREATE INDEX CONCURRENTLY cannot run in a transaction")
+    await _acquire_memories_index_lock(conn)
+    try:
+        for name, ddl in memories_index_ddl():
+            last_error = None
+            for _attempt in range(2):
+                state = (await memories_index_status(conn))[name]
+                if state == "valid":
+                    break
+                if state in ("invalid", "mismatch"):
+                    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+                try:
+                    await conn.execute(ddl)
+                except Exception as exc:
+                    last_error = exc
+                    continue
+                state = (await memories_index_status(conn))[name]
+                if state == "valid":
+                    break
+                last_error = MemoriesIndexError(f"{name} is {state}")
+            else:
+                raise MemoriesIndexError(
+                    f"memories index {name} is not valid after retry"
+                ) from last_error
+    finally:
+        await conn.fetchval("SELECT pg_advisory_unlock($1, $2)", *MEMORIES_INDEX_LOCK)
+
+
+async def verify_memories_indexes(conn) -> dict[str, str]:
+    """Startup: verify only. Never CREATE or DROP memories indexes."""
+    status = await memories_index_status(conn)
+    for name, state in status.items():
+        if state != "valid":
+            logger.warning(
+                "Memories index %s is %s; queries may sequential-scan", name, state,
+            )
     return status
 
 
@@ -801,6 +1014,7 @@ async def _log_role_mail_backlog(dsn: str) -> None:
 
 async def init_pool() -> asyncpg.Pool:
     global pool, _role_mail_backlog_task
+    await bootstrap_extensions()
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
         min_size=min(2, settings.db_pool_max_size),
@@ -827,10 +1041,15 @@ async def init_pool() -> asyncpg.Pool:
         await primary_pool.close()
         raise
     pool = primary_pool
-    async with primary_pool.acquire() as conn:
-        for name, status in (await role_mail_index_status(conn)).items():
-            if status != "valid":
-                logger.warning("Role mail index %s is %s; history queries may be slower", name, status)
+    role_status, mem_status = await all_index_status()
+    for name, state in mem_status.items():
+        if state != "valid":
+            logger.warning(
+                "Memories index %s is %s; queries may sequential-scan", name, state,
+            )
+    for name, state in role_status.items():
+        if state != "valid":
+            logger.warning("Role mail index %s is %s; history queries may be slower", name, state)
     try:
         from server.services.inbox_notify import start_listener
         await start_listener()
