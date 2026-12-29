@@ -541,6 +541,50 @@ def test_strict_parse_rejects_non_iso_z_and_bad_pid(tmp_path):
     assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
 
 
+def test_strict_json_rejects_nan_infinity_and_extra_keys(tmp_path):
+    fifo = str(tmp_path / "seat.fifo")
+    path = fifo + ".probe"
+    four = (
+        '{"result":"Same","probed_pid":4242,'
+        '"at":"2026-12-29T13:40:00Z","writer_pid":7}'
+    )
+    Path(path).write_text(four.replace('"Same"', "NaN"))
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    Path(path).write_text(four.replace('"Same"', "Infinity"))
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    Path(path).write_text(four.replace('"Same"', "-Infinity"))
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    extra = json.loads(four)
+    extra["extra"] = 1
+    Path(path).write_text(json.dumps(extra))
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    missing = json.loads(four)
+    del missing["writer_pid"]
+    Path(path).write_text(json.dumps(missing))
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    Path(path).write_text("[]")
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+
+
+def test_renderer_rejects_fifo_device_and_symlink_sidecar(tmp_path, monkeypatch):
+    import stat as statmod
+    fifo = str(tmp_path / "seat.fifo")
+    path = tmp_path / "seat.fifo.probe"
+    os.mkfifo(path)
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    path.unlink()
+    path.symlink_to("missing-target")
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    path.unlink()
+    _write_sidecar(str(path), "Same")
+
+    class Chr:
+        st_mode = statmod.S_IFCHR | 0o666
+
+    monkeypatch.setattr(iw.os, "fstat", lambda fd: Chr())
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+
+
 def test_symlinked_wake_dir_does_not_write(tmp_path, monkeypatch, capsys):
     real = tmp_path / "real"
     real.mkdir()
@@ -773,11 +817,13 @@ def test_not_armed_only_when_no_pid_was_probed(monkeypatch):
 
 
 def _reset_publisher(monkeypatch, fifo):
+    iw._close_probe_dirfd()
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
     monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
+    monkeypatch.setattr(iw, "_PROBE_DIRFD", -1)
     monkeypatch.setattr(iw, "PROBE_PUBLISH_EVERY", 60.0)
     iw._PROBE_PUBLISHER_STOP.clear()
 
@@ -1051,4 +1097,33 @@ def test_stalled_stderr_failed_replace_matches_5fba628_fifo_claim(
     open_now, claim_now = run_with_publisher(iw, with_reader("live.fifo"))
     assert abs(open_now - open_blob) < stall_s * 0.4
     assert abs(claim_now - claim_blob) < stall_s * 0.4
+
+
+def test_publisher_opens_wake_dir_once(tmp_path, monkeypatch):
+    fifo = str(tmp_path / "seat.fifo")
+    _reset_publisher(monkeypatch, fifo)
+    dir_opens = []
+    real_open = os.open
+
+    def tracking(path, flags=0, mode=0o777, dir_fd=None, **k):
+        if isinstance(flags, int) and flags & os.O_DIRECTORY:
+            dir_opens.append(path)
+        if dir_fd is not None:
+            return real_open(path, flags, mode, dir_fd=dir_fd, **k)
+        return real_open(path, flags, mode, **k)
+
+    monkeypatch.setattr(iw.os, "open", tracking)
+    identity.LAST_PROBE = UNKNOWN
+    identity.LAST_PROBE_PID = 7
+    iw._record_probe(None)
+    iw._ensure_probe_publisher()
+    deadline = time.monotonic() + 2
+    while iw._PROBE_DIRFD < 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    iw._PROBE_WRITTEN = None
+    iw._publish_probe_if_changed()
+    iw._PROBE_WRITTEN = None
+    iw._publish_probe_if_changed()
+    iw._flush_probe_publisher()
+    assert len(dir_opens) == 1
 

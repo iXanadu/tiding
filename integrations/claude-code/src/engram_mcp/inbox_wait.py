@@ -30,6 +30,7 @@ import ipaddress
 import os
 import json
 import re
+import stat
 import shlex
 import signal
 import sys
@@ -1541,6 +1542,7 @@ def _seat_wake_opener(path: str, flags: int) -> int:
 # Latest probe for the watched process. Decision paths only assign
 # ``_PROBE_MEASUREMENT``; a daemon thread publishes ``<fifo>.probe``.
 _PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed")
+_PROBE_SIDECAR_KEYS = frozenset({"result", "probed_pid", "at", "writer_pid"})
 _PROBE_AT_FMT = "%Y-%m-%dT%H:%M:%SZ"
 _PROBE_AT_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _PROBE_SIDECAR_MAX = 4096
@@ -1552,6 +1554,7 @@ _PROBE_WRITTEN = None
 _PROBE_PUBLISHER = None
 _PROBE_PUBLISHER_STOP = threading.Event()
 _PROBE_PUBLISH_DISABLED = False
+_PROBE_DIRFD = -1
 
 
 def _probe_sidecar_path(fifo: str | None = None) -> str | None:
@@ -1596,16 +1599,51 @@ def _write_fully(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
+def _probe_dir_parts(fifo: str | None = None) -> tuple[str, str] | None:
+    path = _probe_sidecar_path(fifo)
+    if not path:
+        return None
+    directory, name = os.path.split(path)
+    if not directory:
+        directory = "."
+    return directory, name
+
+
+def _open_probe_dirfd() -> None:
+    global _PROBE_DIRFD
+    if _PROBE_DIRFD >= 0:
+        return
+    parts = _probe_dir_parts()
+    if not parts:
+        return
+    _PROBE_DIRFD = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _close_probe_dirfd() -> None:
+    global _PROBE_DIRFD
+    if _PROBE_DIRFD < 0:
+        return
+    to_close = _PROBE_DIRFD
+    _PROBE_DIRFD = -1
+    with suppress(Exception):
+        os.close(to_close)
+
+
 def _write_probe_sidecar(measurement: tuple) -> bool:
     """Publish one measurement via dir_fd open/replace. Never raises. Silent on failure."""
-    dirfd = -1
+    owned = False
+    dirfd = _PROBE_DIRFD
     tfd = -1
     tmp_name = None
     created = False
     try:
-        path = _probe_sidecar_path()
-        if not path:
+        parts = _probe_dir_parts()
+        if not parts:
             return True
+        directory, name = parts
+        if dirfd < 0:
+            dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            owned = True
         result, probed_pid, at, writer_pid = measurement
         payload = json.dumps(
             {
@@ -1616,10 +1654,6 @@ def _write_probe_sidecar(measurement: tuple) -> bool:
             },
             separators=(",", ":"),
         ) + "\n"
-        directory, name = os.path.split(path)
-        if not directory:
-            directory = "."
-        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         tmp_name = f".{name}.tmp{os.getpid()}.{time.time_ns()}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
         tfd = os.open(tmp_name, flags, 0o600, dir_fd=dirfd)
@@ -1642,7 +1676,7 @@ def _write_probe_sidecar(measurement: tuple) -> bool:
                 os.unlink(tmp_name, dir_fd=dirfd)
         return False
     finally:
-        if dirfd >= 0:
+        if owned and dirfd >= 0:
             to_close = dirfd
             dirfd = -1
             with suppress(Exception):
@@ -1662,9 +1696,13 @@ def _publish_probe_if_changed() -> None:
 
 
 def _probe_publisher_loop() -> None:
-    while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
+    try:
+        _open_probe_dirfd()
+        while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
+            _publish_probe_if_changed()
         _publish_probe_if_changed()
-    _publish_probe_if_changed()
+    finally:
+        _close_probe_dirfd()
 
 
 def _ensure_probe_publisher() -> None:
@@ -1723,8 +1761,14 @@ def _valid_probe_at(at) -> _dt.datetime | None:
     return stamp
 
 
+def _reject_probe_json_constant(value):
+    raise ValueError(value)
+
+
 def _validated_probe_sidecar(data: dict):
     """Return (result, probed_pid, stamp, writer_pid) or None if unreadable."""
+    if type(data) is not dict or set(data) != _PROBE_SIDECAR_KEYS:
+        return None
     result = data["result"]
     at = data["at"]
     probed = data["probed_pid"]
@@ -1748,15 +1792,23 @@ def watcher_probe_status_line(
     fifo: str | None, *, now: _dt.datetime | None = None,
 ) -> str:
     """Harness-neutral ``memory_status`` line: measured result, pids, and time."""
+    dirfd = -1
+    fd = -1
     try:
-        path = _probe_sidecar_path(fifo)
-        if not path:
+        parts = _probe_dir_parts(fifo)
+        if not parts:
             return "  watcher probe: not reported"
-        with open(path, "rb", opener=_seat_wake_opener) as fh:
-            raw = fh.read(_PROBE_SIDECAR_MAX + 1)
+        directory, name = parts
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "  watcher probe: unreadable"
+        raw = os.read(fd, _PROBE_SIDECAR_MAX + 1)
         if len(raw) > _PROBE_SIDECAR_MAX:
             return "  watcher probe: unreadable"
-        parsed = _validated_probe_sidecar(json.loads(raw.decode("utf-8")))
+        parsed = _validated_probe_sidecar(
+            json.loads(raw.decode("utf-8"), parse_constant=_reject_probe_json_constant),
+        )
         if parsed is None:
             return "  watcher probe: unreadable"
         result, probed, stamp, writer = parsed
@@ -1780,6 +1832,17 @@ def watcher_probe_status_line(
         return "  watcher probe: not reported"
     except Exception:
         return "  watcher probe: unreadable"
+    finally:
+        if fd >= 0:
+            to_close = fd
+            fd = -1
+            with suppress(Exception):
+                os.close(to_close)
+        if dirfd >= 0:
+            to_close = dirfd
+            dirfd = -1
+            with suppress(Exception):
+                os.close(to_close)
 
 
 class _WatchClaimState:
