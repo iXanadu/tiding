@@ -2335,9 +2335,7 @@ async def presence_update(
         # corpses, not rivals. Read them here so the collision check below
         # cannot count a restarted session's dead predecessor as a second live
         # session — the false positive that fired on EVERY restart.
-        if seat_row is not None:
-            from server.request_logging import report_observed_seat
-            report_observed_seat(identity, metadata=seat_row["metadata"])
+        staged_md = seat_row["metadata"] if seat_row is not None else None
         superseded = _superseded_from_seat(seat_row["metadata"] if seat_row else None)
         # Merge this beat into the pruned nonce map. Legacy clients (no nonce)
         # don't participate in collision tracking but keep normal presence.
@@ -2483,6 +2481,9 @@ async def presence_update(
                 PRESENCE_NAMESPACE, key, value, PRESENCE_SCOPE, project,
                 embedding, value, json.dumps(metadata),
             )
+    if staged_md is not None:
+        from server.request_logging import report_observed_seat
+        report_observed_seat(identity, metadata=staged_md)
     if len(sessions) > 1 and identity not in SEAT_EXEMPT_IDENTITIES:
         providers = sorted({(i.get("provider") or "unknown") for i in sessions.values()})
         return {"live_sessions": len(sessions), "providers": providers}
@@ -2583,9 +2584,10 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
             canonical_project(project) if settings.inbox_authz_mode != "off" else project,
             f"seat/{identity}",
         )
-        if seat_row is not None:
-            from server.request_logging import report_observed_seat
-            report_observed_seat(identity, metadata=seat_row["metadata"])
+        staged_md = seat_row["metadata"] if seat_row is not None else None
+    if staged_md is not None:
+        from server.request_logging import report_observed_seat
+        report_observed_seat(identity, metadata=staged_md)
     return True
 
 
@@ -2621,95 +2623,91 @@ async def presence_farewell(identity: str, project: str,
     now = datetime.now(timezone.utc)
     pool = await get_pool()
     checking = bool(authz and authz.checking)
-    admin = bool(authz and authz.admin)
-    authz_name = (authz.name if authz else None) or ""
-    canon = canonical_project(project)
+    staged = None
+    updated = "UPDATE 0"
     async with pool.acquire() as conn, (conn.transaction() if checking else contextlib.nullcontext()):
         if checking:
             await lock_names(conn, "seat", [identity])
-        # Grant + farewell in one statement: UPDATE … FROM the seat row …
-        # RETURNING the claimant. No separate read.
-        row = await conn.fetchrow(
+        seat_row = await conn.fetchrow(
             """
-            WITH seat AS (
-                SELECT metadata
-                FROM memories
-                WHERE namespace = $1 AND scope = $2 AND key = $3
-                  AND project = ANY($4::text[])
-                ORDER BY (project = $5) DESC
-                LIMIT 1
-            ),
-            upd AS (
-                UPDATE memories p
-                SET metadata = CASE
-                    WHEN COALESCE(
-                        $6::text,
-                        CASE WHEN (
-                            SELECT count(*) FROM jsonb_each(
-                                COALESCE(p.metadata->'sessions', '{}'::jsonb)
-                            )
-                        ) = 1
-                        THEN (SELECT key FROM jsonb_each(
-                            COALESCE(p.metadata->'sessions', '{}'::jsonb)
-                        ) LIMIT 1) END
-                    ) IS NOT NULL
-                    THEN COALESCE(p.metadata, '{}'::jsonb) || jsonb_build_object(
-                        'farewell_at', $7::text,
-                        'farewell_nonce', COALESCE(
-                            $6::text,
-                            (SELECT key FROM jsonb_each(
-                                COALESCE(p.metadata->'sessions', '{}'::jsonb)
-                            ) LIMIT 1)
-                        )
-                    )
-                    ELSE (COALESCE(p.metadata, '{}'::jsonb) - 'farewell_nonce')
-                         || jsonb_build_object('farewell_at', $7::text)
-                    END
-                FROM (SELECT 1) AS _
-                WHERE p.namespace = $1 AND p.scope = $8 AND p.user_id = $9
-                  AND p.key = $10
-                  AND (
-                    NOT EXISTS (SELECT 1 FROM seat)
-                    OR EXISTS (
-                        SELECT 1 FROM seat s
-                        WHERE (
-                            NULLIF(s.metadata->>'session_nonce', '') IS NULL
-                            OR $6::text IS NULL
-                            OR s.metadata->>'session_nonce' = $6::text
-                        )
-                        AND (
-                            NOT $11::boolean OR $12::boolean
-                            OR s.metadata->>'claimant_principal' = $13::text
-                        )
-                    )
-                  )
-                RETURNING (
-                    SELECT s.metadata->>'claimant_principal_id' FROM seat s
-                ) AS claimant_id
-            )
-            SELECT claimant_id, 'updated'::text AS kind FROM upd
-            UNION ALL
-            SELECT NULL::text, 'authz'::text
-            FROM seat s
-            WHERE $11::boolean AND NOT $12::boolean
-              AND s.metadata->>'claimant_principal' IS DISTINCT FROM $13::text
-              AND NOT EXISTS (SELECT 1 FROM upd)
-            LIMIT 1
+            SELECT metadata FROM memories
+            WHERE namespace = $1 AND scope = $2 AND project = $3 AND key = $4
             """,
-            INBOX_NAMESPACE, SEAT_SCOPE, f"seat/{identity}",
-            [canon, project], canon,
-            reported, now.isoformat(),
-            PRESENCE_SCOPE, project, f"presence/{identity}",
-            checking, admin, authz_name,
+            INBOX_NAMESPACE, SEAT_SCOPE, canonical_project(project), f"seat/{identity}",
         )
-    if row is None:
-        return False
-    if row["kind"] == "authz":
-        authz.refuse("seat_claimant_required", identity, site="farewell.claimant")
-    if row["claimant_id"]:
+        if seat_row is None:
+            seat_row = await conn.fetchrow(
+                """
+                SELECT metadata FROM memories
+                WHERE namespace = $1 AND scope = $2 AND project = $3 AND key = $4
+                """,
+                INBOX_NAMESPACE, SEAT_SCOPE, project, f"seat/{identity}",
+            )
+        if authz and authz.checking and not authz.admin:
+            smd = seat_row["metadata"] if seat_row else None
+            if isinstance(smd, str):
+                smd = json.loads(smd)
+            owner = (smd or {}).get("claimant_principal")
+            if not authz.name or owner != authz.name:
+                authz.refuse("seat_claimant_required", identity, site="farewell.claimant")
+        presence = await conn.fetchrow(
+            """
+            SELECT metadata FROM memories
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3 AND key = $4
+            """,
+            PRESENCE_NAMESPACE, PRESENCE_SCOPE, project, f"presence/{identity}",
+        )
+        if presence is None:
+            return False
+        pmd = presence["metadata"] or {}
+        if isinstance(pmd, str):
+            pmd = json.loads(pmd)
+        if not reported:
+            sessions = pmd.get("sessions") or {}
+            if isinstance(sessions, dict) and len(sessions) == 1:
+                reported = next(iter(sessions))
+        effective_nonce = reported
+        smd = seat_row["metadata"] if seat_row else None
+        if isinstance(smd, str):
+            smd = json.loads(smd)
+        seat_nonce = ((smd or {}).get("session_nonce") or "").strip() or None
+        if seat_nonce and effective_nonce and seat_nonce != effective_nonce:
+            return False
+        # Merge only the farewell keys. Never write back the blob we read —
+        # a heartbeat can update `sessions`/`last_seen` between the occupant
+        # check and this UPDATE (SEND-ADVISORY-STALE-1 F1).
+        if effective_nonce:
+            updated = await conn.execute(
+                """
+                UPDATE memories
+                SET metadata = COALESCE(metadata, '{}'::jsonb)
+                    || jsonb_build_object(
+                           'farewell_at', $1::text,
+                           'farewell_nonce', $2::text)
+                WHERE namespace = $3 AND scope = $4 AND user_id = $5 AND key = $6
+                """,
+                now.isoformat(), effective_nonce,
+                PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
+                f"presence/{identity}",
+            )
+        else:
+            updated = await conn.execute(
+                """
+                UPDATE memories
+                SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'farewell_nonce')
+                    || jsonb_build_object('farewell_at', $1::text)
+                WHERE namespace = $2 AND scope = $3 AND user_id = $4 AND key = $5
+                """,
+                now.isoformat(),
+                PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
+                f"presence/{identity}",
+            )
+        if updated != "UPDATE 0" and seat_row is not None:
+            staged = (identity, (smd or {}).get("claimant_principal_id"))
+    if staged:
         from server.request_logging import report_observed_seat
-        report_observed_seat(identity, row["claimant_id"])
-    return row["kind"] == "updated"
+        report_observed_seat(*staged)
+    return updated != "UPDATE 0"
 
 
 def _watcher_state(md: dict, now: datetime) -> tuple[bool | None, datetime | None]:

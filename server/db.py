@@ -11,8 +11,24 @@ from server.config import settings
 logger = logging.getLogger(__name__)
 
 pool: asyncpg.Pool | None = None
+request_log_writer_pool: asyncpg.Pool | None = None
 _role_mail_backlog_task: asyncio.Task[None] | None = None
 _request_log_evidence_columns = False
+REQUEST_LOG_INDEX_NAMES = ("idx_request_log_machine", "idx_request_log_public")
+REQUEST_LOG_INDEX_SQL = {
+    "idx_request_log_machine":
+        "CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at)",
+    "idx_request_log_public":
+        "CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at)",
+}
+REQUEST_LOG_WRITER_SERVER_SETTINGS = {
+    "statement_timeout": "5s",
+    "idle_in_transaction_session_timeout": "5s",
+}
+_REQUEST_LOG_INDEX_RE = re.compile(
+    r"\nCREATE INDEX IF NOT EXISTS idx_request_log_(?:machine|public)[^;]+;",
+    re.IGNORECASE,
+)
 
 REQUEST_LOG_EVIDENCE_COLUMNS = (
     "seat_source",
@@ -51,6 +67,50 @@ async def request_log_evidence_columns_exist(conn) -> bool:
 def strip_request_log_alters(sql: str) -> str:
     """Drop request_log ADD COLUMN statements from the broad migrate block."""
     return _REQUEST_LOG_ALTER_RE.sub("", sql)
+
+
+def strip_request_log_indexes(sql: str) -> str:
+    """Drop request_log machine/public index creates from the migrate block."""
+    return _REQUEST_LOG_INDEX_RE.sub("", sql)
+
+
+async def request_log_index_names(conn, names: tuple[str, ...] | list[str] | None = None) -> set[str]:
+    """Existing request_log indexes via pg_class/pg_index — no relation lock."""
+    wanted = list(names or REQUEST_LOG_INDEX_NAMES)
+    rows = await conn.fetch(
+        """
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])
+        """,
+        wanted,
+    )
+    return {r["relname"] for r in rows}
+
+
+async def ensure_request_log_indexes(target_pool) -> None:
+    """Create missing request_log indexes behind lock_timeout 2s.
+
+    Skip entirely when pg_class already lists them so startup takes no lock.
+    """
+    try:
+        async with target_pool.acquire() as conn:
+            existing = await request_log_index_names(conn)
+            needed = [n for n in REQUEST_LOG_INDEX_NAMES if n not in existing]
+            if not needed:
+                return
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '2s'")
+                for name in needed:
+                    await conn.execute(REQUEST_LOG_INDEX_SQL[name])
+    except asyncpg.LockNotAvailableError:
+        logger.warning(
+            "request_log index create skipped (lock timeout); retry next boot"
+        )
+    except Exception:
+        logger.exception("request_log index create failed; retry next boot")
 
 
 async def ensure_request_log_evidence_columns(target_pool) -> bool:
@@ -881,13 +941,14 @@ async def _log_role_mail_backlog(dsn: str) -> None:
 
 
 async def init_pool() -> asyncpg.Pool:
-    global pool, _role_mail_backlog_task
+    global pool, request_log_writer_pool, _role_mail_backlog_task
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
         min_size=min(2, settings.db_pool_max_size),
         max_size=settings.db_pool_max_size,
         init=_init_connection,
     )
+    writer_pool = None
     try:
         async with primary_pool.acquire() as probe:
             existing_rl = await request_log_column_names(probe)
@@ -896,8 +957,17 @@ async def init_pool() -> asyncpg.Pool:
             migrate = _render_migrate_sql()
             if REQUEST_LOG_LEGACY_ALTER_COLUMNS <= existing_rl:
                 migrate = strip_request_log_alters(migrate)
+            # Index creates lock; skip here (pg_class check + lock_timeout 2s).
+            migrate = strip_request_log_indexes(migrate)
             await conn.execute(migrate)
         await ensure_request_log_evidence_columns(primary_pool)
+        await ensure_request_log_indexes(primary_pool)
+        writer_pool = await asyncpg.create_pool(
+            dsn=settings.dsn,
+            min_size=1,
+            max_size=1,
+            server_settings=REQUEST_LOG_WRITER_SERVER_SETTINGS,
+        )
         try:
             async with primary_pool.acquire() as conn, conn.transaction():
                 await conn.execute("SET LOCAL lock_timeout = '250ms'")
@@ -911,9 +981,12 @@ async def init_pool() -> asyncpg.Pool:
                 cleared, deferred,
             )
     except BaseException:
+        if writer_pool is not None:
+            await writer_pool.close()
         await primary_pool.close()
         raise
     pool = primary_pool
+    request_log_writer_pool = writer_pool
     async with primary_pool.acquire() as conn:
         for name, status in (await role_mail_index_status(conn)).items():
             if status != "valid":
@@ -967,7 +1040,7 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 
 async def close_pool() -> None:
-    global pool, _role_mail_backlog_task
+    global pool, request_log_writer_pool, _role_mail_backlog_task
     from server.services.inbox_notify import stop_listener
     await stop_listener(reconnect=False)
     if _role_mail_backlog_task is not None:
@@ -975,6 +1048,9 @@ async def close_pool() -> None:
         with suppress(asyncio.CancelledError):
             await _role_mail_backlog_task
         _role_mail_backlog_task = None
+    if request_log_writer_pool:
+        await request_log_writer_pool.close()
+        request_log_writer_pool = None
     if pool:
         await pool.close()
         pool = None
@@ -989,6 +1065,21 @@ async def get_pool() -> asyncpg.Pool | StandbyPool:
     if pool is None:
         raise RuntimeError("Database pool not initialized")
     return pool
+
+
+async def get_request_log_writer_pool() -> asyncpg.Pool | StandbyPool:
+    """Dedicated pool of 1 for request_log INSERT (one autocommit exchange)."""
+    global request_log_writer_pool
+    if settings.standby_mode:
+        return await get_pool()
+    if request_log_writer_pool is None:
+        request_log_writer_pool = await asyncpg.create_pool(
+            dsn=settings.dsn,
+            min_size=1,
+            max_size=1,
+            server_settings=REQUEST_LOG_WRITER_SERVER_SETTINGS,
+        )
+    return request_log_writer_pool
 
 
 @contextmanager

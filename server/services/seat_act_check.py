@@ -29,9 +29,10 @@ WATCH_AND_PRESENCE_PATHS = (
 )
 
 SYSTEM_SENDER = "system:seat-act-check"
-# request_log inserts run as SET LOCAL statement_timeout = '5s' plus INSERT
-# in one transaction, so no writer lives longer than SCAN_OVERLAP_SECONDS.
-# The frontier is the (created_at, id) of the last row actually read.
+# request_log inserts are one autocommit exchange on a dedicated writer
+# whose statement_timeout and idle_in_transaction_session_timeout are 5s.
+# Two scan arms: a forward frontier that only moves forward, and a replay
+# arm over a window that stays fixed until both arms drain.
 SCAN_LAG_SECONDS = 120
 SCAN_OVERLAP_SECONDS = 600
 PAGE_SIZE = 1000
@@ -104,6 +105,11 @@ _pending: SeatActCheckResult | None = None
 _next_batch: SeatActCheckResult | None = None
 _cursor: tuple[datetime, int] | None = None
 _seed_at: datetime | None = None
+_window_end: datetime | None = None
+_replay_start: datetime | None = None
+_replay_cursor: tuple[datetime, int] | None = None
+_forward_drained: bool = False
+_replay_drained: bool = False
 _seen_ids: dict[int, datetime] = {}
 _batch_seq = 0
 _clock_override: datetime | None = None
@@ -135,6 +141,8 @@ def health_snapshot() -> dict:
 def reset_health() -> None:
     """Test helper — process-global counters otherwise leak across cases."""
     global _pending, _next_batch, _cursor, _seed_at, _batch_seq, _clock_override
+    global _window_end, _replay_start, _replay_cursor
+    global _forward_drained, _replay_drained
     _health["last_run_at"] = None
     _health["last_hits"] = 0
     _health["total_hits"] = 0
@@ -145,6 +153,11 @@ def reset_health() -> None:
     _next_batch = None
     _cursor = None
     _seed_at = None
+    _window_end = None
+    _replay_start = None
+    _replay_cursor = None
+    _forward_drained = False
+    _replay_drained = False
     _clock_override = None
     _seen_ids.clear()
     _batch_seq = 0
@@ -152,9 +165,15 @@ def reset_health() -> None:
 
 def seed_frontier(when: datetime | None = None) -> None:
     """Process-start cursor: rows created before this instant are not scanned."""
-    global _cursor, _seed_at
+    global _cursor, _seed_at, _window_end, _replay_start, _replay_cursor
+    global _forward_drained, _replay_drained
     _seed_at = when or _clock()
     _cursor = (_seed_at, 0)
+    _window_end = None
+    _replay_start = None
+    _replay_cursor = None
+    _forward_drained = False
+    _replay_drained = False
 
 
 def pending_batch() -> SeatActCheckResult | None:
@@ -205,6 +224,71 @@ def _hit_from_row(row) -> SeatActHit:
     )
 
 
+def _ingest_rows(result: SeatActCheckResult, rows, seen: set[int], page_size: int) -> None:
+    result.scanned += len(rows)
+    if rows:
+        result.last_id = rows[-1]["id"]
+        result.last_created_at = rows[-1]["created_at"]
+        result.observed.extend((row["id"], row["created_at"]) for row in rows)
+    result.drained = len(rows) < page_size
+    for row in rows:
+        if row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        kind = _classify(row)
+        if kind == "hit":
+            result.hits.append(_hit_from_row(row))
+        elif kind == "header_only":
+            result.header_only += 1
+        elif kind == "no_seat":
+            result.no_seat += 1
+        elif kind == "same_principal":
+            result.same_principal += 1
+        elif kind == "missing_evidence":
+            result.missing_evidence += 1
+    result.hit_count = len(result.hits)
+
+
+async def _fetch_arm_page(
+    conn,
+    *,
+    window_end: datetime,
+    lower_bound: datetime | None,
+    cursor_at: datetime,
+    cursor_id: int,
+    seen_ids: set[int],
+    page_size: int,
+):
+    """One page. lower_bound None = forward (exclusive frontier). Else replay
+    with created_at >= lower_bound (inclusive equality)."""
+    skip = list(seen_ids)
+    return await conn.fetch(
+        """
+        SELECT id, created_at, path, principal, seat, status,
+               seat_source, seat_claimant_principal_id, actor_principal_id,
+               actor_is_admin
+        FROM request_log
+        WHERE created_at < $2
+          AND path = ANY($5::text[])
+          AND NOT (id = ANY($4::bigint[]))
+          AND (
+            created_at > $3
+            OR (created_at = $3 AND id > $6)
+          )
+          AND ($1::timestamptz IS NULL OR created_at >= $1)
+        ORDER BY created_at, id
+        LIMIT $7
+        """,
+        lower_bound,
+        window_end,
+        cursor_at,
+        skip,
+        list(WATCH_AND_PRESENCE_PATHS),
+        cursor_id,
+        page_size,
+    )
+
+
 async def check_cross_principal_seat_acts(
     conn,
     *,
@@ -214,63 +298,49 @@ async def check_cross_principal_seat_acts(
     cursor_id: int,
     seen_ids: set[int] | None = None,
     page_size: int | None = None,
+    replay_cursor_at: datetime | None = None,
+    replay_cursor_id: int = 0,
+    arm: str = "both",
 ) -> SeatActCheckResult:
     """Compare logged actor vs logged claimant. No join to live seat rows.
 
-    Assumption: the request_log insert is SET LOCAL statement_timeout plus
-    INSERT in one transaction, so no writer lives longer than
-    SCAN_OVERLAP_SECONDS. Resume from the last (created_at, id) read.
+    Two independent arms, both deduped on id against the seen set:
+    forward from (cursor_at, cursor_id), replay with created_at >= overlap
+    from its own page cursor. SCAN_OVERLAP_SECONDS sizes the replay window.
     """
-    result = SeatActCheckResult(window_end=window_end)
+    result = SeatActCheckResult(window_end=window_end, drained=True)
     if page_size is None:
         page_size = PAGE_SIZE
-    skip = list(seen_ids or ())
-    rows = await conn.fetch(
-        """
-        SELECT id, created_at, path, principal, seat, status,
-               seat_source, seat_claimant_principal_id, actor_principal_id,
-               actor_is_admin
-        FROM request_log
-        WHERE created_at >= $1
-          AND created_at < $2
-          AND path = ANY($5::text[])
-          AND (
-            created_at > $3
-            OR (created_at = $3 AND id > $6)
-            OR (created_at < $3 AND NOT (id = ANY($4::bigint[])))
-          )
-        ORDER BY created_at, id
-        LIMIT $7
-        """,
-        overlap_start,
-        window_end,
-        cursor_at,
-        skip,
-        list(WATCH_AND_PRESENCE_PATHS),
-        cursor_id,
-        page_size,
-    )
-    result.scanned = len(rows)
-    if rows:
-        result.last_id = rows[-1]["id"]
-        result.last_created_at = rows[-1]["created_at"]
-        result.observed = [(row["id"], row["created_at"]) for row in rows]
-    result.drained = len(rows) < page_size
-    hits: list[SeatActHit] = []
-    for row in rows:
-        kind = _classify(row)
-        if kind == "hit":
-            hits.append(_hit_from_row(row))
-        elif kind == "header_only":
-            result.header_only += 1
-        elif kind == "no_seat":
-            result.no_seat += 1
-        elif kind == "same_principal":
-            result.same_principal += 1
-        elif kind == "missing_evidence":
-            result.missing_evidence += 1
-    result.hits = hits
-    result.hit_count = len(hits)
+    seen = set(seen_ids or ())
+    _ = SCAN_OVERLAP_SECONDS  # window sizing lives with the caller
+    if arm in ("forward", "both"):
+        rows = await _fetch_arm_page(
+            conn, window_end=window_end, lower_bound=None,
+            cursor_at=cursor_at, cursor_id=cursor_id,
+            seen_ids=seen, page_size=page_size,
+        )
+        _ingest_rows(result, rows, seen, page_size)
+    if arm in ("replay", "both"):
+        r_at = replay_cursor_at if replay_cursor_at is not None else overlap_start
+        rows = await _fetch_arm_page(
+            conn, window_end=window_end, lower_bound=overlap_start,
+            cursor_at=r_at, cursor_id=replay_cursor_id,
+            seen_ids=seen, page_size=page_size,
+        )
+        replay = SeatActCheckResult(window_end=window_end)
+        _ingest_rows(replay, rows, seen, page_size)
+        result.scanned += replay.scanned
+        result.no_seat += replay.no_seat
+        result.header_only += replay.header_only
+        result.same_principal += replay.same_principal
+        result.missing_evidence += replay.missing_evidence
+        result.hits.extend(replay.hits)
+        result.observed.extend(replay.observed)
+        result.hit_count = len(result.hits)
+        result.drained = result.drained and replay.drained
+        if replay.last_created_at is not None and arm == "replay":
+            result.last_id = replay.last_id
+            result.last_created_at = replay.last_created_at
     return result
 
 
@@ -391,52 +461,78 @@ async def _with_scan_connection(handler):
             return await handler(conn)
 
 
-async def _scan_pages(
+def _merge_chunk(combined: SeatActCheckResult, chunk: SeatActCheckResult) -> None:
+    combined.scanned += chunk.scanned
+    combined.no_seat += chunk.no_seat
+    combined.header_only += chunk.header_only
+    combined.same_principal += chunk.same_principal
+    combined.missing_evidence += chunk.missing_evidence
+    combined.hits.extend(chunk.hits)
+    combined.observed.extend(chunk.observed)
+    combined.hit_count = len(combined.hits)
+
+
+async def _scan_arm_pages(
+    *,
     window_end: datetime,
     overlap_start: datetime,
     cursor_at: datetime,
     cursor_id: int,
-) -> SeatActCheckResult:
+    arm: str,
+    max_pages: int,
+    seen: set[int],
+) -> tuple[SeatActCheckResult, int]:
     combined = SeatActCheckResult(window_end=window_end, drained=True)
-    seen = set(_seen_ids)
-    page_cursor_at, page_cursor_id = cursor_at, cursor_id
+    if max_pages <= 0:
+        combined.drained = False
+        return combined, 0
+    page_at, page_id = cursor_at, cursor_id
+    pages_used = 0
+    replay_at = cursor_at if arm == "replay" else overlap_start
+    replay_id = cursor_id if arm == "replay" else 0
 
-    async def page(conn):
-        return await check_cross_principal_seat_acts(
-            conn,
-            window_end=window_end,
-            overlap_start=overlap_start,
-            cursor_at=page_cursor_at,
-            cursor_id=page_cursor_id,
-            seen_ids=seen,
-        )
+    for _ in range(max_pages):
+        async def page(conn, _at=page_at, _id=page_id, _r_at=replay_at, _r_id=replay_id):
+            return await check_cross_principal_seat_acts(
+                conn,
+                window_end=window_end,
+                overlap_start=overlap_start,
+                cursor_at=_at,
+                cursor_id=_id,
+                seen_ids=seen,
+                replay_cursor_at=_r_at,
+                replay_cursor_id=_r_id,
+                arm=arm,
+            )
 
-    for _ in range(MAX_PAGES_PER_TICK):
         chunk = await _with_scan_connection(page)
-        combined.scanned += chunk.scanned
-        combined.no_seat += chunk.no_seat
-        combined.header_only += chunk.header_only
-        combined.same_principal += chunk.same_principal
-        combined.missing_evidence += chunk.missing_evidence
-        combined.hits.extend(chunk.hits)
-        combined.observed.extend(chunk.observed)
-        if chunk.scanned == 0:
+        pages_used += 1
+        _merge_chunk(combined, chunk)
+        for row_id, created_at in chunk.observed:
+            seen.add(row_id)
+            _seen_ids[row_id] = created_at
+        if chunk.scanned == 0 or chunk.scanned < PAGE_SIZE:
             combined.drained = True
-            break
-        combined.last_id = chunk.last_id
-        combined.last_created_at = chunk.last_created_at
-        page_cursor_at = chunk.last_created_at
-        page_cursor_id = chunk.last_id
-        if chunk.scanned < PAGE_SIZE:
-            combined.drained = True
+            if chunk.last_created_at is not None:
+                combined.last_id = chunk.last_id
+                combined.last_created_at = chunk.last_created_at
             break
         combined.drained = False
-    combined.hit_count = len(combined.hits)
-    return combined
+        combined.last_id = chunk.last_id
+        combined.last_created_at = chunk.last_created_at
+        if arm == "forward":
+            page_at = chunk.last_created_at
+            page_id = chunk.last_id
+        else:
+            replay_at = chunk.last_created_at
+            replay_id = chunk.last_id
+    return combined, pages_used
 
 
 async def apply_seat_act_check() -> SeatActCheckResult:
     global _pending, _next_batch, _cursor, _seed_at
+    global _window_end, _replay_start, _replay_cursor
+    global _forward_drained, _replay_drained
     if not request_log_evidence_columns_ready():
         return SeatActCheckResult()
     if _pending is not None:
@@ -448,21 +544,61 @@ async def apply_seat_act_check() -> SeatActCheckResult:
     now = _clock()
     if _cursor is None:
         seed_frontier(now)
-    window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
+    if _window_end is None:
+        _window_end = now - timedelta(seconds=SCAN_LAG_SECONDS)
+        cursor_at, _cid = _cursor
+        overlap_start = cursor_at - timedelta(seconds=SCAN_OVERLAP_SECONDS)
+        if _seed_at is not None and overlap_start < _seed_at:
+            overlap_start = _seed_at
+        _replay_start = overlap_start
+        _replay_cursor = (_replay_start, 0)
+        _forward_drained = False
+        _replay_drained = False
+    window_end = _window_end
     cursor_at, cursor_id = _cursor
-    overlap_start = cursor_at - timedelta(seconds=SCAN_OVERLAP_SECONDS)
-    if _seed_at is not None and overlap_start < _seed_at:
-        overlap_start = _seed_at
+    overlap_start = _replay_start
+    replay_at, replay_id = _replay_cursor
     stale = [i for i, ts in _seen_ids.items() if ts < overlap_start]
     for i in stale:
         del _seen_ids[i]
-    result = await _scan_pages(window_end, overlap_start, cursor_at, cursor_id)
-    for row_id, created_at in result.observed:
-        _seen_ids[row_id] = created_at
+    seen = set(_seen_ids)
+    remaining = MAX_PAGES_PER_TICK
+    if _forward_drained:
+        forward = SeatActCheckResult(window_end=window_end, drained=True)
+        used = 0
+    else:
+        forward, used = await _scan_arm_pages(
+            window_end=window_end, overlap_start=overlap_start,
+            cursor_at=cursor_at, cursor_id=cursor_id, arm="forward",
+            max_pages=remaining, seen=seen,
+        )
+        remaining -= used
+        _forward_drained = forward.drained
+    if _replay_drained:
+        replay = SeatActCheckResult(window_end=window_end, drained=True)
+    else:
+        replay, _used_r = await _scan_arm_pages(
+            window_end=window_end, overlap_start=overlap_start,
+            cursor_at=replay_at, cursor_id=replay_id, arm="replay",
+            max_pages=remaining, seen=seen,
+        )
+        _replay_drained = replay.drained
+    result = SeatActCheckResult(window_end=window_end)
+    _merge_chunk(result, forward)
+    _merge_chunk(result, replay)
+    result.drained = _forward_drained and _replay_drained
+    if forward.last_created_at is not None:
+        last_at, last_id = forward.last_created_at, forward.last_id
+        if last_at > cursor_at or (last_at == cursor_at and last_id > cursor_id):
+            _cursor = (last_at, last_id)
+    if replay.last_created_at is not None:
+        _replay_cursor = (replay.last_created_at, replay.last_id)
     if result.drained:
-        _cursor = (window_end, 0)
-    elif result.last_created_at is not None:
-        _cursor = (result.last_created_at, result.last_id)
+        _window_end = None
+        _replay_start = None
+        _replay_cursor = None
+        _forward_drained = False
+        _replay_drained = False
     _record_health(result)
     if notify_configured() and result.hits:
         frozen = _freeze(result)

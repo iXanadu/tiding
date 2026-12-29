@@ -157,7 +157,13 @@ async def test_finding2_overlap_counts_late_commit_once(db_pool):
     _seed_past()
     src = inspect.getsource(check_cross_principal_seat_acts)
     assert "SCAN_OVERLAP_SECONDS" in src
-    assert "SET LOCAL statement_timeout = '5s'" in inspect.getsource(record_request)
+    rec = inspect.getsource(record_request)
+    assert "SET LOCAL" not in rec
+    assert "transaction()" not in rec
+    assert dbmod.REQUEST_LOG_WRITER_SERVER_SETTINGS["statement_timeout"] == "5s"
+    assert dbmod.REQUEST_LOG_WRITER_SERVER_SETTINGS[
+        "idle_in_transaction_session_timeout"] == "5s"
+    assert "max_size=1" in inspect.getsource(dbmod.init_pool)
     target = resolve_test_db_target()
     a = await asyncpg.connect(**target)
     b = await asyncpg.connect(**target)
@@ -462,6 +468,14 @@ async def test_finding_migration_own_txn_lock_timeout(db_pool, monkeypatch):
     assert "request_log_column_names" in src_init
     stripped = dbmod.strip_request_log_alters(dbmod.MIGRATE_SQL)
     assert "ALTER TABLE request_log ADD COLUMN" not in stripped
+    idx_src = inspect.getsource(dbmod.ensure_request_log_indexes)
+    assert "pg_class" in inspect.getsource(dbmod.request_log_index_names)
+    assert "pg_index" in inspect.getsource(dbmod.request_log_index_names)
+    assert "lock_timeout = '2s'" in idx_src
+    assert "strip_request_log_indexes" in inspect.getsource(dbmod.init_pool)
+    stripped_idx = dbmod.strip_request_log_indexes(dbmod.MIGRATE_SQL)
+    assert "idx_request_log_machine" not in stripped_idx
+    assert "idx_request_log_public" not in stripped_idx
     assert "ADD COLUMN IF NOT EXISTS seat_source" in inspect.getsource(
         dbmod.ensure_request_log_evidence_columns
     )
@@ -555,3 +569,162 @@ async def test_presence_records_resolved_seat_without_header(client, db_pool):
 
 def test_lifespan_schedules_the_loop():
     assert "seat_act_check_loop" in inspect.getsource(main.lifespan)
+
+
+@pytest.mark.asyncio
+async def test_r4_one_row_page_overlap_dedupes_once(db_pool, monkeypatch):
+    await _wipe_watch_log(db_pool)
+    _seed_past()
+    monkeypatch.setattr(seat_act_check, "PAGE_SIZE", 1)
+    actor, claimant = uuid.uuid4(), uuid.uuid4()
+    async with db_pool.acquire() as conn:
+        hit = await _log(
+            conn, principal="a", seat="s", seat_source="resolved",
+            seat_claimant_principal_id=claimant, actor_principal_id=actor,
+            actor_is_admin=False, age_seconds=180,
+        )
+    result = await apply_seat_act_check()
+    assert [h.id for h in result.hits] == [hit]
+    again = await apply_seat_act_check()
+    assert hit not in [h.id for h in again.hits]
+    assert health_snapshot()["total_hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_r4_late_lower_id_at_cursor_timestamp(db_pool):
+    await _wipe_watch_log(db_pool)
+    _seed_past()
+    actor, claimant = uuid.uuid4(), uuid.uuid4()
+    ts = datetime.now(timezone.utc) - timedelta(seconds=180)
+    target = resolve_test_db_target()
+    early = await asyncpg.connect(**target)
+    late = await asyncpg.connect(**target)
+    try:
+        await early.execute("BEGIN")
+        low = await early.fetchval(
+            """
+            INSERT INTO request_log
+                (principal, method, path, status, duration_ms, seat, seat_source,
+                 seat_claimant_principal_id, actor_principal_id, actor_is_admin)
+            VALUES ('lo', 'GET', $1, 200, 1, 's', 'resolved', $2, $3, false)
+            RETURNING id
+            """,
+            PATH, claimant, actor,
+        )
+        high = await late.fetchval(
+            """
+            INSERT INTO request_log
+                (principal, method, path, status, duration_ms, seat, seat_source,
+                 seat_claimant_principal_id, actor_principal_id, actor_is_admin)
+            VALUES ('hi', 'GET', $1, 200, 1, 's', 'resolved', $2, $3, false)
+            RETURNING id
+            """,
+            PATH, claimant, actor,
+        )
+        assert low < high
+        await late.execute("UPDATE request_log SET created_at = $1 WHERE id=$2", ts, high)
+        await early.execute("UPDATE request_log SET created_at = $1 WHERE id=$2", ts, low)
+        first = await apply_seat_act_check()
+        assert [h.id for h in first.hits] == [high]
+        await early.execute("COMMIT")
+        second = await apply_seat_act_check()
+        assert [h.id for h in second.hits] == [low]
+    finally:
+        await early.close()
+        await late.close()
+
+
+@pytest.mark.asyncio
+async def test_r4_rollback_does_not_publish_evidence(db_pool, monkeypatch):
+    from server.services.memory_service import presence_update
+    published = []
+    monkeypatch.setattr(
+        "server.request_logging.report_observed_seat",
+        lambda *a, **k: published.append((a, k)),
+    )
+    original = asyncpg.Connection.execute
+
+    async def execute(self, query, *args, **kwargs):
+        sql = query if isinstance(query, str) else ""
+        if "SET value =" in sql and "metadata =" in sql:
+            raise RuntimeError("commit-path boom")
+        return await original(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "execute", execute)
+    tag = uuid.uuid4().hex[:10]
+    seat = f"rb-{tag}"
+    project = f"p-{tag}"
+    async with db_pool.acquire() as conn:
+        await _seat(conn, seat, uuid.uuid4(), project=project)
+    with pytest.raises(RuntimeError, match="commit-path boom"):
+        await presence_update(seat, project, "running", provider="codex")
+    assert published == []
+
+
+@pytest.mark.asyncio
+async def test_r4_beat_release_join_nonce_or_blind(client, db_pool, monkeypatch):
+    from server.services import watch_claim
+    beat_src = inspect.getsource(watch_claim.watch_beat)
+    rel_src = inspect.getsource(watch_claim.watch_release)
+    assert "session_nonce" in beat_src and "seat_nonce" in beat_src
+    assert "session_nonce" in rel_src and "seat_nonce" in rel_src
+    status_src = inspect.getsource(watch_claim._holder_session_key)
+    assert "session_nonce" in status_src
+
+
+@pytest.mark.asyncio
+async def test_r4_farewell_modes_missing_seat(client, db_pool, monkeypatch):
+    from fastapi import HTTPException
+    from server.services.inbox_authz import Decision
+    from server.services.memory_service import presence_farewell, presence_update
+
+    tag = uuid.uuid4().hex[:10]
+    ident = f"fw-{tag}"
+    project = f"p-{tag}"
+    await presence_update(ident, project, "running", provider="codex",
+                          session_nonce="n1")
+
+    off = Decision(endpoint="/memory/presence/farewell", principal={"name": "x"},
+                   mode="off")
+    assert await presence_farewell(ident, project, authz=off, session_nonce="n1") is True
+
+    tag2 = uuid.uuid4().hex[:10]
+    ident2 = f"fw-{tag2}"
+    await presence_update(ident2, project, "running", provider="codex",
+                          session_nonce="n1")
+    report = Decision(
+        endpoint="/memory/presence/farewell",
+        principal={"name": "reporter", "is_admin": False},
+        mode="report",
+    )
+    assert await presence_farewell(ident2, project, authz=report, session_nonce="n1") is True
+
+    tag3 = uuid.uuid4().hex[:10]
+    ident3 = f"fw-{tag3}"
+    await presence_update(ident3, project, "running", provider="codex",
+                          session_nonce="n1")
+    enforce = Decision(
+        endpoint="/memory/presence/farewell",
+        principal={"name": "enforcer", "is_admin": False},
+        mode="enforce",
+    )
+    with pytest.raises(HTTPException) as exc:
+        await presence_farewell(ident3, project, authz=enforce, session_nonce="n1")
+    assert exc.value.status_code == 403
+    async with db_pool.acquire() as conn:
+        md = await conn.fetchval(
+            "SELECT metadata FROM memories WHERE key=$1 AND scope='presence'",
+            f"presence/{ident3}",
+        )
+    if isinstance(md, str):
+        import json
+        md = json.loads(md)
+    assert not md.get("farewell_at"), md
+
+
+def test_r4_farewell_computes_nonce_once():
+    from server.services import memory_service
+    src = inspect.getsource(memory_service.presence_farewell)
+    assert "effective_nonce" in src
+    assert src.count("effective_nonce") >= 3
+    assert "WITH seat AS" not in src
