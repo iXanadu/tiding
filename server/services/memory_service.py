@@ -1523,6 +1523,7 @@ async def inbox_send(
     sender_binding: dict | None = None,
     relayed_from: str | None = None,
     authz: Decision | None = None,
+    message_id: str | None = None,
 ) -> str:
     """Create an inbox message. Returns the generated message id (memory key).
 
@@ -1533,7 +1534,7 @@ async def inbox_send(
     to = to.lower()
     body = _strip_toolcall_trailer(body)
     subject = _strip_toolcall_trailer(subject)
-    msg_id = f"inbox/{uuid.uuid4()}"
+    msg_id = message_id or f"inbox/{uuid.uuid4()}"
     metadata = {
         "kind": "inbox",
         "from": from_,
@@ -1637,6 +1638,7 @@ async def inbox_send(
                 (namespace, key, value, scope, user_id, tags, tags_search,
                  embedding, search_text, expires_at, metadata)
             VALUES ($1, $2, $3, $4, $5, '', '', $6, $7, NULL, $8::jsonb)
+            ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
             """,
             INBOX_NAMESPACE,
             msg_id,
@@ -2333,6 +2335,7 @@ async def presence_update(
         # corpses, not rivals. Read them here so the collision check below
         # cannot count a restarted session's dead predecessor as a second live
         # session — the false positive that fired on EVERY restart.
+        staged_md = seat_row["metadata"] if seat_row is not None else None
         superseded = _superseded_from_seat(seat_row["metadata"] if seat_row else None)
         # Merge this beat into the pruned nonce map. Legacy clients (no nonce)
         # don't participate in collision tracking but keep normal presence.
@@ -2478,6 +2481,9 @@ async def presence_update(
                 PRESENCE_NAMESPACE, key, value, PRESENCE_SCOPE, project,
                 embedding, value, json.dumps(metadata),
             )
+    if staged_md is not None:
+        from server.request_logging import report_observed_seat
+        report_observed_seat(identity, metadata=staged_md)
     if len(sessions) > 1 and identity not in SEAT_EXEMPT_IDENTITIES:
         providers = sorted({(i.get("provider") or "unknown") for i in sessions.values()})
         return {"live_sessions": len(sessions), "providers": providers}
@@ -2567,16 +2573,21 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
         )
         if updated == "UPDATE 0":
             return False
-        await conn.execute(
+        seat_row = await conn.fetchrow(
             """
             UPDATE memories SET last_used_at = NOW()
             WHERE namespace = $1 AND scope = $2 AND user_id = $3
               AND project = $4 AND key = $5
+            RETURNING metadata
             """,
             PRESENCE_NAMESPACE, SEAT_SCOPE, SEAT_USER_ID,
             canonical_project(project) if settings.inbox_authz_mode != "off" else project,
             f"seat/{identity}",
         )
+        staged_md = seat_row["metadata"] if seat_row is not None else None
+    if staged_md is not None:
+        from server.request_logging import report_observed_seat
+        report_observed_seat(identity, metadata=staged_md)
     return True
 
 

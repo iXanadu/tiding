@@ -63,6 +63,11 @@ from server.services.memory_service import (
 
 logger = logging.getLogger(__name__)
 
+def _stamp_granted(seat: str, claimant_id: str | None) -> None:
+    from server.request_logging import report_observed_seat
+    report_observed_seat(seat, claimant_id)
+
+
 WATCH_NAMESPACE = INBOX_NAMESPACE
 # WATCH-RENDER-1: these three now LIVE in memory_service (one layer below,
 # beside the seat/presence/death constants) because the roster has to read a
@@ -211,6 +216,9 @@ async def watch_claim(
     meta = _row_meta(seat, nonce, armed_by, project_dir, normalized, host,
                      seat_nonce)
     key = _claim_key(seat, normalized, host)
+    occupant_claimant_id = None
+    staged = None
+    result = None
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
         key = await _coalesce_shared_claim_key(conn, seat, key)
@@ -222,7 +230,8 @@ async def watch_claim(
             occupancy = await conn.fetchrow(
                 """
                 SELECT COALESCE(metadata->>'granted_at', metadata->>'claimed_at')
-                       AS granted_at
+                       AS granted_at,
+                       metadata->>'claimant_principal_id' AS claimant_id
                 FROM memories
                 WHERE namespace=$1 AND scope=$2 AND user_id='global'
                   AND key=$3 AND metadata->>'session_nonce'=$4
@@ -232,158 +241,149 @@ async def watch_claim(
                 WATCH_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", seat_nonce,
             )
             if occupancy is None:
-                return {
+                result = {
                     "verdict": "unseated-refused",
                     "code": "watch_claim_unseated",
                     "reason": "Take or be granted a seat before claiming its watch.",
                 }
-            if occupancy["granted_at"]:
-                grant["seat_granted_at"] = occupancy["granted_at"]
-        # Try the free-slot insert first; the 5-tuple unique key settles
-        # same-instant races (one INSERT wins, the loser falls through).
-        inserted = await conn.fetchval(
-            """
-            INSERT INTO memories (namespace, key, value, scope, user_id,
-                                  project, tags, tags_search, metadata)
-            VALUES ($1, $2, 'watch', $3, $4, '', '', '', $5::jsonb)
-            ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
-            RETURNING 1
-            """,
-            WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID, json.dumps(meta),
-        )
-        if inserted:
-            return {"verdict": "granted", "seat": seat, "key": key,
-                    "expiry_seconds": WATCH_EXPIRY_SECONDS, **grant}
-
-        # Occupied. Steal iff expired OR delivery-dead — ONE CAS statement,
-        # so a concurrent steal and a stalled holder's late beat cannot both
-        # win (P1).
-        #
-        # The second branch is K2, the review's monopoly kill: a holder that
-        # BEATS but does not FETCH looked exactly like coverage tonight
-        # (huddle-fast, DM-deaf) and under a naive exclusive claim it would
-        # LOCK OUT the working watcher. Here it is displaceable once mail
-        # addressed to its own recorded listen_set has been waiting longer
-        # than MUTE_GRACE while its fetched_through never advanced past it.
-        # A holder that never reports fetched_through at all gets the benefit
-        # of the doubt only until mail outwaits the grace against its
-        # claimed_at.
-        # Read the incumbent's watermark BEFORE the CAS. A stale read here is
-        # harmless — it only widens the successor's catch-up window; the CAS
-        # below still decides who wins.
-        prior = await conn.fetchrow(
-            "SELECT metadata FROM memories WHERE namespace=$1 AND key=$2 "
-            "AND scope=$3 AND user_id=$4",
-            WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID,
-        )
-        prior_md = prior["metadata"] if prior else None
-        if isinstance(prior_md, str):
-            prior_md = json.loads(prior_md)
-        prior_md = prior_md or {}
-        stole = await conn.fetchval(
-            """
-            UPDATE memories w
-            SET metadata = $5::jsonb, last_used_at = NOW()
-            WHERE w.namespace = $1 AND w.key = $2 AND w.scope = $3
-              AND w.user_id = $4
-              AND (
-                (w.metadata->>'last_beat')::timestamptz
-                    < NOW() - make_interval(secs => $6)
-                -- WATCH-CLAIM-4(b) claim-follows-seat: the claimant IS the
-                -- register's current occupant (its nonce matches the seat
-                -- row) and the incumbent watch does not carry that nonce.
-                OR ($9::text IS NOT NULL
-                    AND w.metadata->>'seat_nonce' IS DISTINCT FROM $9::text
-                    AND EXISTS (
-                      SELECT 1 FROM memories s
-                      WHERE s.namespace = $1 AND s.scope = 'seat'
-                        AND s.user_id = 'global'
-                        AND s.key = 'seat/' || $10::text
-                        AND s.metadata->>'session_nonce' = $9::text))
-                OR EXISTS (
-                  SELECT 1 FROM memories m
-                  WHERE m.namespace = $1 AND m.scope = 'inbox'
-                    AND m.user_id = ANY(
-                        SELECT jsonb_array_elements_text(w.metadata->'listen_set'))
-                    AND COALESCE((m.metadata->>'archived')::bool, false) = false
-                    AND m.created_at < NOW() - make_interval(secs => $7)
-                    AND m.created_at > GREATEST(
-                        COALESCE((w.metadata->>'fetched_through')::timestamptz,
-                                 (w.metadata->>'claimed_at')::timestamptz),
-                        NOW() - make_interval(secs => $8))
+            else:
+                occupant_claimant_id = occupancy["claimant_id"]
+                if occupancy["granted_at"]:
+                    grant["seat_granted_at"] = occupancy["granted_at"]
+        if result is None:
+            # Try the free-slot insert first; the 5-tuple unique key settles
+            # same-instant races (one INSERT wins, the loser falls through).
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO memories (namespace, key, value, scope, user_id,
+                                      project, tags, tags_search, metadata)
+                VALUES ($1, $2, 'watch', $3, $4, '', '', '', $5::jsonb)
+                ON CONFLICT (namespace, key, scope, user_id, project) DO NOTHING
+                RETURNING 1
+                """,
+                WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID, json.dumps(meta),
+            )
+            if inserted:
+                staged = (seat, occupant_claimant_id)
+                result = {"verdict": "granted", "seat": seat, "key": key,
+                          "expiry_seconds": WATCH_EXPIRY_SECONDS, **grant}
+            else:
+                # Occupied. Steal iff expired OR delivery-dead — ONE CAS statement,
+                # so a concurrent steal and a stalled holder's late beat cannot both
+                # win (P1).
+                #
+                # The second branch is K2, the review's monopoly kill: a holder that
+                # BEATS but does not FETCH looked exactly like coverage tonight
+                # (huddle-fast, DM-deaf) and under a naive exclusive claim it would
+                # LOCK OUT the working watcher. Here it is displaceable once mail
+                # addressed to its own recorded listen_set has been waiting longer
+                # than MUTE_GRACE while its fetched_through never advanced past it.
+                # A holder that never reports fetched_through at all gets the benefit
+                # of the doubt only until mail outwaits the grace against its
+                # claimed_at.
+                # Read the incumbent's watermark BEFORE the CAS. A stale read here is
+                # harmless — it only widens the successor's catch-up window; the CAS
+                # below still decides who wins.
+                prior = await conn.fetchrow(
+                    "SELECT metadata FROM memories WHERE namespace=$1 AND key=$2 "
+                    "AND scope=$3 AND user_id=$4",
+                    WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID,
                 )
-              )
-            RETURNING 1
-            """,
-            WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID, json.dumps(meta),
-            WATCH_EXPIRY_SECONDS, MUTE_GRACE_SECONDS, MUTE_LOOKBACK_SECONDS,
-            seat_nonce, seat,
-        )
-        if stole:
-            return {
-                "verdict": "granted", "seat": seat, "key": key, "stolen": True,
-                **grant,
-                # Why the incumbent lost, for the log line: the register
-                # says the claimant is the occupant and the incumbent was
-                # not (claim-follows-seat), vs. it simply went silent/mute.
-                "displaced_reason": (
-                    "claim-follows-seat"
-                    if seat_nonce and prior_md.get("seat_nonce") != seat_nonce
-                    else "expired-or-mute"),
-                "expiry_seconds": WATCH_EXPIRY_SECONDS,
-                # P4: gap mail must never depend on a side path reaching
-                # back. The successor catches up from what the corpse
-                # PROVABLY delivered (its fetched_through), falling back to
-                # when the corpse claimed — mail after that point may never
-                # have been emitted by anyone.
-                "catch_up_after": (prior_md.get("fetched_through")
-                                   or prior_md.get("claimed_at")),
-            }
-
-        row = await conn.fetchrow(
-            """
-            SELECT metadata,
-                   EXTRACT(EPOCH FROM (
-                       (metadata->>'last_beat')::timestamptz
-                       + make_interval(secs => $5) - NOW()
-                   )) AS stealable_in
-            FROM memories
-            WHERE namespace=$1 AND key=$2 AND scope=$3 AND user_id=$4
-            """,
-            WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID,
-            WATCH_EXPIRY_SECONDS,
-        )
-        held = row["metadata"] if row else None
-        if isinstance(held, str):
-            held = json.loads(held)
-        held = held or {}
-        # WATCH-CLAIM-4(a): retry when the holder's claim becomes STEALABLE,
-        # not a flat EXPIRY. 2026-08-21 a successor on a re-granted seat
-        # claimed 4s before its predecessor's beat aged out, was told "150",
-        # and sat uncovered 3.5 minutes over a claim that expired 8s later
-        # (while watch_status already read `expired` for the same row).
-        # Floor a few seconds so a just-beaten holder is not hammered;
-        # ceiling EXPIRY so a future-dated beat cannot park a watcher forever.
-        stealable_in = row["stealable_in"] if row else None
-        try:
-            remaining = float(stealable_in) if stealable_in is not None else None
-        except (TypeError, ValueError):
-            remaining = None
-        if remaining is None:
-            retry_after = WATCH_EXPIRY_SECONDS
-        else:
-            retry_after = max(5.0, min(float(WATCH_EXPIRY_SECONDS), remaining + 2.0))
-        return {
-            "verdict": "held",
-            "seat": seat,
-            "key": key,
-            "holder_armed_by": held.get("armed_by"),
-            "holder_since": held.get("claimed_at"),
-            "holder_last_beat": held.get("last_beat"),
-            # The caller's contract: retry on a timer. Stated in the response
-            # so no client has to remember it from prose.
-            "retry_after_seconds": round(retry_after, 1),
-        }
+                prior_md = prior["metadata"] if prior else None
+                if isinstance(prior_md, str):
+                    prior_md = json.loads(prior_md)
+                prior_md = prior_md or {}
+                stole = await conn.fetchval(
+                    """
+                    UPDATE memories w
+                    SET metadata = $5::jsonb, last_used_at = NOW()
+                    WHERE w.namespace = $1 AND w.key = $2 AND w.scope = $3
+                      AND w.user_id = $4
+                      AND (
+                        (w.metadata->>'last_beat')::timestamptz
+                            < NOW() - make_interval(secs => $6)
+                        -- WATCH-CLAIM-4(b) claim-follows-seat: the claimant IS the
+                        -- register's current occupant (its nonce matches the seat
+                        -- row) and the incumbent watch does not carry that nonce.
+                        OR ($9::text IS NOT NULL
+                            AND w.metadata->>'seat_nonce' IS DISTINCT FROM $9::text
+                            AND EXISTS (
+                              SELECT 1 FROM memories s
+                              WHERE s.namespace = $1 AND s.scope = 'seat'
+                                AND s.user_id = 'global'
+                                AND s.key = 'seat/' || $10::text
+                                AND s.metadata->>'session_nonce' = $9::text))
+                        OR EXISTS (
+                          SELECT 1 FROM memories m
+                          WHERE m.namespace = $1 AND m.scope = 'inbox'
+                            AND m.user_id = ANY(
+                                SELECT jsonb_array_elements_text(w.metadata->'listen_set'))
+                            AND COALESCE((m.metadata->>'archived')::bool, false) = false
+                            AND m.created_at < NOW() - make_interval(secs => $7)
+                            AND m.created_at > GREATEST(
+                                COALESCE((w.metadata->>'fetched_through')::timestamptz,
+                                         (w.metadata->>'claimed_at')::timestamptz),
+                                NOW() - make_interval(secs => $8))
+                        )
+                      )
+                    RETURNING 1
+                    """,
+                    WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID, json.dumps(meta),
+                    WATCH_EXPIRY_SECONDS, MUTE_GRACE_SECONDS, MUTE_LOOKBACK_SECONDS,
+                    seat_nonce, seat,
+                )
+                if stole:
+                    staged = (seat, occupant_claimant_id)
+                    result = {
+                        "verdict": "granted", "seat": seat, "key": key, "stolen": True,
+                        **grant,
+                        "displaced_reason": (
+                            "claim-follows-seat"
+                            if seat_nonce and prior_md.get("seat_nonce") != seat_nonce
+                            else "expired-or-mute"),
+                        "expiry_seconds": WATCH_EXPIRY_SECONDS,
+                        "catch_up_after": (prior_md.get("fetched_through")
+                                           or prior_md.get("claimed_at")),
+                    }
+                else:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT metadata,
+                               EXTRACT(EPOCH FROM (
+                                   (metadata->>'last_beat')::timestamptz
+                                   + make_interval(secs => $5) - NOW()
+                               )) AS stealable_in
+                        FROM memories
+                        WHERE namespace=$1 AND key=$2 AND scope=$3 AND user_id=$4
+                        """,
+                        WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID,
+                        WATCH_EXPIRY_SECONDS,
+                    )
+                    held = row["metadata"] if row else None
+                    if isinstance(held, str):
+                        held = json.loads(held)
+                    held = held or {}
+                    stealable_in = row["stealable_in"] if row else None
+                    try:
+                        remaining = float(stealable_in) if stealable_in is not None else None
+                    except (TypeError, ValueError):
+                        remaining = None
+                    if remaining is None:
+                        retry_after = WATCH_EXPIRY_SECONDS
+                    else:
+                        retry_after = max(5.0, min(float(WATCH_EXPIRY_SECONDS), remaining + 2.0))
+                    result = {
+                        "verdict": "held",
+                        "seat": seat,
+                        "key": key,
+                        "holder_armed_by": held.get("armed_by"),
+                        "holder_since": held.get("claimed_at"),
+                        "holder_last_beat": held.get("last_beat"),
+                        "retry_after_seconds": round(retry_after, 1),
+                    }
+    if staged:
+        _stamp_granted(*staged)
+    return result
 
 
 async def watch_beat(seat: str, nonce: str,
@@ -403,11 +403,14 @@ async def watch_beat(seat: str, nonce: str,
 
     A held wait may extend a live claim only. An explicit beat can still
     reassert an expired but unstolen claim after FIFO reattachment.
+
+    Seat-act evidence comes from this UPDATE's RETURNING (joined to the seat
+    row the watch is bound to). No extra round trip.
     """
     seat = (seat or "").strip().lower()
     pool = await get_pool()
     async with pool.acquire() as conn:
-        beat = await conn.fetchval(
+        beat = await conn.fetchrow(
             """
             UPDATE memories
             SET metadata = metadata
@@ -427,13 +430,22 @@ async def watch_beat(seat: str, nonce: str,
               AND metadata->>'nonce' = $5
               AND (NOT $8 OR (metadata->>'last_beat')::timestamptz
                              >= NOW() - make_interval(secs => $9))
-            RETURNING 1
+            RETURNING COALESCE(memories.metadata->>'seat', $2) AS canonical_seat,
+              (SELECT s.metadata->>'claimant_principal_id'
+               FROM memories s
+               WHERE s.namespace = memories.namespace AND s.scope = 'seat'
+                 AND s.user_id = 'global'
+                 AND s.key = 'seat/' || COALESCE(memories.metadata->>'seat', $2)
+                 AND s.metadata->>'session_nonce' = memories.metadata->>'seat_nonce'
+               LIMIT 1) AS claimant_id
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID, nonce,
             fetched_through, sorted(SEAT_EXEMPT_IDENTITIES),
             wait_renewal, WATCH_EXPIRY_SECONDS, reader_attached, reader_observed_at,
         )
     if beat:
+        if beat["claimant_id"] is not None:
+            _stamp_granted(beat["canonical_seat"] or seat, beat["claimant_id"])
         return {"verdict": "holder", "seat": seat}
     return {"verdict": "displaced", "seat": seat}
 
@@ -444,18 +456,29 @@ async def watch_release(seat: str, nonce: str) -> dict:
     seat = (seat or "").strip().lower()
     pool = await get_pool()
     async with pool.acquire() as conn:
-        released = await conn.fetchval(
+        released = await conn.fetchrow(
             """
             DELETE FROM memories
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
               AND """ + watch_key_clause("$2", 6) + """
               AND metadata->>'nonce' = $5
-            RETURNING 1
+            RETURNING COALESCE(memories.metadata->>'seat', $2) AS canonical_seat,
+              (SELECT s.metadata->>'claimant_principal_id'
+               FROM memories s
+               WHERE s.namespace = memories.namespace AND s.scope = 'seat'
+                 AND s.user_id = 'global'
+                 AND s.key = 'seat/' || COALESCE(memories.metadata->>'seat', $2)
+                 AND s.metadata->>'session_nonce' = memories.metadata->>'seat_nonce'
+               LIMIT 1) AS claimant_id
             """,
             WATCH_NAMESPACE, seat, WATCH_SCOPE, WATCH_USER_ID, nonce,
             sorted(SEAT_EXEMPT_IDENTITIES),
         )
-    return {"verdict": "released" if released else "not-holder", "seat": seat}
+    if released:
+        if released["claimant_id"] is not None:
+            _stamp_granted(released["canonical_seat"] or seat, released["claimant_id"])
+        return {"verdict": "released", "seat": seat}
+    return {"verdict": "not-holder", "seat": seat}
 
 
 async def watch_status(seat: str, host: str | None = None) -> dict:
@@ -465,6 +488,11 @@ async def watch_status(seat: str, host: str | None = None) -> dict:
     (directly or via X-Engram-Machine). A hostless call reports the best
     coverage of any holder. A claim with a live beat but no fresh reader
     observation is unknown.
+
+    Seat-act evidence is taken from the existing holder-seat lookup
+    (``_holder_session_key``) when that lookup resolves a seat row. If it
+    does not — no seat_nonce, or the register has moved on — the request is
+    blind. Status does not add a seat probe.
     """
     seat = (seat or "").strip().lower()
     base, _, qualified_host = seat.partition("@")
@@ -535,12 +563,18 @@ async def _holder_session_key(seat: str, seat_nonce: str | None) -> str | None:
         return None
     pool = await get_pool()
     async with pool.acquire() as conn:
-        return await conn.fetchval(
+        row = await conn.fetchrow(
             """
-            SELECT metadata->>'session_key' FROM memories
+            SELECT metadata->>'session_key' AS session_key,
+                   metadata->>'claimant_principal_id' AS claimant_id
+            FROM memories
             WHERE namespace = $1 AND scope = $2 AND key = $3
               AND metadata->>'session_nonce' = $4
             ORDER BY last_used_at DESC LIMIT 1
             """,
             WATCH_NAMESPACE, SEAT_SCOPE, "seat/" + seat, seat_nonce,
         )
+    if row is None:
+        return None
+    _stamp_granted(seat, row["claimant_id"])
+    return row["session_key"]

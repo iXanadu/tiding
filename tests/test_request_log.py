@@ -81,7 +81,7 @@ class TestRecording:
         """Observability must not be able to fail a request that succeeded."""
         async def boom():
             raise RuntimeError("pool is down")
-        monkeypatch.setattr("server.services.request_log.get_pool", boom)
+        monkeypatch.setattr("server.services.request_log.get_request_log_writer_pool", boom)
         # Must return normally, not raise.
         await record_request(
             principal="x", auth_source="principal",

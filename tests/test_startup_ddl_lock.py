@@ -251,6 +251,19 @@ async def test_fresh_db_matches_e24d162_catalog(db_test_target, monkeypatch):
         await legacy.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
         await legacy.execute(old_schema)
         await legacy.execute(old_migrate)
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT"
+        )
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+            "seat_claimant_principal_id UUID"
+        )
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID"
+        )
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN"
+        )
         expected = await _fingerprint(legacy)
         async with _scratch(db_test_target) as (name, _conn):
             saved = db_mod.pool

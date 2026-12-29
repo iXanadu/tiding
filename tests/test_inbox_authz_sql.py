@@ -212,7 +212,7 @@ async def test_keys_on_claim_sql_budget_with_multiple_skips(client, db_pool, mon
         assert response.is_success, response.text
         assert response.json()["seat"] == f"{base}-3"
         assert "mail" in response.json()["warning"]
-        assert len(statements) <= 21, statements  # 68876d1 issued 21.
+        assert len(statements) <= 21, statements
         assert not any(sql.startswith("SAVEPOINT") for sql in statements)
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1 OR user_id = $2",

@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from server.config import settings
+from server.request_logging import bind_request_actor
 from server.services.mail_signal import is_signal_path, redact_path
 from server.services.principal_service import get_principal_by_token
 from server.token_format import SESSION_TOKEN_PREFIX, redact_tokens
@@ -159,6 +160,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         request.state.principal = principal
         request.state.principal_key = principal["key_name"]
         request.state.auth_source = "principal"
+        bind_request_actor(principal)
         refused = (self._refuse_admin_on_public(request, principal)
                    or self._fence_owner_relay(request, principal)
                    or self._fence_service_sender(request, principal))

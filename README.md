@@ -250,6 +250,23 @@ usable when the response is HTTP 200 and `checks.postgres` and
 `checks.embeddings` are both `true`. `status: degraded` flags an issue for the
 operator. This response is usable even with a missing role-mail or memories
 index (a missing HNSW index sequential-scans; it does not return wrong hits).
+`checks.seat_act_check` is informational only (it never changes `status` or
+usable). Watch and presence operations record actor/claimant principal ids on
+`request_log` from the seat row they already loaded (claim after grant;
+beat/release RETURNING; status only when its holder-seat lookup resolves —
+otherwise status is blind). The scanner compares those logged columns only,
+resuming from the last `(created_at, id)` read, with a 10-minute overlap for
+late commits and a two-minute lag. A hit is
+`seat_source=resolved` and a non-admin actor id that is not the recorded
+claimant. Everything else is blind (header-only, no seat, same principal,
+missing evidence). Same-principal traffic is invisible because seats of one
+provider share a principal. Interval `0` disables the loop (`enabled: false`).
+Notify is off until `ENGRAM_SEAT_ACT_CHECK_NOTIFY` is a mailbox with `@`
+(`notify_configured`). `evidence_columns` is false until the request_log
+columns exist. `farewell_blind` is always true: farewell records no seat-act
+evidence in any `inbox_authz_mode`. On production (`enforce`) that path already
+refuses a non-claimant, so the extra evidence adds little. Watch claim, beat,
+release, and ordinary presence remain covered.
 
 ```json
 {"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false, "memories_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}, "memories_indexes": {"idx_memories_embedding_hnsw": "missing"}}

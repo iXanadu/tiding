@@ -35,6 +35,7 @@ from server.services.cleanup_task import (
     request_log_prune_loop,
     seat_sweep_loop,
 )
+from server.services.seat_act_check import seat_act_check_loop
 from server.standby import StandbyMiddleware, standby_lifespan
 from server.token_format import contains_raw_token, redact_tokens
 
@@ -262,6 +263,7 @@ async def lifespan(app: FastAPI):
         background_tasks.append(asyncio.create_task(inbox_janitor_loop()))
     if settings.request_log_enabled:
         background_tasks.append(asyncio.create_task(request_log_prune_loop()))
+    background_tasks.append(asyncio.create_task(seat_act_check_loop()))
     # PROJECT-RENAME-1: request validators read the alias map from cache.
     await project_alias.refresh(force=True)
     await address_roles.refresh(force=True)

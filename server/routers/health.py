@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from server.config import settings
 from server.db import all_index_status, get_pool
 from server.embeddings import check_health as check_embeddings
+from server.services.seat_act_check import health_snapshot as seat_act_check_health
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
@@ -108,6 +109,8 @@ async def health():
         and all(status == "valid" for status in mem_indexes.values())
     )
     checks["embeddings"] = await check_embeddings()
+    # Informational only — never part of status or usable.
+    checks["seat_act_check"] = seat_act_check_health()
 
     # Missing memories indexes (including HNSW) degrade primary status because
     # plans fall back to sequential scans, but they do not make the service

@@ -326,6 +326,7 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         for writer in (
             "_bootstrap_admin", "expiration_cleanup_loop",
             "inbox_autoresolve_loop", "request_log_prune_loop",
+            "seat_act_check_loop",
         ):
             monkeypatch.setattr(main, writer, unexpected_writer)
         queries.clear()
