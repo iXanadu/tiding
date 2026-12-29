@@ -677,15 +677,18 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   lacks its object, so a new statement cannot ship without that proof.
   · Status: OPEN · Root: server/db.py startup classifier · Found: release review
 
-- **SLOW-WRITE-DUMP-1** *(measured 2026-12-28; owner PM@Engram)* DEGRADING.
-  Ordinary writes (memory set, send, search, ack) take 1-5 s at times, and
-  cluster in the minutes after the 30-minute database dump. They happened
-  before and after the 2026-12-28 release, so it is not that release.
-  Sampled 95 min across two dumps: no lock waits and no blocked backend.
-  Only 9 slow non-wait requests (max 2.5 s), none during a dump; database
-  time was under 1 s for each. Next: time the in-process embedding and
-  the service's CPU per slow request.
-  · Status: OPEN · Root: unknown (not locks; embedding or CPU suspected) · Found: release watch
+- **SLOW-WRITE-DUMP-1** *(measured 2026-12-28/29; owner PM@Engram)* DEGRADING.
+  Some writes take 1-5 s. Not locks, not the dump, not box load, and not
+  queueing: the slow calls rarely overlap another embedding call. They are
+  large inputs. Of the week's slow memory sets that could be matched to their
+  row, 79% stored more than 9,000 characters (the median write is about
+  2,000), and the slowest were 20-54k. The embedder encodes the whole value
+  with the model's full sequence length (no cap), so cost grows with size,
+  and one encode holds the single encode lock, delaying any search behind it.
+  Fix (needs a design ruling): cap or chunk the text that is embedded, with
+  a test that a large write stays under a stated time and still matches in
+  search.
+  · Status: OPEN · Root: server/embeddings.py (uncapped input length) · Found: release watch
 
 - **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
   proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a
