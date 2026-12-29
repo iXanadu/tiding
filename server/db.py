@@ -9,7 +9,6 @@ import time
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
 from importlib.resources import files
 import asyncpg
 from pgvector.asyncpg import register_vector
@@ -37,6 +36,7 @@ _standby_pool: ContextVar[StandbyPool | None] = ContextVar("standby_pool", defau
 STARTUP_DDL_LOCK_TIMEOUT = "2s"
 RESTART_XACT_AGE_S = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", "30"))
 RESTART_XACT_WAIT_S = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", "60"))
+RESTART_CONNECT_TIMEOUT_S = int(os.environ.get("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "5"))
 _LONG_XACT_SQL = """
 SELECT DISTINCT a.pid,
        COALESCE(NULLIF(btrim(a.application_name), ''), '-') AS application_name,
@@ -767,21 +767,26 @@ def live_index_shape(row) -> tuple:
     )
 
 
-# Startup DDL (STARTUP-DDL-LOCK-1): catalog snapshot in one place. Callers
-# only run execute_startup_sql. Relation-locking statements skip when the
-# snapshot already matches; otherwise they run under lock_timeout 2s.
+# Startup DDL (STARTUP-DDL-LOCK-1): skip a statement only when running it
+# would leave the catalog byte-identical (a true no-op). Callers only run
+# execute_startup_sql. Exact skip tests live here, not at the call site.
 #
-# skipped-if-current: CREATE EXTENSION, CREATE TABLE, CREATE INDEX,
-#   ALTER TABLE ADD COLUMN, ALTER COLUMN DROP NOT NULL / DROP DEFAULT,
-#   DROP/ADD CONSTRAINT, CREATE OR REPLACE FUNCTION, CREATE OR REPLACE
-#   TRIGGER, REVOKE EXECUTE, LOCK TABLE (default-key copy).
+# skipped-if-current: CREATE EXTENSION/TABLE/INDEX IF NOT EXISTS when the
+#   object exists; ADD COLUMN IF NOT EXISTS when the column exists;
+#   DROP NOT NULL / DROP DEFAULT when already applied; DROP CONSTRAINT
+#   when absent; ADD CONSTRAINT / 5-tuple unique DO when
+#   pg_get_constraintdef matches; CREATE OR REPLACE FUNCTION when
+#   pg_get_functiondef matches; CREATE OR REPLACE TRIGGER when
+#   pg_get_triggerdef matches and the trigger is enabled; REVOKE when
+#   public already lacks EXECUTE; LOCK TABLE + default-key copy DO when
+#   the copy has nothing to do.
+# Out of scope: other drift the statement would not repair (a dropped
+#   base column under CREATE TABLE IF NOT EXISTS; index definition drift
+#   when the index name already exists).
 # bounded (lock_timeout 2s, fail naming the statement): those same
-#   statements when the catalog says they still have to run.
-# skipped-if-current DML: INSERT/UPDATE backfills, when every non-DML
-#   statement in the same SCHEMA/MIGRATE blob is already current. Their
-#   WHERE clauses match zero rows on a current DB; skipping avoids a
-#   scan that would wait on FOR UPDATE. The duplicate-lookup DO still
-#   skips via default_key_copy_pending.
+#   statements when they still have to run.
+# DML backfills always run, each under lock_timeout 2s; a held row logs
+#   the backfill as deferred and startup continues.
 
 _DOLLAR_TAG = re.compile(r"\$[A-Za-z0-9_]*\$")
 _CREATE_TABLE = re.compile(
@@ -832,35 +837,7 @@ _ADD_COLUMN = re.compile(
     re.I,
 )
 _ALTER_TABLE = re.compile(r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.I)
-_FUNC_BODY = re.compile(r"\bAS\s+(\$[A-Za-z0-9_]*\$)(.*?)\1", re.I | re.S)
-_TRIGGER_WHEN = re.compile(r"\bWHEN\s*\((.*)\)\s*EXECUTE\s+FUNCTION", re.I | re.S)
-_TRIGGER_FN = re.compile(
-    r"EXECUTE\s+FUNCTION\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)", re.I
-)
 _WS = re.compile(r"\s+")
-
-
-@dataclass
-class TriggerSnap:
-    funcname: str
-    prosrc: str
-    when_expr: str | None
-
-
-@dataclass
-class SchemaSnapshot:
-    tables: set[str] = field(default_factory=set)
-    columns: dict[str, set[str]] = field(default_factory=dict)
-    nullable: dict[tuple[str, str], bool] = field(default_factory=dict)
-    has_default: dict[tuple[str, str], bool] = field(default_factory=dict)
-    indexes: set[str] = field(default_factory=set)
-    constraints: dict[str, set[str]] = field(default_factory=dict)
-    unique_count: dict[str, int] = field(default_factory=dict)
-    functions: dict[str, str] = field(default_factory=dict)
-    triggers: dict[tuple[str, str], TriggerSnap] = field(default_factory=dict)
-    extensions: set[str] = field(default_factory=set)
-    public_execute: dict[str, bool] = field(default_factory=dict)
-    default_key_copy_pending: bool = True
 
 
 def split_sql_statements(sql: str) -> list[str]:
@@ -924,26 +901,6 @@ def split_sql_statements(sql: str) -> list[str]:
     return out
 
 
-def _norm_space(text: str) -> str:
-    return _WS.sub(" ", text.strip()).lower()
-
-
-def _function_body(stmt: str) -> str | None:
-    m = _FUNC_BODY.search(stmt)
-    return None if m is None else m.group(2).strip()
-
-
-def _norm_when(text: str) -> str:
-    text = _norm_space(text).replace("::text", "")
-    text = text.replace("(", " ").replace(")", " ")
-    return _WS.sub(" ", text).strip()
-
-
-def _trigger_when(stmt: str) -> str | None:
-    m = _TRIGGER_WHEN.search(stmt)
-    return None if m is None else _norm_when(m.group(1))
-
-
 def _added_columns(stmt: str) -> list[str]:
     return [m.group(1).lower() for m in _ADD_COLUMN.finditer(stmt)]
 
@@ -957,181 +914,309 @@ def _is_do_block(stmt: str) -> bool:
     return stmt.lstrip()[:2].upper() == "DO"
 
 
-async def load_schema_snapshot(conn) -> SchemaSnapshot:
-    """One catalog read used by every skip decision."""
-    snap = SchemaSnapshot()
-    for row in await conn.fetch(
-        """
-        SELECT c.relname
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-        """
-    ):
-        snap.tables.add(row["relname"])
-    for row in await conn.fetch(
-        """
-        SELECT c.relname AS table_name, a.attname,
-               NOT a.attnotnull AS nullable,
-               (a.atthasdef AND a.attgenerated = '') AS has_default
-        FROM pg_attribute a
-        JOIN pg_class c ON c.oid = a.attrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-          AND a.attnum > 0 AND NOT a.attisdropped
-        """
-    ):
-        snap.columns.setdefault(row["table_name"], set()).add(row["attname"])
-        snap.nullable[(row["table_name"], row["attname"])] = row["nullable"]
-        snap.has_default[(row["table_name"], row["attname"])] = row["has_default"]
-    for row in await conn.fetch(
-        """
-        SELECT c.relname
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind = 'i'
-        """
-    ):
-        snap.indexes.add(row["relname"])
-    for row in await conn.fetch(
-        """
-        SELECT c.relname AS table_name, con.conname, con.contype
-        FROM pg_constraint con
-        JOIN pg_class c ON c.oid = con.conrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public'
-        """
-    ):
-        snap.constraints.setdefault(row["table_name"], set()).add(row["conname"])
-        if str(row["contype"]).startswith("u"):
-            snap.unique_count[row["table_name"]] = (
-                snap.unique_count.get(row["table_name"], 0) + 1
-            )
-    for row in await conn.fetch(
-        """
-        SELECT p.proname, p.prosrc,
-               has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec
-        FROM pg_proc p
-        JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname = 'public'
-        """
-    ):
-        snap.functions[row["proname"]] = row["prosrc"].strip()
-        snap.public_execute[row["proname"]] = bool(row["public_exec"])
-    for row in await conn.fetch(
-        """
-        SELECT c.relname AS table_name, t.tgname, p.proname, p.prosrc
-        FROM pg_trigger t
-        JOIN pg_class c ON c.oid = t.tgrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_proc p ON p.oid = t.tgfoid
-        WHERE n.nspname = 'public' AND NOT t.tgisinternal
-        """
-    ):
-        snap.triggers[(row["table_name"], row["tgname"])] = TriggerSnap(
-            funcname=row["proname"],
-            prosrc=row["prosrc"].strip(),
-            when_expr=None,
-        )
-    for row in await conn.fetch("SELECT extname FROM pg_extension"):
-        snap.extensions.add(row["extname"])
-    if "principals" in snap.tables and "principal_keys" in snap.tables:
-        snap.default_key_copy_pending = bool(
-            await conn.fetchval(
+async def _copy_pending(conn) -> bool:
+    """True if the default-key copy still has work. Bounded; fail closed."""
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '2s'")
+            exists = await conn.fetchval(
                 """
                 SELECT EXISTS (
-                    SELECT 1 FROM principals p
-                    WHERE p.token_hash IS NOT NULL
-                      AND NOT EXISTS (
-                          SELECT 1 FROM principal_keys k
-                          WHERE k.principal_id = p.id AND k.name = 'default'
-                      )
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'principals'
                 )
                 """
             )
-        )
-    else:
-        snap.default_key_copy_pending = False
-    return snap
+            if not exists:
+                return False
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM principals p
+                        WHERE p.token_hash IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM principal_keys k
+                              WHERE k.principal_id = p.id AND k.name = 'default'
+                          )
+                    )
+                    """
+                )
+            )
+    except asyncpg.LockNotAvailableError:
+        raise
 
 
-def startup_ddl_is_current(stmt: str, snap: SchemaSnapshot) -> bool:
-    """True when stmt takes a relation lock we can skip because it is installed."""
+def _canon_sql(text: str) -> str:
+    return _WS.sub(" ", text.strip().rstrip(";")).lower()
+
+
+def _canon_functiondef(text: str) -> str:
+    t = text.strip().rstrip(";")
+    t = re.sub(
+        r"(?i)create\s+or\s+replace\s+function\s+(public\.)?",
+        "CREATE OR REPLACE FUNCTION ",
+        t,
+    )
+    t = re.sub(r"\$\w+\$", "$$", t)
+    return _canon_sql(t)
+
+
+def _sql_in_to_any(text: str) -> str:
+    return re.sub(
+        r"([\w.]+)\s+IN\s*\(([^)]+)\)",
+        lambda m: f"{m.group(1)} = ANY (ARRAY[{m.group(2)}])",
+        text,
+        flags=re.I,
+    )
+
+
+def _canon_triggerdef(text: str) -> str:
+    t = _sql_in_to_any(text)
+    t = _canon_sql(t)
+    t = re.sub(r"create or replace trigger", "create trigger", t)
+    t = t.replace("public.", "")
+    t = t.replace("::text", "")
+    t = re.sub(r"\s*->>\s*", " ->> ", t)
+    t = re.sub(
+        r"(after|before) update of ([a-z0-9_, ]+) or delete",
+        r"\1 delete or update of \2",
+        t,
+    )
+    t = t.replace("(", " ").replace(")", " ")
+    return _WS.sub(" ", t).strip()
+
+
+def _canon_constraintdef(text: str) -> str:
+    return _canon_sql(text)
+
+
+async def startup_statement_is_noop(conn, stmt: str) -> bool:
+    """Skip only when running stmt would leave the catalog byte-identical.
+
+    Out of scope: a dropped base column under CREATE TABLE IF NOT EXISTS,
+    index definition drift when the index name already exists, and any
+    other damage the statement itself would not repair.
+    """
     if _is_dml(stmt):
         return False
     if _is_do_block(stmt):
         if "memories_namespace_key_scope_user_id_project_key" in stmt:
-            return "memories_namespace_key_scope_user_id_project_key" in snap.constraints.get(
-                "memories", set()
+            live = await conn.fetchval(
+                """
+                SELECT pg_get_constraintdef(con.oid)
+                FROM pg_constraint con
+                JOIN pg_class c ON c.oid = con.conrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'memories'
+                  AND con.conname = 'memories_namespace_key_scope_user_id_project_key'
+                """
             )
+            if live is None:
+                return False
+            expected = (
+                "UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)"
+            )
+            return _canon_constraintdef(live) == _canon_constraintdef(expected)
         if "memories_namespace_key_scope_user_id_key" in stmt:
-            names = snap.constraints.get("memories", set())
-            return (
-                snap.unique_count.get("memories", 0) > 0
-                or "memories_namespace_key_scope_user_id_project_key" in names
+            n = await conn.fetchval(
+                """
+                SELECT count(*) FROM pg_constraint con
+                JOIN pg_class c ON c.oid = con.conrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'memories' AND con.contype = 'u'
+                """
             )
-        if "k.name = 'default'" in stmt or "name = 'default'" in stmt:
-            return not snap.default_key_copy_pending
+            return int(n or 0) > 0
+        if "name = 'default'" in stmt:
+            return not await _copy_pending(conn)
         return False
     m = _CREATE_EXT.match(stmt)
     if m:
-        return m.group(1).lower() in snap.extensions
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = $1)",
+                m.group(1).lower(),
+            )
+        )
     m = _CREATE_TABLE.match(stmt)
     if m:
-        return m.group(1).lower() in snap.tables
+        return bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+                      AND c.relname = $1
+                )
+                """,
+                m.group(1).lower(),
+            )
+        )
     m = _CREATE_INDEX.match(stmt)
     if m:
-        return m.group(1).lower() in snap.indexes
+        return bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relkind = 'i' AND c.relname = $1
+                )
+                """,
+                m.group(1).lower(),
+            )
+        )
     m = _CREATE_FUNC.match(stmt)
     if m:
         name = m.group(1)
-        body = _function_body(stmt)
-        live = snap.functions.get(name)
-        return body is not None and live is not None and live == body.strip()
+        live = await conn.fetchval(
+            """
+            SELECT pg_get_functiondef(p.oid)
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.proname = $1
+              AND pg_get_function_identity_arguments(p.oid) = ''
+            """,
+            name,
+        )
+        return live is not None and _canon_functiondef(live) == _canon_functiondef(stmt)
     m = _CREATE_TRIGGER.match(stmt)
     if m:
         name, table = m.group(1), m.group(2).lower()
-        live = snap.triggers.get((table, name))
-        if live is None:
+        row = await conn.fetchrow(
+            """
+            SELECT pg_get_triggerdef(t.oid, true) AS def, t.tgenabled
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND NOT t.tgisinternal
+              AND t.tgname = $1 AND c.relname = $2
+            """,
+            name,
+            table,
+        )
+        if row is None:
             return False
-        fn = _TRIGGER_FN.search(stmt)
-        if fn is None or live.funcname != fn.group(1):
+        enabled = row["tgenabled"]
+        if isinstance(enabled, (bytes, bytearray)):
+            enabled = enabled.decode()
+        if enabled != "O":
             return False
-        expected = snap.functions.get(live.funcname)
-        return expected is not None and live.prosrc == expected
+        return _canon_triggerdef(row["def"]) == _canon_triggerdef(stmt)
     m = _REVOKE_FN.match(stmt)
     if m:
         name = m.group(1)
-        if name not in snap.functions:
+        oid = await conn.fetchval(
+            """
+            SELECT p.oid FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.proname = $1
+              AND pg_get_function_identity_arguments(p.oid) = ''
+            """,
+            name,
+        )
+        if oid is None:
             return False
-        return not snap.public_execute.get(name, True)
+        return not bool(
+            await conn.fetchval(
+                "SELECT has_function_privilege('public', $1::oid, 'EXECUTE')",
+                oid,
+            )
+        )
     if _LOCK_TABLE.match(stmt):
-        return not snap.default_key_copy_pending
+        return not await _copy_pending(conn)
     m = _DROP_CONSTRAINT.match(stmt)
     if m:
         table, name = m.group(1).lower(), m.group(2)
-        return name not in snap.constraints.get(table, set())
+        return not bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_constraint con
+                    JOIN pg_class c ON c.oid = con.conrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = $1 AND con.conname = $2
+                )
+                """,
+                table,
+                name,
+            )
+        )
     m = _ADD_CONSTRAINT.match(stmt)
     if m:
         table, name = m.group(1).lower(), m.group(2)
-        if name == "memories_namespace_key_scope_user_id_key":
-            return snap.unique_count.get(table, 0) > 0
-        return name in snap.constraints.get(table, set())
+        live = await conn.fetchval(
+            """
+            SELECT pg_get_constraintdef(con.oid)
+            FROM pg_constraint con
+            JOIN pg_class c ON c.oid = con.conrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1 AND con.conname = $2
+            """,
+            table,
+            name,
+        )
+        if live is None:
+            return False
+        body = stmt[m.end() :].strip()
+        return _canon_constraintdef(live) == _canon_constraintdef(body)
     m = _DROP_NOT_NULL.match(stmt)
     if m:
         table, col = m.group(1).lower(), m.group(2)
-        return snap.nullable.get((table, col), False)
+        att = await conn.fetchrow(
+            """
+            SELECT NOT a.attnotnull AS nullable
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+              AND a.attnum > 0 AND NOT a.attisdropped
+            """,
+            table,
+            col,
+        )
+        return bool(att and att["nullable"])
     m = _DROP_DEFAULT.match(stmt)
     if m:
         table, col = m.group(1).lower(), m.group(2)
-        if col not in snap.columns.get(table, set()):
+        att = await conn.fetchrow(
+            """
+            SELECT a.atthasdef AND a.attgenerated = '' AS has_default
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+              AND a.attnum > 0 AND NOT a.attisdropped
+            """,
+            table,
+            col,
+        )
+        if att is None:
             return True
-        return not snap.has_default.get((table, col), False)
+        return not bool(att["has_default"])
     m = _ALTER_TABLE.match(stmt)
     if m and _added_columns(stmt):
         table = m.group(1).lower()
-        have = snap.columns.get(table, set())
-        return all(col in have for col in _added_columns(stmt))
+        for col in _added_columns(stmt):
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+                      AND a.attnum > 0 AND NOT a.attisdropped
+                )
+                """,
+                table,
+                col,
+            )
+            if not exists:
+                return False
+        return True
     return False
 
 
@@ -1152,30 +1237,34 @@ async def _execute_bounded_ddl(conn, stmt: str) -> None:
         ) from exc
 
 
-def _all_non_dml_current(snap: SchemaSnapshot, sql: str) -> bool:
-    stmts = split_sql_statements(sql)
-    ddl = [s for s in stmts if not _is_dml(s)]
-    return bool(ddl) and all(startup_ddl_is_current(s, snap) for s in ddl)
-
-
 async def execute_startup_sql(conn, sql: str) -> None:
-    """Apply schema/migrate SQL. Skip current relation locks; bound the rest."""
-    snap = await load_schema_snapshot(conn)
-    skip_dml = _all_non_dml_current(snap, sql)
+    """Apply schema/migrate SQL. Skip exact catalog no-ops; bound the rest."""
     for stmt in split_sql_statements(sql):
-        if _is_dml(stmt) and skip_dml:
-            continue
-        if startup_ddl_is_current(stmt, snap):
-            continue
+        try:
+            if await startup_statement_is_noop(conn, stmt):
+                continue
+        except asyncpg.LockNotAvailableError:
+            if _is_dml(stmt):
+                logger.warning(
+                    "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
+                )
+                continue
+            # Cannot prove a no-op; run the statement under lock_timeout.
         if _is_dml(stmt):
-            await conn.execute(stmt)
+            try:
+                async with conn.transaction():
+                    await conn.execute(
+                        f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+                    )
+                    await conn.execute(stmt)
+            except asyncpg.LockNotAvailableError:
+                logger.warning(
+                    "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
+                )
             continue
         await _execute_bounded_ddl(conn, stmt)
-        snap = await load_schema_snapshot(conn)
 
 
-# Predicates of the one-time backfills. On a current DB each count is 0, so
-# skipping them (when non-DML is current) touches no row a writer may hold.
 STARTUP_BACKFILL_COUNT_SQL = (
     """
     SELECT count(*) FROM memories
@@ -1206,24 +1295,20 @@ STARTUP_BACKFILL_COUNT_SQL = (
 )
 
 
-def _startup_status(stmt: str, snap: SchemaSnapshot, *, skip_dml: bool) -> str:
-    if _is_dml(stmt):
-        return "current" if skip_dml else "dml"
-    if startup_ddl_is_current(stmt, snap):
-        return "current"
-    return "needed"
-
-
 async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
-    """Classify every startup statement from one catalog snapshot. No DDL."""
-    snap = await load_schema_snapshot(conn)
+    """Classify each startup statement. DDL: current or needed. DML is dml."""
     migrate = _render_migrate_sql()
-    skip_dml = _all_non_dml_current(snap, SCHEMA_SQL) and _all_non_dml_current(
-        snap, migrate
-    )
     rows = []
     for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
-        rows.append((_stmt_preview(stmt), _startup_status(stmt, snap, skip_dml=skip_dml)))
+        if _is_dml(stmt):
+            rows.append((_stmt_preview(stmt), "dml"))
+            continue
+        try:
+            noop = await startup_statement_is_noop(conn, stmt)
+        except asyncpg.LockNotAvailableError:
+            rows.append((_stmt_preview(stmt), "needed"))
+            continue
+        rows.append((_stmt_preview(stmt), "current" if noop else "needed"))
     return rows
 
 
@@ -1232,7 +1317,7 @@ async def fetch_blocking_xacts(conn, age_s: int):
 
 
 async def wait_blocking_xacts(
-    conn, *, age_s: int = RESTART_XACT_AGE_S, wait_s: int = RESTART_XACT_WAIT_S,
+    conn, *, age_s: int = RESTART_XACT_AGE_S, wait_s: float = RESTART_XACT_WAIT_S,
 ) -> list:
     deadline = time.monotonic() + wait_s
     while True:
@@ -1245,9 +1330,15 @@ async def wait_blocking_xacts(
         await asyncio.sleep(min(1.0, remaining))
 
 
-async def _cli_connect():
-    conn = await asyncpg.connect(dsn=settings.dsn)
+async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: int = 2):
+    conn = await asyncpg.connect(
+        dsn=settings.dsn,
+        timeout=RESTART_CONNECT_TIMEOUT_S if timeout is None else timeout,
+        command_timeout=statement_timeout_s,
+    )
     await conn.execute("SET default_transaction_read_only = on")
+    await conn.execute("SET lock_timeout = '2s'")
+    await conn.execute(f"SET statement_timeout = '{statement_timeout_s}s'")
     return conn
 
 
@@ -1271,9 +1362,14 @@ async def preflight_main() -> int:
 async def wait_xact_main() -> int:
     age_s = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", str(RESTART_XACT_AGE_S)))
     wait_s = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", str(RESTART_XACT_WAIT_S)))
-    conn = await _cli_connect()
+    connect_s = int(os.environ.get(
+        "ENGRAM_RESTART_CONNECT_TIMEOUT_S", str(RESTART_CONNECT_TIMEOUT_S),
+    ))
+    deadline = time.monotonic() + connect_s + wait_s
+    conn = await _cli_connect(timeout=connect_s, statement_timeout_s=2)
     try:
-        rows = await wait_blocking_xacts(conn, age_s=age_s, wait_s=wait_s)
+        remaining = max(0.0, deadline - time.monotonic())
+        rows = await wait_blocking_xacts(conn, age_s=age_s, wait_s=remaining)
     finally:
         await conn.close()
     if not rows:

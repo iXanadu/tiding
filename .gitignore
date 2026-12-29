@@ -16,3 +16,6 @@ build/
 
 # VER-ARCHIVE-1: commit stamp written into source-archive installs
 /BUILD_SHA
+
+# Last healthy tree recorded by restart.sh for automatic rollback
+.engram-running-sha

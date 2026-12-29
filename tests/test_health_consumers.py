@@ -60,7 +60,12 @@ def test_service_scripts_wait_for_core_health(script, arguments, tmp_path, healt
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stubs = {
-        "git": 'if [ "$1" = rev-parse ]; then echo example-sha; fi',
+        "git": (
+            'for a in "$@"; do\n'
+            '  if [ "$a" = rev-parse ]; then echo example-sha; exit 0; fi\n'
+            '  if [ "$a" = checkout ]; then exit 0; fi\n'
+            'done\n'
+        ),
         "psql": "exit 0",
         "uname": "echo Linux",
         "sudo": "exit 0",
@@ -97,6 +102,63 @@ def test_service_scripts_wait_for_core_health(script, arguments, tmp_path, healt
     assert requests == ["/health", "/health"]
     assert '"status":"degraded"' in result.stdout
     assert "still unhealthy" not in result.stdout
+
+
+def test_restart_sh_rolls_back_on_health_timeout(tmp_path, health_endpoint):
+    url, replies, _requests = health_endpoint
+    replies.extend([
+        (503, {"status": "down"}),
+        (503, {"status": "down"}),
+        (200, DEGRADED),
+    ])
+    app_scripts = tmp_path / "scripts"
+    app_scripts.mkdir()
+    for name in ("restart.sh", "health_usable.py"):
+        shutil.copy(SCRIPTS / name, app_scripts / name)
+    (tmp_path / ".engram-running-sha").write_text("old-sha\n")
+    git_log = tmp_path / "git.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "git": (
+            f'printf "%s\\n" "$*" >> "{git_log}"\n'
+            'for a in "$@"; do\n'
+            '  if [ "$a" = rev-parse ]; then echo new-sha; exit 0; fi\n'
+            '  if [ "$a" = checkout ]; then exit 0; fi\n'
+            'done\n'
+        ),
+        "uname": "echo Linux",
+        "sudo": "exit 0",
+        "systemctl": "exit 0",
+        "python-stub": (
+            'for a in "$@"; do\n'
+            '  if [ "$a" = --preflight ] || [ "$a" = --wait-xact ]; then exit 0; fi\n'
+            'done\n'
+            'exec "$TEST_PYTHON" "$@"\n'
+        ),
+    }
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    resolver = app_scripts / "resolve-venv-python.sh"
+    resolver.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_PYTHON_WRAPPER"\n')
+    resolver.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(app_scripts / "restart.sh")],
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            "ENGRAM_URL": url,
+            "ENGRAM_HEALTH_TIMEOUT": "2",
+            "TEST_PYTHON": sys.executable,
+            "TEST_PYTHON_WRAPPER": str(bin_dir / "python-stub"),
+        },
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "rolling back to old-sha" in result.stdout
+    assert "checkout --force old-sha" in git_log.read_text()
+    assert "WARNING" not in result.stdout
 
 
 def test_host_doctor_keeps_degraded_diagnostics(health_endpoint):

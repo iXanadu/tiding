@@ -432,12 +432,24 @@ async def _resolve_routes(
     return holds
 
 
-async def lock_names(conn, kind: str, names, *, session=False, replace=None) -> None:
-    """Acquire advisory locks, optionally replacing a previous session lock."""
-    lock = "pg_advisory_lock" if session else "pg_advisory_xact_lock"
+async def lock_names(conn, kind: str, names, *, session=False, replace=None, try_lock=False) -> bool:
+    """Acquire advisory locks, optionally replacing a previous session lock.
+
+    try_lock=True uses pg_try_advisory_* and returns False on the first miss
+    (no wait). Blocking mode always returns True after acquiring.
+    """
+    if try_lock:
+        lock = "pg_try_advisory_lock" if session else "pg_try_advisory_xact_lock"
+    else:
+        lock = "pg_advisory_lock" if session else "pg_advisory_xact_lock"
     lock_id = "hashtextextended(${}, 0)"
     key = "inbox-authz:{}:{}".format
     for name in sorted(set(names)):
+        if try_lock:
+            got = await conn.fetchval(f"SELECT {lock}({lock_id.format(1)})", key(kind, name))
+            if not got:
+                return False
+            continue
         if replace is None:
             await conn.execute(f"SELECT {lock}({lock_id.format(1)})", key(kind, name))
         else:
@@ -451,6 +463,7 @@ async def lock_names(conn, kind: str, names, *, session=False, replace=None) -> 
                 """,
                 key(kind, name), key(kind, replace),
             )
+    return True
 
 
 @asynccontextmanager

@@ -87,24 +87,29 @@ serves):
    uses, no relation-locking DDL. Each startup statement prints as `current`
    or `needed` (`dml` backfills are restart-safe). Exit 0 only when nothing
    is `needed`. A needed migration is a separate, deliberate step, never a
-   side effect of restart.
+   side effect of restart. The principals read that decides whether the
+   default-key copy still has work is **bounded** (`lock_timeout` 2s) and
+   fails closed (`needed`), not lock-free.
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
-   `request_log`. On timeout it prints `pid`, `age_s`, and
-   `application_name` — never query text — and refuses to stop.
+   `request_log`. The check's end-to-end deadline is
+   `ENGRAM_RESTART_CONNECT_TIMEOUT_S` (default 5) plus that wait, and covers
+   connect plus each statement (`connect_timeout` and `statement_timeout`).
+   On timeout it prints `pid`, `age_s`, and `application_name` — never
+   query text — and refuses to stop.
 
 **If preflight or wait-xact fails:** the old process is still serving. Fix
 the needed DDL or wait for the writer, then rerun `restart.sh`.
 
-**If those pass and the new process then fails to start:** the old process
-is already gone. On macOS, launchd `KeepAlive` respawns **this clone's tree
-(the sha on disk now)**, not the previous git sha. On Linux, systemd
-`Restart=` does the same. Restore service by checking out a known-good sha
-in this clone and rerunning `restart.sh`, or wait until writers release
-locks (preflight already confirmed the schema is current) and let the
-supervisor retry. Logs: `tail -f <clone>/logs/engram.err` (macOS) or
-`journalctl -u engram -f` (Linux).
+**If those pass and the new process then fails to start:** `restart.sh`
+recorded the last healthy sha in `.engram-running-sha` before this switch.
+After `ENGRAM_HEALTH_TIMEOUT` seconds (default 45) without a usable
+`/health`, it checks that sha out, restarts, waits for ready, and **exits
+non-zero**. A failed start costs at most that health timeout plus the old
+start time; the old tree comes back automatically. Logs:
+`tail -f <clone>/logs/engram.err` (macOS) or `journalctl -u engram -f`
+(Linux).
 
 **Optional second unit — the inbox janitor** (`scripts/inbox-janitor.sh` +
 `launchd/com.engram.inbox-janitor.plist`): an hourly climb+sweep pass so
