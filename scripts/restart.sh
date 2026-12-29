@@ -9,6 +9,7 @@ set -e
 LABEL="com.engram"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(dirname "$SCRIPT_DIR")"
+EXPECTED_HEAD="$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || true)"
 
 # Classify startup DDL from this tree against the live database while the
 # old process still serves. Catalog checks only — no relation-locking DDL.
@@ -72,12 +73,27 @@ for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
     fi
     sleep 1
 done
-if [[ "$healthy" == "1" ]]; then
+
+health_sha=""
+if [[ -n "${HEALTH_JSON:-}" ]]; then
+    health_sha="$("$HEALTH_PY" -c 'import json,sys; print(json.loads(sys.argv[1]).get("sha") or "")' "$HEALTH_JSON" 2>/dev/null || true)"
+fi
+short="${EXPECTED_HEAD:0:7}"
+sha_ok=0
+case "$health_sha" in
+    "$short"|"$short"-*) sha_ok=1 ;;
+esac
+
+if [[ "$healthy" == "1" && "$supervisor_ok" == "1" && "$sha_ok" == "1" && -n "$short" ]]; then
     echo "Health check: usable (${i}s) — $HEALTH_JSON"
     exit 0
 fi
 # Do not let a failed supervisor command skip this message (set -e).
-echo "Health check failed after ${HEALTH_TIMEOUT}s — check logs"
+if [[ "$healthy" != "1" ]]; then
+    echo "Health check failed after ${HEALTH_TIMEOUT}s — check logs"
+else
+    echo "Health check: usable but not the new tree — expected sha $short (HEAD $EXPECTED_HEAD), got ${health_sha:-none}"
+fi
 if [[ "$supervisor_ok" != "1" ]]; then
     echo "The supervisor restart command also failed."
 fi

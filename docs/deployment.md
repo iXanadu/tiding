@@ -93,25 +93,29 @@ serves):
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
-   `request_log`. One deadline covers connect, each probe, and close:
-   `ENGRAM_RESTART_CONNECT_TIMEOUT_S` (default 5) plus that wait. Each
-   connect and each statement uses the time remaining (`connect_timeout`
-   and `statement_timeout`). On timeout it prints `pid`, `age_s`, and
+   `request_log`. One `asyncio.wait_for` covers connect, SET, every poll,
+   and close (`ENGRAM_RESTART_CONNECT_TIMEOUT_S` plus that wait, plus a
+   small slack). Each probe recomputes `statement_timeout` from the time
+   remaining after SET. On timeout it prints `pid`, `age_s`, and
    `application_name` — never query text — and refuses to stop.
 
 **If preflight or wait-xact fails:** the old process is still serving. Fix
 the needed DDL or wait for the writer, then rerun `restart.sh`.
 
 **If those pass and the new process then fails to start:** `restart.sh`
-exits 1 after `ENGRAM_HEALTH_TIMEOUT` seconds (default 45) without a
-usable `/health`. It does not change the git tree. Manual rollback:
+succeeds only when the supervisor command exited 0 **and** `/health`
+serves this tree's sha (`git rev-parse HEAD` recorded before stop). Health
+from the old process, or any other sha, is a failure: exit 1 with both
+shas. After `ENGRAM_HEALTH_TIMEOUT` seconds (default 45) without a usable
+matching `/health`, it exits 1. It does not change the git tree. Manual
+rollback:
 
 1. **Before** `git pull`, record the current sha
    (`git rev-parse HEAD`).
 2. On a failed start, on a **clean** tree run `git checkout <old sha>`
    (a detached HEAD is expected).
-3. Run `python -m server.db --preflight` from that old tree, then
-   `./scripts/restart.sh`.
+3. If the old tree has `--preflight` (`python -m server.db --preflight`),
+   run it from that tree; e24d162 does not. Then `./scripts/restart.sh`.
 4. Afterwards return with `git checkout main && git pull --ff-only`.
 
 Logs: `tail -f <clone>/logs/engram.err` (macOS) or

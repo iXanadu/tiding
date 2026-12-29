@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ from server import db as db_mod
 from server import main
 from server.config import settings
 from server.db import (
+    EXPECTED_TRIGGERDEF,
     MIGRATE_SQL,
     SCHEMA_SQL,
     STARTUP_BACKFILL_COUNT_SQL,
@@ -24,6 +26,7 @@ from server.db import (
     preflight_startup_ddl,
     split_sql_statements,
     wait_blocking_xacts,
+    wait_xact_main,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -728,3 +731,64 @@ async def test_lifespan_shutdown_completes_while_seat_lock_held(
             if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()
             db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_fresh_install_triggerdef_matches_constants(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            live = {
+                (r["tgname"], r["relname"]): r["def"]
+                for r in await conn.fetch(
+                    """
+                    SELECT t.tgname, c.relname,
+                           pg_get_triggerdef(t.oid, true) AS def
+                    FROM pg_trigger t
+                    JOIN pg_class c ON c.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND NOT t.tgisinternal
+                    """
+                )
+            }
+            assert live == EXPECTED_TRIGGERDEF
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_public_seat_trigger_literal_is_needed(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await conn.execute(
+                """
+                CREATE OR REPLACE TRIGGER remember_seat_claimant
+                AFTER INSERT OR UPDATE OF metadata ON memories
+                FOR EACH ROW WHEN (NEW.scope = 'public.seat' AND NEW.project IS NOT NULL)
+                EXECUTE FUNCTION remember_seat_claimant()
+                """
+            )
+            rows = await preflight_startup_ddl(conn)
+            needed = [p for p, s in rows if s == "needed"]
+            assert any("remember_seat_claimant" in p for p in needed)
+        finally:
+            await _close_init(saved)
+
+
+def test_wait_xact_outer_wait_for_10ms_plus_slack(monkeypatch):
+    async def hang(*, age_s, budget):
+        await asyncio.sleep(2)
+        return []
+
+    monkeypatch.setattr(db_mod, "_wait_xact_run", hang)
+    monkeypatch.setenv("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "0.01")
+    monkeypatch.setenv("ENGRAM_RESTART_XACT_WAIT_S", "0")
+    monkeypatch.setenv("ENGRAM_WAIT_XACT_SLACK_S", "0.05")
+    t0 = time.monotonic()
+    rc = asyncio.run(wait_xact_main())
+    elapsed = time.monotonic() - t0
+    assert rc == 1
+    assert elapsed < 0.01 + 0.05 + 0.2

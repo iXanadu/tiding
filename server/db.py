@@ -37,6 +37,7 @@ STARTUP_DDL_LOCK_TIMEOUT = "2s"
 RESTART_XACT_AGE_S = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", "30"))
 RESTART_XACT_WAIT_S = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", "60"))
 RESTART_CONNECT_TIMEOUT_S = int(os.environ.get("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "5"))
+WAIT_XACT_SLACK_S = float(os.environ.get("ENGRAM_WAIT_XACT_SLACK_S", "0.05"))
 _LONG_XACT_SQL = """
 SELECT DISTINCT a.pid,
        COALESCE(NULLIF(btrim(a.application_name), ''), '-') AS application_name,
@@ -784,10 +785,10 @@ def live_index_shape(row) -> tuple:
 #   object exists; ADD COLUMN IF NOT EXISTS when the column exists;
 #   DROP NOT NULL / DROP DEFAULT when already applied; DROP CONSTRAINT
 #   when absent; ADD CONSTRAINT / 5-tuple unique DO when
-#   pg_get_constraintdef matches; CREATE OR REPLACE FUNCTION when
-#   prosrc equals the SCHEMA body and proargtypes/prorettype/prolang/
-#   provolatile/prosecdef/proconfig match; CREATE OR REPLACE TRIGGER when
-#   pg_get_triggerdef matches (literals unlowercased) and enabled; REVOKE when
+#   pg_get_constraintdef equals EXPECTED_CONSTRAINTDEF; CREATE OR REPLACE
+#   FUNCTION when prosrc equals the SCHEMA body and catalog fields match;
+#   CREATE OR REPLACE TRIGGER when pg_get_triggerdef equals
+#   EXPECTED_TRIGGERDEF byte for byte and tgenabled=O; REVOKE when
 #   public already lacks EXECUTE; LOCK TABLE + default-key copy DO when
 #   the copy has nothing to do.
 # Out of scope: other drift the statement would not repair (a dropped
@@ -959,71 +960,54 @@ async def _copy_pending(conn) -> bool:
         raise
 
 
-def _fold_ws(text: str) -> str:
-    return _WS.sub(" ", text.strip().rstrip(";"))
+# Live pg_get_triggerdef(oid, true) after a fresh SCHEMA+MIGRATE apply.
+# Compared byte for byte; never rewritten.
+EXPECTED_TRIGGERDEF = {
+    ("remember_seat_claimant", "memories"): (
+        "CREATE TRIGGER remember_seat_claimant AFTER INSERT OR UPDATE OF metadata "
+        "ON memories FOR EACH ROW WHEN (new.scope = 'seat'::text AND new.project "
+        "IS NOT NULL) EXECUTE FUNCTION remember_seat_claimant()"
+    ),
+    ("notify_inbox_changed_ins_upd", "memories"): (
+        "CREATE TRIGGER notify_inbox_changed_ins_upd AFTER INSERT OR UPDATE OF "
+        "metadata ON memories FOR EACH ROW WHEN (new.scope = ANY "
+        "(ARRAY['inbox'::text, 'wake'::text])) EXECUTE FUNCTION notify_inbox_changed()"
+    ),
+    ("notify_inbox_changed_del", "memories"): (
+        "CREATE TRIGGER notify_inbox_changed_del AFTER DELETE ON memories FOR EACH "
+        "ROW WHEN (old.scope = ANY (ARRAY['inbox'::text, 'wake'::text])) "
+        "EXECUTE FUNCTION notify_inbox_changed()"
+    ),
+    ("audit_session_key_deactivation", "principal_keys"): (
+        "CREATE TRIGGER audit_session_key_deactivation BEFORE UPDATE OF active ON "
+        "principal_keys FOR EACH ROW WHEN (old.kind = 'session'::text AND "
+        "old.active AND NOT new.active) EXECUTE FUNCTION "
+        "audit_session_key_deactivation()"
+    ),
+    ("revoke_displaced_session_key", "memories"): (
+        "CREATE TRIGGER revoke_displaced_session_key AFTER DELETE OR UPDATE OF "
+        "namespace, scope, user_id, project, key, metadata ON memories FOR EACH "
+        "ROW WHEN (old.scope = 'seat'::text AND old.user_id = 'global'::text AND "
+        "(old.metadata ->> 'session_credential_id'::text) IS NOT NULL) "
+        "EXECUTE FUNCTION revoke_displaced_session_key()"
+    ),
+    ("preserve_sender_binding", "memories"): (
+        "CREATE TRIGGER preserve_sender_binding BEFORE UPDATE OF metadata ON "
+        "memories FOR EACH ROW WHEN ((old.metadata ->> 'from_child_key_id'::text) "
+        "IS NOT NULL) EXECUTE FUNCTION preserve_sender_binding()"
+    ),
+}
 
-
-def _fold_unquoted(text: str) -> str:
-    """Lowercase unquoted SQL; leave string literals byte-for-byte."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in "'\"":
-            q = ch
-            j = i + 1
-            while j < n:
-                if text[j] == q:
-                    if j + 1 < n and text[j + 1] == q:
-                        j += 2
-                        continue
-                    j += 1
-                    break
-                j += 1
-            out.append(text[i:j])
-            i = j
-            continue
-        j = i + 1
-        while j < n and text[j] not in "'\"":
-            j += 1
-        out.append(text[i:j].lower())
-        i = j
-    return "".join(out)
+EXPECTED_CONSTRAINTDEF = {
+    "memories_namespace_key_scope_user_id_project_key": (
+        "UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)"
+    ),
+}
 
 
 def _function_body(stmt: str) -> str | None:
     m = _FUNC_BODY.search(stmt)
     return None if m is None else m.group(2)
-
-
-def _sql_in_to_any(text: str) -> str:
-    return re.sub(
-        r"([\w.]+)\s+IN\s*\(([^)]+)\)",
-        lambda m: f"{m.group(1)} = ANY (ARRAY[{m.group(2)}])",
-        text,
-        flags=re.I,
-    )
-
-
-def _trigger_cmp(text: str) -> str:
-    t = _sql_in_to_any(text)
-    t = _fold_ws(t)
-    t = re.sub(r"(?i)create or replace trigger", "CREATE TRIGGER", t)
-    t = re.sub(r"(?i)\bpublic\.", "", t)
-    t = re.sub(r"::text", "", t, flags=re.I)
-    t = re.sub(r"\s*->>\s*", " ->> ", t)
-    t = re.sub(
-        r"(?i)(after|before) update of ([A-Za-z0-9_, ]+) or delete",
-        lambda m: f"{m.group(1)} DELETE OR UPDATE OF {m.group(2)}",
-        t,
-    )
-    t = t.replace("(", " ").replace(")", " ")
-    return _fold_ws(_fold_unquoted(t))
-
-
-def _constraint_cmp(text: str) -> str:
-    return _fold_ws(_fold_unquoted(text))
 
 
 async def _function_is_noop(conn, stmt: str, name: str) -> bool:
@@ -1102,10 +1086,10 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
             )
             if live is None:
                 return False
-            expected = (
-                "UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)"
+            expected = EXPECTED_CONSTRAINTDEF.get(
+                "memories_namespace_key_scope_user_id_project_key"
             )
-            return _constraint_cmp(live) == _constraint_cmp(expected)
+            return expected is not None and live == expected
         if "updated_at = created_at" in stmt:
             return bool(
                 await conn.fetchval(
@@ -1196,7 +1180,10 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
             enabled = enabled.decode()
         if enabled != "O":
             return False
-        return _trigger_cmp(row["def"]) == _trigger_cmp(stmt)
+        expected = EXPECTED_TRIGGERDEF.get((name, table))
+        if expected is None:
+            return False
+        return row["def"] == expected
     m = _REVOKE_FN.match(stmt)
     if m:
         name = m.group(1)
@@ -1252,8 +1239,8 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
         )
         if live is None:
             return False
-        body = stmt[m.end() :].strip()
-        return _constraint_cmp(live) == _constraint_cmp(body)
+        expected = EXPECTED_CONSTRAINTDEF.get(name)
+        return expected is not None and live == expected
     m = _DROP_NOT_NULL.match(stmt)
     if m:
         table, col = m.group(1).lower(), m.group(2)
@@ -1423,12 +1410,10 @@ async def wait_blocking_xacts(
         rem = deadline - time.monotonic()
         if rem <= 0 and probed:
             return list(rows)
-        if rem > 0.05:
-            ms = max(1, int(rem * 1000))
-            await conn.execute(f"SET statement_timeout = '{ms}ms'", timeout=rem)
-            rows = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=rem)
-        else:
-            rows = await fetch_blocking_xacts(conn, age_s)
+        probe_s = rem if rem > 0.05 else 2.0
+        ms = max(1, int(probe_s * 1000))
+        await conn.execute(f"SET statement_timeout = '{ms}ms'")
+        rows = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=probe_s)
         probed = True
         if not rows:
             return []
@@ -1468,32 +1453,36 @@ async def preflight_main() -> int:
     return 0
 
 
-async def wait_xact_main() -> int:
-    age_s = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", str(RESTART_XACT_AGE_S)))
-    wait_s = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", str(RESTART_XACT_WAIT_S)))
-    connect_s = int(os.environ.get(
-        "ENGRAM_RESTART_CONNECT_TIMEOUT_S", str(RESTART_CONNECT_TIMEOUT_S),
-    ))
-    deadline = time.monotonic() + connect_s + wait_s
+async def _wait_xact_run(*, age_s: int, budget: float):
+    deadline = time.monotonic() + budget
     rem = _deadline_remaining(deadline)
     conn = await asyncpg.connect(
         dsn=settings.dsn, timeout=rem, command_timeout=rem,
     )
     try:
-        rem = _deadline_remaining(deadline)
-        await conn.execute("SET default_transaction_read_only = on", timeout=rem)
-        rem = _deadline_remaining(deadline)
-        await conn.execute("SET lock_timeout = '2s'", timeout=rem)
-        rows = await wait_blocking_xacts(conn, age_s=age_s, deadline=deadline)
+        await conn.execute("SET default_transaction_read_only = on")
+        await conn.execute("SET lock_timeout = '2s'")
+        return await wait_blocking_xacts(conn, age_s=age_s, deadline=deadline)
     finally:
-        rem = _deadline_remaining(deadline)
-        try:
-            await asyncio.wait_for(conn.close(), timeout=rem)
-        except (asyncio.TimeoutError, Exception):
-            try:
-                conn.terminate()
-            except Exception:
-                pass
+        await conn.close()
+
+
+async def wait_xact_main() -> int:
+    age_s = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", str(RESTART_XACT_AGE_S)))
+    wait_s = float(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", str(RESTART_XACT_WAIT_S)))
+    connect_s = float(os.environ.get(
+        "ENGRAM_RESTART_CONNECT_TIMEOUT_S", str(RESTART_CONNECT_TIMEOUT_S),
+    ))
+    slack = float(os.environ.get("ENGRAM_WAIT_XACT_SLACK_S", str(WAIT_XACT_SLACK_S)))
+    budget = connect_s + wait_s
+    try:
+        rows = await asyncio.wait_for(
+            _wait_xact_run(age_s=age_s, budget=budget),
+            timeout=budget + slack,
+        )
+    except asyncio.TimeoutError:
+        print("wait-xact: refusing to stop; deadline exceeded")
+        return 1
     if not rows:
         print("wait-xact: no long transactions holding locks on memories or request_log")
         return 0
