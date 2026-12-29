@@ -633,6 +633,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the public front door. Detail: project memory vuln/SESSION-WATCH-ISOLATION-1.
   · Status: OPEN · Root: session route authorization · Found: isolation test suite
 
+- **RENAME-BACKUP-EXT-1** *(2026-12-28)* DEGRADING, cosmetic. The rename
+  repair's backup is one JSON document, but docs and examples name it
+  `.jsonl`. Use `.json` in the docs, examples and any default name.
+  · Status: OPEN · Root: scripts/rename-partition-repair.py docs · Found: admin check
+
 - **SLOW-WRITE-DUMP-1** *(measured 2026-12-28; owner PM@Engram)* DEGRADING.
   Ordinary writes (memory set, send, search, ack) take 1-5 s at times, and
   cluster in the minutes after the 30-minute database dump. They happened
