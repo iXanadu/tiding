@@ -18,6 +18,7 @@ from server.config import settings
 from server.db import (
     EXPECTED_TRIGGERDEF,
     MIGRATE_SQL,
+    pin_catalog_render,
     SCHEMA_SQL,
     STARTUP_BACKFILL_COUNT_SQL,
     _LONG_XACT_SQL,
@@ -27,6 +28,7 @@ from server.db import (
     split_sql_statements,
     wait_blocking_xacts,
     wait_xact_main,
+    StartupWaitXactTimeout,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -441,7 +443,7 @@ async def test_wait_xact_refuses_long_lock_without_query_text(db_test_target, mo
                 await holder.execute("BEGIN")
                 await holder.execute("LOCK TABLE memories IN ROW EXCLUSIVE MODE")
                 await asyncio.sleep(1.2)
-                rows = await wait_blocking_xacts(conn, age_s=1, wait_s=0)
+                rows = await wait_blocking_xacts(conn, age_s=1, wait_s=2)
                 assert rows
                 assert rows[0]["pid"] == holder.get_server_pid()
                 assert rows[0]["application_name"] == "engram-ddl-lock-test"
@@ -449,7 +451,7 @@ async def test_wait_xact_refuses_long_lock_without_query_text(db_test_target, mo
                     ["--wait-xact"], db_test_target, name,
                     extra_env={
                         "ENGRAM_RESTART_XACT_AGE_S": "1",
-                        "ENGRAM_RESTART_XACT_WAIT_S": "0",
+                        "ENGRAM_RESTART_XACT_WAIT_S": "2",
                     },
                 )
                 assert proc.returncode == 1
@@ -739,19 +741,21 @@ async def test_fresh_install_triggerdef_matches_constants(db_test_target, monkey
         saved = db_mod.pool
         try:
             await _init_on(name, db_test_target, monkeypatch)
-            live = {
-                (r["tgname"], r["relname"]): r["def"]
-                for r in await conn.fetch(
-                    """
-                    SELECT t.tgname, c.relname,
-                           pg_get_triggerdef(t.oid, true) AS def
-                    FROM pg_trigger t
-                    JOIN pg_class c ON c.oid = t.tgrelid
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = 'public' AND NOT t.tgisinternal
-                    """
-                )
-            }
+            async with conn.transaction():
+                await pin_catalog_render(conn)
+                live = {
+                    (r["tgname"], r["relname"]): r["def"]
+                    for r in await conn.fetch(
+                        """
+                        SELECT t.tgname, c.relname,
+                               pg_get_triggerdef(t.oid, true) AS def
+                        FROM pg_trigger t
+                        JOIN pg_class c ON c.oid = t.tgrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND NOT t.tgisinternal
+                        """
+                    )
+                }
             assert live == EXPECTED_TRIGGERDEF
         finally:
             await _close_init(saved)
@@ -779,7 +783,7 @@ async def test_public_seat_trigger_literal_is_needed(db_test_target, monkeypatch
 
 
 def test_wait_xact_outer_wait_for_10ms_plus_slack(monkeypatch):
-    async def hang(*, age_s, budget):
+    async def hang(*, age_s, budget, wait_s=None):
         await asyncio.sleep(2)
         return []
 
@@ -791,4 +795,72 @@ def test_wait_xact_outer_wait_for_10ms_plus_slack(monkeypatch):
     rc = asyncio.run(wait_xact_main())
     elapsed = time.monotonic() - t0
     assert rc == 1
-    assert elapsed < 0.01 + 0.05 + 0.2
+    assert elapsed < 0.01 + 0.2
+
+
+@pytest.mark.asyncio
+async def test_wait_blocking_xacts_zero_remainder_fails_closed(db_test_target):
+    async with _scratch(db_test_target) as (_name, conn):
+        with pytest.raises(StartupWaitXactTimeout):
+            await wait_blocking_xacts(conn, age_s=1, wait_s=0)
+
+
+@pytest.mark.asyncio
+async def test_wait_blocking_xacts_recomputes_budget_after_set():
+    class Conn:
+        async def execute(self, _sql):
+            await asyncio.sleep(0.05)
+
+        async def fetch(self, *_a, **_k):
+            raise AssertionError("fetch must not run when remainder is 0")
+
+    with pytest.raises(StartupWaitXactTimeout):
+        await wait_blocking_xacts(Conn(), age_s=1, wait_s=0.04)
+
+
+@pytest.mark.asyncio
+async def test_quote_all_identifiers_database_guc_is_pinned(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+            try:
+                await admin.execute(
+                    f'ALTER DATABASE "{name}" SET quote_all_identifiers = on'
+                )
+            finally:
+                await admin.close()
+            pinned = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                assert await pinned.fetchval("SHOW quote_all_identifiers") == "on"
+                rows = await preflight_startup_ddl(pinned)
+                assert "needed" not in {status for _p, status in rows}
+            finally:
+                await pinned.close()
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await holder.execute(
+                "LOCK TABLE memories, request_log IN ROW EXCLUSIVE MODE"
+            )
+            async with asyncio.timeout(20):
+                await _init_on(name, db_test_target, monkeypatch)
+        finally:
+            if holder is not None:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+            try:
+                await admin.execute(
+                    f'ALTER DATABASE "{name}" RESET quote_all_identifiers'
+                )
+            finally:
+                await admin.close()
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved

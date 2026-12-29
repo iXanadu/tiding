@@ -65,34 +65,34 @@ HEALTH_PY="$("$SCRIPT_DIR/resolve-venv-python.sh" engram-3.12 python 2>/dev/null
     HEALTH_PY="$(command -v python3 || command -v python)"
 ENGRAM_URL="${ENGRAM_URL:-http://localhost:8920}"
 HEALTH_TIMEOUT="${ENGRAM_HEALTH_TIMEOUT:-45}"
+short="${EXPECTED_HEAD:0:7}"
 healthy=0
+health_sha=""
+HEALTH_JSON=""
 for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
     if HEALTH_JSON="$("$HEALTH_PY" "$SCRIPT_DIR/health_usable.py" "${ENGRAM_URL%/}/health")"; then
-        healthy=1
-        break
+        health_sha="$("$HEALTH_PY" -c 'import json,sys; print(json.loads(sys.argv[1]).get("sha") or "")' "$HEALTH_JSON" 2>/dev/null || true)"
+        sha_ok=0
+        case "$health_sha" in
+            "$short"|"$short"-*) sha_ok=1 ;;
+        esac
+        if [[ "$sha_ok" == "1" && -n "$short" ]]; then
+            healthy=1
+            break
+        fi
     fi
     sleep 1
 done
 
-health_sha=""
-if [[ -n "${HEALTH_JSON:-}" ]]; then
-    health_sha="$("$HEALTH_PY" -c 'import json,sys; print(json.loads(sys.argv[1]).get("sha") or "")' "$HEALTH_JSON" 2>/dev/null || true)"
-fi
-short="${EXPECTED_HEAD:0:7}"
-sha_ok=0
-case "$health_sha" in
-    "$short"|"$short"-*) sha_ok=1 ;;
-esac
-
-if [[ "$healthy" == "1" && "$supervisor_ok" == "1" && "$sha_ok" == "1" && -n "$short" ]]; then
+if [[ "$healthy" == "1" && "$supervisor_ok" == "1" ]]; then
     echo "Health check: usable (${i}s) — $HEALTH_JSON"
     exit 0
 fi
 # Do not let a failed supervisor command skip this message (set -e).
-if [[ "$healthy" != "1" ]]; then
-    echo "Health check failed after ${HEALTH_TIMEOUT}s — check logs"
-else
+if [[ "$healthy" != "1" && -n "$health_sha" && -n "$short" ]]; then
     echo "Health check: usable but not the new tree — expected sha $short (HEAD $EXPECTED_HEAD), got ${health_sha:-none}"
+elif [[ "$healthy" != "1" ]]; then
+    echo "Health check failed after ${HEALTH_TIMEOUT}s — check logs"
 fi
 if [[ "$supervisor_ok" != "1" ]]; then
     echo "The supervisor restart command also failed."

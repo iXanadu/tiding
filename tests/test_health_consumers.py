@@ -207,6 +207,58 @@ def test_restart_sh_rejects_old_process_sha(tmp_path, health_endpoint):
     assert "oldproc" in result.stdout
 
 
+def test_restart_sh_polls_until_new_tree_sha(tmp_path, health_endpoint):
+    url, replies, requests = health_endpoint
+    replies.extend([
+        (200, {**DEGRADED, "sha": "oldproc"}),
+        (200, {**DEGRADED, "sha": "deadbee"}),
+    ])
+    app_scripts = tmp_path / "scripts"
+    app_scripts.mkdir()
+    for name in ("restart.sh", "health_usable.py"):
+        shutil.copy(SCRIPTS / name, app_scripts / name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "git": (
+            'for a in "$@"; do\n'
+            '  if [ "$a" = rev-parse ]; then echo deadbeefdeadbeefdeadbeefdeadbeefdeadbee; exit 0; fi\n'
+            'done\n'
+            'exit 0\n'
+        ),
+        "uname": "echo Linux",
+        "sudo": "exit 0",
+        "systemctl": "exit 0",
+        "python-stub": (
+            'for a in "$@"; do\n'
+            '  if [ "$a" = --preflight ] || [ "$a" = --wait-xact ]; then exit 0; fi\n'
+            'done\n'
+            'exec "$TEST_PYTHON" "$@"\n'
+        ),
+    }
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    resolver = app_scripts / "resolve-venv-python.sh"
+    resolver.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_PYTHON_WRAPPER"\n')
+    resolver.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(app_scripts / "restart.sh")],
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            "ENGRAM_URL": url,
+            "ENGRAM_HEALTH_TIMEOUT": "5",
+            "TEST_PYTHON": sys.executable,
+            "TEST_PYTHON_WRAPPER": str(bin_dir / "python-stub"),
+        },
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    assert requests == ["/health", "/health"]
+    assert '"sha":"deadbee"' in result.stdout
+    assert result.returncode == 0
+
+
 def test_host_doctor_keeps_degraded_diagnostics(health_endpoint):
     url, replies, requests = health_endpoint
     replies.append((200, DEGRADED))

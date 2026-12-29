@@ -418,7 +418,7 @@ async def test_census_connections_use_guarded_test_target(monkeypatch, db_test_t
     target = resolve_test_db_target()
 
     conn = AsyncMock()
-    conn.transaction = MagicMock()
+    conn.transaction = MagicMock(return_value=AsyncMock())
     connect = AsyncMock(return_value=conn)
     run = MagicMock()
     monkeypatch.setattr(asyncpg, "connect", connect)

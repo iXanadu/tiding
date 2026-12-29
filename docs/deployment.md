@@ -93,10 +93,11 @@ serves):
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
-   `request_log`. One `asyncio.wait_for` covers connect, SET, every poll,
-   and close (`ENGRAM_RESTART_CONNECT_TIMEOUT_S` plus that wait, plus a
-   small slack). Each probe recomputes `statement_timeout` from the time
-   remaining after SET. On timeout it prints `pid`, `age_s`, and
+   `request_log`. One `asyncio.wait_for` covers connect, SET, and every
+   poll (`ENGRAM_RESTART_CONNECT_TIMEOUT_S` plus that wait). Each probe
+   SET then recomputes remaining time and caps `statement_timeout` at
+   that remainder; remaining ≤ 0 fails closed (exit 1). Slack covers
+   close only. On timeout it prints `pid`, `age_s`, and
    `application_name` — never query text — and refuses to stop.
 
 **If preflight or wait-xact fails:** the old process is still serving. Fix

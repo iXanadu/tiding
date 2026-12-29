@@ -54,6 +54,10 @@ ORDER BY age_s DESC, a.pid
 """
 
 
+class StartupWaitXactTimeout(RuntimeError):
+    """wait-xact remaining time hit zero; fail closed."""
+
+
 class StartupDdlTimeout(RuntimeError):
     """Startup DDL waited more than lock_timeout for a relation lock."""
 
@@ -1031,11 +1035,9 @@ async def _function_is_noop(conn, stmt: str, name: str) -> bool:
     row = await conn.fetchrow(
         """
         SELECT p.prosrc, p.proargtypes::text AS proargtypes, p.prorettype,
-               p.prolang, p.provolatile, p.prosecdef, p.proconfig,
-               p.prorettype::regtype::text AS retname, l.lanname
+               p.prolang, p.provolatile, p.prosecdef, p.proconfig
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
-        JOIN pg_language l ON l.oid = p.prolang
         WHERE n.nspname = 'public' AND p.proname = $1
           AND pg_get_function_identity_arguments(p.oid) = ''
         """,
@@ -1047,9 +1049,17 @@ async def _function_is_noop(conn, stmt: str, name: str) -> bool:
         return False
     if row["proargtypes"] not in ("", " "):
         return False
-    if row["retname"] != ret.group(1).lower():
+    ret_oid = await conn.fetchval(
+        "SELECT oid FROM pg_catalog.pg_type WHERE typname = $1",
+        ret.group(1).lower(),
+    )
+    lang_oid = await conn.fetchval(
+        "SELECT oid FROM pg_catalog.pg_language WHERE lanname = $1",
+        lang.group(1).lower(),
+    )
+    if ret_oid is None or row["prorettype"] != ret_oid:
         return False
-    if row["lanname"] != lang.group(1).lower():
+    if lang_oid is None or row["prolang"] != lang_oid:
         return False
     vol = row["provolatile"]
     if isinstance(vol, (bytes, bytearray)):
@@ -1063,6 +1073,15 @@ async def _function_is_noop(conn, stmt: str, name: str) -> bool:
     return True
 
 
+async def pin_catalog_render(conn) -> None:
+    """Deparser settings the EXPECTED_* constants were captured under."""
+    await conn.execute("SET LOCAL quote_all_identifiers = off")
+    await conn.execute("SET LOCAL search_path = pg_catalog, public")
+    await conn.execute("SET LOCAL standard_conforming_strings = on")
+    await conn.execute("SET LOCAL DateStyle = 'ISO, MDY'")
+    await conn.execute("SET LOCAL IntervalStyle = postgres")
+
+
 async def startup_statement_is_noop(conn, stmt: str) -> bool:
     """Skip only when running stmt would leave the catalog byte-identical.
 
@@ -1070,6 +1089,18 @@ async def startup_statement_is_noop(conn, stmt: str) -> bool:
     index definition drift when the index name already exists, and any
     other damage the statement itself would not repair.
     """
+    if _is_dml(stmt):
+        return False
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        await pin_catalog_render(conn)
+        return await _startup_statement_is_noop_pinned(conn, stmt)
+    finally:
+        await transaction.rollback()
+
+
+async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
     if _is_dml(stmt):
         return False
     if _is_do_block(stmt):
@@ -1394,27 +1425,28 @@ async def fetch_blocking_xacts(conn, age_s: int):
     return await conn.fetch(_LONG_XACT_SQL, age_s)
 
 
-def _deadline_remaining(deadline: float) -> float:
-    return max(0.001, deadline - time.monotonic())
-
-
 async def wait_blocking_xacts(
     conn, *, age_s: int = RESTART_XACT_AGE_S, wait_s: float = RESTART_XACT_WAIT_S,
     deadline: float | None = None,
 ) -> list:
     if deadline is None:
         deadline = time.monotonic() + wait_s
-    probed = False
     rows: list = []
     while True:
         rem = deadline - time.monotonic()
-        if rem <= 0 and probed:
-            return list(rows)
-        probe_s = rem if rem > 0.05 else 2.0
-        ms = max(1, int(probe_s * 1000))
-        await conn.execute(f"SET statement_timeout = '{ms}ms'")
-        rows = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=probe_s)
-        probed = True
+        if rem <= 0:
+            if rows:
+                return list(rows)
+            raise StartupWaitXactTimeout()
+        await conn.execute(
+            f"SET statement_timeout = '{max(1, int(rem * 1000))}ms'"
+        )
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            if rows:
+                return list(rows)
+            raise StartupWaitXactTimeout()
+        rows = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=rem)
         if not rows:
             return []
         remaining = deadline - time.monotonic()
@@ -1453,18 +1485,29 @@ async def preflight_main() -> int:
     return 0
 
 
-async def _wait_xact_run(*, age_s: int, budget: float):
-    deadline = time.monotonic() + budget
-    rem = _deadline_remaining(deadline)
+async def _wait_xact_run(*, age_s: int, budget: float, wait_s: float | None = None):
+    outer = time.monotonic() + budget
+    rem = outer - time.monotonic()
+    if rem <= 0:
+        raise StartupWaitXactTimeout()
     conn = await asyncpg.connect(
         dsn=settings.dsn, timeout=rem, command_timeout=rem,
     )
     try:
         await conn.execute("SET default_transaction_read_only = on")
         await conn.execute("SET lock_timeout = '2s'")
+        probe = wait_s if wait_s is not None else budget
+        deadline = min(outer, time.monotonic() + probe)
         return await wait_blocking_xacts(conn, age_s=age_s, deadline=deadline)
     finally:
-        await conn.close()
+        slack = float(os.environ.get("ENGRAM_WAIT_XACT_SLACK_S", str(WAIT_XACT_SLACK_S)))
+        try:
+            await asyncio.wait_for(conn.close(), timeout=max(slack, 0.001))
+        except (asyncio.TimeoutError, Exception):
+            try:
+                conn.terminate()
+            except Exception:
+                pass
 
 
 async def wait_xact_main() -> int:
@@ -1473,14 +1516,13 @@ async def wait_xact_main() -> int:
     connect_s = float(os.environ.get(
         "ENGRAM_RESTART_CONNECT_TIMEOUT_S", str(RESTART_CONNECT_TIMEOUT_S),
     ))
-    slack = float(os.environ.get("ENGRAM_WAIT_XACT_SLACK_S", str(WAIT_XACT_SLACK_S)))
     budget = connect_s + wait_s
     try:
         rows = await asyncio.wait_for(
-            _wait_xact_run(age_s=age_s, budget=budget),
-            timeout=budget + slack,
+            _wait_xact_run(age_s=age_s, budget=budget, wait_s=wait_s),
+            timeout=budget,
         )
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, StartupWaitXactTimeout):
         print("wait-xact: refusing to stop; deadline exceeded")
         return 1
     if not rows:
