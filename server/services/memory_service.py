@@ -221,7 +221,12 @@ def _expand_key(key: str) -> str:
 
 
 def _build_search_text(key: str, value: str, tags: str) -> str:
-    """Build the combined text that gets embedded and trigram-indexed."""
+    """Build the combined text that gets embedded and trigram-indexed.
+
+    ``value`` is included in full (no slice). Trigram scoring in
+    ``memory_search`` is ``similarity(search_text, $2)`` against this string.
+    The embedding truncates at ``embed_max_seq_length``; the column does not.
+    """
     key_expanded = _expand_key(key)
     parts = [key_expanded, key, value]
     if tags:

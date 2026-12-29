@@ -45,15 +45,22 @@ def _encode(inputs):
     return result
 
 
-def _load_standby_model() -> SentenceTransformer:
-    torch.set_num_threads(settings.standby_torch_threads)
-    return SentenceTransformer(
+def _load_transformer(*, device: str | None, local_files_only: bool) -> SentenceTransformer:
+    """Load the pinned model and apply the encode window (normal and standby)."""
+    model = SentenceTransformer(
         settings.embed_model,
         trust_remote_code=True,
         revision=settings.embed_model_revision or None,
-        device="cpu",
-        local_files_only=True,
+        device=device,
+        local_files_only=local_files_only,
     )
+    model.max_seq_length = settings.embed_max_seq_length
+    return model
+
+
+def _load_standby_model() -> SentenceTransformer:
+    torch.set_num_threads(settings.standby_torch_threads)
+    return _load_transformer(device="cpu", local_files_only=True)
 
 
 async def init_client() -> None:
@@ -67,11 +74,9 @@ async def init_client() -> None:
             ) from exc
         return
     _model = await asyncio.to_thread(
-        lambda: SentenceTransformer(
-            settings.embed_model,
-            trust_remote_code=True,
-            revision=settings.embed_model_revision or None,
+        lambda: _load_transformer(
             device=settings.embed_device or None,
+            local_files_only=False,
         )
     )
 
@@ -101,7 +106,12 @@ async def _encode_standby(text: str):
 
 
 async def embed(text: str) -> np.ndarray:
-    """Get embedding vector for a text string. Returns 768-dim numpy array."""
+    """Get embedding vector for a text string. Returns 768-dim numpy array.
+
+    The forward pass truncates at ``embed_max_seq_length`` (default 2048 tokens,
+    about the first 11k characters). Content past that window is not in the
+    vector; trigram scoring still uses the full stored ``search_text``.
+    """
     if _model is None:
         raise RuntimeError("Embedding client not initialized")
     if not text or not text.strip():

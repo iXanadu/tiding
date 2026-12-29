@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     # flat at ~1 GB over 800 random-length encodes at the same per-encode
     # latency (115-290 ms vs 140-250 ms on MPS). "" = let torch pick.
     embed_device: str = "cpu"
+    # Token window for one encode. Uncapped, nomic runs at 8192 and a 50k-character
+    # write took ~3.75 s on CPU (SLOW-WRITE-DUMP-1). 2048 tokens is about 11k
+    # characters: the whole of all but the longest memories, and a 50k write
+    # measured 0.56 s. Semantic search covers that prefix; trigram scoring still
+    # uses the full stored value.
+    embed_max_seq_length: int = 2048
 
     # Server
     # SEC-1 secure-by-default: bind loopback unless the operator deliberately

@@ -566,7 +566,11 @@ async def test_standby_lifespan_loads_embeddings_offline(
     configure(databases, name)
     expected_stamp = stamp()
     calls = []
-    model = object()
+
+    class Loaded:
+        max_seq_length = 8192
+
+    model = Loaded()
 
     def offline_constructor(*args, local_files_only=False, **kwargs):
         assert local_files_only is True
@@ -757,7 +761,11 @@ async def test_standby_model_load_is_single_cpu_only_and_reports_missing_cache(m
     monkeypatch.setattr(settings, "embed_device", "mps")
     monkeypatch.setattr(embeddings, "_model", None)
     calls = []
-    model = object()
+
+    class Loaded:
+        max_seq_length = 8192
+
+    model = Loaded()
 
     def load(*args, **kwargs):
         calls.append((args, kwargs))
@@ -767,6 +775,7 @@ async def test_standby_model_load_is_single_cpu_only_and_reports_missing_cache(m
     monkeypatch.setattr(embeddings, "SentenceTransformer", load)
     await embeddings.init_client()
     assert embeddings._model is model
+    assert embeddings._model.max_seq_length == settings.embed_max_seq_length
     assert calls == [2, ((settings.embed_model,), {
         "trust_remote_code": True, "revision": settings.embed_model_revision or None,
         "device": "cpu", "local_files_only": True,
