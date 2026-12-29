@@ -1547,6 +1547,7 @@ _PROBE_WRITE_FAIL = None  # last logged failure state; None = last write ok
 _PROBE_SIDECAR_MAX = 4096
 PROBE_STALE_AFTER_SECONDS = 3 * WATCHER_PRESENCE_EVERY_SECONDS
 PROBE_PUBLISH_EVERY = 2.0
+PROBE_FLUSH_JOIN_SECONDS = 1.0
 _PROBE_MEASUREMENT = None  # (result, probed_pid|None, at_z, writer_pid)
 _PROBE_WRITTEN = None
 _PROBE_PUBLISHER = None
@@ -1590,15 +1591,13 @@ def _record_probe(watched: "tuple[int, str] | None") -> None:
     global _PROBE_MEASUREMENT
     writer = os.getpid()
     at = _utc_z()
+    result = _identity.LAST_PROBE
+    probed = _identity.LAST_PROBE_PID
+    if result is not None and probed is not None:
+        _PROBE_MEASUREMENT = (_probe_label(result), probed, at, writer)
+        return
     if watched is None:
         _PROBE_MEASUREMENT = ("not armed", None, at, writer)
-        return
-    result = _identity.LAST_PROBE
-    if result is None:
-        return
-    _PROBE_MEASUREMENT = (
-        _probe_label(result), _identity.LAST_PROBE_PID, at, writer,
-    )
 
 
 def _write_fully(fd: int, data: bytes) -> None:
@@ -1676,6 +1675,7 @@ def _publish_probe_if_changed() -> None:
 def _probe_publisher_loop() -> None:
     while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
         _publish_probe_if_changed()
+    _publish_probe_if_changed()
 
 
 def _ensure_probe_publisher() -> None:
@@ -1691,9 +1691,20 @@ def _ensure_probe_publisher() -> None:
         )
         worker.start()
         _PROBE_PUBLISHER = worker
-    except Exception as exc:
+    except Exception:
         _PROBE_PUBLISH_DISABLED = True
-        _log_probe_write_fail(exc)
+
+
+def _flush_probe_publisher(timeout: float = PROBE_FLUSH_JOIN_SECONDS) -> None:
+    """After farewell/release: let the publisher write the last slot, then join."""
+    if _PROBE_PUBLISH_DISABLED:
+        return
+    worker = _PROBE_PUBLISHER
+    if worker is None:
+        return
+    _PROBE_PUBLISHER_STOP.set()
+    if worker.is_alive():
+        worker.join(timeout)
 
 
 def format_probe_age(seconds: float) -> str:
@@ -2125,6 +2136,8 @@ async def _run(args) -> int:
         global _FIFO_PATH, _FIFO_FILE, _FIFO_FD
         _FIFO_PATH = args.fifo
         _maybe_sweep_fifo_orphans(_FIFO_PATH, force=True)
+        _identity.LAST_PROBE = None
+        _identity.LAST_PROBE_PID = None
         _record_probe(None)
         _ensure_probe_publisher()
         fifo_f = _open_fifo_for_write(args.fifo)
@@ -2157,6 +2170,7 @@ async def _run(args) -> int:
     # as a death. None means "no session identified", which stays permanently
     # distinct from "the session is gone": we simply never report a farewell.
     _identity.LAST_PROBE = None
+    _identity.LAST_PROBE_PID = None
     watched = discover_session_process()
     global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
     _WATCHED = watched
@@ -2170,6 +2184,7 @@ async def _run(args) -> int:
             file=sys.stderr, flush=True,
         )
     gone_seen = 0  # consecutive polls that positively observed the exit
+    signalled = False
 
     try:
         # A supervised seat starts receiving DMs at grant, even if its FIFO
@@ -2450,6 +2465,7 @@ async def _run(args) -> int:
     except WatchDisplacedOnDetach:
         return EXIT_DISPLACED
     except (KeyboardInterrupt, SystemExit):
+        signalled = True
         raise  # signal paths gasp in main(), where the reason is known
     except Exception as e:
         # WATCH-2: an unexpected crash is the least excusable silent death —
@@ -2467,6 +2483,8 @@ async def _run(args) -> int:
             except BaseException:
                 pass
         await client.close()
+        if not signalled:
+            _flush_probe_publisher()
 
 
 def _release_after_signal() -> None:
@@ -2623,6 +2641,7 @@ def main() -> None:
         # left to tell). Only a session that is still alive gets the gasp.
         if not _farewell_after_signal():
             _dying_gasp("interrupted (SIGINT) with the session possibly alive")
+        _flush_probe_publisher()
         sys.exit(0)
     except SystemExit as e:
         name = _SIGNAL_EXIT_CODES.get(e.code)
@@ -2630,6 +2649,7 @@ def main() -> None:
             _release_after_signal()
             if not _farewell_after_signal():
                 _dying_gasp(f"killed ({name}) with the session possibly alive")
+            _flush_probe_publisher()
         raise
 
 

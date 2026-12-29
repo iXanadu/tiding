@@ -90,6 +90,8 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    monkeypatch.setattr(identity, "LAST_PROBE", None)
+    monkeypatch.setattr(identity, "LAST_PROBE_PID", None)
     iw._record_probe(None)
     iw._publish_probe_if_changed()
     assert json.loads((tmp_path / "seat.fifo.probe").read_text())["result"] == "not armed"
@@ -547,10 +549,15 @@ def test_own_proc_file_arm_does_not_publish_stale_probe(monkeypatch):
     assert iw._PROBE_MEASUREMENT is None
 
 
-def test_publisher_start_failure_disables_and_does_not_raise(monkeypatch, capsys):
+def test_publisher_start_failure_writes_nothing_and_no_stderr(
+    monkeypatch, tmp_path, capsys,
+):
+    fifo = str(tmp_path / "seat.fifo")
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
     monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
     monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
 
     def boom(*a, **k):
         raise RuntimeError("cannot start thread")
@@ -558,8 +565,14 @@ def test_publisher_start_failure_disables_and_does_not_raise(monkeypatch, capsys
     monkeypatch.setattr(iw.threading, "Thread", boom)
     iw._ensure_probe_publisher()
     assert iw._PROBE_PUBLISH_DISABLED is True
-    assert "cannot save probe" in capsys.readouterr().err
-    iw._ensure_probe_publisher()  # disabled: no second log, no raise
+    identity.LAST_PROBE = UNKNOWN
+    identity.LAST_PROBE_PID = 99
+    iw._record_probe(None)
+    iw._flush_probe_publisher()
+    err = capsys.readouterr().err
+    assert err == ""
+    assert not (tmp_path / "seat.fifo.probe").exists()
+    iw._ensure_probe_publisher()
     assert capsys.readouterr().err == ""
 
 
@@ -614,4 +627,86 @@ def test_temp_unlink_only_if_created(tmp_path, monkeypatch):
     monkeypatch.setattr(iw.os, "open", fail_tmp)
     iw._write_probe_sidecar(("Same", 1, "2026-12-29T13:40:00Z", 7))
     assert unlinks == []
+
+
+def test_flush_hands_last_slot_to_publisher(tmp_path, monkeypatch):
+    import inspect
+    fifo = str(tmp_path / "seat.fifo")
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    monkeypatch.setattr(iw, "_PROBE_PUBLISH_DISABLED", False)
+    monkeypatch.setattr(iw, "_PROBE_PUBLISHER", None)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    monkeypatch.setattr(iw, "PROBE_PUBLISH_EVERY", 60.0)
+    iw._PROBE_PUBLISHER_STOP.clear()
+    identity.LAST_PROBE = UNKNOWN
+    identity.LAST_PROBE_PID = 77
+    iw._ensure_probe_publisher()
+    iw._record_probe(None)
+    assert not (tmp_path / "seat.fifo.probe").exists()
+    iw._flush_probe_publisher()
+    data = json.loads((tmp_path / "seat.fifo.probe").read_text())
+    assert data["result"] == "Unknown"
+    assert data["probed_pid"] == 77
+    src = inspect.getsource(iw._run)
+    farewells = [src.find("_farewell("), src.find("await _farewell(")]
+    flush = src.find("_flush_probe_publisher()")
+    assert flush > 0
+    assert all(f < flush for f in farewells if f >= 0)
+    main_src = inspect.getsource(iw.main)
+    assert main_src.find("_farewell_after_signal()") < main_src.find(
+        "_flush_probe_publisher()",
+    )
+
+
+def test_failed_arming_records_unknown_of_probed_pid(monkeypatch):
+    identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/missing.proc")
+    monkeypatch.setattr(identity, "_read_proc_at", lambda path: None)
+    monkeypatch.setattr(identity.os, "getpid", lambda: 555)
+
+    def proc_info(pid, observer=None):
+        identity.LAST_PROBE = UNKNOWN
+        identity.LAST_PROBE_PID = pid
+        return None
+
+    monkeypatch.setattr(identity, "_proc_info", proc_info)
+    watched = identity.discover_session_process()
+    assert watched is None
+    iw._record_probe(watched)
+    assert iw._PROBE_MEASUREMENT[0] == "Unknown"
+    assert iw._PROBE_MEASUREMENT[1] == 555
+
+
+def test_failed_arming_records_absent_of_probed_pid(monkeypatch):
+    identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/missing.proc")
+    monkeypatch.setattr(identity, "_read_proc_at", lambda path: None)
+    monkeypatch.setattr(identity.os, "getpid", lambda: 556)
+
+    def proc_info(pid, observer=None):
+        identity.LAST_PROBE = ABSENT
+        identity.LAST_PROBE_PID = pid
+        return None
+
+    monkeypatch.setattr(identity, "_proc_info", proc_info)
+    watched = identity.discover_session_process()
+    assert watched is None
+    iw._record_probe(watched)
+    assert iw._PROBE_MEASUREMENT[0] == "Absent"
+    assert iw._PROBE_MEASUREMENT[1] == 556
+
+
+def test_not_armed_only_when_no_pid_was_probed(monkeypatch):
+    identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    iw._record_probe(None)
+    assert iw._PROBE_MEASUREMENT[0] == "not armed"
+    assert iw._PROBE_MEASUREMENT[1] is None
 
