@@ -60,6 +60,7 @@ for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
 done
 if [[ "$healthy" == "1" ]]; then
     echo "Health check: usable (${i}s) — $HEALTH_JSON"
+    echo "Apply memories indexes: python scripts/memories-indexes.py"
 else
     echo "WARNING: still unhealthy after ${HEALTH_TIMEOUT}s — check logs"
     if [[ "$(uname)" == "Darwin" ]]; then

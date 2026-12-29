@@ -616,10 +616,16 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   on another's seat. Production runs enforce. Fix: make seat authorization
   independent of the inbox mode (always enforced), keep report/off for mail
   only. Found: SESSION-WATCH-ISOLATION-1 review.
-- **PROC-PROBE-1** The bridge's process-identity probe has separate `ps`
-  fallbacks for arming and death checks; a sandbox that denies `ps` fails 4
-  bridge tests, and mixing backends could misread a live process as
-  replaced. Fix: one harness-neutral probe with a stable representation.
+- **SEAT-ACT-CHECK-1** *(admin 2026-12-28; this week)* DEGRADING
+  (security monitor). Until the isolation fix ships, add a read-only
+  scheduled check inside the service. Every 15 minutes it looks for seat
+  watch and presence calls made by a principal other than the seat's
+  claimant. On a hit it mails the operator account; /health shows its last
+  run and hit count, so an outside alert can catch a stopped check. Also log
+  the resolved seat on those routes, which today record it only from a
+  header. The check states its blind spots: acts between seats that share
+  one principal, and rows with no recorded seat.
+  · Status: OPEN · Root: no detection for seat-route misuse · Found: isolation r2 exposure review
 
 - **SESSION-WATCH-ISOLATION-1** *(measured 2026-12-28)* DEGRADING
   (security). Some session routes do not fully isolate one principal from
@@ -627,14 +633,23 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the public front door. Detail: project memory vuln/SESSION-WATCH-ISOLATION-1.
   · Status: OPEN · Root: session route authorization · Found: isolation test suite
 
-- **STARTUP-INDEX-LOCK-1** *(found in review 2026-12-28)* DEGRADING. The
-  startup schema SQL still has plain `CREATE INDEX IF NOT EXISTS` on
-  `memories` (embedding HNSW, key, and the scope, user, namespace and inbox
-  helpers). On a first boot they build under a write-blocking lock, and on
-  every boot they take a brief SHARE lock that can queue behind a long
-  transaction. Fix: the same rule as the role-mail indexes: build out of
-  band with CONCURRENTLY, and have startup only verify that each index
-  exists and is valid. · Status: OPEN · Root: startup DDL · Found: source review
+- **STATUS-LASTBEAT-STALE-1** *(found 2026-12-28)* DEGRADING (misleading
+  text). The bridge's memory_status wake-stream line prints "last beat" from
+  its own cached watch status. While the stream is covered and the watcher
+  child lives, the bridge stops re-reading that status (a polling cut), so the
+  value can be days old while the store's watch row beats every few seconds.
+  Coverage itself is unaffected. Fix: label it as the last observed value with
+  its age, or refresh it on the existing heartbeat without an extra call.
+  · Status: OPEN · Root: bridge status rendering · Found: post-restart check
+
+- **STARTUP-DDL-LOCK-1** *(found in review 2026-12-28)* DEGRADING. Every
+  startup re-runs the schema and migration SQL. The trigger DDL takes a
+  SHARE ROW EXCLUSIVE lock on `memories`, and the migration's ALTER TABLE
+  an ACCESS EXCLUSIVE one, even when nothing has changed. A long reader
+  therefore stalls startup, and startup then blocks every reader and
+  writer behind it. Fix: a versioned migration step that runs only
+  pending migrations, with startup verifying the schema version.
+  · Status: OPEN · Root: startup DDL · Found: STARTUP-INDEX-LOCK-1 review
 
 - **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
   proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a

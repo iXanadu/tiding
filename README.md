@@ -216,7 +216,8 @@ pip install -e ".[dev]"
 
 # Database
 createdb engram
-# (Tables and indexes are created automatically on first run)
+# Superuser, once, in the application DB. The service role stays unprivileged.
+psql -d engram -c 'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;'
 
 # Configuration
 cp .env.example .env
@@ -224,9 +225,16 @@ cp .env.example .env
 #   ENGRAM_DB_USER=your_username
 #   ENGRAM_DB_PASSWORD=
 
-# Run
+# Run the server once (schema is created; health is degraded until indexes exist)
 uvicorn server.main:app --port 8920   # loopback by default; see security posture before exposing
+# Then, in another shell, with the same .env:
+python scripts/memories-indexes.py
 ```
+
+After the memories operator, `checks.memories_indexes` turns true. Role-mail
+indexes are a separate step (same `-d`, autocommit; never `--single-transaction`):
+`psql -d engram -v ON_ERROR_STOP=1 -f scripts/role-mail-indexes.sql`.
+`GET /health` is fully ok only after both.
 
 The embedding model (nomic-ai/nomic-embed-text-v1.5, ~520MB) is downloaded automatically on first start and cached in `~/.cache/huggingface/`. No external services required — embeddings run in-process, on CPU by default (`ENGRAM_EMBED_DEVICE` selects another device).
 
@@ -240,7 +248,8 @@ All memory endpoints accept JSON POST. Admin and principal endpoints use standar
 `GET /health` reports service status and dependency checks. The service is
 usable when the response is HTTP 200 and `checks.postgres` and
 `checks.embeddings` are both `true`. `status: degraded` flags an issue for the
-operator. This response is usable even with the missing role-mail index.
+operator. This response is usable even with a missing role-mail or memories
+index (a missing HNSW index sequential-scans; it does not return wrong hits).
 `checks.seat_act_check` is informational only (it never changes `status` or
 usable). Watch and presence operations record actor/claimant principal ids on
 `request_log` from the seat row they already loaded (claim after grant;
@@ -260,7 +269,7 @@ refuses a non-claimant, so the extra evidence adds little. Watch claim, beat,
 release, and ordinary presence remain covered.
 
 ```json
-{"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}}
+{"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false, "memories_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}, "memories_indexes": {"idx_memories_embedding_hnsw": "missing"}}
 ```
 
 For automation, run [the health probe](scripts/health_usable.py) as shown in

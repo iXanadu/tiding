@@ -208,7 +208,7 @@ Delete a memory by key. Returns `True` if it existed.
 answers HTTP 200 with both `checks.postgres` and `checks.embeddings` true.
 It returns false on request or response errors. Call `health()` for
 diagnostics, including the overall status and individual `role_mail_indexes`
-states when the server supplies them.
+and `memories_indexes` states when the server supplies them.
 
 ### `whoami()` / `namespaces()`
 

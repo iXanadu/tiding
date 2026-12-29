@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from server.config import settings
-from server.db import get_pool, role_mail_index_status
+from server.db import all_index_status, get_pool
 from server.embeddings import check_health as check_embeddings
 from server.services.seat_act_check import health_snapshot as seat_act_check_health
 
@@ -81,27 +81,45 @@ async def health():
     checks = {"postgres": False, "embeddings": False}
 
     role_indexes = None
+    mem_indexes = None
+    role_reason = None
+    mem_reason = None
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
             await conn.fetchval("SELECT 1")
-            role_indexes = await role_mail_index_status(conn)
         checks["postgres"] = True
     except Exception:
         if settings.standby_mode:
             raise
 
-    checks["role_mail_indexes"] = role_indexes is not None and all(
-        status == "valid" for status in role_indexes.values()
+    if checks["postgres"]:
+        try:
+            role_indexes, mem_indexes = await all_index_status()
+        except Exception:
+            logger.exception("index verification failed")
+            role_reason = mem_reason = "verify_unavailable"
+
+    checks["role_mail_indexes"] = (
+        role_indexes is not None
+        and all(status == "valid" for status in role_indexes.values())
+    )
+    checks["memories_indexes"] = (
+        mem_indexes is not None
+        and all(status == "valid" for status in mem_indexes.values())
     )
     checks["embeddings"] = await check_embeddings()
     # Informational only — never part of status or usable.
     checks["seat_act_check"] = seat_act_check_health()
 
-    # Standby reports its replica's indexes for operators, but only the
-    # primary serves role history and includes these indexes in readiness.
+    # Missing memories indexes (including HNSW) degrade primary status because
+    # plans fall back to sequential scans, but they do not make the service
+    # unusable: results stay correct. health_usable still requires only
+    # postgres+embeddings. Standby reports both index checks and omits them
+    # from readiness; only the primary serves those query plans.
     ok = checks["postgres"] and checks["embeddings"] and (
-        settings.standby_mode or checks["role_mail_indexes"]
+        settings.standby_mode
+        or (checks["role_mail_indexes"] and checks["memories_indexes"])
     )
     return {
         "status": "ok" if ok else "degraded",
@@ -112,4 +130,7 @@ async def health():
         "started_at": SERVER_STARTED_AT,
         "inbox_authz_mode": settings.inbox_authz_mode,
         **({"role_mail_indexes": role_indexes} if role_indexes is not None else {}),
+        **({"memories_indexes": mem_indexes} if mem_indexes is not None else {}),
+        **({"role_mail_indexes_reason": role_reason} if role_reason else {}),
+        **({"memories_indexes_reason": mem_reason} if mem_reason else {}),
     }

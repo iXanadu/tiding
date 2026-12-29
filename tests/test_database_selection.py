@@ -80,6 +80,7 @@ async def test_primary_pool_max_size(monkeypatch):
 
     monkeypatch.setenv("ENGRAM_DB_POOL_MAX_SIZE", "1")
     monkeypatch.setattr(db, "settings", Settings(_env_file=None))
+    monkeypatch.setattr(db, "bootstrap_extensions", AsyncMock())
     create_pool = AsyncMock(side_effect=ConnectionError("mock pool"))
     monkeypatch.setattr(asyncpg, "create_pool", create_pool)
     with pytest.raises(ConnectionError, match="mock pool"):
