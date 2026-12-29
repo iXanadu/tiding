@@ -1,9 +1,12 @@
 import asyncio
+import logging
+import re
 
+import asyncpg
 import pytest
 
 from server.config import settings
-from server.services import project_alias, seat_homes
+from server.services import inbox_authz, project_alias, seat_homes
 from test_inbox_authz import assert_refusal, claim, claim_data, inbox, secured_inbox, send
 
 
@@ -477,3 +480,71 @@ async def test_admin_moves_and_clears_role_pin(secured_inbox, db_pool):
     finally:
         await db_pool.execute("DELETE FROM memories WHERE project = $1", longer)
         await db_pool.execute("DELETE FROM seat_claimants WHERE project = $1", longer)
+
+
+@pytest.mark.asyncio
+async def test_retry_skipped_seats_bounds_busy_warnings(
+    db_pool, db_test_target, monkeypatch, caplog,
+):
+    seat = "retry-log-cursor-2"
+    project = "retry-log"
+    holder = None
+    released = False
+    caplog.set_level(logging.INFO, logger="server.services.seat_homes")
+    try:
+        await db_pool.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, project)
+            VALUES ($1, $2, 'v', 'seat', $3)
+            """,
+            settings.primary_namespace, f"seat/{seat}", project,
+        )
+        holder = await asyncpg.connect(**db_test_target)
+        await holder.execute("BEGIN")
+        await inbox_authz.lock_names(holder, "seat", [seat])
+        monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+        monkeypatch.setattr(settings, "standby_mode", False)
+        monkeypatch.setattr(seat_homes, "_mode", "off")
+        clock = 0.0
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(delay):
+            nonlocal clock, released
+            clock += delay
+            if clock >= 130 and not released:
+                await holder.execute("ROLLBACK")
+                released = True
+            await real_sleep(0)
+
+        monkeypatch.setattr(seat_homes, "_monotonic", lambda: clock)
+        monkeypatch.setattr(seat_homes.asyncio, "sleep", fake_sleep)
+        async with asyncio.timeout(30):
+            skipped = await seat_homes.prepare_mode(startup=True)
+            assert any(name == seat for name, _ in skipped)
+            clock += 7  # embedding/bootstrap gap after the skip
+            await seat_homes.retry_skipped_seats(skipped)
+        messages = [
+            r for r in caplog.records
+            if r.name == "server.services.seat_homes" and seat in r.getMessage()
+        ]
+        skips = [r for r in messages if "startup seat-home skip" in r.getMessage()]
+        busy = [r for r in messages if "retry still busy" in r.getMessage()]
+        prepared = [r for r in messages if "retry prepared" in r.getMessage()]
+        assert len(skips) == 1 and skips[0].levelno == logging.WARNING
+        busy_secs = [
+            int(re.search(r"\((\d+)s\)", r.getMessage()).group(1)) for r in busy
+        ]
+        assert busy_secs == [60, 120]
+        assert all(r.levelno == logging.WARNING for r in busy)
+        assert len(prepared) == 1 and prepared[0].levelno == logging.INFO
+        total = int(re.search(r"after (\d+)s", prepared[0].getMessage()).group(1))
+        assert total == 130
+        assert clock == 130
+    finally:
+        if holder is not None:
+            if not released:
+                await holder.execute("ROLLBACK")
+            await holder.close()
+        await db_pool.execute("DELETE FROM memories WHERE key = $1", f"seat/{seat}")
+        await db_pool.execute("DELETE FROM seat_homes WHERE seat = $1", seat)
+        await db_pool.execute("DELETE FROM seat_claimants WHERE seat = $1", seat)

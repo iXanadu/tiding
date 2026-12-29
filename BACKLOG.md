@@ -633,23 +633,62 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   the public front door. Detail: project memory vuln/SESSION-WATCH-ISOLATION-1.
   · Status: OPEN · Root: session route authorization · Found: isolation test suite
 
-- **STATUS-LASTBEAT-STALE-1** *(found 2026-12-28)* DEGRADING (misleading
-  text). The bridge's memory_status wake-stream line prints "last beat" from
-  its own cached watch status. While the stream is covered and the watcher
-  child lives, the bridge stops re-reading that status (a polling cut), so the
-  value can be days old while the store's watch row beats every few seconds.
-  Coverage itself is unaffected. Fix: label it as the last observed value with
-  its age, or refresh it on the existing heartbeat without an extra call.
-  · Status: OPEN · Root: bridge status rendering · Found: post-restart check
+- **RENAME-BACKUP-EXT-1** *(2026-12-28)* DEGRADING, cosmetic. The rename
+  repair's backup is one JSON document, but docs and examples name it
+  `.jsonl`. Use `.json` in the docs, examples and any default name.
+  · Status: OPEN · Root: scripts/rename-partition-repair.py docs · Found: admin check
 
-- **STARTUP-DDL-LOCK-1** *(found in review 2026-12-28)* DEGRADING. Every
-  startup re-runs the schema and migration SQL. The trigger DDL takes a
-  SHARE ROW EXCLUSIVE lock on `memories`, and the migration's ALTER TABLE
-  an ACCESS EXCLUSIVE one, even when nothing has changed. A long reader
-  therefore stalls startup, and startup then blocks every reader and
-  writer behind it. Fix: a versioned migration step that runs only
-  pending migrations, with startup verifying the schema version.
-  · Status: OPEN · Root: startup DDL · Found: STARTUP-INDEX-LOCK-1 review
+- **PROD-TREE-BRIDGE-1** *(2026-12-29)* DEGRADING. On the box that runs
+  the server, the MCP bridge is an editable install of the live prod tree,
+  so a pull there IS a bridge rollout for every bridge started after it.
+  It also leaves unrun server code under a supervisor that will respawn
+  onto it. Fix: install the bridge from a released copy (a tagged wheel or a
+  separate pinned checkout), never the live tree, and make the sweep the
+  only bridge rollout on every box. Each release note also states the
+  bridge version on every box, read from the box itself: a box's bridge
+  copy moves only when someone moves it, so one copy can sit many
+  releases behind without anyone noticing.
+  Running bridges also respawn their watcher from the current files, so
+  after a move an old bridge runs a new watcher until the seat restarts.
+  The box's bridge tree is whatever the venv's editable mapping names;
+  read that mapping, never a clone's HEAD.
+  · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
+
+- **PROBE-VISIBLE-1** *(2026-12-29)* DEGRADING. Nothing reports what the
+  watcher's own process probe returns (Same, Absent or Unknown). A
+  harness that sandboxes the bridge and blocks `ps` would leave the
+  watcher at Unknown forever, never observing an exit, and no status line
+  would show it. Fix: memory_status prints the watcher's last probe
+  result for its watched process, so a seat can prove it from inside.
+  · Status: OPEN · Root: engram_mcp/inbox_wait.py watched-process checks · Found: bridge canary
+
+- **WRAPPER-LINKS-CLAIM-1** *(admin 2026-12-29)* DEGRADING. When the
+  installer can't create its /usr/local/bin command links (sudo needs a
+  password), it warns, then still ends by listing those commands as
+  installed. Fix: the closing summary names only the links that exist, and
+  says how to run each missing command from the venv instead.
+  · Status: OPEN · Root: scripts/install-mcp-wrapper.sh summary · Found: bridge canary
+
+- **PREFLIGHT-NEW-STMT-1** *(admin 2026-12-29)* DEGRADING (standing risk).
+  The startup preflight decides by catalog checks whether each startup
+  statement is a no-op. A future migration that the check wrongly calls
+  "current" would be skipped silently. Fix: a test that walks every startup
+  statement and proves preflight reports it "needed" on a database that
+  lacks its object, so a new statement cannot ship without that proof.
+  · Status: OPEN · Root: server/db.py startup classifier · Found: release review
+
+- **SLOW-WRITE-DUMP-1** *(measured 2026-12-28/29; owner PM@Engram)* DEGRADING.
+  Some writes take 1-5 s. Not locks, not the dump, not box load, and not
+  queueing: the slow calls rarely overlap another embedding call. They are
+  large inputs. Of the week's slow memory sets that could be matched to their
+  row, 79% stored more than 9,000 characters (the median write is about
+  2,000), and the slowest were 20-54k. The embedder encodes the whole value
+  with the model's full sequence length (no cap), so cost grows with size,
+  and one encode holds the single encode lock, delaying any search behind it.
+  Fix (needs a design ruling): cap or chunk the text that is embedded, with
+  a test that a large write stays under a stated time and still matches in
+  search.
+  · Status: OPEN · Root: server/embeddings.py (uncapped input length) · Found: release watch
 
 - **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
   proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a

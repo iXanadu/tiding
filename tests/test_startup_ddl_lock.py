@@ -1,0 +1,968 @@
+import asyncio
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+from server import db as db_mod
+from server import main
+from server.config import settings
+from server.db import (
+    EXPECTED_TRIGGERDEF,
+    MIGRATE_SQL,
+    pin_catalog_render,
+    SCHEMA_SQL,
+    STARTUP_BACKFILL_COUNT_SQL,
+    _LONG_XACT_SQL,
+    _is_dml,
+    init_pool,
+    preflight_startup_ddl,
+    split_sql_statements,
+    wait_blocking_xacts,
+    wait_xact_main,
+    StartupWaitXactTimeout,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@asynccontextmanager
+async def _scratch(db_test_target, *, template=None):
+    name = f"engram_test_sdl_{uuid4().hex[:12]}"
+    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+    try:
+        extra = f" TEMPLATE {template}" if template else ""
+        await admin.execute(f'CREATE DATABASE "{name}"{extra}')
+        conn = await asyncpg.connect(**{**db_test_target, "database": name})
+        try:
+            yield name, conn
+        finally:
+            await conn.close()
+        await admin.execute(f'DROP DATABASE "{name}"')
+    finally:
+        await admin.close()
+
+
+def _git_sql(rev: str, assign: str) -> str:
+    src = subprocess.check_output(
+        ["git", "show", f"{rev}:server/db.py"], cwd=str(ROOT), text=True,
+    )
+    match = re.search(rf'^{assign} = """(.*?)"""', src, re.M | re.S)
+    assert match, assign
+    return match.group(1)
+
+
+def _migrate_for_test(sql: str) -> str:
+    name = (settings.owner_principal_name or "").strip()
+    if not name or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", name):
+        return re.sub(
+            r"\n\s*UPDATE memories SET owner = '__OWNER_PRINCIPAL__'.*?;",
+            "", sql, flags=re.DOTALL,
+        )
+    return sql.replace("__OWNER_PRINCIPAL__", name)
+
+
+async def _fingerprint(conn) -> dict:
+    cols = [
+        tuple(r)
+        for r in await conn.fetch(
+            """
+            SELECT c.relname, a.attname,
+                   pg_catalog.format_type(a.atttypid, a.atttypmod),
+                   a.attnotnull,
+                   pg_get_expr(ad.adbin, ad.adrelid)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_attrdef ad
+              ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+            WHERE n.nspname = 'public' AND c.relkind = 'r'
+              AND a.attnum > 0 AND NOT a.attisdropped
+            ORDER BY 1, 2
+            """
+        )
+    ]
+    indexes = [
+        r["indexdef"]
+        for r in await conn.fetch(
+            """
+            SELECT indexdef FROM pg_indexes
+            WHERE schemaname = 'public'
+            ORDER BY tablename, indexname
+            """
+        )
+    ]
+    triggers = [
+        r["def"]
+        for r in await conn.fetch(
+            """
+            SELECT pg_get_triggerdef(t.oid, true) AS def
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND NOT t.tgisinternal
+            ORDER BY 1
+            """
+        )
+    ]
+    functions = [
+        (r["proname"], r["prosrc"].strip())
+        for r in await conn.fetch(
+            """
+            SELECT p.proname, p.prosrc
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+            ORDER BY 1
+            """
+        )
+    ]
+    constraints = [
+        (r["rel"], r["conname"], r["def"])
+        for r in await conn.fetch(
+            """
+            SELECT conrelid::regclass::text AS rel, conname,
+                   pg_get_constraintdef(oid) AS def
+            FROM pg_constraint
+            WHERE connamespace = 'public'::regnamespace
+            ORDER BY 1, 2
+            """
+        )
+    ]
+    execute = [
+        (r["proname"], r["ok"])
+        for r in await conn.fetch(
+            """
+            SELECT p.proname,
+                   has_function_privilege('public', p.oid, 'EXECUTE') AS ok
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+            ORDER BY 1
+            """
+        )
+    ]
+    return {
+        "cols": cols,
+        "indexes": indexes,
+        "triggers": triggers,
+        "functions": functions,
+        "constraints": constraints,
+        "execute": execute,
+    }
+
+
+async def _init_on(name, db_test_target, monkeypatch):
+    async def noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr("server.services.inbox_notify.start_listener", noop)
+    monkeypatch.setattr("server.services.inbox_notify.stop_listener", noop)
+    for field in ("host", "port", "user", "password"):
+        monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
+    monkeypatch.setattr(settings, "db_name", name)
+    saved = db_mod.pool
+    db_mod.pool = None
+    try:
+        return await init_pool()
+    except BaseException:
+        db_mod.pool = saved
+        raise
+
+
+async def _close_init(saved):
+    from server.db import close_pool
+    await close_pool()
+    db_mod.pool = saved
+
+
+def test_startup_sql_inventory_names_skip_or_bounded():
+    dml = 0
+    bounded = []
+    for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(MIGRATE_SQL):
+        if _is_dml(stmt):
+            dml += 1
+            continue
+        bounded.append(stmt.split()[0].upper())
+    assert dml > 0
+    assert "CREATE" in bounded
+    assert "ALTER" in bounded
+    assert "LOCK" in bounded
+
+
+@pytest.mark.asyncio
+async def test_init_pool_and_lifespan_with_row_exclusive(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute(
+                    "LOCK TABLE memories, request_log IN ROW EXCLUSIVE MODE"
+                )
+                async with asyncio.timeout(20):
+                    await _init_on(name, db_test_target, monkeypatch)
+                await _close_init(saved)
+                saved = db_mod.pool
+                monkeypatch.setattr(main, "init_client", AsyncMock())
+                monkeypatch.setattr(main, "close_client", AsyncMock())
+                monkeypatch.setattr(main, "_bootstrap_admin", AsyncMock())
+                monkeypatch.setattr(main, "install_signal_hook", lambda: None)
+                monkeypatch.setattr(main.seat_homes, "prepare_mode", AsyncMock())
+                monkeypatch.setattr(main.project_alias, "refresh", AsyncMock())
+                monkeypatch.setattr(main.address_roles, "refresh", AsyncMock())
+                monkeypatch.setattr(main, "validate_display_aliases", AsyncMock())
+                for flag in (
+                    "cleanup_enabled", "inbox_autoresolve_enabled",
+                    "inbox_janitor_enabled", "request_log_enabled",
+                ):
+                    monkeypatch.setattr(main.settings, flag, False)
+                async with asyncio.timeout(20):
+                    async with main.lifespan(main.app):
+                        pass
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_fresh_db_matches_e24d162_catalog(db_test_target, monkeypatch):
+    old_schema = _git_sql("e24d162", "SCHEMA_SQL")
+    old_migrate = _migrate_for_test(_git_sql("e24d162", "MIGRATE_SQL"))
+    async with _scratch(db_test_target) as (legacy_name, legacy):
+        await legacy.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await legacy.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        await legacy.execute(old_schema)
+        await legacy.execute(old_migrate)
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT"
+        )
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+            "seat_claimant_principal_id UUID"
+        )
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID"
+        )
+        await legacy.execute(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN"
+        )
+        expected = await _fingerprint(legacy)
+        async with _scratch(db_test_target) as (name, _conn):
+            saved = db_mod.pool
+            try:
+                await _init_on(name, db_test_target, monkeypatch)
+                async with db_mod.pool.acquire() as check:
+                    got = await _fingerprint(check)
+            finally:
+                await _close_init(saved)
+        assert got == expected
+
+
+@pytest.mark.asyncio
+async def test_c40e4f0_schema_still_applies(db_test_target, monkeypatch):
+    old_schema = _git_sql("c40e4f0", "SCHEMA_SQL")
+    old_migrate = _migrate_for_test(_git_sql("c40e4f0", "MIGRATE_SQL"))
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await conn.execute(old_schema)
+            await conn.execute(old_migrate)
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_altered_trigger_function_body_is_reinstalled(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            await conn.execute(
+                """
+                CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'tampered-trigger-body';
+                END;
+                $$
+                """
+            )
+            tampered = await conn.fetchval(
+                "SELECT prosrc FROM pg_proc WHERE proname = 'remember_seat_claimant'"
+            )
+            assert "tampered-trigger-body" in tampered
+            await _init_on(name, db_test_target, monkeypatch)
+            restored = await conn.fetchval(
+                "SELECT prosrc FROM pg_proc WHERE proname = 'remember_seat_claimant'"
+            )
+            assert "tampered-trigger-body" not in restored
+            assert "INSERT INTO seat_claimants" in restored
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_current_schema_skips_relation_locking_ddl(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            executed = []
+            original = asyncpg.Connection.execute
+
+            async def spy(self, query, *args, **kwargs):
+                executed.append(query)
+                return await original(self, query, *args, **kwargs)
+
+            monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+            await _init_on(name, db_test_target, monkeypatch)
+            locking = []
+            for q in executed:
+                if not isinstance(q, str):
+                    continue
+                head = q.strip()
+                if re.match(r"CREATE\s+OR\s+REPLACE\s+TRIGGER\b", head, re.I):
+                    locking.append(head[:80])
+                if re.match(r"LOCK\s+TABLE\b", head, re.I):
+                    locking.append(head[:80])
+                if re.match(r"ALTER\s+TABLE\s+(memories|request_log)\b", head, re.I):
+                    locking.append(head[:80])
+            assert locking == []
+        finally:
+            await _close_init(saved)
+
+
+def _cli_env(db_test_target, name):
+    env = {
+        **os.environ,
+        "ENGRAM_DB_HOST": str(db_test_target["host"]),
+        "ENGRAM_DB_PORT": str(db_test_target["port"]),
+        "ENGRAM_DB_USER": str(db_test_target["user"]),
+        "ENGRAM_DB_NAME": name,
+        "ENGRAM_DB_PASSWORD": str(db_test_target.get("password") or ""),
+    }
+    return env
+
+
+def _run_db_cli(args, db_test_target, name, extra_env=None):
+    env = _cli_env(db_test_target, name)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [sys.executable, "-m", "server.db", *args],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_current_missing_column_and_altered_trigger(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute(
+                    "LOCK TABLE memories, request_log IN ROW EXCLUSIVE MODE"
+                )
+                async with asyncio.timeout(10):
+                    rows = await preflight_startup_ddl(conn)
+                assert {status for _p, status in rows} <= {"current", "dml"}
+                assert "needed" not in {status for _p, status in rows}
+                proc = _run_db_cli(["--preflight"], db_test_target, name)
+                assert proc.returncode == 0, proc.stdout + proc.stderr
+                assert "preflight: all startup DDL current" in proc.stdout
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+
+            await conn.execute("ALTER TABLE memories DROP COLUMN written_at")
+            missing = await preflight_startup_ddl(conn)
+            needed = [p for p, s in missing if s == "needed"]
+            assert any("written_at" in p for p in needed)
+            proc = _run_db_cli(["--preflight"], db_test_target, name)
+            assert proc.returncode == 1
+            assert "needed" in proc.stdout
+            assert "written_at" in proc.stdout
+
+            await conn.execute(
+                "ALTER TABLE memories ADD COLUMN IF NOT EXISTS written_at TIMESTAMPTZ"
+            )
+            await conn.execute(
+                """
+                CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'tampered-trigger-body';
+                END;
+                $$
+                """
+            )
+            altered = await preflight_startup_ddl(conn)
+            needed = [p for p, s in altered if s == "needed"]
+            assert any("remember_seat_claimant" in p for p in needed)
+            proc = _run_db_cli(["--preflight"], db_test_target, name)
+            assert proc.returncode == 1
+            assert "remember_seat_claimant" in proc.stdout
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_wait_xact_refuses_long_lock_without_query_text(db_test_target, monkeypatch):
+    assert re.search(r"\ba\.query\b", _LONG_XACT_SQL) is None
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            holder = await asyncpg.connect(
+                **{**db_test_target, "database": name},
+                server_settings={"application_name": "engram-ddl-lock-test"},
+            )
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute("LOCK TABLE memories IN ROW EXCLUSIVE MODE")
+                await asyncio.sleep(1.2)
+                rows = await wait_blocking_xacts(conn, age_s=1, wait_s=2)
+                assert rows
+                assert rows[0]["pid"] == holder.get_server_pid()
+                assert rows[0]["application_name"] == "engram-ddl-lock-test"
+                proc = _run_db_cli(
+                    ["--wait-xact"], db_test_target, name,
+                    extra_env={
+                        "ENGRAM_RESTART_XACT_AGE_S": "1",
+                        "ENGRAM_RESTART_XACT_WAIT_S": "2",
+                    },
+                )
+                assert proc.returncode == 1
+                assert f"pid={holder.get_server_pid()}" in proc.stdout
+                assert "application_name=engram-ddl-lock-test" in proc.stdout
+                assert "LOCK TABLE" not in proc.stdout
+                assert "SELECT" not in proc.stdout.split("wait-xact", 1)[-1]
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+def test_restart_sh_refuses_on_failed_preflight(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "restart.sh").write_text(
+        (ROOT / "scripts" / "restart.sh").read_text()
+    )
+    (scripts / "health_usable.py").write_text("# unused\n")
+    (scripts / "resolve-venv-python.sh").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$TEST_PYTHON_WRAPPER"\n'
+    )
+    (scripts / "resolve-venv-python.sh").chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "python-stub"
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'for a in "$@"; do\n'
+        '  if [ "$a" = --preflight ]; then\n'
+        '    echo "needed   ALTER TABLE memories ADD COLUMN IF NOT EXISTS written_at"\n'
+        '    echo "preflight: 1 needed statement(s); refusing a restart that would stop the running process"\n'
+        '    exit 1\n'
+        '  fi\n'
+        'done\n'
+        'echo SHOULD_NOT_REACH\n'
+        'exit 0\n'
+    )
+    wrapper.chmod(0o755)
+    for name, body in {
+        "uname": "echo Linux",
+        "sudo": 'echo STOPPED >&2; exit 1',
+        "systemctl": 'echo STOPPED >&2; exit 1',
+    }.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(scripts / "restart.sh")],
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            "TEST_PYTHON_WRAPPER": str(wrapper),
+        },
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert "Refusing to stop the running service" in result.stdout
+    assert "old process is still serving" in result.stdout
+    assert "STOPPED" not in result.stderr
+    assert "SHOULD_NOT_REACH" not in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_backfill_wheres_are_empty_on_current_db(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await conn.execute(
+                "INSERT INTO memories (namespace, key, value) VALUES ('sdl', 'k1', 'v')"
+            )
+            for sql in STARTUP_BACKFILL_COUNT_SQL:
+                assert await conn.fetchval(sql) == 0, sql
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_init_pool_with_for_update_on_memories_row(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            row_id = await conn.fetchval(
+                "INSERT INTO memories (namespace, key, value) "
+                "VALUES ('sdl-lock', 'k', 'v') RETURNING id"
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute(
+                    "SELECT id FROM memories WHERE id = $1 FOR UPDATE", row_id
+                )
+                async with asyncio.timeout(15):
+                    await _init_on(name, db_test_target, monkeypatch)
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_backfill_defers_held_row_then_runs_next_startup(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            row_id = await conn.fetchval(
+                """
+                INSERT INTO memories (namespace, key, value, metadata)
+                VALUES (
+                    'sdl-bf', 'k-held', 'v',
+                    '{"principal": "held-principal"}'::jsonb
+                )
+                RETURNING id
+                """
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                await holder.execute("BEGIN")
+                await holder.execute(
+                    "SELECT id FROM memories WHERE id = $1 FOR UPDATE", row_id
+                )
+                async with asyncio.timeout(15):
+                    await _init_on(name, db_test_target, monkeypatch)
+                await _close_init(saved)
+                saved = db_mod.pool
+                pending = await conn.fetchval(
+                    "SELECT count(*) FROM memories WHERE id = $1 AND owner IS NULL",
+                    row_id,
+                )
+                assert pending == 1
+            finally:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            await _init_on(name, db_test_target, monkeypatch)
+            remaining = await conn.fetchval(
+                "SELECT count(*) FROM memories WHERE id = $1 AND owner IS NULL",
+                row_id,
+            )
+            assert remaining == 0
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_disabled_trigger_is_not_skipped(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            await conn.execute(
+                "ALTER TABLE memories DISABLE TRIGGER remember_seat_claimant"
+            )
+            executed = []
+            original = asyncpg.Connection.execute
+
+            async def spy(self, query, *args, **kwargs):
+                executed.append(query)
+                return await original(self, query, *args, **kwargs)
+
+            monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+            await _init_on(name, db_test_target, monkeypatch)
+            assert any(
+                isinstance(q, str)
+                and re.match(
+                    r"CREATE\s+OR\s+REPLACE\s+TRIGGER\s+remember_seat_claimant\b",
+                    q.strip(),
+                    re.I,
+                )
+                for q in executed
+            )
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_startup_seat_home_pass_skips_busy_lock(
+    db_test_target, monkeypatch,
+):
+    from server.services import inbox_authz, seat_homes
+
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            seat = "sdl-busy-cursor-2"
+            await conn.execute(
+                """
+                INSERT INTO memories (namespace, key, value, scope, project)
+                VALUES ($1, $2, 'v', 'seat', 'sdl-busy')
+                """,
+                settings.primary_namespace, f"seat/{seat}",
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await inbox_authz.lock_names(holder, "seat", [seat])
+            monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+            monkeypatch.setattr(settings, "standby_mode", False)
+            async with asyncio.timeout(8):
+                skipped = await seat_homes.prepare_mode(startup=True)
+            assert any(name == seat for name, _ in skipped)
+        finally:
+            if holder is not None:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_startup_seat_home_retry_logs_are_bounded(
+    db_test_target, monkeypatch, caplog,
+):
+    from server.services import inbox_authz, seat_homes
+
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        released = False
+        caplog.set_level(logging.INFO, logger="server.services.seat_homes")
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            seat = "sdl-retry-log-cursor-2"
+            await conn.execute(
+                """
+                INSERT INTO memories (namespace, key, value, scope, project)
+                VALUES ($1, $2, 'v', 'seat', 'sdl-retry-log')
+                """,
+                settings.primary_namespace, f"seat/{seat}",
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await inbox_authz.lock_names(holder, "seat", [seat])
+            monkeypatch.setattr(settings, "inbox_authz_mode", "enforce")
+            monkeypatch.setattr(settings, "standby_mode", False)
+            monkeypatch.setattr(seat_homes, "_mode", "off")
+            clock = 0.0
+            real_sleep = asyncio.sleep
+
+            async def fake_sleep(delay):
+                nonlocal clock, released
+                clock += delay
+                if clock >= 130 and not released:
+                    await holder.execute("ROLLBACK")
+                    released = True
+                await real_sleep(0)
+
+            monkeypatch.setattr(seat_homes, "_monotonic", lambda: clock)
+            monkeypatch.setattr(seat_homes.asyncio, "sleep", fake_sleep)
+            async with asyncio.timeout(30):
+                skipped = await seat_homes.prepare_mode(startup=True)
+                assert any(name == seat for name, _ in skipped)
+                clock += 7  # embedding/bootstrap gap after the skip
+                await seat_homes.retry_skipped_seats(skipped)
+            messages = [
+                r for r in caplog.records
+                if r.name == "server.services.seat_homes" and seat in r.getMessage()
+            ]
+            skips = [r for r in messages if "startup seat-home skip" in r.getMessage()]
+            busy = [r for r in messages if "retry still busy" in r.getMessage()]
+            prepared = [r for r in messages if "retry prepared" in r.getMessage()]
+            assert len(skips) == 1 and skips[0].levelno == logging.WARNING
+            busy_secs = [
+                int(re.search(r"\((\d+)s\)", r.getMessage()).group(1)) for r in busy
+            ]
+            assert busy_secs == [60, 120]
+            assert all(r.levelno == logging.WARNING for r in busy)
+            assert len(prepared) == 1 and prepared[0].levelno == logging.INFO
+            total = int(re.search(r"after (\d+)s", prepared[0].getMessage()).group(1))
+            assert total == 130
+            assert clock == 130
+        finally:
+            if holder is not None:
+                if not released:
+                    await holder.execute("ROLLBACK")
+                await holder.close()
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_completes_while_seat_lock_held(
+    db_test_target, monkeypatch,
+):
+    from server.services import inbox_authz
+
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            seat = "sdl-shutdown-cursor-2"
+            await conn.execute(
+                """
+                INSERT INTO memories (namespace, key, value, scope, project)
+                VALUES ($1, $2, 'v', 'seat', 'sdl-shut')
+                """,
+                settings.primary_namespace, f"seat/{seat}",
+            )
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await inbox_authz.lock_names(holder, "seat", [seat])
+            monkeypatch.setattr(main, "init_pool", AsyncMock())
+            monkeypatch.setattr(main, "close_pool", AsyncMock())
+            monkeypatch.setattr(main, "init_client", AsyncMock())
+            monkeypatch.setattr(main, "close_client", AsyncMock())
+            monkeypatch.setattr(main, "_bootstrap_admin", AsyncMock())
+            monkeypatch.setattr(main, "install_signal_hook", lambda: None)
+            monkeypatch.setattr(main.project_alias, "refresh", AsyncMock())
+            monkeypatch.setattr(main.address_roles, "refresh", AsyncMock())
+            monkeypatch.setattr(main, "validate_display_aliases", AsyncMock())
+            monkeypatch.setattr(main.settings, "inbox_authz_mode", "enforce")
+            monkeypatch.setattr(main.settings, "standby_mode", False)
+
+            async def _idle():
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(main, "seat_sweep_loop", _idle)
+            monkeypatch.setattr(main, "_project_alias_refresh_loop", _idle)
+            for flag in (
+                "cleanup_enabled", "inbox_autoresolve_enabled",
+                "inbox_janitor_enabled", "request_log_enabled",
+            ):
+                monkeypatch.setattr(main.settings, flag, False)
+            async with asyncio.timeout(15):
+                async with main.lifespan(main.app):
+                    pass
+        finally:
+            if holder is not None:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_fresh_install_triggerdef_matches_constants(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            async with conn.transaction():
+                await pin_catalog_render(conn)
+                live = {
+                    (r["tgname"], r["relname"]): r["def"]
+                    for r in await conn.fetch(
+                        """
+                        SELECT t.tgname, c.relname,
+                               pg_get_triggerdef(t.oid, true) AS def
+                        FROM pg_trigger t
+                        JOIN pg_class c ON c.oid = t.tgrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND NOT t.tgisinternal
+                        """
+                    )
+                }
+            assert live == EXPECTED_TRIGGERDEF
+        finally:
+            await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_public_seat_trigger_literal_is_needed(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await conn.execute(
+                """
+                CREATE OR REPLACE TRIGGER remember_seat_claimant
+                AFTER INSERT OR UPDATE OF metadata ON memories
+                FOR EACH ROW WHEN (NEW.scope = 'public.seat' AND NEW.project IS NOT NULL)
+                EXECUTE FUNCTION remember_seat_claimant()
+                """
+            )
+            rows = await preflight_startup_ddl(conn)
+            needed = [p for p, s in rows if s == "needed"]
+            assert any("remember_seat_claimant" in p for p in needed)
+        finally:
+            await _close_init(saved)
+
+
+def test_wait_xact_outer_wait_for_10ms_plus_slack(monkeypatch):
+    async def hang(*, age_s, budget, wait_s=None):
+        await asyncio.sleep(2)
+        return []
+
+    monkeypatch.setattr(db_mod, "_wait_xact_run", hang)
+    monkeypatch.setenv("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "0.01")
+    monkeypatch.setenv("ENGRAM_RESTART_XACT_WAIT_S", "0")
+    monkeypatch.setenv("ENGRAM_WAIT_XACT_SLACK_S", "0.05")
+    t0 = time.monotonic()
+    rc = asyncio.run(wait_xact_main())
+    elapsed = time.monotonic() - t0
+    assert rc == 1
+    assert elapsed < 0.01 + 0.2
+
+
+@pytest.mark.asyncio
+async def test_wait_blocking_xacts_zero_remainder_fails_closed(db_test_target):
+    async with _scratch(db_test_target) as (_name, conn):
+        with pytest.raises(StartupWaitXactTimeout):
+            await wait_blocking_xacts(conn, age_s=1, wait_s=0)
+
+
+@pytest.mark.asyncio
+async def test_wait_blocking_xacts_recomputes_budget_after_set():
+    class Conn:
+        async def execute(self, _sql):
+            await asyncio.sleep(0.05)
+
+        async def fetch(self, *_a, **_k):
+            raise AssertionError("fetch must not run when remainder is 0")
+
+    with pytest.raises(StartupWaitXactTimeout):
+        await wait_blocking_xacts(Conn(), age_s=1, wait_s=0.04)
+
+
+def test_wait_xact_late_empty_fetch_exits_1(monkeypatch):
+    class Conn:
+        async def execute(self, _sql):
+            return None
+
+        async def fetch(self, *_a, **_k):
+            await asyncio.sleep(0.08)
+            return []
+
+    async def stall(*, age_s, budget, wait_s=None):
+        return await wait_blocking_xacts(Conn(), age_s=1, wait_s=0.03)
+
+    monkeypatch.setattr(db_mod, "_wait_xact_run", stall)
+    monkeypatch.setenv("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "1")
+    monkeypatch.setenv("ENGRAM_RESTART_XACT_WAIT_S", "0.03")
+    assert asyncio.run(wait_xact_main()) == 1
+
+
+@pytest.mark.asyncio
+async def test_quote_all_identifiers_database_guc_is_pinned(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+            try:
+                await admin.execute(
+                    f'ALTER DATABASE "{name}" SET quote_all_identifiers = on'
+                )
+            finally:
+                await admin.close()
+            pinned = await asyncpg.connect(**{**db_test_target, "database": name})
+            try:
+                assert await pinned.fetchval("SHOW quote_all_identifiers") == "on"
+                rows = await preflight_startup_ddl(pinned)
+                assert "needed" not in {status for _p, status in rows}
+            finally:
+                await pinned.close()
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await holder.execute(
+                "LOCK TABLE memories, request_log IN ROW EXCLUSIVE MODE"
+            )
+            async with asyncio.timeout(20):
+                await _init_on(name, db_test_target, monkeypatch)
+        finally:
+            if holder is not None:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+            try:
+                await admin.execute(
+                    f'ALTER DATABASE "{name}" RESET quote_all_identifiers'
+                )
+            finally:
+                await admin.close()
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved

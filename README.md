@@ -742,7 +742,7 @@ Scripts for running engram as a system service:
 ./scripts/install.sh    # Set up pyenv, deps, and launchd/systemd service
 ./scripts/start.sh      # Start the service
 ./scripts/stop.sh       # Stop the service
-./scripts/restart.sh    # Restart the service
+./scripts/restart.sh    # Restart (preflight + long-xact check first; see docs/deployment.md)
 ./scripts/uninstall.sh  # Stop and remove the service definition
 ```
 

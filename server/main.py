@@ -239,7 +239,7 @@ async def lifespan(app: FastAPI):
     if settings.warn_unauthed:
         logger.info("WARN MODE: unauthenticated requests will be logged")
     await init_pool()
-    await seat_homes.prepare_mode(startup=True)
+    skipped_homes = await seat_homes.prepare_mode(startup=True)
     await init_client()
     logger.info("Database pool and embedding client ready")
 
@@ -251,6 +251,10 @@ async def lifespan(app: FastAPI):
     install_signal_hook()
 
     background_tasks = [asyncio.create_task(seat_sweep_loop())]
+    if skipped_homes:
+        background_tasks.append(
+            asyncio.create_task(seat_homes.retry_skipped_seats(skipped_homes))
+        )
     if settings.cleanup_enabled:
         background_tasks.append(asyncio.create_task(expiration_cleanup_loop()))
     if settings.inbox_autoresolve_enabled:

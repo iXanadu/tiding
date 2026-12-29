@@ -423,7 +423,7 @@ async def test_finding_migration_own_txn_lock_timeout(db_pool, monkeypatch):
     src = inspect.getsource(dbmod.ensure_request_log_evidence_columns)
     assert "lock_timeout = '2s'" in src
     assert "information_schema" in inspect.getsource(dbmod.request_log_column_names)
-    assert "ADD COLUMN IF NOT EXISTS seat_source" not in dbmod.MIGRATE_SQL
+    assert "ADD COLUMN IF NOT EXISTS seat_source" in dbmod.MIGRATE_SQL
 
     class Txn:
         async def __aenter__(self):
@@ -466,25 +466,17 @@ async def test_finding_migration_own_txn_lock_timeout(db_pool, monkeypatch):
     snap = health_snapshot()
     assert "evidence_columns" in snap
     src_init = inspect.getsource(dbmod.init_pool)
-    assert "strip_request_log_alters" in src_init
-    assert "request_log_column_names" in src_init
-    stripped = dbmod.strip_request_log_alters(dbmod.MIGRATE_SQL)
-    assert "ALTER TABLE request_log ADD COLUMN" not in stripped
+    assert "execute_startup_sql" in src_init
+    assert "request_log_evidence_columns_exist" in src_init
     idx_src = inspect.getsource(dbmod.ensure_request_log_indexes)
     assert "pg_class" in inspect.getsource(dbmod.request_log_index_names)
     assert "pg_index" in inspect.getsource(dbmod.request_log_index_names)
-    assert "lock_timeout = '2s'" in idx_src
-    assert "strip_request_log_indexes" in inspect.getsource(dbmod.init_pool)
-    stripped_idx = dbmod.strip_request_log_indexes(dbmod.MIGRATE_SQL)
-    assert "idx_request_log_machine" not in stripped_idx
-    assert "idx_request_log_public" not in stripped_idx
-    stripped_schema = dbmod.strip_request_log_indexes(dbmod.SCHEMA_SQL)
-    for name in dbmod.REQUEST_LOG_INDEX_NAMES:
-        assert f"CREATE INDEX IF NOT EXISTS {name}" not in stripped_schema
-        assert f"CREATE INDEX IF NOT EXISTS {name}" not in stripped_idx
-    assert "CREATE INDEX IF NOT EXISTS idx_request_log_created" not in dbmod.SCHEMA_SQL
-    assert "CREATE INDEX IF NOT EXISTS idx_request_log_principal" not in dbmod.SCHEMA_SQL
-    assert "CREATE INDEX IF NOT EXISTS idx_request_log_path" not in dbmod.SCHEMA_SQL
+    assert "execute_startup_sql" in idx_src
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_created" in dbmod.SCHEMA_SQL
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_principal" in dbmod.SCHEMA_SQL
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_path" in dbmod.SCHEMA_SQL
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_machine" in dbmod.MIGRATE_SQL
+    assert "CREATE INDEX IF NOT EXISTS idx_request_log_public" in dbmod.MIGRATE_SQL
     assert "ADD COLUMN IF NOT EXISTS seat_source" in inspect.getsource(
         dbmod.ensure_request_log_evidence_columns
     )

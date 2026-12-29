@@ -67,6 +67,8 @@ cd <your-clone>
 ./scripts/start.sh      # sudo under the hood (LaunchDaemon / systemd)
 ./scripts/stop.sh
 ./scripts/restart.sh    # after every git pull that touches server/ code
+                          # (schema preflight + long-transaction check first;
+                          #  a fail leaves the old process serving)
 ./scripts/uninstall.sh  # removes the service definition, leaves your data
 ```
 
@@ -74,6 +76,51 @@ macOS gets a **LaunchDaemon** (starts at boot, no login needed — correct for
 a headless box; this is why it needs `sudo`, unlike a LaunchAgent). Linux
 gets a **systemd unit** ordered after PostgreSQL. Logs land in
 `<clone>/logs/`.
+
+### Restart preflight and a failed start
+
+`restart.sh` does not stop the running process until two checks from the
+**new** tree succeed against the live database (the old process still
+serves):
+
+1. `python -m server.db --preflight` — the same catalog checks `init_pool`
+   uses, no relation-locking DDL. Each startup statement prints as `current`
+   or `needed` (`dml` backfills are restart-safe). Exit 0 only when nothing
+   is `needed`. A needed migration is a separate, deliberate step, never a
+   side effect of restart. The principals read that decides whether the
+   default-key copy still has work is **bounded** (`lock_timeout` 2s) and
+   fails closed (`needed`), not lock-free.
+2. `python -m server.db --wait-xact` — wait up to
+   `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
+   `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
+   `request_log`. One `asyncio.wait_for` covers connect, SET, and every
+   poll (`ENGRAM_RESTART_CONNECT_TIMEOUT_S` plus that wait). Each probe
+   SET then recomputes remaining time and caps `statement_timeout` at
+   that remainder; remaining ≤ 0 fails closed (exit 1). Slack covers
+   close only. On timeout it prints `pid`, `age_s`, and
+   `application_name` — never query text — and refuses to stop.
+
+**If preflight or wait-xact fails:** the old process is still serving. Fix
+the needed DDL or wait for the writer, then rerun `restart.sh`.
+
+**If those pass and the new process then fails to start:** `restart.sh`
+succeeds only when the supervisor command exited 0 **and** `/health`
+serves this tree's sha (`git rev-parse HEAD` recorded before stop). Health
+from the old process, or any other sha, is a failure: exit 1 with both
+shas. After `ENGRAM_HEALTH_TIMEOUT` seconds (default 45) without a usable
+matching `/health`, it exits 1. It does not change the git tree. Manual
+rollback:
+
+1. **Before** `git pull`, record the current sha
+   (`git rev-parse HEAD`).
+2. On a failed start, on a **clean** tree run `git checkout <old sha>`
+   (a detached HEAD is expected).
+3. If the old tree has `--preflight` (`python -m server.db --preflight`),
+   run it from that tree; e24d162 does not. Then `./scripts/restart.sh`.
+4. Afterwards return with `git checkout main && git pull --ff-only`.
+
+Logs: `tail -f <clone>/logs/engram.err` (macOS) or
+`journalctl -u engram -f` (Linux).
 
 **Optional second unit — the inbox janitor** (`scripts/inbox-janitor.sh` +
 `launchd/com.engram.inbox-janitor.plist`): an hourly climb+sweep pass so

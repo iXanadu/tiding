@@ -1,7 +1,10 @@
+import argparse
 import asyncio
 import json
 import logging
+import os
 import re
+import sys
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
@@ -108,21 +111,21 @@ async def request_log_index_names(conn, names: tuple[str, ...] | list[str] | Non
 
 
 async def ensure_request_log_indexes(target_pool) -> None:
-    """Create missing request_log indexes behind lock_timeout 2s.
+    """Create missing request_log indexes via execute_startup_sql.
 
-    Skip entirely when pg_class already lists them so startup takes no lock.
+    Skip when pg_class already lists them so startup takes no lock. A
+    remaining CREATE runs under STARTUP_DDL_LOCK_TIMEOUT.
     """
     try:
         async with target_pool.acquire() as conn:
-            existing = await request_log_index_names(conn)
-            needed = [n for n in REQUEST_LOG_INDEX_NAMES if n not in existing]
-            if not needed:
-                return
-            async with conn.transaction():
-                await conn.execute("SET LOCAL lock_timeout = '2s'")
-                for name in needed:
-                    await conn.execute(REQUEST_LOG_INDEX_SQL[name])
-    except asyncpg.LockNotAvailableError:
+            await execute_startup_sql(
+                conn,
+                ";\n".join(
+                    REQUEST_LOG_INDEX_SQL[name] for name in REQUEST_LOG_INDEX_NAMES
+                )
+                + ";",
+            )
+    except StartupDdlTimeout:
         logger.warning(
             "request_log index create skipped (lock timeout); retry next boot"
         )
@@ -183,6 +186,34 @@ class StandbyPool:
 
 
 _standby_pool: ContextVar[StandbyPool | None] = ContextVar("standby_pool", default=None)
+
+STARTUP_DDL_LOCK_TIMEOUT = "2s"
+RESTART_XACT_AGE_S = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", "30"))
+RESTART_XACT_WAIT_S = int(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", "60"))
+RESTART_CONNECT_TIMEOUT_S = int(os.environ.get("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "5"))
+WAIT_XACT_SLACK_S = float(os.environ.get("ENGRAM_WAIT_XACT_SLACK_S", "0.05"))
+_LONG_XACT_SQL = """
+SELECT DISTINCT a.pid,
+       COALESCE(NULLIF(btrim(a.application_name), ''), '-') AS application_name,
+       EXTRACT(EPOCH FROM (now() - a.xact_start))::bigint AS age_s
+FROM pg_stat_activity a
+JOIN pg_locks l ON l.pid = a.pid AND l.granted
+JOIN pg_class c ON c.oid = l.relation
+WHERE c.relname IN ('memories', 'request_log')
+  AND a.datname = current_database()
+  AND a.pid <> pg_backend_pid()
+  AND a.xact_start IS NOT NULL
+  AND a.xact_start < now() - ($1 * interval '1 second')
+ORDER BY age_s DESC, a.pid
+"""
+
+
+class StartupWaitXactTimeout(RuntimeError):
+    """wait-xact remaining time hit zero; fail closed."""
+
+
+class StartupDdlTimeout(RuntimeError):
+    """Startup DDL waited more than lock_timeout for a relation lock."""
 
 # Keep server.standby.SCHEMA_COLUMNS in sync when changing the schema.
 SCHEMA_SQL = """
@@ -460,9 +491,14 @@ CREATE TABLE IF NOT EXISTS request_log (
     seat          TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
--- request_log indexes are created in ensure_request_log_indexes after a
--- pg_class/pg_index catalog check, behind lock_timeout 2s. CREATE INDEX
--- here would lock request_log on every boot even when the indexes exist.
+CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at);
+-- idx_request_log_public lives in MIGRATE_SQL: on an existing DB this block
+-- runs BEFORE the via_public column is added, and an index on a column that
+-- does not exist yet aborts the whole SCHEMA_SQL transaction. Same class as
+-- idx_principals_token_lookup above — the upgrade-ordering bug, repeated
+-- once (2026-08-25) and caught by the test DB before it reached prod.
+CREATE INDEX IF NOT EXISTS idx_request_log_principal ON request_log (principal, created_at);
+CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at);
 
 -- LESSON-TREE-1: who read which shared lesson, and how. `memories.last_used_at`
 -- keeps only the latest touch, so one bulk crawl (2026-11-28: 2,376 gets in
@@ -533,41 +569,29 @@ ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS project TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS principal_key TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_claimant_principal_id UUID;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN;
 CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at);
+
+-- Unwrapped from a single DO block so each relation-locking statement can
+-- skip from the catalog when already current (STARTUP-DDL-LOCK-1). Order
+-- and outcomes on a fresh database stay the same.
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS namespace TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE memories ALTER COLUMN namespace DROP DEFAULT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS metadata JSONB;
+
+-- Replace old UNIQUE(key, user_id) with UNIQUE(namespace, key, scope, user_id)
+ALTER TABLE memories DROP CONSTRAINT IF EXISTS memories_key_user_id_key;
+
+-- Create the 4-tuple unique constraint only if NO unique constraint
+-- exists yet on memories. Phase 4 (below) supersedes this with a
+-- 5-tuple constraint including project — never re-add the 4-tuple
+-- once Phase 4 has run.
 DO $$
 BEGIN
-    -- Add namespace column if missing
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'memories' AND column_name = 'namespace'
-    ) THEN
-        ALTER TABLE memories ADD COLUMN namespace TEXT NOT NULL DEFAULT 'legacy';
-        ALTER TABLE memories ALTER COLUMN namespace DROP DEFAULT;
-    END IF;
-
-    -- Add metadata column if missing
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'memories' AND column_name = 'metadata'
-    ) THEN
-        ALTER TABLE memories ADD COLUMN metadata JSONB;
-    END IF;
-
-    -- Replace old UNIQUE(key, user_id) with UNIQUE(namespace, key, scope, user_id)
-    IF EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'memories'::regclass
-          AND contype = 'u'
-          AND conname = 'memories_key_user_id_key'
-    ) THEN
-        ALTER TABLE memories DROP CONSTRAINT memories_key_user_id_key;
-    END IF;
-
-    -- Create the 4-tuple unique constraint only if NO unique constraint
-    -- exists yet on memories. Phase 4 (below) supersedes this with a
-    -- 5-tuple constraint including project — never re-add the 4-tuple
-    -- once Phase 4 has run.
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid = 'memories'::regclass
@@ -576,115 +600,94 @@ BEGIN
         ALTER TABLE memories ADD CONSTRAINT memories_namespace_key_scope_user_id_key
             UNIQUE (namespace, key, scope, user_id);
     END IF;
-    -- Add owner column if missing
+END $$;
+
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS owner TEXT;
+
+-- Backfill owner from metadata.principal where available
+UPDATE memories SET owner = metadata->>'principal'
+WHERE owner IS NULL AND metadata->>'principal' IS NOT NULL;
+
+-- MEM-8: custody is separable from authorship. `owner` records who WROTE
+-- the row and never changes; `custodian` records who currently holds
+-- destruction rights (NULL = the author). Estate transfer sets it.
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS custodian TEXT;
+
+-- Normalize inbox addresses to lowercase (case-insensitive addressing)
+UPDATE memories SET user_id = LOWER(user_id)
+WHERE scope = 'inbox' AND user_id != LOWER(user_id);
+
+-- ---- Phase 4: project as first-class column -----------------------------
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS project TEXT;
+
+-- DROP the old 4-tuple constraint BEFORE running backfill — the backfill
+-- can collapse multiple rows onto the same (ns, key, scope, user_id)
+-- because user_id is being moved into the new project column.
+ALTER TABLE memories DROP CONSTRAINT IF EXISTS memories_namespace_key_scope_user_id_key;
+
+-- Owner backfill: rows from claude-code MCP traffic were previously owned
+-- by the 'claude-code' agent principal; the MCP bridge now authenticates
+-- as the deployment's owner principal. Backfill old + NULL owners to it
+-- (claude-code namespace, non-inbox/user scopes only — don't touch ha or
+-- inbox).
+--
+-- ⚠️ THIS NAME IS FUNCTIONAL, NOT COSMETIC. A 2026-08-26 public-repo
+-- scrub rewrote this literal as if it were prose and pointed the backfill
+-- at a principal that does not exist — which would have stamped ownership
+-- of the legacy corpus to a non-existent owner and locked the real one out
+-- behind the OWN-1 gate. Caught before deploy. It is fed from settings so
+-- the tree carries no hardcoded identity and a rename cannot silently
+-- corrupt ownership again.
+UPDATE memories SET owner = '__OWNER_PRINCIPAL__'
+WHERE namespace = 'claude-code'
+  AND scope IN ('shared', 'machine', 'project')
+  AND (owner IS NULL OR owner = 'claude-code');
+
+-- Phase 4 backfill: for scope=project rows, move user_id (the project
+-- name) into the new project column, and set user_id to the owner
+-- (the person who wrote it). Only runs on rows that haven't been
+-- migrated yet (project IS NULL).
+UPDATE memories
+SET project = user_id,
+    user_id = COALESCE(owner, 'unknown')
+WHERE scope = 'project' AND project IS NULL;
+
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS is_key_admin BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS person TEXT
+    REFERENCES principals(name) ON UPDATE CASCADE;
+
+-- Keys predating issuer tracking are treated as admin-issued.
+ALTER TABLE principal_keys ADD COLUMN IF NOT EXISTS issuer JSONB NOT NULL DEFAULT '{"is_admin": true}';
+
+-- Pre-lookup databases need this column before the default-key copy.
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS token_lookup TEXT;
+CREATE INDEX IF NOT EXISTS idx_principals_token_lookup
+    ON principals (token_lookup) WHERE token_lookup IS NOT NULL;
+
+-- AUDIT-2: principals had created_at and nothing else, so "when did this
+-- token die" — the first question asked during the 2026-08-16 rotated-
+-- credential incident — was unanswerable from the store. Existing rows
+-- get created_at as their honest floor: we know they have not been
+-- touched since we started recording, and we must not invent a date we
+-- never observed.
+DO $$
+BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'memories' AND column_name = 'owner'
-    ) THEN
-        ALTER TABLE memories ADD COLUMN owner TEXT;
-    END IF;
-
-    -- Backfill owner from metadata.principal where available
-    UPDATE memories SET owner = metadata->>'principal'
-    WHERE owner IS NULL AND metadata->>'principal' IS NOT NULL;
-
-    -- MEM-8: custody is separable from authorship. `owner` records who WROTE
-    -- the row and never changes; `custodian` records who currently holds
-    -- destruction rights (NULL = the author). Estate transfer sets it.
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'memories' AND column_name = 'custodian'
-    ) THEN
-        ALTER TABLE memories ADD COLUMN custodian TEXT;
-    END IF;
-
-    -- Normalize inbox addresses to lowercase (case-insensitive addressing)
-    UPDATE memories SET user_id = LOWER(user_id)
-    WHERE scope = 'inbox' AND user_id != LOWER(user_id);
-
-    -- ---- Phase 4: project as first-class column -----------------------------
-    -- Add project column if missing
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'memories' AND column_name = 'project'
-    ) THEN
-        ALTER TABLE memories ADD COLUMN project TEXT;
-    END IF;
-
-    -- DROP the old 4-tuple constraint BEFORE running backfill — the backfill
-    -- can collapse multiple rows onto the same (ns, key, scope, user_id)
-    -- because user_id is being moved into the new project column.
-    IF EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'memories'::regclass
-          AND contype = 'u'
-          AND conname = 'memories_namespace_key_scope_user_id_key'
-    ) THEN
-        ALTER TABLE memories DROP CONSTRAINT memories_namespace_key_scope_user_id_key;
-    END IF;
-
-    -- Owner backfill: rows from claude-code MCP traffic were previously owned
-    -- by the 'claude-code' agent principal; the MCP bridge now authenticates
-    -- as the deployment's owner principal. Backfill old + NULL owners to it
-    -- (claude-code namespace, non-inbox/user scopes only — don't touch ha or
-    -- inbox).
-    --
-    -- ⚠️ THIS NAME IS FUNCTIONAL, NOT COSMETIC. A 2026-08-26 public-repo
-    -- scrub rewrote this literal as if it were prose and pointed the backfill
-    -- at a principal that does not exist — which would have stamped ownership
-    -- of the legacy corpus to a non-existent owner and locked the real one out
-    -- behind the OWN-1 gate. Caught before deploy. It is fed from settings so
-    -- the tree carries no hardcoded identity and a rename cannot silently
-    -- corrupt ownership again.
-    UPDATE memories SET owner = '__OWNER_PRINCIPAL__'
-    WHERE namespace = 'claude-code'
-      AND scope IN ('shared', 'machine', 'project')
-      AND (owner IS NULL OR owner = 'claude-code');
-
-    -- Phase 4 backfill: for scope=project rows, move user_id (the project
-    -- name) into the new project column, and set user_id to the owner
-    -- (the person who wrote it). Only runs on rows that haven't been
-    -- migrated yet (project IS NULL).
-    UPDATE memories
-    SET project = user_id,
-        user_id = COALESCE(owner, 'unknown')
-    WHERE scope = 'project' AND project IS NULL;
-
-    ALTER TABLE principals ADD COLUMN IF NOT EXISTS is_key_admin BOOLEAN NOT NULL DEFAULT FALSE;
-
-    ALTER TABLE principals ADD COLUMN IF NOT EXISTS person TEXT
-        REFERENCES principals(name) ON UPDATE CASCADE;
-
-    -- Keys predating issuer tracking are treated as admin-issued.
-    ALTER TABLE principal_keys ADD COLUMN IF NOT EXISTS issuer JSONB NOT NULL DEFAULT '{"is_admin": true}';
-
-    -- Pre-lookup databases need this column before the default-key copy.
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'principals' AND column_name = 'token_lookup'
-    ) THEN
-        ALTER TABLE principals ADD COLUMN token_lookup TEXT;
-    END IF;
-    CREATE INDEX IF NOT EXISTS idx_principals_token_lookup
-        ON principals (token_lookup) WHERE token_lookup IS NOT NULL;
-
-    -- AUDIT-2: principals had created_at and nothing else, so "when did this
-    -- token die" — the first question asked during the 2026-08-16 rotated-
-    -- credential incident — was unanswerable from the store. Existing rows
-    -- get created_at as their honest floor: we know they have not been
-    -- touched since we started recording, and we must not invent a date we
-    -- never observed.
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'principals' AND column_name = 'updated_at'
+        WHERE table_schema = 'public' AND table_name = 'principals'
+          AND column_name = 'updated_at'
     ) THEN
         ALTER TABLE principals ADD COLUMN updated_at TIMESTAMPTZ;
         UPDATE principals SET updated_at = created_at WHERE updated_at IS NULL;
     END IF;
+END $$;
 
-    -- Add the new 5-tuple unique constraint (NULLS NOT DISTINCT so NULL
-    -- projects collide with each other — required for back-compat with
-    -- scope=machine/shared/user/inbox rows where project IS NULL).
+-- Add the new 5-tuple unique constraint (NULLS NOT DISTINCT so NULL
+-- projects collide with each other — required for back-compat with
+-- scope=machine/shared/user/inbox rows where project IS NULL).
+DO $$
+BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid = 'memories'::regclass
@@ -936,9 +939,788 @@ def live_index_shape(row) -> tuple:
     )
 
 
+# Startup DDL (STARTUP-DDL-LOCK-1): skip a statement only when running it
+# would leave the catalog byte-identical (a true no-op). Callers only run
+# execute_startup_sql. Exact skip tests live here, not at the call site.
+#
+# skipped-if-current: CREATE EXTENSION/TABLE/INDEX IF NOT EXISTS when the
+#   object exists; ADD COLUMN IF NOT EXISTS when the column exists;
+#   DROP NOT NULL / DROP DEFAULT when already applied; DROP CONSTRAINT
+#   when absent; ADD CONSTRAINT / 5-tuple unique DO when
+#   pg_get_constraintdef equals EXPECTED_CONSTRAINTDEF; CREATE OR REPLACE
+#   FUNCTION when prosrc equals the SCHEMA body and catalog fields match;
+#   CREATE OR REPLACE TRIGGER when pg_get_triggerdef equals
+#   EXPECTED_TRIGGERDEF byte for byte and tgenabled=O; REVOKE when
+#   public already lacks EXECUTE; LOCK TABLE + default-key copy DO when
+#   the copy has nothing to do.
+# Out of scope: other drift the statement would not repair (a dropped
+#   base column under CREATE TABLE IF NOT EXISTS; index definition drift
+#   when the index name already exists).
+# bounded (lock_timeout 2s, fail naming the statement): those same
+#   statements when they still have to run.
+# DML backfills always run, each under lock_timeout 2s; a held row logs
+#   the backfill as deferred and startup continues.
+
+_DOLLAR_TAG = re.compile(r"\$[A-Za-z0-9_]*\$")
+_CREATE_TABLE = re.compile(
+    r"^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)", re.I
+)
+_CREATE_INDEX = re.compile(
+    r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_CREATE_EXT = re.compile(
+    r"^CREATE\s+EXTENSION\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)", re.I
+)
+_CREATE_FUNC = re.compile(
+    r"^CREATE\s+OR\s+REPLACE\s+FUNCTION\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.I
+)
+_CREATE_TRIGGER = re.compile(
+    r"^CREATE\s+OR\s+REPLACE\s+TRIGGER\s+([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r".*?\s+ON\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.I | re.S,
+)
+_REVOKE_FN = re.compile(
+    r"^REVOKE\s+EXECUTE\s+ON\s+FUNCTION\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s+FROM\s+PUBLIC",
+    re.I,
+)
+_LOCK_TABLE = re.compile(r"^LOCK\s+TABLE\b", re.I)
+_DROP_CONSTRAINT = re.compile(
+    r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"DROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_ADD_CONSTRAINT = re.compile(
+    r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"ADD\s+CONSTRAINT\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_DROP_NOT_NULL = re.compile(
+    r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"ALTER\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)\s+DROP\s+NOT\s+NULL",
+    re.I,
+)
+_DROP_DEFAULT = re.compile(
+    r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"ALTER\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)\s+DROP\s+DEFAULT",
+    re.I,
+)
+_ADD_COLUMN = re.compile(
+    r"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_ALTER_TABLE = re.compile(r"^ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.I)
+_FUNC_BODY = re.compile(r"\bAS\s+(\$[A-Za-z0-9_]*\$)(.*?)\1", re.I | re.S)
+_WS = re.compile(r"\s+")
+
+
+def split_sql_statements(sql: str) -> list[str]:
+    """Split on semicolons; respect quotes and dollar-quoted bodies."""
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    dollar: str | None = None
+    while i < n:
+        if dollar is not None:
+            end = sql.find(dollar, i)
+            if end < 0:
+                buf.append(sql[i:])
+                break
+            buf.append(sql[i:end + len(dollar)])
+            i = end + len(dollar)
+            dollar = None
+            continue
+        ch = sql[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and sql[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            buf.append("\n")
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            m = _DOLLAR_TAG.match(sql, i)
+            if m:
+                dollar = m.group(0)
+                buf.append(dollar)
+                i = m.end()
+                continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                out.append(stmt)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _added_columns(stmt: str) -> list[str]:
+    return [m.group(1).lower() for m in _ADD_COLUMN.finditer(stmt)]
+
+
+def _is_dml(stmt: str) -> bool:
+    head = stmt.lstrip().split(None, 1)[0].upper()
+    return head in {"INSERT", "UPDATE", "DELETE", "SELECT"}
+
+
+def _is_do_block(stmt: str) -> bool:
+    return stmt.lstrip()[:2].upper() == "DO"
+
+
+async def _copy_pending(conn) -> bool:
+    """True if the default-key copy still has work. Bounded; fail closed."""
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '2s'")
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'principals'
+                )
+                """
+            )
+            if not exists:
+                return False
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM principals p
+                        WHERE p.token_hash IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM principal_keys k
+                              WHERE k.principal_id = p.id AND k.name = 'default'
+                          )
+                    )
+                    """
+                )
+            )
+    except asyncpg.LockNotAvailableError:
+        raise
+
+
+# Live pg_get_triggerdef(oid, true) after a fresh SCHEMA+MIGRATE apply.
+# Compared byte for byte; never rewritten.
+EXPECTED_TRIGGERDEF = {
+    ("remember_seat_claimant", "memories"): (
+        "CREATE TRIGGER remember_seat_claimant AFTER INSERT OR UPDATE OF metadata "
+        "ON memories FOR EACH ROW WHEN (new.scope = 'seat'::text AND new.project "
+        "IS NOT NULL) EXECUTE FUNCTION remember_seat_claimant()"
+    ),
+    ("notify_inbox_changed_ins_upd", "memories"): (
+        "CREATE TRIGGER notify_inbox_changed_ins_upd AFTER INSERT OR UPDATE OF "
+        "metadata ON memories FOR EACH ROW WHEN (new.scope = ANY "
+        "(ARRAY['inbox'::text, 'wake'::text])) EXECUTE FUNCTION notify_inbox_changed()"
+    ),
+    ("notify_inbox_changed_del", "memories"): (
+        "CREATE TRIGGER notify_inbox_changed_del AFTER DELETE ON memories FOR EACH "
+        "ROW WHEN (old.scope = ANY (ARRAY['inbox'::text, 'wake'::text])) "
+        "EXECUTE FUNCTION notify_inbox_changed()"
+    ),
+    ("audit_session_key_deactivation", "principal_keys"): (
+        "CREATE TRIGGER audit_session_key_deactivation BEFORE UPDATE OF active ON "
+        "principal_keys FOR EACH ROW WHEN (old.kind = 'session'::text AND "
+        "old.active AND NOT new.active) EXECUTE FUNCTION "
+        "audit_session_key_deactivation()"
+    ),
+    ("revoke_displaced_session_key", "memories"): (
+        "CREATE TRIGGER revoke_displaced_session_key AFTER DELETE OR UPDATE OF "
+        "namespace, scope, user_id, project, key, metadata ON memories FOR EACH "
+        "ROW WHEN (old.scope = 'seat'::text AND old.user_id = 'global'::text AND "
+        "(old.metadata ->> 'session_credential_id'::text) IS NOT NULL) "
+        "EXECUTE FUNCTION revoke_displaced_session_key()"
+    ),
+    ("preserve_sender_binding", "memories"): (
+        "CREATE TRIGGER preserve_sender_binding BEFORE UPDATE OF metadata ON "
+        "memories FOR EACH ROW WHEN ((old.metadata ->> 'from_child_key_id'::text) "
+        "IS NOT NULL) EXECUTE FUNCTION preserve_sender_binding()"
+    ),
+}
+
+EXPECTED_CONSTRAINTDEF = {
+    "memories_namespace_key_scope_user_id_project_key": (
+        "UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)"
+    ),
+}
+
+
+def _function_body(stmt: str) -> str | None:
+    m = _FUNC_BODY.search(stmt)
+    return None if m is None else m.group(2)
+
+
+async def _function_is_noop(conn, stmt: str, name: str) -> bool:
+    """Skip only when prosrc equals the SCHEMA body and catalog fields match."""
+    body = _function_body(stmt)
+    if body is None:
+        return False
+    ret = re.search(r"(?i)\bRETURNS\s+([A-Za-z_][A-Za-z0-9_]*)", stmt)
+    lang = re.search(r"(?i)\bLANGUAGE\s+([A-Za-z_][A-Za-z0-9_]*)", stmt)
+    if ret is None or lang is None:
+        return False
+    header = stmt.split("AS", 1)[0]
+    if re.search(r"(?i)\bSET\b", header):
+        return False
+    volatile = "v"
+    if re.search(r"\bIMMUTABLE\b", stmt, re.I):
+        volatile = "i"
+    elif re.search(r"\bSTABLE\b", stmt, re.I):
+        volatile = "s"
+    secdef = bool(re.search(r"(?i)\bSECURITY\s+DEFINER\b", stmt))
+    row = await conn.fetchrow(
+        """
+        SELECT p.prosrc, p.proargtypes::text AS proargtypes, p.prorettype,
+               p.prolang, p.provolatile, p.prosecdef, p.proconfig
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname = $1
+          AND pg_get_function_identity_arguments(p.oid) = ''
+        """,
+        name,
+    )
+    if row is None:
+        return False
+    if row["prosrc"] != body:
+        return False
+    if row["proargtypes"] not in ("", " "):
+        return False
+    ret_oid = await conn.fetchval(
+        "SELECT oid FROM pg_catalog.pg_type WHERE typname = $1",
+        ret.group(1).lower(),
+    )
+    lang_oid = await conn.fetchval(
+        "SELECT oid FROM pg_catalog.pg_language WHERE lanname = $1",
+        lang.group(1).lower(),
+    )
+    if ret_oid is None or row["prorettype"] != ret_oid:
+        return False
+    if lang_oid is None or row["prolang"] != lang_oid:
+        return False
+    vol = row["provolatile"]
+    if isinstance(vol, (bytes, bytearray)):
+        vol = vol.decode()
+    if vol != volatile:
+        return False
+    if bool(row["prosecdef"]) != secdef:
+        return False
+    if row["proconfig"] is not None:
+        return False
+    return True
+
+
+async def pin_catalog_render(conn) -> None:
+    """Deparser settings the EXPECTED_* constants were captured under."""
+    await conn.execute("SET LOCAL quote_all_identifiers = off")
+    await conn.execute("SET LOCAL search_path = pg_catalog, public")
+    await conn.execute("SET LOCAL standard_conforming_strings = on")
+    await conn.execute("SET LOCAL DateStyle = 'ISO, MDY'")
+    await conn.execute("SET LOCAL IntervalStyle = postgres")
+
+
+async def startup_statement_is_noop(conn, stmt: str) -> bool:
+    """Skip only when running stmt would leave the catalog byte-identical.
+
+    Out of scope: a dropped base column under CREATE TABLE IF NOT EXISTS,
+    index definition drift when the index name already exists, and any
+    other damage the statement itself would not repair.
+    """
+    if _is_dml(stmt):
+        return False
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        await pin_catalog_render(conn)
+        return await _startup_statement_is_noop_pinned(conn, stmt)
+    finally:
+        await transaction.rollback()
+
+
+async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
+    if _is_dml(stmt):
+        return False
+    if _is_do_block(stmt):
+        if "memories_namespace_key_scope_user_id_project_key" in stmt:
+            live = await conn.fetchval(
+                """
+                SELECT pg_get_constraintdef(con.oid)
+                FROM pg_constraint con
+                JOIN pg_class c ON c.oid = con.conrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'memories'
+                  AND con.conname = 'memories_namespace_key_scope_user_id_project_key'
+                """
+            )
+            if live is None:
+                return False
+            expected = EXPECTED_CONSTRAINTDEF.get(
+                "memories_namespace_key_scope_user_id_project_key"
+            )
+            return expected is not None and live == expected
+        if "updated_at = created_at" in stmt:
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relname = 'principals'
+                          AND a.attname = 'updated_at' AND a.attnum > 0
+                          AND NOT a.attisdropped
+                    )
+                    """
+                )
+            )
+        if "memories_namespace_key_scope_user_id_key" in stmt:
+            n = await conn.fetchval(
+                """
+                SELECT count(*) FROM pg_constraint con
+                JOIN pg_class c ON c.oid = con.conrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'memories' AND con.contype = 'u'
+                """
+            )
+            return int(n or 0) > 0
+        if "name = 'default'" in stmt:
+            return not await _copy_pending(conn)
+        return False
+    m = _CREATE_EXT.match(stmt)
+    if m:
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = $1)",
+                m.group(1).lower(),
+            )
+        )
+    m = _CREATE_TABLE.match(stmt)
+    if m:
+        return bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+                      AND c.relname = $1
+                )
+                """,
+                m.group(1).lower(),
+            )
+        )
+    m = _CREATE_INDEX.match(stmt)
+    if m:
+        return bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relkind = 'i' AND c.relname = $1
+                )
+                """,
+                m.group(1).lower(),
+            )
+        )
+    m = _CREATE_FUNC.match(stmt)
+    if m:
+        return await _function_is_noop(conn, stmt, m.group(1))
+    m = _CREATE_TRIGGER.match(stmt)
+    if m:
+        name, table = m.group(1), m.group(2).lower()
+        row = await conn.fetchrow(
+            """
+            SELECT pg_get_triggerdef(t.oid, true) AS def, t.tgenabled
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND NOT t.tgisinternal
+              AND t.tgname = $1 AND c.relname = $2
+            """,
+            name,
+            table,
+        )
+        if row is None:
+            return False
+        enabled = row["tgenabled"]
+        if isinstance(enabled, (bytes, bytearray)):
+            enabled = enabled.decode()
+        if enabled != "O":
+            return False
+        expected = EXPECTED_TRIGGERDEF.get((name, table))
+        if expected is None:
+            return False
+        return row["def"] == expected
+    m = _REVOKE_FN.match(stmt)
+    if m:
+        name = m.group(1)
+        oid = await conn.fetchval(
+            """
+            SELECT p.oid FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.proname = $1
+              AND pg_get_function_identity_arguments(p.oid) = ''
+            """,
+            name,
+        )
+        if oid is None:
+            return False
+        return not bool(
+            await conn.fetchval(
+                "SELECT has_function_privilege('public', $1::oid, 'EXECUTE')",
+                oid,
+            )
+        )
+    if _LOCK_TABLE.match(stmt):
+        return not await _copy_pending(conn)
+    m = _DROP_CONSTRAINT.match(stmt)
+    if m:
+        table, name = m.group(1).lower(), m.group(2)
+        return not bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_constraint con
+                    JOIN pg_class c ON c.oid = con.conrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = $1 AND con.conname = $2
+                )
+                """,
+                table,
+                name,
+            )
+        )
+    m = _ADD_CONSTRAINT.match(stmt)
+    if m:
+        table, name = m.group(1).lower(), m.group(2)
+        live = await conn.fetchval(
+            """
+            SELECT pg_get_constraintdef(con.oid)
+            FROM pg_constraint con
+            JOIN pg_class c ON c.oid = con.conrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1 AND con.conname = $2
+            """,
+            table,
+            name,
+        )
+        if live is None:
+            return False
+        expected = EXPECTED_CONSTRAINTDEF.get(name)
+        return expected is not None and live == expected
+    m = _DROP_NOT_NULL.match(stmt)
+    if m:
+        table, col = m.group(1).lower(), m.group(2)
+        att = await conn.fetchrow(
+            """
+            SELECT NOT a.attnotnull AS nullable
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+              AND a.attnum > 0 AND NOT a.attisdropped
+            """,
+            table,
+            col,
+        )
+        return bool(att and att["nullable"])
+    m = _DROP_DEFAULT.match(stmt)
+    if m:
+        table, col = m.group(1).lower(), m.group(2)
+        att = await conn.fetchrow(
+            """
+            SELECT a.atthasdef AND a.attgenerated = '' AS has_default
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+              AND a.attnum > 0 AND NOT a.attisdropped
+            """,
+            table,
+            col,
+        )
+        if att is None:
+            return True
+        return not bool(att["has_default"])
+    m = _ALTER_TABLE.match(stmt)
+    if m and _added_columns(stmt):
+        table = m.group(1).lower()
+        for col in _added_columns(stmt):
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+                      AND a.attnum > 0 AND NOT a.attisdropped
+                )
+                """,
+                table,
+                col,
+            )
+            if not exists:
+                return False
+        return True
+    return False
+
+
+def _stmt_preview(stmt: str, limit: int = 160) -> str:
+    text = _WS.sub(" ", stmt.strip())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+async def _execute_bounded_ddl(conn, stmt: str) -> None:
+    try:
+        async with conn.transaction():
+            await conn.execute(f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
+            await conn.execute(stmt)
+    except asyncpg.LockNotAvailableError as exc:
+        raise StartupDdlTimeout(
+            f"startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} waiting for a lock: "
+            f"{_stmt_preview(stmt)}"
+        ) from exc
+
+
+async def execute_startup_sql(conn, sql: str) -> None:
+    """Apply schema/migrate SQL. Skip exact catalog no-ops; bound the rest."""
+    for stmt in split_sql_statements(sql):
+        try:
+            if await startup_statement_is_noop(conn, stmt):
+                continue
+        except asyncpg.LockNotAvailableError:
+            if _is_dml(stmt):
+                logger.warning(
+                    "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
+                )
+                continue
+            # Cannot prove a no-op; run the statement under lock_timeout.
+        if _is_dml(stmt):
+            try:
+                async with conn.transaction():
+                    await conn.execute(
+                        f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+                    )
+                    await conn.execute(stmt)
+            except asyncpg.LockNotAvailableError:
+                logger.warning(
+                    "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
+                )
+            continue
+        await _execute_bounded_ddl(conn, stmt)
+
+
+STARTUP_BACKFILL_COUNT_SQL = (
+    """
+    SELECT count(*) FROM memories
+    WHERE scope = 'seat' AND project IS NOT NULL
+      AND metadata->>'inherited_mail_blocked' = 'true'
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE owner IS NULL AND metadata->>'principal' IS NOT NULL
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE scope = 'inbox' AND user_id != LOWER(user_id)
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE namespace = 'claude-code'
+      AND scope IN ('shared', 'machine', 'project')
+      AND (owner IS NULL OR owner = 'claude-code')
+    """,
+    """
+    SELECT count(*) FROM memories
+    WHERE scope = 'project' AND project IS NULL
+    """,
+    """
+    SELECT count(*) FROM principals WHERE updated_at IS NULL
+    """,
+)
+
+
+async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
+    """Classify each startup statement. DDL: current or needed. DML is dml."""
+    migrate = _render_migrate_sql()
+    rows = []
+    for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
+        if _is_dml(stmt):
+            rows.append((_stmt_preview(stmt), "dml"))
+            continue
+        try:
+            noop = await startup_statement_is_noop(conn, stmt)
+        except asyncpg.LockNotAvailableError:
+            rows.append((_stmt_preview(stmt), "needed"))
+            continue
+        rows.append((_stmt_preview(stmt), "current" if noop else "needed"))
+    return rows
+
+
+async def fetch_blocking_xacts(conn, age_s: int):
+    return await conn.fetch(_LONG_XACT_SQL, age_s)
+
+
+async def wait_blocking_xacts(
+    conn, *, age_s: int = RESTART_XACT_AGE_S, wait_s: float = RESTART_XACT_WAIT_S,
+    deadline: float | None = None,
+) -> list:
+    if deadline is None:
+        deadline = time.monotonic() + wait_s
+    rows: list = []
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            if rows:
+                return list(rows)
+            raise StartupWaitXactTimeout()
+        await conn.execute(
+            f"SET statement_timeout = '{max(1, int(rem * 1000))}ms'"
+        )
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            if rows:
+                return list(rows)
+            raise StartupWaitXactTimeout()
+        fetched = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=rem)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            kept = list(fetched) if fetched else list(rows)
+            if kept:
+                return kept
+            raise StartupWaitXactTimeout()
+        if not fetched:
+            return []
+        rows = list(fetched)
+        await asyncio.sleep(min(1.0, remaining))
+
+
+async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: float = 2):
+    conn = await asyncpg.connect(
+        dsn=settings.dsn,
+        timeout=RESTART_CONNECT_TIMEOUT_S if timeout is None else timeout,
+        command_timeout=statement_timeout_s,
+    )
+    await conn.execute("SET default_transaction_read_only = on")
+    await conn.execute("SET lock_timeout = '2s'")
+    ms = max(1, int(float(statement_timeout_s) * 1000))
+    await conn.execute(f"SET statement_timeout = '{ms}ms'")
+    return conn
+
+
+async def preflight_main() -> int:
+    conn = await _cli_connect()
+    try:
+        rows = await preflight_startup_ddl(conn)
+    finally:
+        await conn.close()
+    needed = 0
+    for preview, status in rows:
+        print(f"{status:8} {preview}")
+        needed += status == "needed"
+    if needed:
+        print(f"preflight: {needed} needed statement(s); refusing a restart that would stop the running process")
+        return 1
+    print("preflight: all startup DDL current")
+    return 0
+
+
+async def _wait_xact_run(*, age_s: int, budget: float, wait_s: float | None = None):
+    outer = time.monotonic() + budget
+    rem = outer - time.monotonic()
+    if rem <= 0:
+        raise StartupWaitXactTimeout()
+    conn = await asyncpg.connect(
+        dsn=settings.dsn, timeout=rem, command_timeout=rem,
+    )
+    try:
+        await conn.execute("SET default_transaction_read_only = on")
+        await conn.execute("SET lock_timeout = '2s'")
+        probe = wait_s if wait_s is not None else budget
+        deadline = min(outer, time.monotonic() + probe)
+        return await wait_blocking_xacts(conn, age_s=age_s, deadline=deadline)
+    finally:
+        slack = float(os.environ.get("ENGRAM_WAIT_XACT_SLACK_S", str(WAIT_XACT_SLACK_S)))
+        try:
+            await asyncio.wait_for(conn.close(), timeout=max(slack, 0.001))
+        except (asyncio.TimeoutError, Exception):
+            try:
+                conn.terminate()
+            except Exception:
+                pass
+
+
+async def wait_xact_main() -> int:
+    age_s = int(os.environ.get("ENGRAM_RESTART_XACT_AGE_S", str(RESTART_XACT_AGE_S)))
+    wait_s = float(os.environ.get("ENGRAM_RESTART_XACT_WAIT_S", str(RESTART_XACT_WAIT_S)))
+    connect_s = float(os.environ.get(
+        "ENGRAM_RESTART_CONNECT_TIMEOUT_S", str(RESTART_CONNECT_TIMEOUT_S),
+    ))
+    budget = connect_s + wait_s
+    try:
+        rows = await asyncio.wait_for(
+            _wait_xact_run(age_s=age_s, budget=budget, wait_s=wait_s),
+            timeout=budget,
+        )
+    except (asyncio.TimeoutError, StartupWaitXactTimeout):
+        print("wait-xact: refusing to stop; deadline exceeded")
+        return 1
+    if not rows:
+        print("wait-xact: no long transactions holding locks on memories or request_log")
+        return 0
+    print("wait-xact: refusing to stop; long transactions still hold locks:")
+    for row in rows:
+        print(
+            f"  pid={row['pid']} age_s={row['age_s']} "
+            f"application_name={row['application_name']}"
+        )
+    return 1
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m server.db")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--preflight", action="store_true",
+        help="classify startup DDL as current or needed; exit 0 only if none needed",
+    )
+    group.add_argument(
+        "--wait-xact", action="store_true",
+        help="wait, then refuse if old transactions hold locks on memories or request_log",
+    )
+    args = parser.parse_args(argv)
+    if args.preflight:
+        return asyncio.run(preflight_main())
+    return asyncio.run(wait_xact_main())
+
+
 async def ensure_extensions(conn) -> None:
-    await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-    await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    await execute_startup_sql(
+        conn,
+        "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;",
+    )
 
 
 async def bootstrap_extensions(dsn: str | None = None) -> None:
@@ -1163,6 +1945,7 @@ async def _log_role_mail_backlog(dsn: str) -> None:
 
 async def init_pool() -> asyncpg.Pool:
     global pool, request_log_writer_pool, _role_mail_backlog_task
+    global _request_log_evidence_columns
     await bootstrap_extensions()
     primary_pool = await asyncpg.create_pool(
         dsn=settings.dsn,
@@ -1172,18 +1955,11 @@ async def init_pool() -> asyncpg.Pool:
     )
     writer_pool = None
     try:
-        async with primary_pool.acquire() as probe:
-            existing_rl = await request_log_column_names(probe)
         async with primary_pool.acquire() as conn, conn.transaction():
-            await conn.execute(strip_request_log_indexes(SCHEMA_SQL))
-            migrate = _render_migrate_sql()
-            if REQUEST_LOG_LEGACY_ALTER_COLUMNS <= existing_rl:
-                migrate = strip_request_log_alters(migrate)
-            # Index creates lock; skip here (pg_class check + lock_timeout 2s).
-            migrate = strip_request_log_indexes(migrate)
-            await conn.execute(migrate)
-        await ensure_request_log_evidence_columns(primary_pool)
-        await ensure_request_log_indexes(primary_pool)
+            await execute_startup_sql(conn, SCHEMA_SQL)
+            await execute_startup_sql(conn, _render_migrate_sql())
+        async with primary_pool.acquire() as probe:
+            _request_log_evidence_columns = await request_log_evidence_columns_exist(probe)
         writer_pool = await asyncpg.create_pool(
             dsn=settings.dsn,
             min_size=1,
@@ -1316,3 +2092,7 @@ def use_standby_pool(current: asyncpg.Pool):
         yield
     finally:
         _standby_pool.reset(token)
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli())
