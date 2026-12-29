@@ -1446,12 +1446,16 @@ async def wait_blocking_xacts(
             if rows:
                 return list(rows)
             raise StartupWaitXactTimeout()
-        rows = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=rem)
-        if not rows:
-            return []
+        fetched = await conn.fetch(_LONG_XACT_SQL, age_s, timeout=rem)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return list(rows)
+            kept = list(fetched) if fetched else list(rows)
+            if kept:
+                return kept
+            raise StartupWaitXactTimeout()
+        if not fetched:
+            return []
+        rows = list(fetched)
         await asyncio.sleep(min(1.0, remaining))
 
 

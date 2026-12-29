@@ -818,6 +818,24 @@ async def test_wait_blocking_xacts_recomputes_budget_after_set():
         await wait_blocking_xacts(Conn(), age_s=1, wait_s=0.04)
 
 
+def test_wait_xact_late_empty_fetch_exits_1(monkeypatch):
+    class Conn:
+        async def execute(self, _sql):
+            return None
+
+        async def fetch(self, *_a, **_k):
+            await asyncio.sleep(0.08)
+            return []
+
+    async def stall(*, age_s, budget, wait_s=None):
+        return await wait_blocking_xacts(Conn(), age_s=1, wait_s=0.03)
+
+    monkeypatch.setattr(db_mod, "_wait_xact_run", stall)
+    monkeypatch.setenv("ENGRAM_RESTART_CONNECT_TIMEOUT_S", "1")
+    monkeypatch.setenv("ENGRAM_RESTART_XACT_WAIT_S", "0.03")
+    assert asyncio.run(wait_xact_main()) == 1
+
+
 @pytest.mark.asyncio
 async def test_quote_all_identifiers_database_guc_is_pinned(
     db_test_target, monkeypatch,
