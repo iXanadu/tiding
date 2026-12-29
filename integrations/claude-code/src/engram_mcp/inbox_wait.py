@@ -1583,8 +1583,11 @@ def _record_probe(watched: "tuple[int, str] | None") -> None:
     at = _utc_z()
     result = _identity.LAST_PROBE
     probed = _identity.LAST_PROBE_PID
+    at_probe = _identity.LAST_PROBE_AT
     if result is not None and probed is not None:
-        _PROBE_MEASUREMENT = (_probe_label(result), probed, at, writer)
+        _PROBE_MEASUREMENT = (
+            _probe_label(result), probed, at_probe or at, writer,
+        )
         return
     if watched is None:
         _PROBE_MEASUREMENT = ("not armed", None, at, writer)
@@ -2200,6 +2203,7 @@ async def _run(args) -> int:
         _maybe_sweep_fifo_orphans(_FIFO_PATH, force=True)
         _identity.LAST_PROBE = None
         _identity.LAST_PROBE_PID = None
+        _identity.LAST_PROBE_AT = None
         _record_probe(None)
         _ensure_probe_publisher()
         fifo_f = _open_fifo_for_write(args.fifo)
@@ -2233,6 +2237,7 @@ async def _run(args) -> int:
     # distinct from "the session is gone": we simply never report a farewell.
     _identity.LAST_PROBE = None
     _identity.LAST_PROBE_PID = None
+    _identity.LAST_PROBE_AT = None
     watched = discover_session_process()
     global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
     _WATCHED = watched

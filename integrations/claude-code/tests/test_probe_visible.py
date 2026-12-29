@@ -97,10 +97,12 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
     monkeypatch.setattr(identity, "LAST_PROBE", None)
     monkeypatch.setattr(identity, "LAST_PROBE_PID", None)
+    monkeypatch.setattr(identity, "LAST_PROBE_AT", None)
     iw._record_probe(None)
     iw._publish_probe_if_changed()
     assert json.loads((tmp_path / "seat.fifo.probe").read_text())["result"] == "not armed"
 
+    stamp = "2026-12-29T12:34:00Z"
     cases = [
         (Same(ppid=1, token=_TOKEN), "Same"),
         (ABSENT, "Absent"),
@@ -109,6 +111,7 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     for result, label in cases:
         monkeypatch.setattr(identity, "LAST_PROBE", result)
         monkeypatch.setattr(identity, "LAST_PROBE_PID", 1234)
+        monkeypatch.setattr(identity, "LAST_PROBE_AT", stamp)
         monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
         iw._record_probe((1234, _TOKEN))
         iw._publish_probe_if_changed()
@@ -116,7 +119,7 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
         assert data["result"] == label
         assert data["probed_pid"] == 1234
         assert data["writer_pid"] == os.getpid()
-        assert data["at"].endswith("Z")
+        assert data["at"] == stamp
 
 
 def test_record_probe_does_no_file_io(monkeypatch, tmp_path):
@@ -126,10 +129,12 @@ def test_record_probe_does_no_file_io(monkeypatch, tmp_path):
     monkeypatch.setattr(iw, "_FIFO_PATH", str(tmp_path / "seat.fifo"))
     monkeypatch.setattr(identity, "LAST_PROBE", UNKNOWN)
     monkeypatch.setattr(identity, "LAST_PROBE_PID", 1234)
+    monkeypatch.setattr(identity, "LAST_PROBE_AT", "2026-12-29T12:34:00Z")
     monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(AssertionError("I/O")))
     iw._record_probe((9999, _TOKEN))
     assert iw._PROBE_MEASUREMENT[0] == "Unknown"
     assert iw._PROBE_MEASUREMENT[1] == 1234
+    assert iw._PROBE_MEASUREMENT[2] == "2026-12-29T12:34:00Z"
     assert not (tmp_path / "seat.fifo.probe").exists()
 
 
@@ -610,6 +615,8 @@ def test_symlinked_wake_dir_does_not_write(tmp_path, monkeypatch, capsys):
 
 def test_ancestor_fallback_records_same(monkeypatch):
     identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(
         identity, "_proc_file_path",
@@ -626,6 +633,7 @@ def test_ancestor_fallback_records_same(monkeypatch):
         probed.append(pid)
         identity.LAST_PROBE = Same(ppid=1, token=_TOKEN)
         identity.LAST_PROBE_PID = pid
+        identity.LAST_PROBE_AT = "2026-12-29T12:34:00Z"
         if observer is not None:
             observer(identity.LAST_PROBE)
         return 1, _TOKEN
@@ -637,11 +645,60 @@ def test_ancestor_fallback_records_same(monkeypatch):
     assert iw._PROBE_MEASUREMENT[0] == "Same"
     assert iw._PROBE_MEASUREMENT[1] == probed[-1]
     assert iw._PROBE_MEASUREMENT[1] != 4242
+    assert iw._PROBE_MEASUREMENT[2] == "2026-12-29T12:34:00Z"
+
+
+def test_slow_proc_read_keeps_probe_completion_time(monkeypatch, tmp_path):
+    """Delay after probe() must not re-stamp; renderer uses the probe's own at."""
+    t0 = datetime(2026, 12, 29, 12, 34, 0, tzinfo=timezone.utc)
+    clock = {"t": t0}
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["t"]
+
+    monkeypatch.setattr(identity, "datetime", FrozenDateTime)
+    monkeypatch.setattr(identity.os, "getpid", lambda: 555)
+    monkeypatch.setattr(
+        identity, "_proc_file_path",
+        lambda key=None: "/tmp/own.proc" if key is None else "/tmp/auto.proc",
+    )
+
+    def read_proc(path):
+        if path == "/tmp/own.proc":
+            return None
+        clock["t"] = t0 + timedelta(minutes=6)
+        return (4242, _TOKEN)
+
+    monkeypatch.setattr(identity, "_read_proc_at", read_proc)
+    monkeypatch.setattr(identity.subprocess, "run", _ps_run(_ps(0, _STABLE, "")))
+    identity.LAST_PROBE = None
+    identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    watched = identity.discover_session_process()
+    assert watched == (4242, _TOKEN)
+    assert identity.LAST_PROBE_AT == "2026-12-29T12:34:00Z"
+    iw._record_probe(watched)
+    assert iw._PROBE_MEASUREMENT[0] == "Same"
+    assert iw._PROBE_MEASUREMENT[2] == "2026-12-29T12:34:00Z"
+    fifo = str(tmp_path / "seat.fifo")
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    iw._publish_probe_if_changed()
+    data = json.loads((tmp_path / "seat.fifo.probe").read_text())
+    assert data["at"] == "2026-12-29T12:34:00Z"
+    now = t0 + timedelta(minutes=6)
+    line = iw.watcher_probe_status_line(fifo, now=now)
+    assert line.startswith("  watcher probe: STALE:")
+    assert "2026-12-29T12:34:00Z" in line
 
 
 def test_own_proc_file_arm_records_identified_not_a_probe(monkeypatch):
     identity.LAST_PROBE = None
     identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/own.proc")
     monkeypatch.setattr(identity, "_read_proc_at", lambda path: (4242, _TOKEN))
@@ -715,6 +772,7 @@ async def test_direct_proc_arm_through_fifo_and_claim_is_identified(
     monkeypatch.setattr(iw, "_watcher_client", lambda: Client())
     identity.LAST_PROBE = None
     identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
     args = types.SimpleNamespace(
         fifo=fifo, claim=True, follow=True, project_dir=str(tmp_path),
         identity="", address="", timeout=0.05, poll_interval=0.01,
@@ -863,6 +921,7 @@ def test_flush_hands_last_slot_to_publisher(tmp_path, monkeypatch):
 def test_failed_arming_records_unknown_of_probed_pid(monkeypatch):
     identity.LAST_PROBE = None
     identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/missing.proc")
     monkeypatch.setattr(identity, "_read_proc_at", lambda path: None)
@@ -884,6 +943,7 @@ def test_failed_arming_records_unknown_of_probed_pid(monkeypatch):
 def test_failed_arming_records_absent_of_probed_pid(monkeypatch):
     identity.LAST_PROBE = None
     identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/missing.proc")
     monkeypatch.setattr(identity, "_read_proc_at", lambda path: None)
@@ -905,6 +965,7 @@ def test_failed_arming_records_absent_of_probed_pid(monkeypatch):
 def test_not_armed_only_when_no_pid_was_probed(monkeypatch):
     identity.LAST_PROBE = None
     identity.LAST_PROBE_PID = None
+    identity.LAST_PROBE_AT = None
     monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
     iw._record_probe(None)
     assert iw._PROBE_MEASUREMENT[0] == "not armed"

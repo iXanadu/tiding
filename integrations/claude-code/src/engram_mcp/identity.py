@@ -24,6 +24,7 @@ inside this subprocess, which is unreliable (see commit 223b17b).
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import os
 import re
 import sys
@@ -478,11 +479,13 @@ def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
     return Same(ppid=0, token=token, legacy_token=token)
 
 
-# Last result returned by ``probe``, and the pid that call asked about.
-# Watchers persist this AFTER the gone / arming decision so a status sidecar
-# never issues a second ``ps``.
+# Last result returned by ``probe``, the pid that call asked about, and the
+# UTC instant ``probe`` returned. Watchers persist this AFTER the gone /
+# arming decision so a status sidecar never issues a second ``ps`` and never
+# re-stamps the observation.
 LAST_PROBE: Same | Absent | Unknown | None = None
 LAST_PROBE_PID: int | None = None
+LAST_PROBE_AT: str | None = None
 
 
 def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
@@ -499,13 +502,14 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     not equal is reuse. Failed gates (nonzero exit, stderr, empty stdout) are
     Unknown.
     """
-    global LAST_PROBE, LAST_PROBE_PID
+    global LAST_PROBE, LAST_PROBE_PID, LAST_PROBE_AT
     try:
         result = _probe(pid, stored)
     except Exception:
         result = UNKNOWN
     LAST_PROBE = result
     LAST_PROBE_PID = pid
+    LAST_PROBE_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return result
 
 
