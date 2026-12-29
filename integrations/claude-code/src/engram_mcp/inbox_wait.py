@@ -29,9 +29,12 @@ import datetime as _dt
 import ipaddress
 import os
 import json
+import re
+import stat
 import shlex
 import signal
 import sys
+import threading
 import time
 from contextlib import suppress
 from urllib.parse import urlparse
@@ -42,7 +45,11 @@ from engram_mcp.client import MemoryClient
 from engram_mcp.config import settings
 from engram_mcp.session_token import watcher_token_source
 from engram_mcp.fence import _defang, _fence_body, _owner_badge
+from engram_mcp import identity as _identity
 from engram_mcp.identity import (
+    ABSENT,
+    UNKNOWN,
+    Same,
     compute_identity,
     derive_project_name,
     identity_matches_project,
@@ -314,10 +321,13 @@ async def _held_wait_interruptible(
             if now >= next_presence:
                 await _beat(client, reader_identity, project_dir)
                 next_presence = now + WATCHER_PRESENCE_EVERY_SECONDS
-            if watched and process_is_gone(*watched):
-                # Let the outer loop count consecutive observations; just
-                # don't block the full hold when the session is already gone.
-                pass
+            if watched:
+                gone = process_is_gone(*watched)
+                _record_probe(watched)
+                if gone:
+                    # Let the outer loop count consecutive observations; just
+                    # don't block the full hold when the session is already gone.
+                    pass
     finally:
         if not wait_task.done():
             wait_task.cancel()
@@ -630,6 +640,8 @@ def _sweep_wake_dir(fd: int, directory: str, own: str) -> None:
                 raise OSError(f"wake files changed during sweep: {key}")
             for name in reversed(files):
                 os.unlink(name, dir_fd=fd)
+            with suppress(FileNotFoundError):
+                os.unlink(key + ".fifo.probe", dir_fd=fd)
         except OSError as exc:
             _wake_sweep_error(exc)
 
@@ -1472,14 +1484,16 @@ async def _observe_exit_then_farewell(
         return False
     window = FAREWELL_ON_SIGNAL_WINDOW if window is None else window
     poll = FAREWELL_ON_SIGNAL_POLL if poll is None else poll
-    probe = is_gone or process_is_gone
+    probe_fn = is_gone or process_is_gone
     deadline = time.monotonic() + window
     gone_seen = 0
     while True:
         try:
-            gone = probe(*watched)
+            gone = probe_fn(*watched)
         except Exception:
             gone = False
+        if probe_fn is process_is_gone:
+            _record_probe(watched)
         gone_seen = gone_seen + 1 if gone else 0
         if gone_seen >= 2:
             break
@@ -1523,6 +1537,325 @@ FAREWELL_ON_SIGNAL_POLL = 0.5
 
 def _seat_wake_opener(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+
+
+# Latest probe for the watched process. Decision paths only assign
+# ``_PROBE_MEASUREMENT``; a daemon thread publishes ``<fifo>.probe``.
+_PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed", "identified")
+_PROBE_SIDECAR_KEYS = frozenset({"result", "probed_pid", "at", "writer_pid"})
+_PROBE_AT_FMT = "%Y-%m-%dT%H:%M:%SZ"
+_PROBE_AT_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_PROBE_SIDECAR_MAX = 4096
+PROBE_STALE_AFTER_SECONDS = 3 * WATCHER_PRESENCE_EVERY_SECONDS
+PROBE_PUBLISH_EVERY = 2.0
+PROBE_FLUSH_JOIN_SECONDS = 1.0
+_PROBE_MEASUREMENT = None  # (result, probed_pid|None, at_z, writer_pid)
+_PROBE_WRITTEN = None
+_PROBE_PUBLISHER = None
+_PROBE_PUBLISHER_STOP = threading.Event()
+_PROBE_PUBLISH_DISABLED = False
+_PROBE_DIRFD = -1
+
+
+def _probe_sidecar_path(fifo: str | None = None) -> str | None:
+    path = fifo if fifo is not None else _FIFO_PATH
+    return (path + ".probe") if path else None
+
+
+def _probe_label(result) -> str:
+    if result is ABSENT:
+        return "Absent"
+    if result is UNKNOWN:
+        return "Unknown"
+    if isinstance(result, Same):
+        return "Same"
+    return "Unknown"
+
+
+def _utc_z() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime(_PROBE_AT_FMT)
+
+
+def _record_probe(watched: "tuple[int, str] | None") -> None:
+    """Decision-path record: in-memory slot only. No file I/O, no lock wait."""
+    global _PROBE_MEASUREMENT
+    writer = os.getpid()
+    at = _utc_z()
+    result = _identity.LAST_PROBE
+    probed = _identity.LAST_PROBE_PID
+    at_probe = _identity.LAST_PROBE_AT
+    if result is not None and probed is not None:
+        _PROBE_MEASUREMENT = (
+            _probe_label(result), probed, at_probe or at, writer,
+        )
+        return
+    if watched is None:
+        _PROBE_MEASUREMENT = ("not armed", None, at, writer)
+        return
+    _PROBE_MEASUREMENT = ("identified", watched[0], at, writer)
+
+
+def _write_fully(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write")
+        view = view[n:]
+
+
+def _probe_dir_parts(fifo: str | None = None) -> tuple[str, str] | None:
+    path = _probe_sidecar_path(fifo)
+    if not path:
+        return None
+    directory, name = os.path.split(path)
+    if not directory:
+        directory = "."
+    return directory, name
+
+
+def _open_probe_dirfd() -> None:
+    global _PROBE_DIRFD
+    if _PROBE_DIRFD >= 0:
+        return
+    parts = _probe_dir_parts()
+    if not parts:
+        return
+    _PROBE_DIRFD = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _close_probe_dirfd() -> None:
+    global _PROBE_DIRFD
+    if _PROBE_DIRFD < 0:
+        return
+    to_close = _PROBE_DIRFD
+    _PROBE_DIRFD = -1
+    with suppress(Exception):
+        os.close(to_close)
+
+
+def _write_probe_sidecar(measurement: tuple) -> bool:
+    """Publish one measurement via dir_fd open/replace. Never raises. Silent on failure."""
+    owned = False
+    dirfd = _PROBE_DIRFD
+    tfd = -1
+    tmp_name = None
+    created = False
+    try:
+        parts = _probe_dir_parts()
+        if not parts:
+            return True
+        directory, name = parts
+        if dirfd < 0:
+            dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            owned = True
+        result, probed_pid, at, writer_pid = measurement
+        payload = json.dumps(
+            {
+                "result": result,
+                "probed_pid": probed_pid,
+                "at": at,
+                "writer_pid": writer_pid,
+            },
+            separators=(",", ":"),
+        ) + "\n"
+        tmp_name = f".{name}.tmp{os.getpid()}.{time.time_ns()}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
+        tfd = os.open(tmp_name, flags, 0o600, dir_fd=dirfd)
+        created = True
+        _write_fully(tfd, payload.encode("utf-8"))
+        to_close = tfd
+        tfd = -1
+        os.close(to_close)
+        os.replace(tmp_name, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        tmp_name = None
+        return True
+    except Exception:
+        if tfd >= 0:
+            to_close = tfd
+            tfd = -1
+            with suppress(Exception):
+                os.close(to_close)
+        if created and tmp_name is not None and dirfd >= 0:
+            with suppress(Exception):
+                os.unlink(tmp_name, dir_fd=dirfd)
+        return False
+    finally:
+        if owned and dirfd >= 0:
+            to_close = dirfd
+            dirfd = -1
+            with suppress(Exception):
+                os.close(to_close)
+
+
+def _publish_probe_if_changed() -> None:
+    global _PROBE_WRITTEN
+    try:
+        slot = _PROBE_MEASUREMENT
+        if slot is None or slot == _PROBE_WRITTEN:
+            return
+        if _write_probe_sidecar(slot):
+            _PROBE_WRITTEN = slot
+    except Exception:
+        pass
+
+
+def _probe_publisher_loop() -> None:
+    try:
+        try:
+            _open_probe_dirfd()
+            while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
+                _publish_probe_if_changed()
+            _publish_probe_if_changed()
+        finally:
+            _close_probe_dirfd()
+    except BaseException:
+        return
+
+
+def _ensure_probe_publisher() -> None:
+    global _PROBE_PUBLISHER, _PROBE_PUBLISH_DISABLED
+    if _PROBE_PUBLISH_DISABLED:
+        return
+    if _PROBE_PUBLISHER is not None and _PROBE_PUBLISHER.is_alive():
+        return
+    try:
+        _PROBE_PUBLISHER_STOP.clear()
+        worker = threading.Thread(
+            target=_probe_publisher_loop, name="engram-probe-publisher", daemon=True,
+        )
+        worker.start()
+        _PROBE_PUBLISHER = worker
+    except Exception:
+        _PROBE_PUBLISH_DISABLED = True
+
+
+def _flush_probe_publisher(timeout: float = PROBE_FLUSH_JOIN_SECONDS) -> None:
+    """Outermost main() finally: publish the last slot, then join (1 s)."""
+    if _PROBE_PUBLISH_DISABLED:
+        return
+    worker = _PROBE_PUBLISHER
+    if worker is None:
+        return
+    _PROBE_PUBLISHER_STOP.set()
+    if worker.is_alive():
+        worker.join(timeout)
+
+
+def format_probe_age(seconds: float) -> str:
+    """Relative age for the probe line. Same bands as ``_age_line`` once past a minute."""
+    if seconds < 0:
+        return "in the future (clock skew?)"
+    if seconds < 60:
+        return f"{int(seconds)}s ago"
+    minutes = seconds / 60.0
+    if minutes < 60:
+        return f"{int(minutes)}m ago"
+    hours = seconds / 3600.0
+    if hours < 48:
+        return f"{hours:.1f}h ago"
+    return f"{int(hours // 24)}d ago"
+
+
+def _valid_probe_at(at) -> _dt.datetime | None:
+    if type(at) is not str or _PROBE_AT_Z.fullmatch(at) is None:
+        return None
+    try:
+        stamp = _dt.datetime.strptime(at, _PROBE_AT_FMT).replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+    if stamp.strftime(_PROBE_AT_FMT) != at:
+        return None
+    return stamp
+
+
+def _reject_probe_json_constant(value):
+    raise ValueError(value)
+
+
+def _validated_probe_sidecar(data: dict):
+    """Return (result, probed_pid, stamp, writer_pid) or None if unreadable."""
+    if type(data) is not dict or set(data) != _PROBE_SIDECAR_KEYS:
+        return None
+    result = data["result"]
+    at = data["at"]
+    probed = data["probed_pid"]
+    writer = data["writer_pid"]
+    if result not in _PROBE_RESULTS:
+        return None
+    stamp = _valid_probe_at(at)
+    if stamp is None:
+        return None
+    if type(writer) is not int or writer <= 0:
+        return None
+    if result == "not armed":
+        if probed is not None:
+            return None
+    elif type(probed) is not int or probed <= 0:
+        return None
+    return result, probed, stamp, writer
+
+
+def watcher_probe_status_line(
+    fifo: str | None, *, now: _dt.datetime | None = None,
+) -> str:
+    """Harness-neutral ``memory_status`` line: measured result, pids, and time."""
+    dirfd = -1
+    fd = -1
+    try:
+        parts = _probe_dir_parts(fifo)
+        if not parts:
+            return "  watcher probe: not reported"
+        directory, name = parts
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "  watcher probe: unreadable"
+        raw = os.read(fd, _PROBE_SIDECAR_MAX + 1)
+        if len(raw) > _PROBE_SIDECAR_MAX:
+            return "  watcher probe: unreadable"
+        parsed = _validated_probe_sidecar(
+            json.loads(raw.decode("utf-8"), parse_constant=_reject_probe_json_constant),
+        )
+        if parsed is None:
+            return "  watcher probe: unreadable"
+        result, probed, stamp, writer = parsed
+        clock = now or _dt.datetime.now(_dt.timezone.utc)
+        if clock.tzinfo is None:
+            clock = clock.replace(tzinfo=_dt.timezone.utc)
+        age_s = (clock - stamp).total_seconds()
+        age = format_probe_age(age_s)
+        stale = age_s > PROBE_STALE_AFTER_SECONDS
+        prefix = "STALE: " if stale else ""
+        at = stamp.strftime(_PROBE_AT_FMT)
+        if result == "not armed":
+            head = f"{prefix}not armed (no process identified)"
+            when = age
+        elif result == "identified":
+            head = f"{prefix}identified pid {probed} from its .proc record"
+            when = f"{age}; not probed"
+        else:
+            head = f"{prefix}{result} of pid {probed}"
+            when = age
+        return (
+            f"  watcher probe: {head} at {at} ({when}) "
+            f"— written by watcher pid {writer}"
+        )
+    except FileNotFoundError:
+        return "  watcher probe: not reported"
+    except Exception:
+        return "  watcher probe: unreadable"
+    finally:
+        if fd >= 0:
+            to_close = fd
+            fd = -1
+            with suppress(Exception):
+                os.close(to_close)
+        if dirfd >= 0:
+            to_close = dirfd
+            dirfd = -1
+            with suppress(Exception):
+                os.close(to_close)
 
 
 class _WatchClaimState:
@@ -1868,6 +2201,11 @@ async def _run(args) -> int:
         global _FIFO_PATH, _FIFO_FILE, _FIFO_FD
         _FIFO_PATH = args.fifo
         _maybe_sweep_fifo_orphans(_FIFO_PATH, force=True)
+        _identity.LAST_PROBE = None
+        _identity.LAST_PROBE_PID = None
+        _identity.LAST_PROBE_AT = None
+        _record_probe(None)
+        _ensure_probe_publisher()
         fifo_f = _open_fifo_for_write(args.fifo)
         if _MIRROR_TO_STDOUT:
             os.dup2(fifo_f.fileno(), 1)  # stray prints ride the FIFO too;
@@ -1897,11 +2235,15 @@ async def _run(args) -> int:
     # later lookup could resolve a recycled pid or find nothing and read that
     # as a death. None means "no session identified", which stays permanently
     # distinct from "the session is gone": we simply never report a farewell.
+    _identity.LAST_PROBE = None
+    _identity.LAST_PROBE_PID = None
+    _identity.LAST_PROBE_AT = None
     watched = discover_session_process()
     global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
     _WATCHED = watched
     _WATCHED_READER_IDENTITY = reader_identity
     _WATCHED_PROJECT_DIR = args.project_dir or None
+    _record_probe(watched)
     if watched is None:
         print(
             "inbox-wait: no session process identified — wake still works, "
@@ -2163,7 +2505,12 @@ async def _run(args) -> int:
             # group-directed kill aimed at the session never reaches us and an
             # exit hook would simply not fire on the commonest death. Being
             # alive is what makes this reportable at all.
-            if watched and process_is_gone(*watched):
+            if watched:
+                gone = process_is_gone(*watched)
+                _record_probe(watched)
+            else:
+                gone = False
+            if gone:
                 # Confirm on a second poll before reporting. `process_is_gone`
                 # already refuses to answer when it could not ask, so this is
                 # belt-and-braces — but a false farewell is the expensive
@@ -2256,6 +2603,7 @@ def _farewell_after_signal(
             gone = process_is_gone(*watched)
         except Exception:
             gone = False
+        _record_probe(watched)
         gone_seen = gone_seen + 1 if gone else 0
         if gone_seen >= 2:
             break
@@ -2348,22 +2696,25 @@ def main() -> None:
     _install_signal_handlers()
 
     try:
-        sys.exit(asyncio.run(_run(args)))
-    except KeyboardInterrupt:
-        _release_after_signal()
-        # Observe before announcing: if the session is gone, this is its
-        # exit, not a deafening — farewell, and no gasp (WATCH-2: nobody
-        # left to tell). Only a session that is still alive gets the gasp.
-        if not _farewell_after_signal():
-            _dying_gasp("interrupted (SIGINT) with the session possibly alive")
-        sys.exit(0)
-    except SystemExit as e:
-        name = _SIGNAL_EXIT_CODES.get(e.code)
-        if name:
+        try:
+            sys.exit(asyncio.run(_run(args)))
+        except KeyboardInterrupt:
             _release_after_signal()
+            # Observe before announcing: if the session is gone, this is its
+            # exit, not a deafening — farewell, and no gasp (WATCH-2: nobody
+            # left to tell). Only a session that is still alive gets the gasp.
             if not _farewell_after_signal():
-                _dying_gasp(f"killed ({name}) with the session possibly alive")
-        raise
+                _dying_gasp("interrupted (SIGINT) with the session possibly alive")
+            sys.exit(0)
+        except SystemExit as e:
+            name = _SIGNAL_EXIT_CODES.get(e.code)
+            if name:
+                _release_after_signal()
+                if not _farewell_after_signal():
+                    _dying_gasp(f"killed ({name}) with the session possibly alive")
+            raise
+    finally:
+        _flush_probe_publisher()
 
 
 if __name__ == "__main__":

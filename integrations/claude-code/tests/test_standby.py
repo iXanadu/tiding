@@ -292,7 +292,12 @@ async def test_standby_refusal_marks_snapshot_and_surfaces_code(
     )
     result = await call_tool(tool, **arguments)
     assert result.is_error
-    assert result.content[0].text.splitlines() == [STANDBY_LINE, "standby-stale: Dump too old"]
+    lines = result.content[0].text.splitlines()
+    assert lines[:2] == [STANDBY_LINE, "standby-stale: Dump too old"]
+    if tool == "memory_status":
+        assert any("watcher probe:" in line for line in lines)
+    else:
+        assert lines == [STANDBY_LINE, "standby-stale: Dump too old"]
 
 
 async def test_unmarked_fallback_response_is_rejected(bridge, respx_mock):
@@ -366,9 +371,11 @@ async def test_missing_snapshot_stamp_is_reported_as_unknown(bridge, respx_mock)
     )
     result = await call_tool("memory_status")
     assert result.is_error
-    assert result.content[0].text.splitlines() == [
+    lines = result.content[0].text.splitlines()
+    assert lines[:2] == [
         "Read from standby (data_as_of: unknown)", "standby-stale",
     ]
+    assert any("watcher probe:" in line for line in lines)
 
 
 @pytest.mark.parametrize(("tool", "arguments"), [
