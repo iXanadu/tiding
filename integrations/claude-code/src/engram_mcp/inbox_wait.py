@@ -1701,6 +1701,8 @@ def _probe_publisher_loop() -> None:
         while not _PROBE_PUBLISHER_STOP.wait(PROBE_PUBLISH_EVERY):
             _publish_probe_if_changed()
         _publish_probe_if_changed()
+    except BaseException:
+        return
     finally:
         _close_probe_dirfd()
 

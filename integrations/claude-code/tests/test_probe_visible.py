@@ -1127,3 +1127,125 @@ def test_publisher_opens_wake_dir_once(tmp_path, monkeypatch):
     iw._flush_probe_publisher()
     assert len(dir_opens) == 1
 
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_publisher_target_symlink_dir_does_not_stall_fifo_or_stderr(
+    monkeypatch, tmp_path,
+):
+    """Thread.start of the real worker target: symlink wake dir + FIFO reader
+    + stalled stderr. Timing matches 5fba628 now; fails at 51f3098."""
+    stall_s = 0.4
+    writes = []
+    lock = threading.Lock()
+    inside = threading.Event()
+
+    class StallStderr:
+        encoding = "utf-8"
+
+        def write(self, s):
+            with lock:
+                if threading.current_thread() is not threading.main_thread():
+                    writes.append(s)
+                    inside.set()
+                    time.sleep(stall_s)
+                return len(s)
+
+        def flush(self):
+            with lock:
+                return None
+
+        def fileno(self):
+            return sys.stderr.fileno()
+
+    def with_reader(fifo_path):
+        os.mkfifo(fifo_path)
+        ready = threading.Event()
+
+        def _read():
+            fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+            ready.set()
+            time.sleep(6)
+            os.close(fd)
+
+        threading.Thread(target=_read, daemon=True).start()
+        assert ready.wait(timeout=2)
+
+    async def claim():
+        class Client:
+            async def watch_claim(self, **kw):
+                return {"verdict": "granted"}
+
+        st = iw._WatchClaimState("proj-claude-2")
+        assert await st.acquire(Client(), str(tmp_path), ["proj-claude-2"]) is None
+
+    def fifo_then_claim(mod, path):
+        t0 = time.monotonic()
+        f = mod._open_fifo_for_write(path)
+        t_open = time.monotonic()
+        asyncio.run(claim())
+        t_claim = time.monotonic()
+        f.close()
+        return t_open - t0, t_claim - t0
+
+    def run(mod, fifo_path, sink):
+        def thread_hook(args):
+            print("Exception in thread", file=sys.stderr, flush=True)
+
+        monkeypatch.setattr(threading, "excepthook", thread_hook)
+        monkeypatch.setattr(sys, "stderr", sink)
+        monkeypatch.setattr(mod.sys, "stderr", sink)
+        monkeypatch.setattr(mod, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+        monkeypatch.setattr(mod, "_orphaned", lambda: False)
+        mod._FIFO_PATH = fifo_path
+        mod._PROBE_WRITTEN = None
+        mod._PROBE_MEASUREMENT = None
+        if hasattr(mod, "_PROBE_DIRFD"):
+            mod._PROBE_DIRFD = -1
+        mod._PROBE_PUBLISH_DISABLED = False
+        mod._PROBE_PUBLISHER = None
+        mod._PROBE_PUBLISHER_STOP.clear()
+        identity.LAST_PROBE = UNKNOWN
+        identity.LAST_PROBE_PID = 7
+        mod._record_probe(None)
+        mod._ensure_probe_publisher()
+        worker = mod._PROBE_PUBLISHER
+        assert worker is not None
+        assert worker.name == "engram-probe-publisher"
+        inside.wait(timeout=1.0)
+        try:
+            return fifo_then_claim(mod, fifo_path)
+        finally:
+            mod._flush_probe_publisher()
+
+    blob_dir = tmp_path / "blob"
+    blob_dir.mkdir()
+    blob_fifo = str(blob_dir / "seat.fifo")
+    with_reader(blob_fifo)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    open_blob, claim_blob = fifo_then_claim(iw, blob_fifo)
+
+    def linked_fifo(name):
+        real = tmp_path / f"{name}-real"
+        real.mkdir()
+        link = tmp_path / f"{name}-link"
+        link.symlink_to(real)
+        path = str(link / "seat.fifo")
+        with_reader(path)
+        return path
+
+    old = _load_inbox_wait_at("51f3098")
+    old_writes_before = len(writes)
+    open_old, claim_old = run(old, linked_fifo("old"), StallStderr())
+    assert open_old - open_blob >= stall_s * 0.5
+    assert claim_old - claim_blob >= stall_s * 0.5
+    assert len(writes) > old_writes_before
+
+    writes.clear()
+    inside.clear()
+    sink = StallStderr()
+    open_now, claim_now = run(iw, linked_fifo("now"), sink)
+    assert abs(open_now - open_blob) < stall_s * 0.4
+    assert abs(claim_now - claim_blob) < stall_s * 0.4
+    assert writes == []
+
