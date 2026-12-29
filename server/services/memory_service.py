@@ -2623,8 +2623,6 @@ async def presence_farewell(identity: str, project: str,
     now = datetime.now(timezone.utc)
     pool = await get_pool()
     checking = bool(authz and authz.checking)
-    staged = None
-    updated = "UPDATE 0"
     async with pool.acquire() as conn, (conn.transaction() if checking else contextlib.nullcontext()):
         if checking:
             await lock_names(conn, "seat", [identity])
@@ -2666,20 +2664,16 @@ async def presence_farewell(identity: str, project: str,
             sessions = pmd.get("sessions") or {}
             if isinstance(sessions, dict) and len(sessions) == 1:
                 reported = next(iter(sessions))
-        effective_nonce = reported
         smd = seat_row["metadata"] if seat_row else None
         if isinstance(smd, str):
             smd = json.loads(smd)
         seat_nonce = ((smd or {}).get("session_nonce") or "").strip() or None
-        if seat_nonce and effective_nonce and seat_nonce != effective_nonce:
+        if seat_nonce and reported and seat_nonce != reported:
             return False
         # Merge only the farewell keys. Never write back the blob we read —
         # a heartbeat can update `sessions`/`last_seen` between the occupant
-        # check and this UPDATE (SEND-ADVISORY-STALE-1 F1). Off-mode records
-        # no seat-act evidence (blind). Checking modes re-read the seat
-        # claimant in a later statement after the UPDATE's row lock, so a
-        # handoff that committed during the wait cannot stamp the old grant.
-        if effective_nonce:
+        # check and this UPDATE (SEND-ADVISORY-STALE-1 F1).
+        if reported:
             updated = await conn.execute(
                 """
                 UPDATE memories
@@ -2689,7 +2683,7 @@ async def presence_farewell(identity: str, project: str,
                            'farewell_nonce', $2::text)
                 WHERE namespace = $3 AND scope = $4 AND user_id = $5 AND key = $6
                 """,
-                now.isoformat(), effective_nonce,
+                now.isoformat(), reported,
                 PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
                 f"presence/{identity}",
             )
@@ -2705,30 +2699,6 @@ async def presence_farewell(identity: str, project: str,
                 PRESENCE_NAMESPACE, PRESENCE_SCOPE, project,
                 f"presence/{identity}",
             )
-        if checking and updated != "UPDATE 0" and seat_row is not None:
-            guard_claimant = (smd or {}).get("claimant_principal_id")
-            observed = await conn.fetchval(
-                """
-                SELECT metadata->>'claimant_principal_id'
-                FROM memories
-                WHERE namespace = $1 AND scope = $2 AND key = $3
-                  AND project = ANY($4::text[])
-                ORDER BY (project = $5) DESC
-                LIMIT 1
-                """,
-                INBOX_NAMESPACE, SEAT_SCOPE, f"seat/{identity}",
-                [canonical_project(project), project],
-                canonical_project(project),
-            )
-            if (
-                guard_claimant is not None
-                and observed is not None
-                and str(observed) == str(guard_claimant)
-            ):
-                staged = (identity, observed)
-    if staged:
-        from server.request_logging import report_observed_seat
-        report_observed_seat(*staged)
     return updated != "UPDATE 0"
 
 

@@ -523,8 +523,7 @@ async def test_health_fields_do_not_affect_status(client, monkeypatch):
     sac = data["checks"]["seat_act_check"]
     assert "notify_configured" in sac
     assert "evidence_columns" in sac
-    assert "farewell_blind" in sac
-    assert sac["farewell_blind"] is (cfg.inbox_authz_mode == "off")
+    assert sac["farewell_blind"] is True
     assert set(sac["blind"]) == {
         "header_only", "no_seat", "same_principal", "missing_evidence",
     }
@@ -733,11 +732,12 @@ async def test_r4_farewell_modes_missing_seat(client, db_pool, monkeypatch):
     assert not md.get("farewell_at"), md
 
 
-def test_r4_farewell_computes_nonce_once():
+def test_r7_farewell_sql_matches_c40e4f0_and_stamps_nothing():
     from server.services import memory_service
     src = inspect.getsource(memory_service.presence_farewell)
-    assert "effective_nonce" in src
-    assert src.count("effective_nonce") >= 3
+    assert "report_observed_seat" not in src
+    assert "fetchval" not in src
+    assert "effective_nonce" not in src
     assert "WITH seat AS" not in src
 
 
@@ -829,7 +829,7 @@ async def test_r5_indexes_present_startup_takes_no_request_log_lock(db_pool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["report", "enforce"])
+@pytest.mark.parametrize("mode", ["off", "report", "enforce"])
 async def test_r6_checking_handoff_after_row_lock_wait_not_old_claimant(
         db_pool, monkeypatch, mode):
     from server.services.inbox_authz import Decision
@@ -917,5 +917,64 @@ async def test_r6_checking_handoff_after_row_lock_wait_not_old_claimant(
         except Exception:
             pass
         await locker.close()
-    stamped = [str(args[1]) for args, _kw in published if len(args) > 1]
-    assert str(first) not in stamped
+    assert published == []
+    async with db_pool.acquire() as conn:
+        presence_md = await conn.fetchval(
+            "SELECT metadata FROM memories WHERE key=$1 AND scope='presence'",
+            f"presence/{ident}",
+        )
+        seat_md = await conn.fetchval(
+            "SELECT metadata FROM memories WHERE key=$1 AND scope=$2",
+            f"seat/{ident}", SEAT_SCOPE,
+        )
+    if isinstance(presence_md, str):
+        presence_md = json.loads(presence_md)
+    if isinstance(seat_md, str):
+        seat_md = json.loads(seat_md)
+    assert presence_md.get("farewell_at"), presence_md
+    assert presence_md.get("farewell_nonce") == "n1", presence_md
+    assert str(seat_md.get("claimant_principal_id")) == str(second)
+
+
+# Byte-for-byte c40e4f0 presence_farewell: seat SELECT, presence SELECT,
+# UPDATE. Checking modes wrap that in a transaction and an advisory lock.
+C40E4F0_FAREWELL_CALLS = {"off": 4, "report": 7, "enforce": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "report", "enforce"])
+async def test_r7_farewell_sql_call_count_matches_c40e4f0(db_pool, monkeypatch, mode):
+    from tests.test_inbox_authz_sql import record_statements
+    from server.services.inbox_authz import Decision
+    from server.services.memory_service import presence_farewell, presence_update
+
+    monkeypatch.setattr(cfg, "inbox_authz_mode", mode)
+    tag = uuid.uuid4().hex[:10]
+    ident = f"fw-{tag}"
+    project = f"p-{tag}"
+    owner = f"owner-{tag}"
+    await presence_update(ident, project, "running", provider="codex",
+                          session_nonce="n1")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+            VALUES ($1, $2, '', $3, $4, $5, $6::jsonb)
+            """,
+            INBOX_NAMESPACE, f"seat/{ident}", SEAT_SCOPE, SEAT_USER_ID, project,
+            json.dumps({
+                "claimant_principal_id": str(uuid.uuid4()),
+                "claimant_principal": owner,
+                "session_nonce": "n1",
+            }),
+        )
+    authz = Decision(
+        endpoint="/memory/presence/farewell",
+        principal={"name": owner, "is_admin": False},
+        mode=mode,
+    )
+    with record_statements(monkeypatch) as statements:
+        assert await presence_farewell(
+            ident, project, authz=authz, session_nonce="n1",
+        ) is True
+    assert len(statements) == C40E4F0_FAREWELL_CALLS[mode], statements

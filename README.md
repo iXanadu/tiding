@@ -254,9 +254,10 @@ missing evidence). Same-principal traffic is invisible because seats of one
 provider share a principal. Interval `0` disables the loop (`enabled: false`).
 Notify is off until `ENGRAM_SEAT_ACT_CHECK_NOTIFY` is a mailbox with `@`
 (`notify_configured`). `evidence_columns` is false until the request_log
-columns exist. `farewell_blind` is true only when `inbox_authz_mode=off`:
-farewell records no seat-act evidence in that mode (a coverage limit; production
-runs `enforce`).
+columns exist. `farewell_blind` is always true: farewell records no seat-act
+evidence in any `inbox_authz_mode`. On production (`enforce`) that path already
+refuses a non-claimant, so the extra evidence adds little. Watch claim, beat,
+release, and ordinary presence remain covered.
 
 ```json
 {"status": "degraded", "checks": {"postgres": true, "embeddings": true, "role_mail_indexes": false}, "role_mail_indexes": {"role_mail_inbox_recipient": "missing", "role_mail_inbox_sent_occupancy": "valid"}}
