@@ -478,6 +478,11 @@ def _classify_legacy_reask(out, stored: str) -> Same | Unknown:
     return Same(ppid=0, token=token, legacy_token=token)
 
 
+# Last result returned by ``probe``. Watchers persist this AFTER the gone /
+# arming decision so a status sidecar never issues a second ``ps``.
+LAST_PROBE: Same | Absent | Unknown | None = None
+
+
 def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     """One ``ps`` probe for arming and death checks. Token format is unchanged.
 
@@ -492,10 +497,13 @@ def probe(pid: int, stored: str | None = None) -> Same | Absent | Unknown:
     not equal is reuse. Failed gates (nonzero exit, stderr, empty stdout) are
     Unknown.
     """
+    global LAST_PROBE
     try:
-        return _probe(pid, stored)
+        result = _probe(pid, stored)
     except Exception:
-        return UNKNOWN
+        result = UNKNOWN
+    LAST_PROBE = result
+    return result
 
 
 def _probe(pid: int, stored: str | None) -> Same | Absent | Unknown:
@@ -519,13 +527,19 @@ def _probe(pid: int, stored: str | None) -> Same | Absent | Unknown:
                 legacy_token=classified.legacy_token or classified.token)
 
 
-def _proc_info(pid: int) -> tuple[int, str] | None:
+def _proc_info(pid: int, observer=None) -> tuple[int, str] | None:
     """``(ppid, start_time)`` for ``pid`` via the shared probe, or None.
 
     ``None`` covers both Absent and Unknown — arming has no identity to record
     either way. Death checks call ``probe`` so Unknown stays distinct.
+    ``observer``, if given, sees that same probe result — never a second ``ps``.
     """
     result = probe(pid)
+    if observer is not None:
+        try:
+            observer(result)
+        except Exception:
+            pass
     if not isinstance(result, Same):
         return None
     return result.ppid, result.token
@@ -827,7 +841,7 @@ def discover_session_process() -> tuple[int, str] | None:
     return None
 
 
-def process_is_gone(pid: int, start: str) -> bool:
+def process_is_gone(pid: int, start: str, observer=None) -> bool:
     """POSITIVE evidence that the process which was ``(pid, start)`` has exited.
 
     Unknown never yields replaced, gone or farewell.
@@ -843,8 +857,14 @@ def process_is_gone(pid: int, start: str) -> bool:
     True only on a definite negative — ``probe`` returned Absent, or Same
     with a DIFFERENT token under a recycled pid (stable and legacy ``lstart``
     both mismatch). Every other outcome, including Unknown, returns False.
+    ``observer``, if given, sees that same probe result — never a second ``ps``.
     """
     result = probe(pid, stored=start)
+    if observer is not None:
+        try:
+            observer(result)
+        except Exception:
+            pass
     if result is UNKNOWN:
         return False
     if result is ABSENT:
