@@ -657,15 +657,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   its age, or refresh it on the existing heartbeat without an extra call.
   · Status: OPEN · Root: bridge status rendering · Found: post-restart check
 
-- **STARTUP-DDL-LOCK-1** *(found in review 2026-12-28)* DEGRADING. Every
-  startup re-runs the schema and migration SQL. The trigger DDL takes a
-  SHARE ROW EXCLUSIVE lock on `memories`, and the migration's ALTER TABLE
-  an ACCESS EXCLUSIVE one, even when nothing has changed. A long reader
-  therefore stalls startup, and startup then blocks every reader and
-  writer behind it. Fix: a versioned migration step that runs only
-  pending migrations, with startup verifying the schema version.
-  · Status: OPEN · Root: startup DDL · Found: STARTUP-INDEX-LOCK-1 review
-
 - **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
   proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a
   stream truncated mid-hold) raises out of the watcher's held path instead

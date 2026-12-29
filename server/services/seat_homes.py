@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 from collections import defaultdict
 
@@ -10,6 +11,8 @@ from fastapi import HTTPException
 from server.config import settings
 from server.db import get_pool
 from server.services import project_alias
+
+logger = logging.getLogger(__name__)
 
 LANE_PROVIDERS = {"claude", "grok", "codex", "cursor", "gpt"}
 PROVIDER_TOKEN = re.compile(r"[a-z0-9]+")
@@ -164,12 +167,13 @@ async def _merge_family(conn, seat, canonical, rows, histories):
                            survivor["id"], canonical)
 
 
-async def _prepare_name(conn, seat: str) -> None:
+async def _prepare_name(conn, seat: str, *, try_lock=False) -> bool:
     from server.services.inbox_authz import lock_names, principal_addresses
 
     namespace = settings.primary_namespace
     async with conn.transaction():
-        await lock_names(conn, "seat", [seat])
+        if not await lock_names(conn, "seat", [seat], try_lock=try_lock):
+            return False
         records = await conn.fetch(
             """
             SELECT id, project, created_at, metadata->>'claimant_principal' AS claimant
@@ -197,9 +201,9 @@ async def _prepare_name(conn, seat: str) -> None:
             if len(rows) > 1 or (set(retained) | {rows[0]["project"]}) - {canonical}:
                 await _merge_family(conn, seat, canonical, rows, retained)
         if spelled_project(seat) or "@" in seat or seat.startswith("machine:"):
-            return
+            return True
         if await principal_addresses(conn, [seat]):
-            return
+            return True
         projects = set(by_family) | set(history_by_family)
         if projects:
             await conn.execute(
@@ -209,25 +213,44 @@ async def _prepare_name(conn, seat: str) -> None:
                 """,
                 namespace, seat, next(iter(projects)) if len(projects) == 1 else None,
             )
+    return True
 
 
-async def prepare_mode(*, startup=False) -> None:
+async def retry_skipped_seats(seats: list[str]) -> None:
+    """Retry skipped seats with try-lock only. Cancelled on lifespan shutdown."""
+    pending = list(seats)
+    while pending:
+        still = []
+        pool = await get_pool()
+        for seat in pending:
+            async with pool.acquire() as conn:
+                if not await _prepare_name(conn, seat, try_lock=True):
+                    logger.warning(
+                        "startup seat-home retry still busy: %s", seat,
+                    )
+                    still.append(seat)
+        pending = still
+        if pending:
+            await asyncio.sleep(1)
+
+
+async def prepare_mode(*, startup=False) -> list[str]:
     global _mode, _alias_revision
     if settings.standby_mode:
-        return
+        return []
     mode = settings.inbox_authz_mode
     if mode == "off":
         _mode = "off"
-        return
+        return []
     if not startup and mode == _mode and _alias_revision == project_alias.revision():
-        return
+        return []
     async with _transition_lock:
         mode = settings.inbox_authz_mode
         if mode == "off":
             _mode = "off"
-            return
+            return []
         if not startup and mode == _mode and _alias_revision == project_alias.revision():
-            return
+            return []
         await project_alias.refresh(force=True)
         revision = project_alias.revision()
         pool = await get_pool()
@@ -242,9 +265,19 @@ async def prepare_mode(*, startup=False) -> None:
                 """,
                 settings.primary_namespace,
             )
+            skipped = []
             for row in names:
-                await _prepare_name(conn, row["seat"])
+                if startup:
+                    if not await _prepare_name(conn, row["seat"], try_lock=True):
+                        logger.warning(
+                            "startup seat-home skip (busy advisory lock): %s",
+                            row["seat"],
+                        )
+                        skipped.append(row["seat"])
+                else:
+                    await _prepare_name(conn, row["seat"])
         _mode, _alias_revision = mode, revision
+        return skipped
 
 
 class SeatHomeTransitionMiddleware:
