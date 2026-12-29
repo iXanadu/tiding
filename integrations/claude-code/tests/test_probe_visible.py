@@ -71,11 +71,22 @@ def _trace(identity_mod, monkeypatch, runner):
     return calls
 
 
+def _publish(tmp_path, monkeypatch, fifo_name="seat.fifo"):
+    fifo = str(tmp_path / fifo_name)
+    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    iw._publish_probe_if_changed()
+    return tmp_path / f"{fifo_name}.probe"
+
+
 def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
-    iw._persist_decision_probe(None)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+    iw._record_probe(None)
+    iw._publish_probe_if_changed()
     assert json.loads((tmp_path / "seat.fifo.probe").read_text())["result"] == "not armed"
 
     cases = [
@@ -85,16 +96,32 @@ def test_each_probe_result_lands_in_the_sidecar(tmp_path, monkeypatch):
     ]
     for result, label in cases:
         monkeypatch.setattr(identity, "LAST_PROBE", result)
-        iw._persist_decision_probe((1234, _TOKEN))
+        monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
+        iw._record_probe((1234, _TOKEN))
+        iw._publish_probe_if_changed()
         data = json.loads((tmp_path / "seat.fifo.probe").read_text())
         assert data["result"] == label
         assert data["pid"] == os.getpid()
         assert data["at"].endswith("Z")
 
 
+def test_record_probe_does_no_file_io(monkeypatch, tmp_path):
+    import inspect
+    src = inspect.getsource(iw._record_probe)
+    for banned in ("open(", "replace", "write", "unlink", "mkdir"):
+        assert banned not in src
+    monkeypatch.setattr(iw, "_FIFO_PATH", str(tmp_path / "seat.fifo"))
+    monkeypatch.setattr(identity, "LAST_PROBE", UNKNOWN)
+    monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(AssertionError("I/O")))
+    iw._record_probe((1234, _TOKEN))
+    assert iw._PROBE_MEASUREMENT[0] == "Unknown"
+    assert not (tmp_path / "seat.fifo.probe").exists()
+
+
 def test_death_check_sidecar_uses_one_ps(tmp_path, monkeypatch):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
+    monkeypatch.setattr(iw, "_PROBE_WRITTEN", None)
     calls = []
 
     def traced(cmd, **kw):
@@ -103,24 +130,11 @@ def test_death_check_sidecar_uses_one_ps(tmp_path, monkeypatch):
 
     monkeypatch.setattr(identity.subprocess, "run", traced)
     gone = identity.process_is_gone(1234, _TOKEN)
-    iw._persist_decision_probe((1234, _TOKEN))
+    iw._record_probe((1234, _TOKEN))
+    iw._publish_probe_if_changed()
     assert gone is False
     assert len(calls) == 1
     assert json.loads((tmp_path / "seat.fifo.probe").read_text())["result"] == "Same"
-
-
-def test_persist_does_not_call_probe(monkeypatch, tmp_path):
-    fifo = str(tmp_path / "seat.fifo")
-    monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
-    monkeypatch.setattr(identity, "LAST_PROBE", UNKNOWN)
-
-    def boom(*a, **k):
-        raise AssertionError("persist must not probe")
-
-    monkeypatch.setattr(identity, "probe", boom)
-    monkeypatch.setattr(iw, "process_is_gone", boom)
-    iw._persist_decision_probe((1234, _TOKEN))
-    assert json.loads((tmp_path / "seat.fifo.probe").read_text())["result"] == "Unknown"
 
 
 def test_ps_traces_match_5fba628_blob(monkeypatch):
@@ -202,15 +216,117 @@ def test_farewell_window_ps_count_matches_5fba628(monkeypatch):
     assert current_sleeps == blob_sleeps
 
 
+def test_slow_replace_does_not_change_farewell_traces(monkeypatch):
+    blob = _load_blob_identity()
+    clock = {"t": 0.0}
+    real_replace = os.replace
+
+    def monotonic():
+        return clock["t"]
+
+    def sleep(s):
+        clock["t"] += s
+
+    def slow_replace(*a, **k):
+        clock["t"] += 0.6
+        return real_replace(*a, **k)
+
+    monkeypatch.setattr(iw.time, "monotonic", monotonic)
+    monkeypatch.setattr(iw.time, "sleep", sleep)
+    monkeypatch.setattr(iw.os, "replace", slow_replace)
+    monkeypatch.setattr(iw, "_WATCHED", (1234, _TOKEN))
+    monkeypatch.setattr(iw, "_WATCHED_READER_IDENTITY", "proj-claude-2")
+    monkeypatch.setattr(iw, "_WATCHED_PROJECT_DIR", "/tmp/proj")
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    runner = _ps_run(_ps(0, _STABLE, ""))
+    here = _trace(identity, monkeypatch, runner)
+    assert iw._farewell_after_signal(window=8.0, poll=0.5) is False
+    current = (list(here), clock["t"])
+
+    clock["t"] = 0.0
+    blob_calls = []
+
+    def blob_traced(cmd, **kw):
+        blob_calls.append(list(cmd))
+        return runner(cmd, **kw)
+
+    monkeypatch.setattr(blob.subprocess, "run", blob_traced)
+    deadline = 8.0
+    gone_seen = 0
+    while True:
+        gone = blob.process_is_gone(1234, _TOKEN)
+        gone_seen = gone_seen + 1 if gone else 0
+        if gone_seen >= 2:
+            break
+        if clock["t"] >= deadline:
+            blob_ok = False
+            break
+        clock["t"] += 0.5
+    else:
+        blob_ok = True
+    assert blob_ok is False
+    assert current[0] == blob_calls
+    assert current[1] == clock["t"]
+
+
+@pytest.mark.asyncio
+async def test_slow_replace_does_not_change_orphan_farewell(monkeypatch):
+    clock = {"t": 0.0}
+
+    def monotonic():
+        return clock["t"]
+
+    async def asleep(s):
+        clock["t"] += s
+
+    real_replace = os.replace
+
+    def slow_replace(*a, **k):
+        clock["t"] += 0.6
+        return real_replace(*a, **k)
+
+    monkeypatch.setattr(iw.time, "monotonic", monotonic)
+    monkeypatch.setattr(iw.asyncio, "sleep", asleep)
+    monkeypatch.setattr(iw.os, "replace", slow_replace)
+    monkeypatch.setattr(iw, "derive_project_name", lambda d: "proj")
+    runner = _ps_run(_ps(0, _STABLE, ""))
+    here = _trace(identity, monkeypatch, runner)
+
+    class Client:
+        farewells = []
+
+        async def presence_farewell(self, **kw):
+            self.farewells.append(kw)
+
+    c = Client()
+    ok = await iw._observe_exit_then_farewell(
+        c, (1234, _TOKEN), "proj-claude-2@host", "/tmp/proj",
+        window=8.0, poll=0.5)
+    assert ok is False and c.farewells == []
+    slow_calls = list(here)
+    slow_t = clock["t"]
+
+    clock["t"] = 0.0
+    here.clear()
+    monkeypatch.setattr(iw.os, "replace", real_replace)
+    ok = await iw._observe_exit_then_farewell(
+        c, (1234, _TOKEN), "proj-claude-2@host", "/tmp/proj",
+        window=8.0, poll=0.5)
+    assert ok is False
+    assert list(here) == slow_calls
+    assert clock["t"] == slow_t
+
+
 def test_failed_probe_write_logs_once_and_never_raises(tmp_path, monkeypatch, capsys):
     fifo = str(tmp_path / "seat.fifo")
     monkeypatch.setattr(iw, "_FIFO_PATH", fifo)
     monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    meas = ("Same", "2026-12-29T13:40:00Z", os.getpid())
     denied = OSError(1, "Operation not permitted")
     denied.errno = 1
     monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(denied))
-    iw._write_probe_sidecar("Same")
-    iw._write_probe_sidecar("Same")
+    iw._write_probe_sidecar(meas)
+    iw._write_probe_sidecar(meas)
     err = capsys.readouterr().err
     assert err.count("cannot save probe") == 1
 
@@ -219,10 +335,10 @@ def test_failed_probe_write_logs_once_and_never_raises(tmp_path, monkeypatch, ca
 
     monkeypatch.setattr(iw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError(13, "Permission denied")))
     monkeypatch.setattr("builtins.print", boom_print)
-    iw._write_probe_sidecar("Absent")  # must not raise
+    iw._write_probe_sidecar(("Absent", "2026-12-29T13:40:00Z", 1))
 
     monkeypatch.setattr(iw.json, "dumps", lambda *a, **k: (_ for _ in ()).throw(ValueError("serialize")))
-    iw._write_probe_sidecar("Unknown")  # must not raise
+    iw._write_probe_sidecar(("Unknown", "2026-12-29T13:40:00Z", 1))
 
 
 def test_probe_write_has_no_fsync():
@@ -257,7 +373,13 @@ async def test_memory_status_probe_line_all_five_states(monkeypatch, tmp_path):
     monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
     now = datetime(2026, 12, 29, 13, 41, 0, tzinfo=timezone.utc)
     real = iw.watcher_probe_status_line
-    monkeypatch.setattr(iw, "watcher_probe_status_line", lambda path, **k: real(path, now=now))
+    frozen = now
+    monkeypatch.setattr(
+        iw, "watcher_probe_status_line",
+        lambda path, now=None, watcher_pid=None, **k: real(
+            path, now=frozen, watcher_pid=watcher_pid,
+        ),
+    )
     monkeypatch.setattr(srv, "_WATCHER_SUP", {
         "fifo": fifo, "log": str(tmp_path / "seat.log"), "started": True,
     })
@@ -294,10 +416,12 @@ def test_renderer_never_raises(tmp_path):
 def test_future_and_stale_wording(tmp_path):
     fifo = str(tmp_path / "seat.fifo")
     now = datetime(2026, 12, 29, 13, 40, 0, tzinfo=timezone.utc)
-    _write_sidecar(fifo + ".probe", "Same", at="2026-12-29T13:41:00Z")
+    _write_sidecar(fifo + ".probe", "Unknown", at="2026-12-29T13:41:00Z")
     line = iw.watcher_probe_status_line(fifo, now=now)
     assert "in the future (clock skew?)" in line
     assert "0s ago" not in line
+    assert "cannot observe" not in line
+    assert "could not observe" not in line
 
     stale_at = (now - timedelta(seconds=iw.PROBE_STALE_AFTER_SECONDS + 1)).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
@@ -330,4 +454,74 @@ def test_recent_probe_does_not_block_fifo_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(iw, "_wake_process_snapshot", lambda: ("pytest\n", set()))
     iw.sweep_wake_files(str(tmp_path / "own.fifo"))
     assert not fifo.exists() and not log.exists() and not probe.exists()
+
+
+def test_strict_parse_rejects_non_iso_z_and_bad_pid(tmp_path):
+    fifo = str(tmp_path / "seat.fifo")
+    _write_sidecar(fifo + ".probe", "Same", at="2026-12-29T13:40:00+00:00")
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    _write_sidecar(fifo + ".probe", "Same", pid=0)
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+    _write_sidecar(fifo + ".probe", "Same", pid=-3)
+    assert iw.watcher_probe_status_line(fifo) == "  watcher probe: unreadable"
+
+
+def test_previous_watcher_pid_is_not_reported_as_this_one(tmp_path):
+    fifo = str(tmp_path / "seat.fifo")
+    _write_sidecar(fifo + ".probe", "Same", pid=99)
+    assert iw.watcher_probe_status_line(fifo, watcher_pid=100) == (
+        "  watcher probe: not reported (previous watcher pid 99)"
+    )
+    now = datetime(2026, 12, 29, 13, 40, 5, tzinfo=timezone.utc)
+    line = iw.watcher_probe_status_line(fifo, now=now, watcher_pid=99)
+    assert line.startswith("  watcher probe: Same at 2026-12-29T13:40:00Z")
+
+
+def test_symlinked_wake_dir_does_not_write(tmp_path, monkeypatch, capsys):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    monkeypatch.setattr(iw, "_FIFO_PATH", str(link / "seat.fifo"))
+    monkeypatch.setattr(iw, "_PROBE_WRITE_FAIL", None)
+    iw._write_probe_sidecar(("Same", "2026-12-29T13:40:00Z", 7))
+    err = capsys.readouterr().err
+    assert err.count("cannot save probe") == 1
+    assert not (real / "seat.fifo.probe").exists()
+    assert not (link / "seat.fifo.probe").exists()
+
+
+def test_ancestor_fallback_records_same(monkeypatch):
+    identity.LAST_PROBE = None
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    monkeypatch.setattr(
+        identity, "_proc_file_path",
+        lambda key=None: "/tmp/own.proc" if key is None else "/tmp/auto.proc",
+    )
+    monkeypatch.setattr(
+        identity, "_read_proc_at",
+        lambda path: None if path == "/tmp/own.proc" else (4242, _TOKEN),
+    )
+
+    def proc_info(pid, observer=None):
+        identity.LAST_PROBE = Same(ppid=1, token=_TOKEN)
+        if observer is not None:
+            observer(identity.LAST_PROBE)
+        return 1, _TOKEN
+
+    monkeypatch.setattr(identity, "_proc_info", proc_info)
+    watched = identity.discover_session_process()
+    assert watched == (4242, _TOKEN)
+    iw._record_probe(watched)
+    assert iw._PROBE_MEASUREMENT[0] == "Same"
+
+
+def test_own_proc_file_arm_does_not_publish_stale_probe(monkeypatch):
+    identity.LAST_PROBE = None
+    monkeypatch.setattr(iw, "_PROBE_MEASUREMENT", None)
+    monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/own.proc")
+    monkeypatch.setattr(identity, "_read_proc_at", lambda path: (4242, _TOKEN))
+    watched = identity.discover_session_process()
+    iw._record_probe(watched)
+    assert iw._PROBE_MEASUREMENT is None
 
