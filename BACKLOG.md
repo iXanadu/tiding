@@ -638,6 +638,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   `.jsonl`. Use `.json` in the docs, examples and any default name.
   · Status: OPEN · Root: scripts/rename-partition-repair.py docs · Found: admin check
 
+- **PROD-TREE-BRIDGE-1** *(2026-12-29)* DEGRADING. On the box that runs
+  the server, the MCP bridge is an editable install of the live prod tree,
+  so a pull there IS a bridge rollout for every bridge started after it.
+  It also leaves unrun server code under a supervisor that will respawn
+  onto it. Fix: install the bridge from a released copy (a tagged wheel or a
+  separate pinned checkout), never the live tree, and make the sweep the
+  only bridge rollout on every box.
+  · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning
+
 - **SLOW-WRITE-DUMP-1** *(measured 2026-12-28; owner PM@Engram)* DEGRADING.
   Ordinary writes (memory set, send, search, ack) take 1-5 s at times, and
   cluster in the minutes after the 30-minute database dump. They happened
