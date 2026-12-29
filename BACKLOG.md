@@ -644,8 +644,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   It also leaves unrun server code under a supervisor that will respawn
   onto it. Fix: install the bridge from a released copy (a tagged wheel or a
   separate pinned checkout), never the live tree, and make the sweep the
-  only bridge rollout on every box.
-  · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning
+  only bridge rollout on every box. Each release note also states the
+  bridge version on every box, read from the box itself: a box's bridge
+  copy moves only when someone moves it, so one copy can sit many
+  releases behind without anyone noticing.
+  Running bridges also respawn their watcher from the current files, so
+  after a move an old bridge runs a new watcher until the seat restarts.
+  · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
 
 - **PREFLIGHT-NEW-STMT-1** *(admin 2026-12-29)* DEGRADING (standing risk).
   The startup preflight decides by catalog checks whether each startup
