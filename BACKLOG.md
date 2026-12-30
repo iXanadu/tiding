@@ -698,7 +698,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   an idle proxy can keep cutting them. Fix needs a server forward-window
   inbox mode and a stream opt-in.
   · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
-- WATCH-SLEEP-EDGES-1: two watcher waits can exceed a short deadline: the orphan observation window (about 8 s) and the client's 0.5 s retry sleep. · Status: OPEN · Root: inbox_wait orphan watch / client retry · Found: WATCH-EXIT-EDGES-1 review
+- WATCH-SLEEP-EDGES-1: two watcher waits can exceed a short deadline: the orphan observation window (about 8 s) and the client's 0.5 s retry sleep; also an in-flight beat or presence RPC can carry a held wait past the deadline by its own duration, and a FIFO write to a full, undrained pipe blocks. · Status: OPEN · Root: inbox_wait orphan watch / client retry · Found: WATCH-EXIT-EDGES-1 review
+- WATCH-CADENCE-EDGES-1: at a deadline boundary G1's pair plus the G4 final poll can make four fallback polls in one 4 s window, and a legacy 404/405 whose list fails is paced as degraded; both predate the watcher restructure. · Status: OPEN · Root: inbox_wait fallback pacing · Found: WATCH-EXIT-EDGES-1 review
 
 - **WATCHER-EXIT-NO-DEATH-MARK-1** *(measured 2026-12-28)* DEGRADING, and it
   gates ROLE-SUCCESSOR-MAIL-1. When the bridge and the session die together

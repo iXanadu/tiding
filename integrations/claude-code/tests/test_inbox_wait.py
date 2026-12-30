@@ -3068,3 +3068,366 @@ def test_ast_guard_run_returns_via_finish_and_sleeps_only_in_budget():
             fn = owner(n.lineno)
             assert fn is not None and fn.name in allowed_sleep_fn, (
                 f"{name} at {n.lineno} in {getattr(fn, 'name', None)}")
+
+
+# --- WATCH-EXIT-EDGES-1 r4 --------------------------------------------------
+
+
+class _YieldingAclose(httpx.AsyncByteStream):
+    """Stream whose aclose yields so teardown can race a concurrent beat."""
+
+    def __init__(self, delay, body=b"{}"):
+        self._delay = delay
+        self._body = body
+
+    async def __aiter__(self):
+        yield self._body
+
+    async def aclose(self):
+        await asyncio.sleep(self._delay)
+
+
+async def test_streamed_403_latches_auth_before_yielding_aclose(
+        monkeypatch, capsys):
+    """E1: 403 headers at t=0.5, yielding aclose, displaced beat at t=1,
+    deadline 1 → rc 2. AUTH is latched at status observation."""
+    import time as time_mod
+    import engram_mcp.client as client_mod
+
+    t0 = time_mod.monotonic()
+    beats = {"n": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/session/watch/claim"):
+            return httpx.Response(200, json={"verdict": "granted"})
+        if path.endswith("/session/watch/release"):
+            return httpx.Response(200, json={"verdict": "released"})
+        if path.endswith("/session/watch/beat"):
+            beats["n"] += 1
+            if beats["n"] == 1:
+                return httpx.Response(200, json={"verdict": "holder"})
+            delay = 1.0 - (time_mod.monotonic() - t0)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            return httpx.Response(200, json={"verdict": "displaced"})
+        if path.endswith("/memory/presence"):
+            return httpx.Response(200, json={"status": "ok"})
+        if path.endswith("/memory/inbox/wait"):
+            delay = 0.5 - (time_mod.monotonic() - t0)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            return httpx.Response(
+                403,
+                headers={"content-type": "application/json"},
+                stream=_YieldingAclose(1.0, b'{"detail":"forbidden"}'),
+            )
+        if path.endswith("/memory/inbox"):
+            return httpx.Response(200, json={"status": "ok", "messages": []})
+        if path.endswith("/memory/wake/poll"):
+            return httpx.Response(200, json={"wakes": []})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.AsyncClient
+
+    def client_with_transport(*args, **kwargs):
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr(client_mod.httpx, "AsyncClient", client_with_transport)
+    monkeypatch.setattr(iw, "WATCH_READER_BEAT_SECONDS", 0)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          poll_interval=45, timeout=1.0))
+    assert rc == iw.EXIT_AUTH_FAILED
+    assert "FATAL" in capsys.readouterr().err
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_reclaim_transport_error_leaves_displacement_pending(
+        respx_mock, monkeypatch):
+    """E3: re-claim 9.75 to 10.25 transport error → rc 4, not unheld 0."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    beats = {"n": 0}
+    claims = {"n": 0}
+
+    def beat_responder(request):
+        beats["n"] += 1
+        if beats["n"] == 1:
+            clock.t = max(clock.t, 9.75)
+            return httpx.Response(200, json={"verdict": "displaced"})
+        return httpx.Response(200, json={"verdict": "holder"})
+
+    def claim_responder(request):
+        claims["n"] += 1
+        if claims["n"] == 1:
+            return httpx.Response(200, json={"verdict": "granted"})
+        clock.t = 10.25
+        raise httpx.ConnectError("re-claim transport")
+
+    respx_mock.post("/session/watch/claim").mock(side_effect=claim_responder)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").mock(side_effect=beat_responder)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=10.0, poll_interval=45.0))
+    assert rc == iw.EXIT_DISPLACED
+    assert claims["n"] >= 2
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_presence_past_deadline_skips_list_and_wake(
+        respx_mock, monkeypatch):
+    """E3: presence returning at 1.25 with a 1 s deadline → no list or wake."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    monkeypatch.setattr(iw, "WATCHER_PRESENCE_EVERY_SECONDS", 0)
+
+    def presence_responder(request):
+        clock.t = max(clock.t, 1.25)
+        return httpx.Response(200, json={"status": "ok"})
+
+    respx_mock.post("/memory/presence").mock(side_effect=presence_responder)
+    inbox = respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    wake = respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=1.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert inbox.call_count == 0
+    assert wake.call_count == 0
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_seed_setup_past_deadline_skips_list(
+        respx_mock, monkeypatch):
+    """E3: seed setup to 0.75 with a 0.5 deadline → no list."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+
+    def slow_discover():
+        clock.t = max(clock.t, 0.75)
+        return None
+
+    monkeypatch.setattr(iw, "discover_session_process", slow_discover)
+    inbox = respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=False, follow=True, timeout=0.5,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert inbox.call_count == 0
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_identity_check_crossing_deadline_does_one_g4_poll(
+        respx_mock, monkeypatch):
+    """G4: 504 fallback completing at 0.75, identity check crossing t=1
+    → exactly one final list+wake."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    ident_calls = {"n": 0}
+
+    def ident(project_dir=None):
+        ident_calls["n"] += 1
+        if ident_calls["n"] >= 3:
+            clock.t = max(clock.t, 1.0)
+        return "engram-claude-2@host", ["engram"]
+
+    monkeypatch.setattr(iw, "compute_identity", ident)
+    monkeypatch.setattr(iw, "_identity_conflict", lambda *a, **k: None)
+
+    def wait_responder(request):
+        clock.t = max(clock.t, 0.75)
+        return httpx.Response(504, json={"detail": "cut"})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    inbox = respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    wake = respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, address="",
+                          timeout=1.0, poll_interval=45.0))
+    assert rc == 0
+    assert inbox.call_count == 2
+    assert wake.call_count == 2
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_unsolicited_child_cancel_propagates_no_new_hold(
+        respx_mock, monkeypatch):
+    """Unsolicited child CancelledError propagates; no new hold starts."""
+    created = []
+    real_create = asyncio.create_task
+
+    def spy(coro, **kwargs):
+        t = real_create(coro, **kwargs)
+        created.append(t)
+        return t
+
+    hang = asyncio.Event()
+
+    async def hanging_wait(*args, **kwargs):
+        await hang.wait()
+        return {"status": "timeout", "messages": [], "wakes": []}
+
+    monkeypatch.setattr(iw.asyncio, "create_task", spy)
+    monkeypatch.setattr(MemoryClient, "inbox_wait", hanging_wait)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    claims = {"n": 0}
+
+    def claim_responder(request):
+        claims["n"] += 1
+        return httpx.Response(200, json={"verdict": "granted"})
+
+    respx_mock.post("/session/watch/claim").mock(side_effect=claim_responder)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    runner = asyncio.create_task(_run(_Args(
+        include_existing=True, follow=True, claim=True,
+        poll_interval=45, timeout=5.0)))
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if created:
+            break
+    assert created
+    created[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+    assert claims["n"] == 1
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_client_close_runtimeerror_escapes(respx_mock, monkeypatch):
+    """client.close RuntimeError is not swallowed."""
+
+    async def boom(self):
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(MemoryClient, "close", boom)
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": [_msg(1)]})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    with pytest.raises(RuntimeError, match="close failed"):
+        await _run(_Args(include_existing=True, follow=False, timeout=5.0))
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_parent_cancel_during_release_propagates(
+        respx_mock, monkeypatch):
+    """Parent cancellation during cleanup release propagates."""
+    release_started = asyncio.Event()
+
+    async def hanging_release(self, client):
+        release_started.set()
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(iw._WatchClaimState, "release", hanging_release)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": [_msg(1)]})
+    runner = asyncio.create_task(_run(_Args(
+        include_existing=True, follow=False, claim=True, timeout=5.0)))
+    await asyncio.wait_for(release_started.wait(), 2.0)
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_orphan_at_deadline_takes_orphan_path(
+        respx_mock, monkeypatch, capsys):
+    """Orphan observed at the deadline exits via orphan observe/farewell."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    gasps = []
+    monkeypatch.setattr(iw, "_dying_gasp", lambda reason: gasps.append(reason))
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_orphaned", lambda: clock.t >= 1.0)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    rc = await _run(_Args(include_existing=True, follow=False, timeout=1.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "bridge is gone" in err
+    assert "observing the session" in err
+    assert not any("timeout" in g for g in gasps)
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_orphan_during_held_claim_retry_observes(
+        respx_mock, monkeypatch, capsys):
+    """Orphan during a held-claim retry observes/farewells; rc stays displaced."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    claims = {"n": 0}
+
+    def claim_responder(request):
+        claims["n"] += 1
+        if claims["n"] == 1:
+            return httpx.Response(200, json={"verdict": "granted"})
+        return httpx.Response(200, json={
+            "verdict": "held", "retry_after_seconds": 30,
+            "holder_armed_by": "other",
+        })
+
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *_a, **_k: None)
+    orphaned_at = {"t": None}
+
+    def orphaned():
+        return orphaned_at["t"] is not None and clock.t >= orphaned_at["t"]
+
+    monkeypatch.setattr(iw, "_orphaned", orphaned)
+    respx_mock.post("/session/watch/claim").mock(side_effect=claim_responder)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").respond(
+        200, json={"verdict": "displaced"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    wrapped = iw.Budget.sleep
+
+    async def sleep_then_orphan(self, delay, *a, **k):
+        if claims["n"] >= 2 and orphaned_at["t"] is None:
+            orphaned_at["t"] = clock.t + min(5.0, float(delay) / 2)
+        return await wrapped(self, delay, *a, **k)
+
+    monkeypatch.setattr(iw.Budget, "sleep", sleep_then_orphan)
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=200.0, poll_interval=45.0))
+    assert rc == iw.EXIT_DISPLACED
+    assert claims["n"] == 2
+    err = capsys.readouterr().err
+    assert "observing the session" in err
+    assert "bridge is gone" in err

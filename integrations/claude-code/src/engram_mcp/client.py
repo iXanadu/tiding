@@ -156,10 +156,20 @@ def _note_auth_ok() -> None:
         _AUTH_FAILURES = 0
 
 
+def _on_primary_auth(status: int) -> None:
+    """Hook: latch AUTH at the moment a primary call observes 401/403.
+
+    inbox_wait binds this to the current WatchRun so a streamed 403 is
+    recorded before response teardown can replace the exception.
+    """
+    return
+
+
 def _record_primary_response(resp: httpx.Response, path: str) -> None:
     _record_server_time(resp)
     if resp.status_code in (401, 403):
         _note_auth_failure(resp.status_code, path)
+        _on_primary_auth(resp.status_code)
     else:
         _note_auth_ok()
 
