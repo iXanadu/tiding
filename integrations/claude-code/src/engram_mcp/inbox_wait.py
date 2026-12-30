@@ -155,12 +155,17 @@ def _wait_fallback_error(e: Exception) -> bool:
 def _degraded_backoff_seconds(poll_interval: float, n: int) -> float:
     """Paced sleep after a failed hold. n is consecutive degraded cycles.
 
-    base = clamp(poll_interval, 5, 45); d = min(60, base * 2**min(n, 4));
-    sleep uniform(0.8d, d). Interval 0 therefore floors at 4 s.
+    backoff_d = min(60, base * 2**min(n, 4)) with base = clamp(poll_interval, 5, 45).
+    Delivery is never slower than the base cadence and never faster than 4 s:
+    d_eff = min(backoff_d, max(poll_interval, 4)). Backoff can only lower the
+    rate toward that cap; it never raises the delay above poll_interval.
+    Sleep uniform(0.8 * d_eff, d_eff).
     """
-    base = min(45.0, max(5.0, float(poll_interval)))
-    span = min(60.0, base * (2 ** min(max(int(n), 0), 4)))
-    return random.uniform(0.8 * span, span)
+    interval = float(poll_interval)
+    base = min(45.0, max(5.0, interval))
+    backoff_d = min(60.0, base * (2 ** min(max(int(n), 0), 4)))
+    d_eff = min(backoff_d, max(interval, 4.0))
+    return random.uniform(0.8 * d_eff, d_eff)
 
 
 def _parse_ts(value: str | None) -> _dt.datetime | None:
@@ -2371,6 +2376,7 @@ async def _run(args) -> int:
         deadline = (time.monotonic() + args.timeout) if args.timeout else None
         since = None  # first wait: server defaults to its own now (not our clock)
         last_watcher_presence = 0.0
+        last_fallback_at = None
         degraded_n = 0
         while True:
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
@@ -2514,7 +2520,7 @@ async def _run(args) -> int:
             if used_fallback:
                 # Cuts keep the published since frozen. Fallback emits go
                 # through `seen` so a recovered hold cannot double-wake.
-                pass
+                last_fallback_at = time.monotonic()
             else:
                 nxt = _wait_cursor(wait_result)
                 if nxt:
@@ -2576,6 +2582,44 @@ async def _run(args) -> int:
                     await _sleep_unless_orphaned(delay)
                 degraded_n += 1
                 if deadline is not None and time.monotonic() >= deadline:
+                    # One last fallback poll if the final interval had room
+                    # for a wake the sleep would otherwise drop.
+                    if (last_fallback_at is not None
+                            and time.monotonic() - last_fallback_at >= 1.0):
+                        try:
+                            if claim_state is not None and claim_state.held:
+                                await _check_watch_beat(client, claim_state)
+                            fresh = await _poll(
+                                client, listen_set, reader_identity, seen,
+                                since=since)
+                            await _wake_poll_cycle(
+                                client, listen_set, reader_identity, seen)
+                            for m in fresh:
+                                await _emit(m, client=client)
+                                if claim_state is not None:
+                                    claim_state.record_delivery(
+                                        m, reader_identity)
+                        except WatchDisplacedOnDetach:
+                            raise
+                        except WatchDisplaced:
+                            pass
+                        except Exception as fe:
+                            if _auth_error_code(fe):
+                                print(_AUTH_FAIL_MSG.format(
+                                    code=_auth_error_code(fe)),
+                                    file=sys.stderr, flush=True)
+                                _dying_gasp(
+                                    f"server rejected credentials "
+                                    f"({_auth_error_code(fe)}) — fix the "
+                                    f"token in ~/.config/engram/identity, "
+                                    f"then re-arm"
+                                )
+                                return EXIT_AUTH_FAILED
+                            print(
+                                f"inbox-wait: fallback poll failed ({fe}); "
+                                f"degraded cycle",
+                                file=sys.stderr, flush=True,
+                            )
                     _dying_gasp(
                         f"--timeout {args.timeout:.0f}s reached with the watched "
                         f"session still alive"

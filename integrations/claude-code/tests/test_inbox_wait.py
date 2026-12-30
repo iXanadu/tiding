@@ -836,15 +836,22 @@ def test_401_403_500_422_are_not_transient_held_wait_failures():
 def test_degraded_backoff_bounds_interval_zero_and_default(monkeypatch):
     monkeypatch.setattr(iw.random, "uniform", lambda lo, hi: (lo, hi))
     lo, hi = iw._degraded_backoff_seconds(0, 0)
-    assert (lo, hi) == (4.0, 5.0)
+    assert (lo, hi) == (3.2, 4.0)
+    lo, hi = iw._degraded_backoff_seconds(0, 4)
+    assert (lo, hi) == (3.2, 4.0)
     lo, hi = iw._degraded_backoff_seconds(45, 0)
     assert (lo, hi) == (36.0, 45.0)
     lo, hi = iw._degraded_backoff_seconds(45, 1)
-    assert (lo, hi) == (48.0, 60.0)
+    assert (lo, hi) == (36.0, 45.0)
     lo, hi = iw._degraded_backoff_seconds(45, 4)
-    assert (lo, hi) == (48.0, 60.0)
+    assert (lo, hi) == (36.0, 45.0)
     lo, hi = iw._degraded_backoff_seconds(45, 9)
-    assert (lo, hi) == (48.0, 60.0)
+    assert (lo, hi) == (36.0, 45.0)
+    for n in range(10):
+        lo, hi = iw._degraded_backoff_seconds(45, n)
+        assert hi <= 45.0
+        lo, hi = iw._degraded_backoff_seconds(0, n)
+        assert lo >= 3.2 and hi == 4.0
 
 
 class _FakeClock:
@@ -924,7 +931,7 @@ async def test_follow_wait_500_surfaces_and_paces_once(respx_mock, monkeypatch):
     rc = await _run(_Args(include_existing=True, follow=True, timeout=4.0,
                           poll_interval=0.0))
     assert rc == 0
-    assert delays == [4.0]
+    assert delays == pytest.approx([3.2, 0.8])
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -1056,8 +1063,9 @@ async def test_follow_paces_cuts_and_inbox_503_without_spin(
     assert "falling back to poll" in captured.err
     assert "degraded cycle" in captured.err
     # Five degraded cycles (four cuts + inbox 503), then a healthy hold with
-    # no extra poll sleep. Interval 0 floors at 4, 8, 16, 32, 48.
-    assert delays[:5] == [4.0, 8.0, 16.0, 32.0, 48.0]
+    # no extra poll sleep. Interval 0 floors at 4 s; low jitter is 3.2 s.
+    assert delays[:5] == [3.2, 3.2, 3.2, 3.2, 3.2]
+    assert all(d >= 3.2 for d in delays[:-1])
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -1105,15 +1113,16 @@ async def test_follow_pace_resets_after_healthy_timeout(respx_mock, monkeypatch)
     rc = await _run(_Args(include_existing=True, follow=True, timeout=9.0,
                           poll_interval=0.0))
     assert rc == 0
-    # Cut (4s), healthy timeout (no poll sleep), cut (4s again, not 8s).
-    assert delays[0] == 4.0
-    assert delays[1] == 4.0
+    # Cut (4s floor, low jitter 3.2), healthy timeout (no poll sleep),
+    # cut (3.2 again, not doubled).
+    assert delays[0] == 3.2
+    assert delays[1] == 3.2
     assert waits["n"] >= 3
 
 
 @respx.mock(base_url="http://localhost:8920")
 async def test_fallback_wake_poll_recovers_pre_hold_ephemeral_wake(
-        respx_mock, capsys):
+        respx_mock, capsys, monkeypatch):
     """Wake stamped just before the first hold: base recovered it; since
     on wake_poll would drop it (server honours since). Emit exactly once."""
     cursor = "2026-12-30T00:00:10Z"
@@ -1148,6 +1157,8 @@ async def test_fallback_wake_poll_recovers_pre_hold_ephemeral_wake(
     respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
     respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
     respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    clock = _FakeClock()
+    _install_fake_clock(monkeypatch, clock, jitter="low")
     rc = await _run(_Args(include_existing=True, follow=True, timeout=0.4,
                           poll_interval=0.0))
     assert rc == 0
@@ -1158,6 +1169,125 @@ async def test_fallback_wake_poll_recovers_pre_hold_ephemeral_wake(
         if obj.get("id"):
             ids.append(obj["id"])
     assert ids.count("wake/pre-hold") == 1
+
+
+def _emitted_ids(capsys):
+    ids = []
+    for line in capsys.readouterr().out.strip().splitlines():
+        if not line:
+            continue
+        obj = json.loads(line)
+        if obj.get("id"):
+            ids.append(obj["id"])
+    return ids
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_degraded_fallback_emits_ttl_wake_before_expiry(
+        respx_mock, capsys, monkeypatch):
+    """Claimed watcher, ReadTimeout cuts, 45 s interval: a wake stamped at
+    t=-204 with a 300 s TTL is still live at the t=90 poll (base cadence)
+    and gone by t=105 (old unbounded backoff). wake/poll 503 until t=80."""
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    start = clock.t
+    wake = {
+        "id": "wake/ttl",
+        "at": "2026-12-29T23:56:36Z",
+        "from": "peer@elsewhere",
+        "note": "still live",
+    }
+
+    def wait_responder(request):
+        raise httpx.ReadTimeout("timed out")
+
+    def wake_responder(request):
+        elapsed = clock.t - start
+        if elapsed < 80:
+            return httpx.Response(503, json={"detail": "wake cut"})
+        if elapsed >= 96:
+            return httpx.Response(200, json={"wakes": []})
+        return httpx.Response(200, json={"wakes": [wake]})
+
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=120.0, poll_interval=45.0))
+    assert rc == 0
+    assert all(d <= 45.0 for d in delays)
+    assert _emitted_ids(capsys).count("wake/ttl") == 1
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_degraded_timeout_emits_wake_arriving_at_t46(
+        respx_mock, capsys, monkeypatch):
+    """--timeout 100: a wake at t=46 must emit before exit (final fallback
+    poll after the last interval, not a silent deadline)."""
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    start = clock.t
+    wake = {
+        "id": "wake/late",
+        "at": "2026-12-30T00:00:46Z",
+        "from": "peer@elsewhere",
+        "note": "mid-interval",
+    }
+
+    def wait_responder(request):
+        raise httpx.ReadTimeout("timed out")
+
+    def wake_responder(request):
+        if clock.t - start < 46:
+            return httpx.Response(200, json={"wakes": []})
+        return httpx.Response(200, json={"wakes": [wake]})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=100.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert all(d <= 45.0 for d in delays)
+    assert _emitted_ids(capsys).count("wake/late") == 1
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_degraded_interval_zero_sleeps_at_least_floor(
+        respx_mock, monkeypatch):
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="low")
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=20.0,
+                          poll_interval=0.0))
+    assert rc == 0
+    assert delays
+    assert all(d >= 3.2 for d in delays[:-1])
+    assert min(delays) > 0
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_degraded_interval_45_never_sleeps_past_base(
+        respx_mock, monkeypatch):
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=200.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert delays
+    assert all(d <= 45.0 for d in delays)
 
 
 @respx.mock(base_url="http://localhost:8920")
