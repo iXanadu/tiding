@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -37,41 +38,20 @@ ARCHIVE_PREFIX = "integrations/claude-code"
 DISPATCHER_TEMPLATE = """\
 #!/bin/sh
 # Permanent dispatcher under {legacy}/bin. The physical release is selected
-# by $PYENV_ROOT/engram-bridge/current; this file must not follow python to
-# the pyenv base, and it must not reread current after the first resolve.
-# Resolve THIS file (follow a stable-bin symlink) so dirname is the venv
-# bin, never /usr/local/bin or $HOME/.local/bin.
+# by the recorded pyenv root's engram-bridge/current. That root is written
+# at stage/migrate time from the real install location; never walk $0
+# (a pyenv alias would redirect that walk to versions/<base>/envs/...).
 set -eu
-target=$0
-case $target in
-  /*) ;;
-  *) target=$(pwd)/$target ;;
-esac
-n=0
-while [ -L "$target" ] && [ "$n" -lt 32 ]; do
-  link=$(readlink "$target")
-  dir=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
-  case $link in
-    /*) target=$link ;;
-    *) target="$dir/$link" ;;
-  esac
-  n=$((n + 1))
-done
-here=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
-venv=$(CDPATH= cd -- "$here/.." && pwd)
-versions=$(CDPATH= cd -- "$venv/.." && pwd)
-root=$(CDPATH= cd -- "$versions/.." && pwd)
+root='{root}'
 D=$(cd -P "$root/engram-bridge/current" && pwd -P) || {{
   echo "{cmd}: no selected bridge release at $root/engram-bridge/current" >&2
   exit 1
 }}
 unset PYTHONPATH || true
 export PYTHONSAFEPATH=1
-if [ "${{ENGRAM_DISPATCHER_PROBE:-}}" = "1" ]; then
-  exec "$D/bin/python" -I -c "from engram_mcp._build import SHA; print(SHA)"
-fi
 exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"
 """
+BAKED_ROOT_RE = re.compile(r"^root='([^']+)'", re.M)
 
 PROBE_TIMEOUT_DEFAULT = 20.0
 LEGACY_NEXT_STEPS = """\
@@ -116,10 +96,16 @@ def candidate_pyenv_roots() -> list[str]:
             found.append(candidate)
     resolver = os.path.join(app_dir(), "scripts", "resolve-venv-python.sh")
     if os.path.isfile(resolver):
-        proc = subprocess.run(
-            [resolver, "--root"], capture_output=True, text=True
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            proc = subprocess.run(
+                [resolver, "--root"],
+                capture_output=True,
+                text=True,
+                timeout=probe_timeout(),
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             resolved = proc.stdout.strip()
             if resolved not in found:
                 found.insert(0, resolved)
@@ -166,10 +152,16 @@ def pyenv_bin(root: str) -> str:
         return env
     resolver = os.path.join(app_dir(), "scripts", "resolve-venv-python.sh")
     if os.path.isfile(resolver):
-        proc = subprocess.run(
-            [resolver, "--pyenv-bin"], capture_output=True, text=True
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            proc = subprocess.run(
+                [resolver, "--pyenv-bin"],
+                capture_output=True,
+                text=True,
+                timeout=probe_timeout(),
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
     for candidate in (
         os.path.join(root, "bin", "pyenv"),
@@ -503,14 +495,20 @@ def verify_isolated(python: str, sha: str) -> None:
         raise BridgeError(f"import is not from site-packages: {imported}")
 
 
-def verify_entry_points(venv: str) -> None:
+def verify_entry_points(venv: str, sha: str | None = None) -> None:
+    """Run every console script of the staged release (not just syntax)."""
     python = venv_python(venv)
     for cmd in COMMANDS:
         path = os.path.join(venv, "bin", cmd)
         if not is_python_script(path):
             raise BridgeError(f"{cmd} is missing or not a Python script at {path}")
-        proc = run([python, "-I", "-m", "py_compile", path], timeout=probe_timeout())
-        require_ok(proc, f"py_compile {cmd}")
+        proc = run([python, "-I", path, "--version"], timeout=probe_timeout())
+        require_ok(proc, f"{cmd} --version")
+        got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+        if sha and got != sha:
+            raise BridgeError(
+                f"{cmd} --version stamp {got!r} != {sha}"
+            )
 
 
 def cmd_stage(sha: str, repo: str | None = None) -> int:
@@ -543,7 +541,7 @@ def cmd_stage(sha: str, repo: str | None = None) -> int:
             python = venv_python(venv)
             origin_is_noneditable(venv, python)
             verify_isolated(python, sha)
-            verify_entry_points(venv)
+            verify_entry_points(venv, sha)
             version = _dist_version(python)
             write_ready(
                 venv,
@@ -593,44 +591,47 @@ def preflight_release(root: str, sha: str) -> str:
         raise BridgeError(f"no READY manifest for {sha} at {venv}")
     python = venv_python(venv)
     verify_isolated(python, sha)
-    verify_entry_points(venv)
+    verify_entry_points(venv, sha)
     return venv
 
 
 def _probe_launcher(path: str, sha: str, env: dict[str, str]) -> None:
-    proc = run([path], env=env, timeout=probe_timeout())
-    if proc.returncode != 0 or proc.stdout.strip() != sha:
+    proc = run([path, "--version"], env=env, timeout=probe_timeout())
+    got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    if proc.returncode != 0 or got != sha:
         tail = (proc.stderr or proc.stdout or "").strip()[-500:]
         raise BridgeError(
             f"{path} probe failed (exit {proc.returncode}, "
-            f"got {proc.stdout.strip()!r}, expected {sha}): {tail}"
+            f"got {got!r}, expected {sha}): {tail}"
         )
 
 
 def verify_through_dispatcher(root: str, sha: str) -> None:
-    dispatcher = dispatcher_path(root)
-    env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
-    if not is_our_dispatcher(dispatcher):
-        raise BridgeError(
-            f"no permanent dispatcher at {dispatcher}; "
-            "activate/migrate must write dispatchers before selecting a release"
-        )
-    _probe_launcher(dispatcher, sha, env)
+    env = {**os.environ, "PYENV_ROOT": root}
+    for cmd in COMMANDS:
+        dispatcher = dispatcher_path(root, cmd)
+        if not is_our_dispatcher(dispatcher):
+            raise BridgeError(
+                f"no permanent dispatcher at {dispatcher}; "
+                "activate/migrate must write dispatchers before selecting a release"
+            )
+        _probe_launcher(dispatcher, sha, env)
     phys = physical_current(root)
     if not phys:
         raise BridgeError("selector current does not resolve")
     python = os.path.join(phys, "bin", "python")
     if not os.path.isfile(python):
         raise BridgeError(f"selected python missing at {python}")
-    verify_entry_points(phys)
+    verify_entry_points(phys, sha)
     stable = os.environ.get("STABLE_BIN_DIR")
     if stable:
-        link = os.path.join(stable, "engram-mcp")
-        # Exercise a samefile-correct stable launcher. A blocker or a link
-        # pointing elsewhere is a nonfatal helper condition, not an
-        # activation failure.
-        if is_our_dispatcher(link):
-            _probe_launcher(link, sha, env)
+        for cmd in COMMANDS:
+            link = os.path.join(stable, cmd)
+            # Exercise a samefile-correct stable launcher. A blocker or a
+            # link pointing elsewhere is a nonfatal helper condition for
+            # activate, not an activation failure.
+            if is_our_dispatcher(link):
+                _probe_launcher(link, sha, env)
 
 
 def cmd_activate(sha: str) -> int:
@@ -663,23 +664,54 @@ def _activate_locked(
     if os.path.lexists(tmp):
         os.unlink(tmp)
     os.symlink(venv, tmp)
+    restored = False
+
+    def rollback() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        _restore_selector(current, old)
+
+    def _on_sigint(signum: int, frame: object) -> None:
+        rollback()
+        raise KeyboardInterrupt()
+
+    handler_installed = False
+    prev_handler = None
     try:
-        os.replace(tmp, current)
-    except OSError:
+        prev_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        handler_installed = True
+    except ValueError:
+        # signal.signal is main-thread only; concurrent activate tests
+        # still have the except-KeyboardInterrupt rollback.
+        handler_installed = False
+    try:
         try:
-            os.unlink(tmp)
+            os.replace(tmp, current)
         except OSError:
-            pass
-        raise
-    try:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         if through_dispatcher:
             verify_through_dispatcher(root, sha)
         else:
             verify_isolated(venv_python(venv), sha)
-            verify_entry_points(venv)
+            verify_entry_points(venv, sha)
     except (Exception, KeyboardInterrupt):
-        _restore_selector(current, old)
+        rollback()
         raise
+    finally:
+        if handler_installed:
+            signal.signal(signal.SIGINT, prev_handler)
 
 
 def _restore_selector(current: str, old: str | None) -> None:
@@ -704,11 +736,14 @@ def _restore_selector(current: str, old: str | None) -> None:
         ) from exc
 
 
-def find_legacy_python(root: str) -> str:
+def find_legacy_python(root: str, timeout: float | None = None) -> str:
     """Existing cc-memory-3.12 python, walking dual roots before --root fallback."""
     resolver = os.path.join(app_dir(), "scripts", "resolve-venv-python.sh")
     if os.path.isfile(resolver):
-        proc = run([resolver, LEGACY_VENV, "python"])
+        proc = run(
+            [resolver, LEGACY_VENV, "python"],
+            timeout=probe_timeout() if timeout is None else timeout,
+        )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
     direct = os.path.join(venv_dir(root, LEGACY_VENV), "bin", "python")
@@ -804,8 +839,20 @@ print("DIRECT", json.dumps(direct))
     }
 
 
-def dispatcher_body(cmd: str) -> str:
-    return DISPATCHER_TEMPLATE.format(cmd=cmd, legacy=LEGACY_VENV)
+def dispatcher_body(cmd: str, root: str) -> str:
+    if "'" in root or "\n" in root or "\r" in root:
+        raise BridgeError(f"pyenv root contains unsafe characters: {root!r}")
+    return DISPATCHER_TEMPLATE.format(cmd=cmd, legacy=LEGACY_VENV, root=root)
+
+
+def baked_root_from_dispatcher(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(4000)
+    except OSError:
+        return None
+    match = BAKED_ROOT_RE.search(text)
+    return match.group(1) if match else None
 
 
 def install_dispatchers(root: str) -> None:
@@ -815,15 +862,23 @@ def install_dispatchers(root: str) -> None:
         dest = os.path.join(bin_dir, cmd)
         tmp = dest + f".tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(dispatcher_body(cmd))
+            fh.write(dispatcher_body(cmd, root))
         os.chmod(tmp, 0o755)
         os.replace(tmp, dest)
 
 
-def uninstall_legacy(python: str) -> None:
+def uninstall_legacy(python: str, *, allow_absent: bool = False) -> None:
     proc = run([python, "-I", "-m", "pip", "uninstall", "-y", PACKAGE])
-    # pip uninstall exits 0 even when already gone in recent pip; tolerate either.
-    if proc.returncode != 0 and "as it is not installed" not in (proc.stdout + proc.stderr):
+    text = (proc.stdout or "") + (proc.stderr or "")
+    absent = "as it is not installed" in text or "not installed" in text.lower()
+    if proc.returncode != 0:
+        if absent and allow_absent:
+            return
+        if absent:
+            raise BridgeError(
+                "pip uninstall: engram-mcp already absent, but uninstall was "
+                "not checkpointed as started"
+            )
         require_ok(proc, "pip uninstall engram-mcp")
 
 
@@ -843,6 +898,64 @@ def relink_stable(root: str) -> int:
     python = os.path.join(venv_dir(root, LEGACY_VENV), "bin", "python")
     stable = os.environ.get("STABLE_BIN_DIR", "/usr/local/bin")
     return mod.install_and_summarize(os.path.dirname(python), stable)
+
+
+def stable_links_ok(root: str) -> bool:
+    import importlib.util
+
+    path = os.path.join(
+        app_dir(), "integrations", "claude-code", "src", "engram_mcp", "stable_links.py"
+    )
+    if not os.path.isfile(path):
+        return False
+    spec = importlib.util.spec_from_file_location("_engram_stable_links_ok", path)
+    if spec is None or spec.loader is None:
+        return False
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    venv_bin = os.path.join(venv_dir(root, LEGACY_VENV), "bin")
+    stable = os.environ.get("STABLE_BIN_DIR", "/usr/local/bin")
+    for cmd in COMMANDS:
+        src = os.path.join(venv_bin, cmd)
+        dest = os.path.join(stable, cmd)
+        if not mod.is_exec_regular_file(src):
+            return False
+        if not mod.link_resolves_to(dest, src):
+            return False
+    return True
+
+
+def _mapping_checkpoint(info: dict[str, Any]) -> dict[str, str]:
+    path = str(info.get("path") or info.get("file") or "")
+    return {
+        "path": os.path.abspath(path) if path else "",
+        "realpath": os.path.realpath(path) if path else "",
+        "sha": str(info.get("sha") or ""),
+        "kind": str(info.get("kind") or ""),
+    }
+
+
+def _mapping_matches(ckpt: Any, info: dict[str, Any]) -> bool:
+    live = _mapping_checkpoint(info)
+    if isinstance(ckpt, dict):
+        ckpt_real = str(ckpt.get("realpath") or "")
+        if not ckpt_real:
+            ckpt_path = str(ckpt.get("path") or "")
+            ckpt_real = os.path.realpath(ckpt_path) if ckpt_path else ""
+        ckpt_sha = str(ckpt.get("sha") or "")
+        ckpt_kind = str(ckpt.get("kind") or "")
+    else:
+        ckpt_path = str(ckpt or "")
+        ckpt_real = os.path.realpath(ckpt_path) if ckpt_path else ""
+        ckpt_sha = str(info.get("sha") or "")
+        ckpt_kind = str(info.get("kind") or "")
+    if live["realpath"] != ckpt_real:
+        return False
+    if ckpt_sha and live["sha"] != ckpt_sha:
+        return False
+    if ckpt_kind and live["kind"] != ckpt_kind:
+        return False
+    return True
 
 
 def migrate_state_path(root: str) -> str:
@@ -870,10 +983,10 @@ def save_migrate_state(root: str, data: dict[str, Any]) -> None:
     os.replace(tmp, migrate_state_path(root))
 
 
-def _legacy_python_or_none(root: str) -> str | None:
+def _legacy_python_or_none(root: str, timeout: float | None = None) -> str | None:
     try:
-        return find_legacy_python(root)
-    except BridgeError:
+        return find_legacy_python(root, timeout=timeout)
+    except (BridgeError, subprocess.TimeoutExpired):
         return None
 
 
@@ -920,7 +1033,7 @@ def cmd_migrate(sha: str) -> int:
                 # Keep the venv wrapper path. realpath(python) follows the
                 # venv symlink to the pyenv base, which is the wrong interpreter.
                 state["python"] = python
-                state["mapping"] = info.get("path") or info.get("file")
+                state["mapping"] = _mapping_checkpoint(info)
                 mark("inspect")
 
         if "activate" not in done:
@@ -935,6 +1048,7 @@ def cmd_migrate(sha: str) -> int:
             else:
                 pinned = state.get("python")
                 live = _legacy_python_or_none(root)
+                started = "uninstall-started" in done
                 if not pinned or not live:
                     raise BridgeError(
                         "uninstall refused: inspected python is no longer bound"
@@ -944,13 +1058,23 @@ def cmd_migrate(sha: str) -> int:
                         f"uninstall refused: live python {live} is not the "
                         f"inspected python {pinned}"
                     )
-                info = inspect_legacy(pinned, sha)
-                if not info.get("ok"):
-                    raise BridgeError(
-                        f"revalidate before uninstall refused: {info.get('reason')}"
-                    )
-                uninstall_legacy(pinned)
-                mark("uninstall")
+                if started:
+                    uninstall_legacy(pinned, allow_absent=True)
+                    mark("uninstall")
+                else:
+                    info = inspect_legacy(pinned, sha)
+                    if not info.get("ok"):
+                        raise BridgeError(
+                            f"revalidate before uninstall refused: {info.get('reason')}"
+                        )
+                    if not _mapping_matches(state.get("mapping"), info):
+                        raise BridgeError(
+                            "revalidate before uninstall refused: mapping "
+                            "(path and checkout identity) differs from inspect"
+                        )
+                    mark("uninstall-started")
+                    uninstall_legacy(pinned, allow_absent=False)
+                    mark("uninstall")
 
         if "dispatchers" not in done:
             install_dispatchers(root)
@@ -958,6 +1082,10 @@ def cmd_migrate(sha: str) -> int:
 
         if "links" not in done:
             relink_stable(root)
+            if not stable_links_ok(root):
+                raise BridgeError(
+                    "stable links could not be made correct; leaving links/done unset"
+                )
             mark("links")
 
         verify_through_dispatcher(root, sha)
@@ -980,14 +1108,14 @@ def selected_sha(root: str) -> str | None:
     return None
 
 
-def origin_of(root: str) -> str:
+def origin_of(root: str, timeout: float | None = None) -> str:
     sha = selected_sha(root)
     if sha:
         venv = venv_dir(root, release_name(sha))
         if read_ready(venv):
             return "wheel"
     try:
-        python = find_legacy_python(root)
+        python = find_legacy_python(root, timeout=timeout)
     except BridgeError:
         return "none"
     code = r"""
@@ -1008,7 +1136,13 @@ if direct and (direct.get("dir_info") or {}).get("editable"):
 else:
     print("wheel-or-unknown")
 """
-    proc = run([python, "-I", "-c", code])
+    try:
+        proc = run(
+            [python, "-I", "-c", code],
+            timeout=probe_timeout() if timeout is None else timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return "unknown"
     kind = (proc.stdout or "").strip() or "unknown"
     return kind
 
@@ -1092,12 +1226,13 @@ def dispatchers_run(root: str, sha: str) -> bool:
         return False
     if not sha:
         return False
-    env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
+    env = {**os.environ, "PYENV_ROOT": root}
     try:
-        proc = run([dispatcher], env=env, timeout=probe_timeout())
+        proc = run([dispatcher, "--version"], env=env, timeout=probe_timeout())
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return proc.returncode == 0 and proc.stdout.strip() == sha
+    got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    return proc.returncode == 0 and got == sha
 
 
 def collect_probe(root: str | None = None) -> dict[str, Any]:
@@ -1119,27 +1254,35 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
 
     try:
         if root:
-            roots = [root]
+            chosen = os.path.abspath(root)
         else:
-            roots = candidate_pyenv_roots() or [pyenv_root()]
-    except BridgeError as exc:
-        return {"state": "UNKNOWN", "error": str(exc)}
-
-    try:
-        chosen = roots[0]
-        for candidate in roots:
-            if is_our_dispatcher(dispatcher_path(candidate)):
-                chosen = candidate
-                break
-            if _legacy_python_or_none(candidate):
-                chosen = candidate
-                break
+            chosen = None
+            stable_dir = os.environ.get("STABLE_BIN_DIR", "/usr/local/bin")
+            for cmd in COMMANDS:
+                link = os.path.join(stable_dir, cmd)
+                baked = baked_root_from_dispatcher(link)
+                if baked and os.path.isdir(baked):
+                    chosen = os.path.abspath(baked)
+                    break
+            if chosen is None:
+                roots = candidate_pyenv_roots() or [pyenv_root()]
+                chosen = roots[0]
+                for candidate in roots:
+                    if is_our_dispatcher(dispatcher_path(candidate)):
+                        chosen = candidate
+                        break
+                    if _legacy_python_or_none(candidate, timeout=remaining()):
+                        chosen = candidate
+                        break
         root = chosen
+    except BridgeError as exc:
+        return {"state": "UNKNOWN", "error": str(exc), "host_root": root or ""}
     except subprocess.TimeoutExpired:
         return {
             "state": "UNKNOWN",
             "error": "probe timeout",
             "failures": {"link": 0, "metadata": 0, "import": 0},
+            "host_root": root or "",
         }
 
     failures = {"link": 0, "metadata": 0, "import": 0}
@@ -1152,14 +1295,15 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
     origin = "unknown"
     mapping = ""
     try:
-        origin = origin_of(root)
+        origin = origin_of(root, timeout=remaining())
         mapping = legacy_mapping(root) if origin == "legacy-editable" else ""
         dispatcher = dispatcher_path(root)
-        env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
+        env = {**os.environ, "PYENV_ROOT": root}
         if is_our_dispatcher(dispatcher):
-            proc = timed_run([dispatcher], env=env)
-            if proc.returncode == 0 and proc.stdout.strip():
-                stamp = proc.stdout.strip()
+            proc = timed_run([dispatcher, "--version"], env=env)
+            got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+            if proc.returncode == 0 and got:
+                stamp = got
             else:
                 failures["import"] += 1
         else:
@@ -1243,6 +1387,9 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
         state = "UNKNOWN"
     elif not (python_ok and dispatchers_ok and read_ready(phys or "")):
         state = "UNKNOWN" if state == "READY" else state
+    links_ok = failures["link"] == 0
+    if not links_ok and state == "READY":
+        state = "UNKNOWN"
 
     imported_out = mapping or imported
     return {
@@ -1255,7 +1402,7 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
         "stamp": stamp,
         "imported": imported_out,
         "mapping": mapping or imported_out,
-        "links_ok": failures["link"] == 0,
+        "links_ok": links_ok,
         "failures": failures,
         "next_launch": f"{version} ({(sha or stamp or '')[:7]})".strip(),
         "host_root": root,
@@ -1263,8 +1410,11 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
 
 
 def cmd_probe() -> int:
-    json.dump(collect_probe(), sys.stdout)
+    data = collect_probe()
+    json.dump(data, sys.stdout)
     sys.stdout.write("\n")
+    if data.get("state") != "READY" or not data.get("links_ok", False):
+        return 1
     return 0
 
 
@@ -1295,41 +1445,52 @@ def cmd_versions(inventory_path: str, ssh: str, batch: int) -> int:
             data["host"] = name
             data["via"] = "local"
             return data
-        proc = subprocess.run(
-            ssh.split()
-            + [
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                host,
-                "python3",
-                "-",
-                "--probe",
-            ],
-            input=open(self_py, encoding="utf-8").read(),
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
+        ssh_timeout = probe_timeout() * 2.0
+        try:
+            proc = subprocess.run(
+                ssh.split()
+                + [
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=8",
+                    host,
+                    "python3",
+                    "-",
+                    "--probe",
+                ],
+                input=open(self_py, encoding="utf-8").read(),
+                capture_output=True,
+                text=True,
+                timeout=ssh_timeout,
+            )
+        except subprocess.TimeoutExpired:
             return {
                 "host": name,
                 "state": "UNREACHABLE",
-                "error": (proc.stderr or proc.stdout or "")[-300:],
+                "error": "ssh timeout",
                 "via": host,
             }
+        stdout = proc.stdout or ""
         try:
-            data = json.loads(proc.stdout.strip().splitlines()[-1])
-        except (json.JSONDecodeError, IndexError):
+            data = json.loads(stdout.strip().splitlines()[-1])
+            data["host"] = name
+            data["via"] = host
+            return data
+        except (json.JSONDecodeError, IndexError, ValueError):
+            if proc.returncode != 0:
+                return {
+                    "host": name,
+                    "state": "UNREACHABLE",
+                    "error": (proc.stderr or stdout)[-300:],
+                    "via": host,
+                }
             return {
                 "host": name,
                 "state": "UNKNOWN",
                 "error": "unparseable probe",
                 "via": host,
             }
-        data["host"] = name
-        data["via"] = host
-        return data
 
     i = 0
     while i < len(pending):
@@ -1348,7 +1509,7 @@ def cmd_versions(inventory_path: str, ssh: str, batch: int) -> int:
                 "DRIFT",
                 "LEGACY",
                 "missing",
-            ):
+            ) or data.get("links_ok") is False:
                 gaps += 1
 
     for name in expected:

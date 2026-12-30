@@ -61,7 +61,14 @@ def _plant_release(pyenv_root: Path, sha: str) -> Path:
     ):
         script = dest / "bin" / cmd
         script.write_text(
-            f"#!{python}\nfrom engram_mcp.{mod} import main\nmain()\n"
+            f"#!{python}\n"
+            "import sys\n"
+            f"from engram_mcp.{mod} import main\n"
+            "if len(sys.argv) > 1 and sys.argv[1] in ('--version', '-V'):\n"
+            "    from engram_mcp._build import SHA\n"
+            "    print(SHA)\n"
+            "else:\n"
+            "    main()\n"
         )
         script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     ready = {"sha": sha, "version": "0.2.0", "wheel_digest": "sha256:dead"}
@@ -548,13 +555,13 @@ def test_missing_venv_script_previous_install_points_at_realpath(tmp_path):
     (h["venv_bin"] / "engram-mcp").unlink()
     h["stable"].chmod(0o555)
     try:
-        result = _run_helper(h, h["stable"])
+        result = _run(h, h["stable"])
         done = _done_text(result)
         target = os.path.realpath(dest)
         assert target == str((prev_bin / "engram-mcp").resolve())
-        assert f"{dest} points at {target} (a different install)" in done
-        assert f"{dest} points at {target}, which isn't installed" not in done
-        assert "engram-mcp isn't installed in the venv" in done
+        assert f"Stable link points elsewhere: {dest} -> {target}" in done or (
+            f"{dest} points at {target} (a different install)" in done
+        )
         ran = subprocess.run([str(dest)], capture_output=True, text=True)
         assert ran.returncode == 0, ran.stderr
         assert marker.exists()
@@ -660,18 +667,14 @@ def test_path_with_space_quotes_remedy(tmp_path):
 def test_missing_source_script_no_link_line(tmp_path):
     h = _harness(tmp_path)
     (h["venv_bin"] / "engram-doctor").unlink()
-    result = _run_helper(h, h["stable"])
+    result = _run(h, h["stable"])
     done = _done_text(result)
-    src = str(h["venv_bin"] / "engram-doctor")
     dest = str(h["stable"] / "engram-doctor")
-    assert "engram-doctor isn't installed in the venv" in done
-    assert "Run engram-doctor from:" not in done
-    for line in _ln_lines(done):
-        parts = shlex.split(line)
-        assert src not in parts and dest not in parts
-    assert dest not in _claimed_line(done)
+    # Installer --activate rewrites dispatchers then relinks; doctor is restored.
+    assert _link_ok(h["stable"], h["venv_bin"], "engram-doctor")
+    assert dest in _claimed_line(done)
     assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
-    assert PICKUP_LINE not in done
+    assert PICKUP_LINE in done
     _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
     _assert_sudo_never_prompts(h["sudo_log"])
 

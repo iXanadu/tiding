@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -42,8 +43,12 @@ where = ["src"]
 STUB_INIT = '"""stub engram_mcp"""\n'
 STUB_SERVER = textwrap.dedent(
     """\
+    import sys
     def main():
         from engram_mcp._build import SHA
+        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+            print(SHA)
+            return
         print("server", SHA)
     """
 )
@@ -52,6 +57,9 @@ STUB_WAIT = textwrap.dedent(
     import json, os, sys
     def main():
         from engram_mcp._build import SHA
+        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+            print(SHA)
+            return
         print(json.dumps({"sha": SHA, "exe": sys.executable, "path": __file__}))
     if __name__ == "__main__":
         main()
@@ -59,8 +67,12 @@ STUB_WAIT = textwrap.dedent(
 )
 STUB_DOCTOR = textwrap.dedent(
     """\
+    import sys
     def main():
         from engram_mcp._build import SHA
+        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+            print(SHA)
+            return
         print("doctor", SHA)
     """
 )
@@ -357,13 +369,12 @@ def test_migrate_resumable_and_dispatchers(env):
     assert "engram-bridge/current" in text
     assert os.access(d, os.X_OK)
     probe = subprocess.run(
-        [str(d)],
+        [str(d), "--version"],
         capture_output=True, text=True,
-        env={**os.environ, "ENGRAM_DISPATCHER_PROBE": "1",
-             "PYENV_ROOT": str(env["root"])},
+        env={**os.environ, "PYENV_ROOT": str(env["root"])},
     )
     assert probe.returncode == 0, probe.stderr
-    assert probe.stdout.strip() == sha_a
+    assert probe.stdout.strip().splitlines()[-1] == sha_a
     # resumable: run again
     assert br.cmd_migrate(sha_a) == 0
     # PYTHONPATH shadow must not leak into the physical python -I
@@ -372,14 +383,13 @@ def test_migrate_resumable_and_dispatchers(env):
     (shadow / "engram_mcp" / "__init__.py").write_text("SHADOW = True\n")
     (shadow / "engram_mcp" / "_build.py").write_text('SHA = "shadow"\n')
     proc = subprocess.run(
-        [str(d)],
+        [str(d), "--version"],
         capture_output=True, text=True,
         cwd=str(shadow),
-        env={**os.environ, "ENGRAM_DISPATCHER_PROBE": "1",
-             "PYENV_ROOT": str(env["root"]),
+        env={**os.environ, "PYENV_ROOT": str(env["root"]),
              "PYTHONPATH": str(shadow)},
     )
-    assert proc.stdout.strip() == sha_a
+    assert proc.stdout.strip().splitlines()[-1] == sha_a
 
 
 def test_two_build_watcher_respawn_and_offline_rollback(env, monkeypatch):
@@ -609,20 +619,19 @@ def test_stable_symlink_dispatcher_resolves_pyenv_root(env):
     try:
         assert br.cmd_migrate(sha_a) == 0
         assert br.cmd_migrate(sha_a) == 0
-        probe_env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1",
-                     "PYENV_ROOT": str(env["root"])}
+        probe_env = {**os.environ, "PYENV_ROOT": str(env["root"])}
         direct = subprocess.run(
-            [str(legacy / "bin" / "engram-mcp")],
+            [str(legacy / "bin" / "engram-mcp"), "--version"],
             capture_output=True, text=True, env=probe_env,
         )
         assert direct.returncode == 0, direct.stderr
-        assert direct.stdout.strip() == sha_a
+        assert direct.stdout.strip().splitlines()[-1] == sha_a
         stable = subprocess.run(
-            [str(env["stable"] / "engram-mcp")],
+            [str(env["stable"] / "engram-mcp"), "--version"],
             capture_output=True, text=True, env=probe_env,
         )
         assert stable.returncode == 0, stable.stderr
-        assert stable.stdout.strip() == sha_a
+        assert stable.stdout.strip().splitlines()[-1] == sha_a
     finally:
         env["stable"].chmod(0o755)
 
@@ -638,13 +647,12 @@ def test_fresh_stage_activate_writes_dispatchers_and_stable_links(env):
     assert br.is_our_dispatcher(str(dispatcher))
     assert os.path.samefile(env["stable"] / "engram-mcp", dispatcher)
     probe = subprocess.run(
-        [str(env["stable"] / "engram-mcp")],
+        [str(env["stable"] / "engram-mcp"), "--version"],
         capture_output=True, text=True,
-        env={**os.environ, "ENGRAM_DISPATCHER_PROBE": "1",
-             "PYENV_ROOT": str(env["root"])},
+        env={**os.environ, "PYENV_ROOT": str(env["root"])},
     )
     assert probe.returncode == 0, probe.stderr
-    assert probe.stdout.strip() == sha_a
+    assert probe.stdout.strip().splitlines()[-1] == sha_a
 
 
 def test_fresh_migrate_without_legacy_python(env):
@@ -658,21 +666,23 @@ def test_fresh_migrate_without_legacy_python(env):
 
 
 def test_dual_root_migrate_stays_on_live_root(tmp_path, monkeypatch):
-    """Finding 2: empty preferred root must not uninstall the live second root."""
+    """Finding 2: live root sits in the resolver search path (~/.pyenv)."""
+    home = tmp_path / "home"
     preferred = tmp_path / "empty-root"
-    live = tmp_path / "live-root"
+    live = home / ".pyenv"
     _write_fake_pyenv(preferred)
     pyenv_live = _write_fake_pyenv(live)
     repo = _init_repo(tmp_path / "repo")
     sha_a = _sha(repo)
+    stable = tmp_path / "stable"
+    stable.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("ENGRAM_BRIDGE_APP_DIR", str(repo))
     monkeypatch.setenv("ENGRAM_BRIDGE_BASE_PYTHON", sys.executable)
     monkeypatch.setenv("ENGRAM_BRIDGE_PYTHON", sys.executable)
-    monkeypatch.setenv("STABLE_BIN_DIR", str(tmp_path / "stable"))
-    (tmp_path / "stable").mkdir()
+    monkeypatch.setenv("STABLE_BIN_DIR", str(stable))
     monkeypatch.setenv("PYENV_ROOT", str(live))
     monkeypatch.setenv("ENGRAM_BRIDGE_PYENV_BIN", str(pyenv_live))
-    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
     legacy = _make_legacy_venv(live)
     subprocess.run(
         [str(legacy / "bin" / "pip"), "install", "-e",
@@ -681,13 +691,12 @@ def test_dual_root_migrate_stays_on_live_root(tmp_path, monkeypatch):
     )
     br.install_dispatchers(str(live))
     for cmd in br.COMMANDS:
-        (tmp_path / "stable" / cmd).symlink_to(legacy / "bin" / cmd)
-    (tmp_path / "stable").chmod(0o555)
+        (stable / cmd).symlink_to(legacy / "bin" / cmd)
+    # READY only in preferred. Resolver still finds live via ~/.pyenv.
     monkeypatch.setenv("PYENV_ROOT", str(preferred))
     monkeypatch.setenv("ENGRAM_BRIDGE_PYENV_BIN", str(preferred / "bin" / "pyenv"))
-    # Staging A into the empty preferred root must not let migrate uninstall live.
     assert br.cmd_stage(sha_a, repo=str(repo)) == 0
-    with pytest.raises(br.BridgeError):
+    with pytest.raises(br.BridgeError, match="no READY manifest"):
         br.cmd_migrate(sha_a)
     proc = subprocess.run(
         [str(legacy / "bin" / "python"), "-I", "-c", "import engram_mcp; print(engram_mcp.__file__)"],
@@ -695,7 +704,15 @@ def test_dual_root_migrate_stays_on_live_root(tmp_path, monkeypatch):
     )
     assert proc.returncode == 0, proc.stderr
     assert "engram_mcp" in proc.stdout
-    (tmp_path / "stable").chmod(0o755)
+    assert not (live / "engram-bridge" / "current").exists()
+    monkeypatch.setenv("PYENV_ROOT", str(live))
+    monkeypatch.setenv("ENGRAM_BRIDGE_PYENV_BIN", str(pyenv_live))
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    monkeypatch.setenv("PYENV_ROOT", str(preferred))
+    monkeypatch.setenv("ENGRAM_BRIDGE_PYENV_BIN", str(preferred / "bin" / "pyenv"))
+    assert br.cmd_migrate(sha_a) == 0
+    assert br.selected_sha(str(live)) == sha_a
+    assert not (preferred / "engram-bridge" / "current").exists()
 
 
 def test_inspect_refuses_conflicting_import_and_direct_url(env):
@@ -850,9 +867,12 @@ def test_stage_retries_pyenv_alias_symlink(env):
 
 
 def test_bare_wrapper_from_clone_via_installer(env):
-    """Finding 5: bare installer from another clone goes through the wrapper."""
+    """Finding 4: bare installer from another clone with an active selector."""
     repo = env["repo"]
     sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_a) == 0
+    current_before = os.path.realpath(br.current_path(str(env["root"])))
     clone = env["tmp"] / "clone"
     subprocess.run(["git", "clone", str(repo), str(clone)], check=True, capture_output=True)
     shutil.copy(SCRIPTS / "bridge_release.py", clone / "scripts" / "bridge_release.py")
@@ -871,6 +891,8 @@ def test_bare_wrapper_from_clone_via_installer(env):
              "STABLE_BIN_DIR": str(env["stable"])},
     )
     assert proc.returncode == 0, proc.stderr
+    assert os.path.realpath(br.current_path(str(env["root"]))) == current_before
+    assert br.selected_sha(str(env["root"])) == sha_a
     venv = br.venv_dir(str(env["root"]), br.release_name(sha_a))
     out = subprocess.run(
         [str(Path(venv) / "bin" / "python"), "-I", "-c",
@@ -895,8 +917,10 @@ def test_corrupt_staged_venv_refuses_activate(env):
     assert br.selected_sha(str(env["root"])) == sha_a
 
 
-def test_live_parent_respawn_keeps_build(env):
-    """Finding 5: a live parent spawned against A stays A after a flip; fresh is B."""
+def test_live_parent_respawn_keeps_build(env, monkeypatch):
+    """Finding 4: production _watcher_command pins the parent's interpreter."""
+    import engram_mcp.server as srv
+
     repo = env["repo"]
     sha_a = _sha(repo)
     sha_b = _commit_b(repo)
@@ -905,36 +929,34 @@ def test_live_parent_respawn_keeps_build(env):
     assert br.cmd_activate(sha_a) == 0
     py_a = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_a))) / "bin" / "python")
     py_b = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_b))) / "bin" / "python")
-    parent = env["tmp"] / "parent.py"
-    parent.write_text(
-        "import json, subprocess, sys\n"
-        "from engram_mcp._build import SHA\n"
-        "p = subprocess.Popen(\n"
-        "    [sys.executable, '-I', '-m', 'engram_mcp.inbox_wait'],\n"
-        "    stdout=subprocess.PIPE, text=True,\n"
-        ")\n"
-        "out, _ = p.communicate(timeout=10)\n"
-        "print(json.dumps({'parent': SHA, 'child': out}))\n"
+    monkeypatch.setattr(srv, "_managed_bridge_build", lambda: True)
+    monkeypatch.setattr(srv.sys, "executable", py_a)
+    fifo = str(env["tmp"] / "wake.fifo")
+    cmd = srv._watcher_command(str(env["tmp"]), fifo)
+    assert cmd[0] == py_a
+    assert cmd[1] == "-I"
+    child = subprocess.run(
+        [cmd[0], cmd[1], "-m", "engram_mcp.inbox_wait", "--version"],
+        capture_output=True, text=True, check=True,
     )
-    first = subprocess.run(
-        [py_a, "-I", str(parent)], capture_output=True, text=True, check=True,
-    )
-    payload = json.loads(first.stdout)
-    assert payload["parent"] == sha_a
-    assert sha_a in payload["child"]
+    assert child.stdout.strip().splitlines()[-1] == sha_a
     assert br.cmd_activate(sha_b) == 0
+    cmd_still = srv._watcher_command(str(env["tmp"]), fifo)
+    assert cmd_still[0] == py_a
+    assert cmd_still[0] != py_b
     still = subprocess.run(
-        [py_a, "-I", str(parent)], capture_output=True, text=True, check=True,
+        [cmd_still[0], cmd_still[1], "-m", "engram_mcp.inbox_wait", "--version"],
+        capture_output=True, text=True, check=True,
     )
-    still_p = json.loads(still.stdout)
-    assert still_p["parent"] == sha_a
-    assert sha_a in still_p["child"]
+    assert still.stdout.strip().splitlines()[-1] == sha_a
+    monkeypatch.setattr(srv.sys, "executable", py_b)
+    cmd_b = srv._watcher_command(str(env["tmp"]), fifo)
+    assert cmd_b[0] == py_b
     fresh = subprocess.run(
-        [py_b, "-I", str(parent)], capture_output=True, text=True, check=True,
+        [cmd_b[0], cmd_b[1], "-m", "engram_mcp.inbox_wait", "--version"],
+        capture_output=True, text=True, check=True,
     )
-    fresh_p = json.loads(fresh.stdout)
-    assert fresh_p["parent"] == sha_b
-    assert sha_b in fresh_p["child"]
+    assert fresh.stdout.strip().splitlines()[-1] == sha_b
 
 
 def test_cursor_recipe_uses_dispatcher():
@@ -992,6 +1014,7 @@ def test_probe_starts_from_dispatcher_and_counts_failures(env):
     dispatcher.unlink()
     data2 = br.collect_probe(str(env["root"]))
     assert data2["failures"]["link"] >= 1
+    assert data2["links_ok"] is False
     assert data2["state"] != "READY"
 
 
@@ -1024,3 +1047,257 @@ def test_ready_requires_python_and_dispatchers(env):
     data = br.collect_probe(str(env["root"]))
     assert data["state"] == "READY"
     assert br.dispatchers_run(str(env["root"]), sha_a)
+
+
+def test_pyenv_alias_stable_link_uses_recorded_root(env):
+    """Finding 1: pyenv alias layout must not walk $0 to versions/<base>/envs."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    physical = env["root"] / "versions" / "3.12.16" / "envs" / "cc-memory-3.12"
+    subprocess.run(
+        [sys.executable, "-m", "venv", str(physical)],
+        check=True, capture_output=True,
+    )
+    alias = env["root"] / "versions" / "cc-memory-3.12"
+    if alias.exists() or alias.is_symlink():
+        if alias.is_symlink() or alias.is_file():
+            alias.unlink()
+        else:
+            shutil.rmtree(alias)
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(physical)
+    subprocess.run(
+        [str(physical / "bin" / "pip"), "install", "-e",
+         str(repo / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    br.install_dispatchers(str(env["root"]))
+    for cmd in br.COMMANDS:
+        dest = env["stable"] / cmd
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(physical / "bin" / cmd)
+    env["stable"].chmod(0o555)
+    try:
+        assert os.path.samefile(env["stable"] / "engram-mcp", alias / "bin" / "engram-mcp")
+        assert br.cmd_migrate(sha_a) == 0
+        probe_env = {**os.environ, "PYENV_ROOT": str(env["root"])}
+        direct = subprocess.run(
+            [str(alias / "bin" / "engram-mcp"), "--version"],
+            capture_output=True, text=True, env=probe_env,
+        )
+        assert direct.returncode == 0, direct.stderr
+        assert direct.stdout.strip().splitlines()[-1] == sha_a
+        stable = subprocess.run(
+            [str(env["stable"] / "engram-mcp"), "--version"],
+            capture_output=True, text=True, env=probe_env,
+        )
+        assert stable.returncode == 0, stable.stderr
+        assert stable.stdout.strip().splitlines()[-1] == sha_a
+        text = (env["stable"] / "engram-mcp").read_text()
+        assert f"root='{env['root']}'" in text or f"root='{os.path.abspath(env['root'])}'" in text
+    finally:
+        env["stable"].chmod(0o755)
+
+
+def test_migrate_sudo_denied_mismatched_links_exits_nonzero(env):
+    """Finding 1: sudo-denied mismatched stable links leave links/done unset."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    legacy = _make_legacy_venv(env["root"])
+    subprocess.run(
+        [str(legacy / "bin" / "pip"), "install", "-e",
+         str(repo / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    other = env["tmp"] / "other-bin"
+    other.mkdir()
+    for cmd in br.COMMANDS:
+        src = other / cmd
+        src.write_text("#!/bin/sh\nexit 0\n")
+        src.chmod(0o755)
+        dest = env["stable"] / cmd
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(src)
+    env["stable"].chmod(0o555)
+    try:
+        with pytest.raises(br.BridgeError, match="stable links"):
+            br.cmd_migrate(sha_a)
+        state = br.load_migrate_state(str(env["root"]))
+        assert "links" not in (state.get("done") or [])
+        assert "done" not in (state.get("done") or [])
+    finally:
+        env["stable"].chmod(0o755)
+
+
+def test_migrate_refuses_mapping_path_change_after_inspect(env):
+    """Finding 2: same SHA, different checkout after inspect must refuse uninstall."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    legacy = _make_legacy_venv(env["root"])
+    pip = str(legacy / "bin" / "pip")
+    python = str(legacy / "bin" / "python")
+    subprocess.run(
+        [pip, "install", "-e", str(repo / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    info = br.inspect_legacy(python, sha_a)
+    assert info.get("ok")
+    br.save_migrate_state(
+        str(env["root"]),
+        {
+            "sha": sha_a,
+            "python": python,
+            "mapping": br._mapping_checkpoint(info),
+            "done": ["inspect"],
+            "root": str(env["root"]),
+        },
+    )
+    clone = env["tmp"] / "other-checkout"
+    subprocess.run(["git", "clone", str(repo), str(clone)], check=True, capture_output=True)
+    subprocess.run(
+        [pip, "install", "-e", str(clone / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    with pytest.raises(br.BridgeError, match="mapping"):
+        br.cmd_migrate(sha_a)
+    still = subprocess.run(
+        [python, "-I", "-c", "import engram_mcp; print(engram_mcp.__file__)"],
+        capture_output=True, text=True,
+    )
+    assert still.returncode == 0
+    assert "engram_mcp" in still.stdout
+
+
+def test_migrate_retry_after_uninstall_started_accepts_absent(env):
+    """Finding 2: uninstall-started checkpoint makes a dangling retry resumable."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    legacy = _make_legacy_venv(env["root"])
+    pip = str(legacy / "bin" / "pip")
+    python = str(legacy / "bin" / "python")
+    subprocess.run(
+        [pip, "install", "-e", str(repo / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    info = br.inspect_legacy(python, sha_a)
+    br.save_migrate_state(
+        str(env["root"]),
+        {
+            "sha": sha_a,
+            "python": python,
+            "mapping": br._mapping_checkpoint(info),
+            "done": ["inspect", "activate", "uninstall-started"],
+            "root": str(env["root"]),
+        },
+    )
+    current = br.current_path(str(env["root"]))
+    os.makedirs(os.path.dirname(current), exist_ok=True)
+    os.symlink(br.venv_dir(str(env["root"]), br.release_name(sha_a)), current)
+    subprocess.run(
+        [python, "-I", "-m", "pip", "uninstall", "-y", "engram-mcp"],
+        check=True, capture_output=True,
+    )
+    assert br.cmd_migrate(sha_a) == 0
+    state = br.load_migrate_state(str(env["root"]))
+    assert "uninstall" in state["done"]
+    assert "done" in state["done"]
+
+
+def test_activate_refuses_missing_entrypoint_module(env):
+    """Finding 3: syntactically valid import of a missing module must not activate."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    sha_b = _commit_b(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_stage(sha_b, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_a) == 0
+    venv_b = Path(br.venv_dir(str(env["root"]), br.release_name(sha_b)))
+    python = venv_b / "bin" / "python"
+    ep = venv_b / "bin" / "engram-mcp"
+    ep.write_text(
+        f"#!{python}\nfrom engram_mcp.not_a_real_module import main\nmain()\n"
+    )
+    ep.chmod(0o755)
+    with pytest.raises(br.BridgeError):
+        br.cmd_activate(sha_b)
+    assert br.selected_sha(str(env["root"])) == sha_a
+
+
+def test_sigint_immediately_after_selector_replace_restores(env, monkeypatch):
+    """Finding 3: SIGINT right after os.replace must restore the previous selector."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    sha_b = _commit_b(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_stage(sha_b, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_a) == 0
+    real_replace = br.os.replace
+
+    def wrapped(src, dst, *a, **k):
+        result = real_replace(src, dst, *a, **k)
+        dst_s = str(dst)
+        src_s = str(src)
+        if dst_s.endswith("current") and ".restore." not in src_s:
+            os.kill(os.getpid(), signal.SIGINT)
+        return result
+
+    monkeypatch.setattr(br.os, "replace", wrapped)
+    with pytest.raises(KeyboardInterrupt):
+        br.cmd_activate(sha_b)
+    assert br.selected_sha(str(env["root"])) == sha_a
+
+
+def test_probe_stable_launcher_chooses_root(tmp_path, monkeypatch):
+    """Fleet PIN: stable launchers choose the probe root when PYENV_ROOT is unset."""
+    live = tmp_path / "live-root"
+    other = tmp_path / "other-root"
+    _write_fake_pyenv(live)
+    _write_fake_pyenv(other)
+    repo = _init_repo(tmp_path / "repo")
+    sha_a = _sha(repo)
+    stable = tmp_path / "stable"
+    stable.mkdir()
+    monkeypatch.setenv("ENGRAM_BRIDGE_APP_DIR", str(repo))
+    monkeypatch.setenv("ENGRAM_BRIDGE_BASE_PYTHON", sys.executable)
+    monkeypatch.setenv("ENGRAM_BRIDGE_PYTHON", sys.executable)
+    monkeypatch.setenv("STABLE_BIN_DIR", str(stable))
+    monkeypatch.setenv("PYENV_ROOT", str(live))
+    monkeypatch.setenv("ENGRAM_BRIDGE_PYENV_BIN", str(live / "bin" / "pyenv"))
+    _make_legacy_venv(live)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_a) == 0
+    monkeypatch.delenv("PYENV_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    data = br.collect_probe()
+    assert os.path.realpath(data["host_root"]) == os.path.realpath(live)
+    assert data["stamp"] == sha_a
+
+
+def test_versions_ssh_timeout_is_unreachable(env, tmp_path, monkeypatch):
+    """Fleet PIN: overall SSH subprocess timeout is enforced."""
+    ssh = tmp_path / "slow-ssh"
+    ssh.write_text("#!/bin/bash\nsleep 30\n")
+    ssh.chmod(0o755)
+    inventory = tmp_path / "inv"
+    inventory.write_text("slow-box slow-host\n")
+    monkeypatch.setenv("ENGRAM_BRIDGE_PROBE_TIMEOUT", "1")
+    proc = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "bridge_release.py"),
+            "--versions", str(inventory), "--ssh", str(ssh), "--batch", "1",
+        ],
+        capture_output=True, text=True,
+        env={**os.environ, "PYENV_ROOT": str(env["root"]),
+             "ENGRAM_BRIDGE_APP_DIR": str(env["repo"]),
+             "ENGRAM_BRIDGE_PYENV_BIN": str(env["pyenv"]),
+             "ENGRAM_BRIDGE_BASE_PYTHON": sys.executable,
+             "ENGRAM_BRIDGE_PROBE_TIMEOUT": "1"},
+    )
+    assert proc.returncode != 0
+    assert "UNREACHABLE" in proc.stdout or "timeout" in (proc.stdout + proc.stderr).lower()

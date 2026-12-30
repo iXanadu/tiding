@@ -3890,6 +3890,9 @@ def main():
     # harness spawned, and this is the one moment that is unambiguous. The
     # watcher cannot work this out for itself — its own parent is a shell
     # wrapper in a different process group from the session.
+    from engram_mcp import maybe_print_build_stamp
+
+    maybe_print_build_stamp()
     record_session_process()
     asyncio.run(_amain())
 
