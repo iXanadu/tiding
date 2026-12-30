@@ -3,6 +3,7 @@ import email.utils
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
 from collections.abc import Callable
@@ -67,6 +68,35 @@ _STANDBY_URL_WARNING = (
     "or HTTP with a loopback, 100.64.0.0/10, or .ts.net host."
 )
 _UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
+
+# Held-wait classification only (not generic _request). 502/503/504/524
+# are gateway cuts; 404/405 keep the pre-slice-1 / standby fallback.
+TRANSIENT_GATEWAY_STATUSES = frozenset({502, 503, 504, 524})
+_HELD_WAIT_LEGACY_STATUSES = frozenset({404, 405})
+_HELD_WAIT_CUT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+    httpx.ProxyError,
+    httpx.DecodingError,
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+)
+
+
+def is_transient_held_wait_failure(exc: Exception) -> bool:
+    """True when a held /memory/inbox/wait should fall back, not escape.
+
+    HTTPStatusError (including a late in-band status decoded from a 200
+    body): 502/503/504/524 are cuts; 404/405 are legacy fallback; 401/403
+    are auth; everything else surfaces. With no error status, only the
+    transport/decode types above count — no text matching, no blanket
+    ValueError, no cancellation or displacement.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (
+            TRANSIENT_GATEWAY_STATUSES | _HELD_WAIT_LEGACY_STATUSES)
+    return isinstance(exc, _HELD_WAIT_CUT_ERRORS)
 
 
 def _allowed_standby_url(value: str) -> bool:
@@ -550,32 +580,35 @@ class MemoryClient:
         http_timeout = httpx.Timeout(timeout_seconds + 30.0, connect=10.0)
         if watch_nonce:
             payload["watch_nonce"] = watch_nonce
-        if watch_nonce and watch_renewed is not None:
-            path = "/memory/inbox/wait"
-            async with self._client.stream(
-                "POST", path, json=payload, timeout=http_timeout,
-                headers={"X-Watch-Ack": "early"},
-            ) as response:
-                if response.is_success and response.headers.get("X-Watch-Status") == "renewed":
+        # Stream every wait so the status is visible before any body. On a
+        # non-success status, raise_for_status before reading — a truncated
+        # 403 or 500 still classifies by status. Unclaimed waits stay off
+        # the early-ack path (no X-Watch-Ack); claimed waits keep it.
+        early_ack = bool(watch_nonce and watch_renewed is not None)
+        path = "/memory/inbox/wait"
+        headers = {"X-Watch-Ack": "early"} if early_ack else None
+        async with self._client.stream(
+            "POST", path, json=payload, timeout=http_timeout,
+            headers=headers,
+        ) as response:
+            if not response.is_success:
+                _record_primary_response(response, path)
+                response.raise_for_status()
+            if response.headers.get("X-Watch-Status") == "renewed":
+                if watch_renewed is not None:
                     watch_renewed()
-                    content = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        # Only leading newlines acknowledge refreshes. HTTP chunks
-                        # may combine several of them with the final JSON.
-                        if not content and chunk.startswith(b"\n"):
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    # Only leading newlines acknowledge refreshes. HTTP chunks
+                    # may combine several of them with the final JSON.
+                    if not content and chunk.startswith(b"\n"):
+                        if watch_renewed is not None:
                             watch_renewed()
-                            chunk = chunk.lstrip(b"\n")
-                        content.extend(chunk)
-                    return _decode_response(response, primary_path=path, content=content)
-                await response.aread()
-                return _decode_response(response, primary_path=path)
-        return await self._request(
-            "POST",
-            "/memory/inbox/wait",
-            json=payload,
-            timeout=http_timeout,
-            retry_read=False,
-        )
+                        chunk = chunk.lstrip(b"\n")
+                    content.extend(chunk)
+                return _decode_response(response, primary_path=path, content=content)
+            await response.aread()
+            return _decode_response(response, primary_path=path)
 
     async def wake_poll(
         self,
@@ -894,18 +927,22 @@ class MemoryClient:
         project_dir: str | None = None,
         newest_first: bool = False,
         include_resolved: bool = False,
+        since: str | None = None,
     ) -> dict:
+        body: dict = {
+            "listen_set": listen_set,
+            "reader_identity": reader_identity,
+            "unread_only": unread_only,
+            "limit": limit,
+            "newest_first": newest_first,
+            "include_resolved": include_resolved,
+        }
+        if since:
+            body["since"] = since
         return await self._request(
             "POST",
             "/memory/inbox",
-            json={
-                "listen_set": listen_set,
-                "reader_identity": reader_identity,
-                "unread_only": unread_only,
-                "limit": limit,
-                "newest_first": newest_first,
-                "include_resolved": include_resolved,
-            },
+            json=body,
             headers=self._provenance_headers(project_dir),
         )
 

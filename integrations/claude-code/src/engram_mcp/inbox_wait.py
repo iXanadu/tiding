@@ -29,6 +29,7 @@ import datetime as _dt
 import ipaddress
 import os
 import json
+import random
 import re
 import stat
 import shlex
@@ -41,7 +42,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from engram_mcp.client import MemoryClient
+from engram_mcp.client import MemoryClient, is_transient_held_wait_failure
 from engram_mcp.config import settings
 from engram_mcp.session_token import watcher_token_source
 from engram_mcp.fence import _defang, _fence_body, _owner_badge
@@ -133,6 +134,10 @@ def _auth_error_code(e: Exception) -> int | None:
 
 # InboxWaitRequest.timeout_seconds is capped at 300 server-side.
 HELD_WAIT_TIMEOUT_SECONDS = 300.0
+# Heuristic 5 s margin under an ASSUMED 60 s idle budget. No deployed
+# minimum has been measured. Claimed (early-ack) waits keep the 300 s cap.
+# Always clip the hold to the remaining monotonic deadline.
+PLAIN_HELD_WAIT_MAX_SECONDS = 55.0
 # Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
 WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
 WATCH_READER_BEAT_SECONDS = 60.0  # inside the server's 150s reader freshness window
@@ -143,12 +148,29 @@ WATCHER_PRESENCE_EVERY_SECONDS = 100.0
 
 
 def _wait_fallback_error(e: Exception) -> bool:
-    """Pre-slice-1 / standby / transport-timeout: use today's poll this cycle."""
-    if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 405):
-        return True
-    if isinstance(e, httpx.TimeoutException):
-        return True
-    return False
+    """Held wait failed transiently: short-poll this cycle, then re-hold."""
+    return is_transient_held_wait_failure(e)
+
+
+def _legacy_held_wait_error(e: Exception) -> bool:
+    """404/405: old server without held wait. Base cadence, not a degraded cycle."""
+    return isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 405)
+
+
+def _degraded_backoff_seconds(poll_interval: float, n: int) -> float:
+    """Paced sleep from the second consecutive degraded cycle (n >= 1).
+
+    backoff_d = min(60, base * 2**min(n, 4)) with base = clamp(poll_interval, 5, 45).
+    d_eff = min(backoff_d, max(poll_interval, 4)): never slower than the base
+    cadence; the 4 s floor applies when poll_interval is below that. Sleep
+    uniform(0.8 * d_eff, d_eff), so sleeps can go down to 3.2 s. n == 0 does
+    not sleep (isolated failure re-holds immediately).
+    """
+    interval = float(poll_interval)
+    base = min(45.0, max(5.0, interval))
+    backoff_d = min(60.0, base * (2 ** min(max(int(n), 0), 4)))
+    d_eff = min(backoff_d, max(interval, 4.0))
+    return random.uniform(0.8 * d_eff, d_eff)
 
 
 def _parse_ts(value: str | None) -> _dt.datetime | None:
@@ -192,24 +214,30 @@ def _wait_cursor(result: dict | None) -> str | None:
     return best
 
 
-async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set) -> list:
-    """One-shot wake fetch (fallback / non-follow). Auth errors propagate."""
+async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
+                           since: str | None = None) -> tuple[list, bool]:
+    """One-shot wake fetch (fallback / non-follow). Auth errors propagate.
+
+    Returns ``(wakes, completed)``. Does not emit: the caller stamps
+    completion when both fallback RPCs have returned, then emits. A
+    swallowed transport error is not completed for the final-poll rule:
+    both inbox list and wake/poll must return. Does not record ids in
+    ``seen``; the caller marks each wake seen after its emit succeeds.
+    """
     try:
         wresp = await client.wake_poll(
-            listen_set=listen_set, reader_identity=reader_identity)
+            listen_set=listen_set, reader_identity=reader_identity, since=since)
     except Exception as we:
         if _auth_error_code(we):
             raise
-        return []
+        return [], False
     wakes = []
     for w in (wresp.get("wakes") or []):
         wid = w.get("id")
         if not wid or wid in seen:
             continue
-        seen.add(wid)
-        await _emit_wake(w, client=client)
         wakes.append(w)
-    return wakes
+    return wakes, True
 
 
 async def _ingest_wait_payload(
@@ -338,13 +366,59 @@ async def _held_wait_interruptible(
     return {"status": "timeout", "messages": [], "wakes": []}
 
 
+async def _fallback_poll_and_emit(
+    client, listen_set, reader_identity, seen, since, *, claim_state,
+):
+    """One fallback poll: beat if holding, list + wake_poll, stamp, emit.
+
+    Returns ``(fresh, wakes, completed_at)``. ``completed_at`` is the
+    monotonic time both the inbox list and wake/poll returned, or None —
+    taken before any mail or wake emit.
+    """
+    if claim_state is not None and claim_state.held:
+        await _check_watch_beat(client, claim_state)
+    fresh = await _poll(
+        client, listen_set, reader_identity, seen, since=since)
+    # Wake poll stays at base (no since): the server honours since, and a
+    # hold that started at server-now would drop still-unexpired wakes
+    # stamped just before it. `seen` already dedupes. Inbox list keeps since
+    # (base ignores it).
+    wakes, wake_ok = await _wake_poll_cycle(
+        client, listen_set, reader_identity, seen)
+    # G4: "completed" is both RPCs returning, stamped here — before ANY emit.
+    completed_at = time.monotonic() if wake_ok else None
+    for w in wakes:
+        wid = w.get("id")
+        if not wid or wid in seen:
+            continue
+        await _emit_wake(w, client=client)
+        seen.add(wid)
+    for m in fresh:
+        await _emit(m, client=client)
+        if claim_state is not None:
+            claim_state.record_delivery(m, reader_identity)
+    return fresh, wakes, completed_at
+
+
 async def _fetch_cycle(
     client, listen_set, reader_identity, seen, since, *,
     follow, deadline, poll_interval, claim_state, project_dir, watched,
 ):
-    """Follow: one held wait. Else (or on 404/405/timeout): list + wake_poll."""
+    """Follow: one held wait. Else (or on any non-fatal held-wait failure): list + wake_poll.
+
+    Returns ``(fresh, wakes, wait_result, used_fallback, fallback_completed_at,
+    degraded)``. ``fallback_completed_at`` is the monotonic stamp when BOTH
+    the inbox list and wake/poll returned — a failed, bypassed, or swallowed
+    wake/poll is not completed for the final-poll rule, and emission after
+    the RPCs does not move the stamp. ``degraded`` is True for cuts and
+    surfaced errors; 404/405 legacy fallback is not degraded.
+    """
     if follow:
-        hold = HELD_WAIT_TIMEOUT_SECONDS
+        # Claimed waits keep the 300 s cap (early-ack bytes during the hold).
+        # Unclaimed waits stay on the 55 s heuristic. Always clip to deadline.
+        streamed = claim_state is not None and claim_state.held
+        hold = HELD_WAIT_TIMEOUT_SECONDS if streamed else min(
+            HELD_WAIT_TIMEOUT_SECONDS, PLAIN_HELD_WAIT_MAX_SECONDS)
         if deadline is not None:
             hold = min(hold, max(0.05, deadline - time.monotonic()))
         try:
@@ -356,23 +430,45 @@ async def _fetch_cycle(
         except WatchDisplaced:
             raise
         except Exception as e:
-            if _auth_error_code(e) or not _wait_fallback_error(e):
+            # Auth and displacement exit; every other non-fatal held-wait
+            # failure (classified cut OR surfaced 500) polls once. Legacy
+            # 404/405 keeps base cadence; everything else is degraded.
+            if _auth_error_code(e):
                 raise
-            print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
-                  file=sys.stderr, flush=True)
-            if claim_state is not None and claim_state.held:
-                await _check_watch_beat(client, claim_state)
-            fresh = await _poll(client, listen_set, reader_identity, seen)
-            wakes = await _wake_poll_cycle(
-                client, listen_set, reader_identity, seen)
-            return fresh, wakes, None, True
+            legacy = _legacy_held_wait_error(e)
+            if _wait_fallback_error(e):
+                print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
+                      file=sys.stderr, flush=True)
+            else:
+                print(f"inbox-wait: poll error ({e}); retrying",
+                      file=sys.stderr, flush=True)
+            try:
+                fresh, wakes, completed_at = await _fallback_poll_and_emit(
+                    client, listen_set, reader_identity, seen, since,
+                    claim_state=claim_state)
+                return fresh, wakes, None, True, completed_at, not legacy
+            except WatchDisplaced:
+                raise
+            except Exception as fe:
+                if _auth_error_code(fe):
+                    raise
+                print(f"inbox-wait: fallback poll failed ({fe}); degraded cycle",
+                      file=sys.stderr, flush=True)
+                return [], [], None, True, None, True
         fresh, wakes = await _ingest_wait_payload(
             result or {}, seen, reader_identity, client=client)
-        return fresh, wakes, result, False
+        return fresh, wakes, result, False, None, False
 
-    fresh = await _poll(client, listen_set, reader_identity, seen)
-    wakes = await _wake_poll_cycle(client, listen_set, reader_identity, seen)
-    return fresh, wakes, None, False
+    fresh = await _poll(client, listen_set, reader_identity, seen, since=since)
+    wakes, _completed = await _wake_poll_cycle(
+        client, listen_set, reader_identity, seen, since=since)
+    for w in wakes:
+        wid = w.get("id")
+        if not wid or wid in seen:
+            continue
+        await _emit_wake(w, client=client)
+        seen.add(wid)
+    return fresh, wakes, None, False, None, False
 
 
 # Tailscale's CGNAT range: the private overlay the warning itself recommends.
@@ -1375,7 +1471,8 @@ def _own_addresses(reader_identity: str | None) -> set:
     return {a for a in own if a}
 
 
-async def _poll(client, listen_set, reader_identity, seen: set) -> list:
+async def _poll(client, listen_set, reader_identity, seen: set,
+                since: str | None = None) -> list:
     """Return new (unseen) messages, recording their ids in ``seen``.
 
     Self-echo guard: a session listens on the same loose name it SENDS to (e.g.
@@ -1397,6 +1494,7 @@ async def _poll(client, listen_set, reader_identity, seen: set) -> list:
         unread_only=True,
         limit=50,
         newest_first=True,
+        since=since,
     )
     if result.get("status") != "ok":
         raise RuntimeError(f"inbox status={result.get('status')!r}")
@@ -2337,6 +2435,18 @@ async def _run(args) -> int:
         deadline = (time.monotonic() + args.timeout) if args.timeout else None
         since = None  # first wait: server defaults to its own now (not our clock)
         last_watcher_presence = 0.0
+        last_fallback_at = None
+        degraded_n = 0
+
+        async def _after_displaced() -> int | None:
+            if _orphaned():
+                return EXIT_DISPLACED
+            if claim_state is not None:
+                claim_state.drop_hold()
+                return await claim_state.acquire(
+                    client, args.project_dir or "", listen_set)
+            return EXIT_DISPLACED
+
         while True:
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
             # by our sibling bridge reaches us WITHOUT a restart.
@@ -2436,27 +2546,23 @@ async def _run(args) -> int:
                     or claim_state.fetched_through != claim_state.reported_through
                 ):
                     await _check_watch_beat(client, claim_state)
-                fresh, wakes, wait_result, used_fallback = await _fetch_cycle(
-                    client, listen_set, reader_identity, seen, since,
-                    follow=bool(args.follow), deadline=deadline,
-                    poll_interval=args.poll_interval,
-                    claim_state=claim_state,
-                    project_dir=args.project_dir or None,
-                    watched=watched,
+                fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
+                    await _fetch_cycle(
+                        client, listen_set, reader_identity, seen, since,
+                        follow=bool(args.follow), deadline=deadline,
+                        poll_interval=args.poll_interval,
+                        claim_state=claim_state,
+                        project_dir=args.project_dir or None,
+                        watched=watched,
+                    )
                 )
             except WatchDisplacedOnDetach:
                 raise
             except WatchDisplaced:
-                if _orphaned():
-                    return EXIT_DISPLACED
-                if claim_state is not None:
-                    claim_state.drop_hold()
-                    code = await claim_state.acquire(
-                        client, args.project_dir or "", listen_set)
-                    if code is not None:
-                        return code
-                    continue
-                return EXIT_DISPLACED
+                code = await _after_displaced()
+                if code is not None:
+                    return code
+                continue
             except Exception as e:
                 # AUTH rejection is not transient: retry-forever here means the
                 # server refuses this watcher on every poll while the session
@@ -2472,17 +2578,28 @@ async def _run(args) -> int:
                     )
                     return EXIT_AUTH_FAILED
                 # transient server blip (e.g. hosta restart) must not kill a
-                # long-lived --follow watcher; log and keep polling.
+                # long-lived --follow watcher; log and keep polling. This path
+                # did not poll — do not record a completed fallback.
                 print(f"inbox-wait: poll error ({e}); retrying", file=sys.stderr, flush=True)
-                fresh, wakes, wait_result, used_fallback = [], [], None, False
+                fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
+                    [], [], None, True, None, True)
 
-            nxt = _wait_cursor(wait_result)
-            if nxt:
-                since = nxt
-            for m in fresh:
-                await _emit(m, client=client)
-                if claim_state is not None:
-                    claim_state.record_delivery(m, reader_identity)
+            if used_fallback:
+                # Cuts keep the published since frozen. Fallback emits go
+                # through `seen` so a recovered hold cannot double-wake.
+                # Stamp is the RPC-return time from _fetch_cycle, not now
+                # (a slow emit crossing the deadline must not skip G4).
+                if fallback_completed is not None:
+                    last_fallback_at = fallback_completed
+            else:
+                nxt = _wait_cursor(wait_result)
+                if nxt:
+                    since = nxt
+                degraded_n = 0
+                for m in fresh:
+                    await _emit(m, client=client)
+                    if claim_state is not None:
+                        claim_state.record_delivery(m, reader_identity)
             if (args.follow and not used_fallback
                     and (wait_result or {}).get("status") == "ok"
                     and not fresh and not wakes):
@@ -2491,9 +2608,12 @@ async def _run(args) -> int:
                 await _sleep_unless_orphaned(1.0)
             if (fresh or wakes) and not args.follow:
                 return 0  # one-shot: exit on first new mail OR wake
-            if deadline is not None and time.monotonic() >= deadline:
+            if (deadline is not None and time.monotonic() >= deadline
+                    and not (args.follow and used_fallback)):
                 # WATCH-2: an expired deadline ends coverage while the session
                 # lives — that must never be silent (it was: bare `return 0`).
+                # A degraded cycle falls through to the paced-sleep block so a
+                # failed or bypassed fallback poll still gets the final attempt.
                 _dying_gasp(
                     f"--timeout {args.timeout:.0f}s reached with the watched "
                     f"session still alive"
@@ -2524,9 +2644,67 @@ async def _run(args) -> int:
                     return 0
             else:
                 gone_seen = 0
-            # Held wait already slept. Fallback (instant list) still needs the
-            # poll interval so a pre-slice-1 server is not hammered.
-            if used_fallback or not args.follow:
+            # Legacy 404/405: poll then sleep poll_interval (base cadence).
+            # Degraded: first failed cycle (n == 0) re-holds immediately;
+            # from n >= 1, sleep d_eff. Healthy holds already waited.
+            if args.follow and used_fallback:
+                if degraded:
+                    if degraded_n >= 1:
+                        delay = _degraded_backoff_seconds(
+                            args.poll_interval, degraded_n)
+                        if deadline is not None:
+                            delay = min(
+                                delay, max(0.0, deadline - time.monotonic()))
+                        if delay:
+                            await _sleep_unless_orphaned(delay)
+                    degraded_n += 1
+                else:
+                    delay = float(args.poll_interval)
+                    if deadline is not None:
+                        delay = min(
+                            delay, max(0.0, deadline - time.monotonic()))
+                    if delay:
+                        await _sleep_unless_orphaned(delay)
+                if deadline is not None and time.monotonic() >= deadline:
+                    # One last fallback poll unless a completed poll's RPC
+                    # return was already at or after the deadline. A
+                    # DISPLACED verdict on this beat is never a deadline
+                    # exit (rc=0).
+                    if last_fallback_at is None or last_fallback_at < deadline:
+                        try:
+                            await _fallback_poll_and_emit(
+                                client, listen_set, reader_identity, seen,
+                                since, claim_state=claim_state)
+                        except WatchDisplacedOnDetach:
+                            raise
+                        except WatchDisplaced:
+                            code = await _after_displaced()
+                            if code is not None:
+                                return code
+                            return EXIT_DISPLACED
+                        except Exception as fe:
+                            if _auth_error_code(fe):
+                                print(_AUTH_FAIL_MSG.format(
+                                    code=_auth_error_code(fe)),
+                                    file=sys.stderr, flush=True)
+                                _dying_gasp(
+                                    f"server rejected credentials "
+                                    f"({_auth_error_code(fe)}) — fix the "
+                                    f"token in ~/.config/engram/identity, "
+                                    f"then re-arm"
+                                )
+                                return EXIT_AUTH_FAILED
+                            print(
+                                f"inbox-wait: fallback poll failed ({fe}); "
+                                f"degraded cycle",
+                                file=sys.stderr, flush=True,
+                            )
+                    _dying_gasp(
+                        f"--timeout {args.timeout:.0f}s reached with the watched "
+                        f"session still alive"
+                    )
+                    return 0
+            elif not args.follow:
                 await _sleep_unless_orphaned(args.poll_interval)
     except WatchDisplacedOnDetach:
         return EXIT_DISPLACED

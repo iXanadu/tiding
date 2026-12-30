@@ -680,17 +680,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   counts.
   · Status: OPEN · Root: encoder change leaves old long vectors · Found: SLOW-WRITE-DUMP-1 design
 
-- **WATCH-GATEWAY-CUT-1** *(measured 2026-12-28)* DEGRADING. Behind a
-  proxy, a held wait that the proxy cuts (a 504 or 524 before headers, or a
-  stream truncated mid-hold) raises out of the watcher's held path instead
-  of falling back to short polls. In a simulated loop, four held attempts in
-  a row failed with no fallback poll. A plain held wait sends no bytes until
-  it returns, so an idle-timeout proxy cuts it. Fix: treat transient gateway
-  statuses and truncated streams as fallback with cursor continuity; bound
-  plain waits below the shortest verified idle budget; prefer the streamed
-  wait behind proxies. Check against PERF-POLL-1 slice 4, which changes this
-  path. · Status: OPEN · Root: watcher held-wait error handling · Found: front-door measurement
-
 - **RENAME-PROJECT-ROWS-1** *(measured 2026-12-28)* BLOCKING for one
   agent. An audited principal rename moved inbox, seat and other rows but
   left that principal's `scope=project` rows under the OLD name as user_id.
@@ -702,6 +691,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   rename path move project-scope rows too, with a test. The repair runs on
   prod only with admin's go.
   · Status: OPEN · Root: principal rename · Found: affected agent report
+
+- **WATCH-CUT-DELIVERY-1**: after a cut held wait, a fallback poll returns
+  the newest 50. With more than 50 messages across the cut, one can be
+  skipped and gets no wake; unclaimed waits have no early-ack stream, so
+  an idle proxy can keep cutting them. Fix needs a server forward-window
+  inbox mode and a stream opt-in.
+  · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
+
+- **WATCH-EXIT-EDGES-1**: watcher exit paths outside the cut fallback: a 403 on the final watch beat is read as unknown and exits 0 instead of the auth code; displacement re-claim retry can sleep past the deadline; a healthy all-filtered hold sleeps 1 s before the deadline check. · Status: OPEN · Root: inbox_wait beat/reclaim/follow loop · Found: WATCH-GATEWAY-CUT-1 review
 
 - **WATCHER-EXIT-NO-DEATH-MARK-1** *(measured 2026-12-28)* DEGRADING, and it
   gates ROLE-SUCCESSOR-MAIL-1. When the bridge and the session die together
