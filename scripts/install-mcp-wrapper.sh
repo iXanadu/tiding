@@ -88,99 +88,12 @@ fi
 # reading a grok session's stream) and the acceptance harness — agents never
 # launch it themselves; the bridge spawns the watcher (watch-claim v2).
 # Best-effort: a failed symlink degrades to the venv path, never the install.
+# Create + summarize in one helper so the closing text is decided with
+# os.lstat / samefile, not shell path strings.
 STABLE_BIN_DIR="${STABLE_BIN_DIR:-/usr/local/bin}"
-VENV_BIN_DIR="$(dirname "$VENV_PY")"
-
-# Console scripts must be executable regular files. Directories are -x, so
-# -x alone would treat a directory as an installed command.
-_is_exec_regular_file() {
-    [ -f "$1" ] && [ -x "$1" ]
-}
-
-# Fully resolve a path (os.path.realpath via the venv interpreter already
-# resolved and verified above). macOS readlink has no -f on older systems,
-# and PATH may have no python3 at all.
-_realpath() {
-    "$VENV_PY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
-}
-
-# A stable-bin entry counts only when it is a symlink whose fully resolved
-# target exists, is an executable regular file, and equals the fully
-# resolved venv script.
-_stable_link_ok() {
-    local dest="$1" src="$2"
-    local resolved_dest resolved_src
-    [ -L "$dest" ] || return 1
-    _is_exec_regular_file "$src" || return 1
-    resolved_dest="$(_realpath "$dest")" || return 1
-    resolved_src="$(_realpath "$src")" || return 1
-    _is_exec_regular_file "$resolved_dest" || return 1
-    [ "$resolved_dest" = "$resolved_src" ]
-}
-
-# Occupied by anything other than a symlink: ln -sf into a directory
-# creates dest/cmd inside it and still exits 0.
-_dest_blocker_kind() {
-    local dest="$1"
-    if [ -L "$dest" ] || [ ! -e "$dest" ]; then
-        return 1
-    fi
-    if [ -d "$dest" ]; then
-        echo "directory"
-    elif [ -f "$dest" ]; then
-        echo "regular file"
-    else
-        echo "entry"
-    fi
-}
-
-for cmd in engram-mcp engram-inbox-wait engram-doctor; do
-    src="$VENV_BIN_DIR/$cmd"
-    dest="$STABLE_BIN_DIR/$cmd"
-    if ! _is_exec_regular_file "$src"; then
-        echo "WARNING: $cmd not found in venv — skipping symlink"
-        continue
-    fi
-    if _dest_blocker_kind "$dest" >/dev/null; then
-        continue
-    fi
-    if [ -w "$STABLE_BIN_DIR" ]; then
-        ln -sf "$src" "$dest" && echo "Symlink: $dest -> $src"
-    elif sudo -n true 2>/dev/null || [ -t 0 ]; then
-        sudo -n ln -sf "$src" "$dest" && echo "Symlink: $dest -> $src" || \
-            echo "WARNING: could not symlink $dest (continuing — venv path still works)"
-    else
-        echo "WARNING: $STABLE_BIN_DIR not writable and no sudo — skipping $cmd symlink"
-    fi
-done
-
-echo ""
-echo "=== Done ==="
-linked=""
-for cmd in engram-mcp engram-inbox-wait engram-doctor; do
-    src="$VENV_BIN_DIR/$cmd"
-    dest="$STABLE_BIN_DIR/$cmd"
-    if _stable_link_ok "$dest" "$src"; then
-        linked="${linked:+$linked }$dest"
-    elif ! _is_exec_regular_file "$src"; then
-        echo "$cmd isn't installed in the venv"
-    else
-        echo "Run $cmd from: $(printf %q "$src")"
-        kind="$(_dest_blocker_kind "$dest" || true)"
-        if [ -n "$kind" ]; then
-            echo "  blocked by an existing $kind"
-        elif [ -w "$STABLE_BIN_DIR" ]; then
-            echo "  ln -sf $(printf %q "$src") $(printf %q "$dest")"
-        else
-            echo "  # needs an administrator"
-            echo "  sudo ln -sf $(printf %q "$src") $(printf %q "$dest")"
-        fi
-    fi
-done
-if [ -n "$linked" ]; then
-    echo "Stable commands: $linked"
-else
-    echo "Stable commands: (none on disk)"
+LINK_HELPER="$MCP_PKG/src/engram_mcp/stable_links.py"
+if [ ! -f "$LINK_HELPER" ]; then
+    echo "ERROR: $LINK_HELPER not found"
+    exit 1
 fi
-echo "New Claude Code sessions will pick up the updated wrapper automatically"
-echo "(the MCP bridge is spawned per-session; no restart needed)."
+"$VENV_PY" "$LINK_HELPER" --venv-python "$VENV_PY" --stable-bin-dir "$STABLE_BIN_DIR"
