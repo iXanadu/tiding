@@ -382,8 +382,12 @@ async def _fetch_cycle(
             try:
                 fresh = await _poll(
                     client, listen_set, reader_identity, seen, since=since)
+                # Wake poll stays at base (no since): the server honours
+                # since, and a hold that started at server-now would drop
+                # still-unexpired wakes stamped just before it. `seen`
+                # already dedupes. Inbox list keeps since (base ignores it).
                 wakes = await _wake_poll_cycle(
-                    client, listen_set, reader_identity, seen, since=since)
+                    client, listen_set, reader_identity, seen)
                 return fresh, wakes, None, True
             except WatchDisplaced:
                 raise

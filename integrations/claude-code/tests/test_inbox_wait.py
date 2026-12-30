@@ -1112,10 +1112,69 @@ async def test_follow_pace_resets_after_healthy_timeout(respx_mock, monkeypatch)
 
 
 @respx.mock(base_url="http://localhost:8920")
-async def test_fallback_sends_held_since_and_dedupes_across_cuts(
+async def test_fallback_wake_poll_recovers_pre_hold_ephemeral_wake(
         respx_mock, capsys):
-    cursor = "2026-12-28T12:00:00Z"
+    """Wake stamped just before the first hold: base recovered it; since
+    on wake_poll would drop it (server honours since). Emit exactly once."""
+    cursor = "2026-12-30T00:00:10Z"
+    wake = {
+        "id": "wake/pre-hold",
+        "at": "2026-12-30T00:00:09.500Z",
+        "from": "peer@elsewhere",
+        "note": "ping",
+    }
     waits = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        if waits["n"] == 1:
+            return httpx.Response(200, json={
+                "status": "timeout", "messages": [], "wakes": [],
+                "cursor": cursor, "waited_seconds": 0.01,
+            })
+        raise httpx.ReadTimeout("timed out")
+
+    def inbox_responder(request):
+        payload = json.loads(request.content)
+        assert payload.get("since") == cursor
+        return httpx.Response(200, json={"status": "ok", "messages": []})
+
+    def wake_responder(request):
+        payload = json.loads(request.content)
+        assert "since" not in payload
+        return httpx.Response(200, json={"wakes": [wake]})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.4,
+                          poll_interval=0.0))
+    assert rc == 0
+    assert waits["n"] >= 2
+    ids = []
+    for line in capsys.readouterr().out.strip().splitlines():
+        obj = json.loads(line)
+        if obj.get("id"):
+            ids.append(obj["id"])
+    assert ids.count("wake/pre-hold") == 1
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_fallback_sends_held_since_and_dedupes_across_cuts(
+        respx_mock, capsys, monkeypatch):
+    clock = _FakeClock()
+    _install_fake_clock(monkeypatch, clock, jitter="low")
+    cursor = "2026-12-28T12:00:00Z"
+    wake = {
+        "id": "wake/ephemeral",
+        "at": "2026-12-28T11:59:59.500Z",
+        "from": "peer@elsewhere",
+        "note": "ping",
+    }
+    waits = {"n": 0}
+    inbox_sinces = []
+    wake_sinces = []
 
     def wait_responder(request):
         waits["n"] += 1
@@ -1125,38 +1184,48 @@ async def test_fallback_sends_held_since_and_dedupes_across_cuts(
                 "status": "timeout", "messages": [], "wakes": [],
                 "cursor": cursor, "waited_seconds": 0.01,
             })
-        if waits["n"] <= 3:
+        if waits["n"] in (2, 3):
             assert body.get("since") == cursor
             return httpx.Response(504, json={"detail": "cut"})
-        assert body.get("since") == cursor
+        if waits["n"] == 4:
+            assert body.get("since") == cursor
+            return httpx.Response(200, json={
+                "status": "ok", "messages": [_msg(3)], "wakes": [wake],
+                "cursor": "2026-12-28T12:00:09Z",
+            })
+        # Seen-only ok waits sleep 1s (F2) so the fake clock can hit timeout.
         return httpx.Response(200, json={
-            "status": "ok", "messages": [_msg(3)], "wakes": [],
+            "status": "ok", "messages": [], "wakes": [],
             "cursor": "2026-12-28T12:00:09Z",
         })
 
     def inbox_responder(request):
         payload = json.loads(request.content)
-        assert payload.get("since") == cursor
+        inbox_sinces.append(payload.get("since"))
         return httpx.Response(200, json={"status": "ok", "messages": [_msg(3)]})
 
     def wake_responder(request):
         payload = json.loads(request.content)
-        assert payload.get("since") == cursor
-        return httpx.Response(200, json={"wakes": []})
+        wake_sinces.append(payload.get("since"))
+        return httpx.Response(200, json={"wakes": [wake]})
 
     respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
     respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
     respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
     respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
-    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.6,
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=20.0,
                           poll_interval=0.0))
     assert rc == 0
+    assert waits["n"] >= 4
+    assert inbox_sinces == [cursor, cursor]
+    assert wake_sinces == [None, None]
     ids = []
     for line in capsys.readouterr().out.strip().splitlines():
         obj = json.loads(line)
         if obj.get("id"):
             ids.append(obj["id"])
     assert ids.count("inbox/3") == 1
+    assert ids.count("wake/ephemeral") == 1
 
 
 @respx.mock(base_url="http://localhost:8920")
