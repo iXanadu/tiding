@@ -122,7 +122,7 @@ async def _fingerprint(conn) -> dict:
             JOIN pg_class c ON c.oid = t.tgrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public' AND NOT t.tgisinternal
-            ORDER BY 1
+            ORDER BY c.relname, t.tgname, 1
             """
         )
     ]
@@ -134,7 +134,8 @@ async def _fingerprint(conn) -> dict:
             FROM pg_proc p
             JOIN pg_namespace n ON n.oid = p.pronamespace
             WHERE n.nspname = 'public'
-            ORDER BY 1
+            ORDER BY p.proname, p.prosrc,
+                     pg_get_function_identity_arguments(p.oid)
             """
         )
     ]
@@ -146,7 +147,7 @@ async def _fingerprint(conn) -> dict:
                    pg_get_constraintdef(oid) AS def
             FROM pg_constraint
             WHERE connamespace = 'public'::regnamespace
-            ORDER BY 1, 2
+            ORDER BY 1, 2, 3
             """
         )
     ]
@@ -159,7 +160,7 @@ async def _fingerprint(conn) -> dict:
             FROM pg_proc p
             JOIN pg_namespace n ON n.oid = p.pronamespace
             WHERE n.nspname = 'public'
-            ORDER BY 1
+            ORDER BY p.proname, pg_get_function_identity_arguments(p.oid)
             """
         )
     ]
