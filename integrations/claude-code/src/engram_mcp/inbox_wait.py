@@ -140,10 +140,10 @@ class Budget:
         while True:
             now = time.monotonic()
             left = target - now
-            if left <= 0:
-                return "expired" if self.expired() else "elapsed"
             if _orphaned():
                 return "orphan"
+            if left <= 0:
+                return "expired" if self.expired() else "elapsed"
             await asyncio.sleep(min(1.0, left))
 
     def pause(self, delay: float) -> str:
@@ -155,10 +155,10 @@ class Budget:
         while True:
             now = time.monotonic()
             left = target - now
-            if left <= 0:
-                return "expired" if self.expired() else "elapsed"
             if _orphaned():
                 return "orphan"
+            if left <= 0:
+                return "expired" if self.expired() else "elapsed"
             time.sleep(min(1.0, left))
 
 
@@ -168,7 +168,7 @@ class WatchRun:
     __slots__ = (
         "budget", "timeout", "client", "claim_state", "args",
         "_causes", "displacement_pending", "explicit_rc",
-        "_finished", "_rc", "_cleanup_done",
+        "_finished", "_rc", "_cleanup_done", "_orphan_observed",
     )
 
     def __init__(self, timeout: float | None):
@@ -183,6 +183,7 @@ class WatchRun:
         self._finished = False
         self._rc = 0
         self._cleanup_done = False
+        self._orphan_observed = False
 
     def record(self, reason: str, detail=None) -> None:
         """Synchronous and idempotent: the first observation of a reason sticks."""
@@ -217,13 +218,32 @@ class WatchRun:
             return "DEADLINE"
         return "NORMAL"
 
-    def finish(self) -> int:
+    async def _terminal_orphan(self) -> None:
+        """Run the orphan observer exactly once when ORPHAN is in play."""
+        if self._orphan_observed:
+            return
+        if not (_orphaned() or "ORPHAN" in self._causes):
+            return
+        self.record("ORPHAN")
+        if self.client is None:
+            self._orphan_observed = True
+            return
+        global _WATCHED
+        if _WATCHED is None:
+            _WATCHED = discover_session_process()
+            _record_probe(_WATCHED)
+        await _orphan_observe(self.client)
+
+    async def finish(self) -> int:
         """Emit the winning diagnostic/gasp once and return the exit code.
 
         Causes are observed events only — never infer timeout from cleanup time.
+        When ORPHAN is recorded or the orphan check is true, run the observer
+        exactly once, whatever path led here.
         """
         if self._finished:
             return self._rc
+        await self._terminal_orphan()
         self._finished = True
         if self.explicit_rc is not None:
             self._rc = self.explicit_rc
@@ -260,15 +280,27 @@ class WatchRun:
         self._cleanup_done = True
         st = self.claim_state
         client = self.client
-        if st is not None and st.held and client is not None:
-            try:
-                await asyncio.wait_for(st.release(client), 3.0)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
-        if client is not None:
-            await client.close()
+        task = asyncio.current_task()
+        try:
+            if st is not None and st.held and client is not None:
+                try:
+                    await asyncio.wait_for(st.release(client), 3.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+        finally:
+            if client is not None:
+                pending_cancel = task.cancelling() if task is not None else 0
+                if task is not None:
+                    while task.cancelling():
+                        task.uncancel()
+                try:
+                    await client.close()
+                finally:
+                    if task is not None:
+                        for _ in range(pending_cancel):
+                            task.cancel()
 
 
 def _latch_primary_auth(status: int) -> None:
@@ -287,33 +319,38 @@ async def primary(op, fn, *args, **kwargs):
     Classifies 401/403 immediately, records AUTH, then raises WatchAuthFailed.
     A displaced wait/beat verdict is recorded before the result returns to the
     consumer. Side calls (presence, survey, farewell, release) stay outside.
+    Tags the in-flight operation so the auth hook latches only for these five.
     """
-    run = _current_run()
-    if run is not None and run.has_auth():
-        raise WatchAuthFailed(run.auth_code())
+    token = _client_mod._PRIMARY_OP.set(op)
     try:
-        result = await fn(*args, **kwargs)
-    except WatchStop:
-        raise
-    except WatchAuthFailed:
-        raise
-    except WatchDisplaced:
-        raise
-    except Exception as e:
-        code = _auth_error_code(e)
-        if code:
-            if run is not None:
-                run.record("AUTH", code)
-            raise WatchAuthFailed(code) from e
-        raise
-    if isinstance(result, dict):
-        if op == "inbox_wait" and result.get("watch_status") == "displaced":
-            if run is not None:
-                run.note_displaced()
-        elif op == "watch_beat" and result.get("verdict") == "displaced":
-            if run is not None:
-                run.note_displaced()
-    return result
+        run = _current_run()
+        if run is not None and run.has_auth():
+            raise WatchAuthFailed(run.auth_code())
+        try:
+            result = await fn(*args, **kwargs)
+        except WatchStop:
+            raise
+        except WatchAuthFailed:
+            raise
+        except WatchDisplaced:
+            raise
+        except Exception as e:
+            code = _auth_error_code(e)
+            if code:
+                if run is not None:
+                    run.record("AUTH", code)
+                raise WatchAuthFailed(code) from e
+            raise
+        if isinstance(result, dict):
+            if op == "inbox_wait" and result.get("watch_status") == "displaced":
+                if run is not None:
+                    run.note_displaced()
+            elif op == "watch_beat" and result.get("verdict") == "displaced":
+                if run is not None:
+                    run.note_displaced()
+        return result
+    finally:
+        _client_mod._PRIMARY_OP.reset(token)
 
 
 def _identity_conflict(reader_identity: str, project: str,
@@ -536,21 +573,41 @@ async def _check_watch_beat(client, claim_state):
         raise WatchDisplaced()
 
 
+def _live_reader_identity() -> str | None:
+    """Identity at farewell time: the live seat, not the arm-time snapshot."""
+    run = _current_run()
+    args = run.args if run is not None else None
+    if args is not None and not getattr(args, "address", ""):
+        try:
+            ident, _listen = compute_identity(args.project_dir or None)
+            return ident
+        except Exception:
+            pass
+    return _WATCHED_READER_IDENTITY
+
+
 async def _orphan_observe(client) -> None:
     """ORPHAN outranks DEADLINE: observe/farewell, then record the cause."""
+    run = _current_run()
+    if run is not None and run._orphan_observed:
+        return
+    if run is not None:
+        run._orphan_observed = True
+        run.record("ORPHAN")
+    global _WATCHED
+    if _WATCHED is None:
+        _WATCHED = discover_session_process()
+        _record_probe(_WATCHED)
     print("inbox-wait: bridge is gone (ppid 1) — observing the "
           "session before exiting", file=sys.stderr, flush=True)
     reported = await _observe_exit_then_farewell(
-        client, _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR)
+        client, _WATCHED, _live_reader_identity(), _WATCHED_PROJECT_DIR)
     print(("inbox-wait: the watched session exited too — farewell "
            "recorded (the seat reads as exited, not silent)")
           if reported else
           ("inbox-wait: session still alive (bridge died alone) — "
            "releasing the watch and exiting, not orphaning"),
           file=sys.stderr, flush=True)
-    run = _current_run()
-    if run is not None:
-        run.record("ORPHAN")
 
 
 def _classify_wait_child(outcome, *, held, claim_state, requested_cancel=False):
@@ -2731,30 +2788,32 @@ async def _run(args) -> int:
     token = _CURRENT_RUN.set(run)
     try:
         try:
-            await _run_loop(args)
-        except WatchStop:
-            pass
-        except WatchAuthFailed as e:
-            run.record("AUTH", e.code)
-        except WatchDisplacedOnDetach:
-            run.note_displaced()
-        except WatchDisplaced:
-            run.note_displaced()
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            _dying_gasp(f"unexpected watcher crash: {e!r}")
-            raise
+            try:
+                await _run_loop(args)
+            except WatchStop:
+                pass
+            except WatchAuthFailed as e:
+                run.record("AUTH", e.code)
+            except WatchDisplacedOnDetach:
+                run.note_displaced()
+            except WatchDisplaced:
+                run.note_displaced()
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _dying_gasp(f"unexpected watcher crash: {e!r}")
+                raise
+            return await run.finish()
         finally:
             await run.cleanup()
-        return run.finish()
     finally:
         _CURRENT_RUN.reset(token)
 
 
 async def _run_loop(args) -> None:
+    global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
     # This process's cwd is whatever shell launched it, not the session's
     # project root, so `--project-dir` is the only authoritative anchor the
     # watcher has. Declare it once, before any identity is computed — the
@@ -2827,6 +2886,8 @@ async def _run_loop(args) -> None:
         claim_state = _WatchClaimState(reader_identity.split("@", 1)[0])
         if run is not None:
             run.claim_state = claim_state
+        _WATCHED_READER_IDENTITY = reader_identity
+        _WATCHED_PROJECT_DIR = args.project_dir or None
         code = await claim_state.acquire(
             client, args.project_dir or "", listen_set)
         if code is not None:
@@ -2846,11 +2907,12 @@ async def _run_loop(args) -> None:
     # later lookup could resolve a recycled pid or find nothing and read that
     # as a death. None means "no session identified", which stays permanently
     # distinct from "the session is gone": we simply never report a farewell.
+    # The orphan observer also discovers if this has not run yet (a held-claim
+    # retry that orphans before we get here).
     _identity.LAST_PROBE = None
     _identity.LAST_PROBE_PID = None
     _identity.LAST_PROBE_AT = None
     watched = discover_session_process()
-    global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
     _WATCHED = watched
     _WATCHED_READER_IDENTITY = reader_identity
     _WATCHED_PROJECT_DIR = args.project_dir or None
@@ -3064,6 +3126,7 @@ async def _run_loop(args) -> None:
                             file=sys.stderr, flush=True,
                         )
                         reader_identity, listen_set = new_identity, new_listen
+                        _WATCHED_READER_IDENTITY = reader_identity
                         if claim_state is not None:
                             # the watch follows the seat: release the old
                             # claim (best-effort; expiry covers a lost
