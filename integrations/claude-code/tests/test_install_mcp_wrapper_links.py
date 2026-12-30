@@ -1253,6 +1253,31 @@ def test_skip_correct_links_before_sudo(tmp_path):
         h["stable"].chmod(0o755)
 
 
+def test_installer_activate_refuses_unwritable_empty_stable(tmp_path):
+    """Installer --activate cannot complete when stable links cannot be written."""
+    h = _harness(tmp_path)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        for cmd in CMDS:
+            assert not (h["stable"] / cmd).exists()
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_activate_refuses_regular_file_blocker(tmp_path):
+    """Installer --activate refuses when a stable name is a regular file."""
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("keep-me\n")
+    dest.chmod(0o644)
+    result = _run(h, h["stable"])
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert dest.read_text() == "keep-me\n"
+    assert not dest.is_symlink()
+
+
 def test_helper_returns_zero_even_for_blockers(tmp_path):
     from engram_mcp import stable_links as sl
 

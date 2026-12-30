@@ -6,6 +6,8 @@ and is deleted with it. Nothing is installed into the shared interpreter.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.server
 import json
 import os
@@ -2103,3 +2105,150 @@ def test_selected_bad_link_never_ready(env, tmp_path):
     dest.chmod(0o755)
     _assert_not_ready_and_fleet_fails(env, tmp_path)
     assert br.selected_sha(str(env["root"])) == sha_a
+
+
+def _plant_crlf_r3_dispatchers(root: str) -> None:
+    for cmd in br.COMMANDS:
+        dest = Path(br.dispatcher_path(root, cmd))
+        body = br._render_dispatcher(br.BAKED_DISPATCHER_TEMPLATE, cmd, root)
+        dest.write_bytes(body.replace("\n", "\r\n").encode("utf-8"))
+        dest.chmod(0o755)
+
+
+def test_crlf_r3_dispatcher_before_activate_refused(env, tmp_path, monkeypatch):
+    """A real r3 dispatcher converted to CRLF is refused before the selector moves."""
+    sha_a, sha_b = _stage_ab(env)
+    real_install = br.install_dispatchers
+
+    def wrapped(root):
+        real_install(root)
+        _plant_crlf_r3_dispatchers(root)
+
+    monkeypatch.setattr(br, "install_dispatchers", wrapped)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+    _assert_not_ready_and_fleet_fails(env, tmp_path)
+    assert br.selected_sha(str(env["root"])) == sha_a
+
+
+def test_crlf_r3_dispatcher_after_relink_refused(env, tmp_path, monkeypatch):
+    """The same CRLF r3 body injected after relink refuses activation."""
+    sha_a, sha_b = _stage_ab(env)
+    _corrupt_after_relink(monkeypatch, _plant_crlf_r3_dispatchers)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+    _assert_not_ready_and_fleet_fails(env, tmp_path)
+    assert br.selected_sha(str(env["root"])) == sha_a
+
+
+def _rewrite_installed_sha(venv: Path, new_sha: str) -> None:
+    build = _site_file(venv, "engram_mcp/_build.py")
+    build.write_text(f'SHA = "{new_sha}"\n')
+    data = build.read_bytes()
+    digest = (
+        base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+        .decode("ascii")
+        .rstrip("=")
+    )
+    record = _site_file(venv, "engram_mcp-0.2.0.dist-info/RECORD")
+    lines = []
+    for line in record.read_text().splitlines():
+        if "engram_mcp/_build.py" in line.split(",", 1)[0].replace("\\", "/"):
+            rel = line.split(",", 1)[0]
+            lines.append(f"{rel},sha256={digest},{len(data)}")
+        else:
+            lines.append(line)
+    record.write_text("\n".join(lines) + "\n")
+
+
+def test_wrong_installed_sha_reports_drift(env):
+    sha_a, _sha_b = _stage_ab(env)
+    other = "b" * 40
+    _rewrite_installed_sha(_venv(env, sha_a), other)
+    data = br.collect_probe(str(env["root"]))
+    assert data["state"] == "DRIFT", data
+    assert data["stamp"] == other, data
+    assert data["sha"] == sha_a, data
+    assert data["failures"]["metadata"] >= 1
+
+
+def test_missing_selected_python_json_and_fleet_continues(env, tmp_path, monkeypatch):
+    """Interpreter launch failure is a JSON verdict; later fleet hosts still report."""
+    sha_a, _sha_b = _stage_ab(env)
+    good = tmp_path / "good-pyenv"
+    shutil.copytree(env["root"], good, symlinks=True)
+    good_current = good / "engram-bridge" / "current"
+    good_current.unlink()
+    good_current.symlink_to(br.venv_dir(str(good), br.release_name(sha_a)))
+    good_stable = tmp_path / "good-stable"
+    good_stable.mkdir()
+    monkeypatch.setenv("STABLE_BIN_DIR", str(good_stable))
+    br.install_dispatchers(str(good))
+    br.relink_stable(str(good))
+    monkeypatch.setenv("STABLE_BIN_DIR", str(env["stable"]))
+    py = Path(br.physical_current(str(env["root"]))) / "bin" / "python"
+    py.unlink()
+
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "bridge_release.py"), "--probe"],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert proc.returncode != 0
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["state"] != "READY", data
+    assert isinstance(data.get("failures"), dict), data
+
+    ssh = tmp_path / "fake-ssh"
+    ssh.write_text(
+        "#!/bin/bash\n"
+        "set -e\n"
+        "host=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) shift 2 ;;\n"
+        "    python3) break ;;\n"
+        "    *) host=\"$1\"; shift ;;\n"
+        "  esac\n"
+        "done\n"
+        f"export PYENV_ROOT={str(good)!r}\n"
+        f"export STABLE_BIN_DIR={str(good_stable)!r}\n"
+        "exec python3 - --probe\n"
+    )
+    ssh.chmod(0o755)
+    inventory = tmp_path / "inv-two-host"
+    inventory.write_text("broken-box local\nok-box ok-host\n")
+    fleet = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "bridge_release.py"),
+            "--versions", str(inventory), "--ssh", str(ssh), "--batch", "1",
+        ],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert fleet.returncode != 0
+    assert "broken-box" in fleet.stdout, fleet.stdout
+    assert "ok-box" in fleet.stdout, fleet.stdout
+    broken_line = [ln for ln in fleet.stdout.splitlines() if "broken-box" in ln][0]
+    ok_line = [ln for ln in fleet.stdout.splitlines() if "ok-box" in ln][0]
+    assert "state=READY" not in broken_line
+    assert "state=READY" in ok_line
+
+
+def test_nonexecutable_python_probe_prints_json(env):
+    sha_a, _sha_b = _stage_ab(env)
+    py = Path(br.physical_current(str(env["root"]))) / "bin" / "python"
+    if py.exists() or py.is_symlink():
+        py.unlink()
+    py.write_text("#!/bin/sh\nexit 0\n")
+    py.chmod(0o644)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "bridge_release.py"), "--probe"],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert proc.returncode != 0
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["state"] != "READY", data
+    assert isinstance(data.get("failures"), dict), data

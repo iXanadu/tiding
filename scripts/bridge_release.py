@@ -140,13 +140,15 @@ class InspectFailure(BridgeError):
     """Release inspection or route check failed.
 
     bucket is one of: link, import, metadata.
+    stamp is the installed SHA when the inspector learned it.
     """
 
-    def __init__(self, bucket: str, message: str) -> None:
+    def __init__(self, bucket: str, message: str, *, stamp: str = "") -> None:
         super().__init__(message)
         if bucket not in ("link", "import", "metadata"):
             bucket = "import"
         self.bucket = bucket
+        self.stamp = stamp
 
 
 def full_sha(value: str) -> str:
@@ -349,6 +351,22 @@ def run(cmd: list[str], timeout: float | None = None, **kwargs) -> subprocess.Co
     return subprocess.run(
         cmd, text=True, capture_output=True, timeout=timeout, **kwargs
     )
+
+
+def _launch(
+    cmd: list[str],
+    *,
+    path: str,
+    timeout: float | None = None,
+    **kwargs,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run that turns exec failures into InspectFailure."""
+    try:
+        return run(cmd, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise
+    except OSError as exc:
+        raise InspectFailure("import", f"{path} launch failed: {exc}") from exc
 
 
 def require_ok(proc: subprocess.CompletedProcess[str], what: str) -> None:
@@ -576,8 +594,10 @@ from pathlib import Path
 
 spec = json.loads(sys.argv[1])
 
-def fail(bucket, msg):
-    print(json.dumps({"ok": False, "bucket": bucket, "error": msg}), flush=True)
+def fail(bucket, msg, **extra):
+    payload = {"ok": False, "bucket": bucket, "error": msg}
+    payload.update(extra)
+    print(json.dumps(payload), flush=True)
     raise SystemExit(1)
 
 try:
@@ -656,7 +676,7 @@ try:
     if not isinstance(sha, str) or not sha:
         fail("metadata", "missing/invalid stamp")
     if sha != expected:
-        fail("metadata", f"stamp mismatch: got {sha!r}, expected {expected}")
+        fail("metadata", f"stamp mismatch: got {sha!r}, expected {expected}", sha=sha)
 
     build_py = None
     for p in dist.files or []:
@@ -774,8 +794,11 @@ def inspect_release(
         raise InspectFailure(
             "metadata",
             f"READY.sha {ready.get('sha')!r} != {expected_sha}",
+            stamp=str(ready.get("sha") or ""),
         )
-    python = venv_python(venv_abs)
+    python = os.path.join(venv_abs, "bin", "python")
+    if not os.path.isfile(python) or not os.access(python, os.X_OK):
+        raise InspectFailure("import", f"no python in {venv_abs}")
     payload = json.dumps(
         {
             "venv": venv_abs,
@@ -784,13 +807,11 @@ def inspect_release(
             "targets": dict(ENTRY_TARGETS),
         }
     )
-    try:
-        proc = run(
-            [python, "-I", "-B", "-c", INSPECT_SOURCE, payload],
-            timeout=_remaining(deadline),
-        )
-    except subprocess.TimeoutExpired:
-        raise
+    proc = _launch(
+        [python, "-I", "-B", "-c", INSPECT_SOURCE, payload],
+        path=python,
+        timeout=_remaining(deadline),
+    )
     data = None
     for line in reversed((proc.stdout or "").splitlines()):
         line = line.strip()
@@ -811,13 +832,19 @@ def inspect_release(
         )
     if proc.returncode != 0 or not data.get("ok"):
         bucket = str(data.get("bucket") or "import")
-        raise InspectFailure(bucket, str(data.get("error") or "inspect failed"))
+        raise InspectFailure(
+            bucket,
+            str(data.get("error") or "inspect failed"),
+            stamp=str(data.get("sha") or ""),
+        )
     for key in ("sha", "version", "origin"):
         if key not in data:
             raise InspectFailure("import", f"inspect JSON missing {key}")
     if data["sha"] != expected_sha:
         raise InspectFailure(
-            "metadata", f"stamp mismatch: got {data['sha']!r}, expected {expected_sha}"
+            "metadata",
+            f"stamp mismatch: got {data['sha']!r}, expected {expected_sha}",
+            stamp=str(data["sha"]),
         )
     return data
 
@@ -828,17 +855,26 @@ def _render_dispatcher(template: str, cmd: str, root: str) -> str:
     return template.format(cmd=cmd, legacy=LEGACY_VENV, root=root)
 
 
-def classify_dispatcher_body(text: str, cmd: str, root: str) -> str | None:
-    if text == _render_dispatcher(DISPATCHER_TEMPLATE, cmd, root):
+def classify_dispatcher_body(data: bytes, cmd: str, root: str) -> str | None:
+    """Exact byte match against known dispatcher templates. No newline translation."""
+    if data == _render_dispatcher(DISPATCHER_TEMPLATE, cmd, root).encode("utf-8"):
         return KIND_CURRENT
-    if text == _render_dispatcher(BAKED_DISPATCHER_TEMPLATE, cmd, root):
+    if data == _render_dispatcher(BAKED_DISPATCHER_TEMPLATE, cmd, root).encode("utf-8"):
         return KIND_BAKED
-    if text == _render_dispatcher(F026793_DISPATCHER_TEMPLATE, cmd, root):
+    if data == _render_dispatcher(F026793_DISPATCHER_TEMPLATE, cmd, root).encode("utf-8"):
         return KIND_F026
     return None
 
 
-def _require_dispatcher_file(path: str, cmd: str, root: str) -> str:
+def _read_dispatcher_bytes(path: str) -> bytes:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise InspectFailure("link", f"cannot read {path}: {exc}") from exc
+
+
+def _require_dispatcher_file(path: str, cmd: str, root: str) -> tuple[str, bytes]:
     try:
         st = os.lstat(path)
     except OSError as exc:
@@ -847,15 +883,11 @@ def _require_dispatcher_file(path: str, cmd: str, root: str) -> str:
         raise InspectFailure(
             "link", f"dispatcher is not a regular executable at {path}"
         )
-    try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
-    except OSError as exc:
-        raise InspectFailure("link", f"cannot read {path}: {exc}") from exc
-    kind = classify_dispatcher_body(text, cmd, root)
+    data = _read_dispatcher_bytes(path)
+    kind = classify_dispatcher_body(data, cmd, root)
     if kind is None:
         raise InspectFailure("import", f"unsupported dispatcher body at {path}")
-    return kind
+    return kind, data
 
 
 def _require_stable_link(link: str, dispatcher: str) -> None:
@@ -878,7 +910,7 @@ def _require_stable_link(link: str, dispatcher: str) -> None:
 
 def _probe_current(path: str, cmd: str, root: str, deadline: float | None) -> None:
     env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
-    proc = run([path], env=env, timeout=_remaining(deadline))
+    proc = _launch([path], path=path, env=env, timeout=_remaining(deadline))
     if proc.returncode != 0:
         raise InspectFailure(
             "import",
@@ -899,7 +931,7 @@ def _probe_current(path: str, cmd: str, root: str, deadline: float | None) -> No
 
 def _probe_f026(path: str, sha: str, root: str, deadline: float | None) -> None:
     env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
-    proc = run([path], env=env, timeout=_remaining(deadline))
+    proc = _launch([path], path=path, env=env, timeout=_remaining(deadline))
     if proc.returncode != 0:
         raise InspectFailure(
             "import",
@@ -911,28 +943,41 @@ def _probe_f026(path: str, sha: str, root: str, deadline: float | None) -> None:
 
 
 def _probe_baked(
-    path: str, cmd: str, root: str, deadline: float | None
+    path: str,
+    cmd: str,
+    root: str,
+    deadline: float | None,
+    data: bytes,
 ) -> None:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
-    except OSError as exc:
-        raise InspectFailure("link", f"cannot read {path}: {exc}") from exc
-    exec_line = f'exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"'
-    if exec_line not in text:
+    exec_line = f'exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"'.encode("utf-8")
+    replacement = f'printf "%s\\n" "$D/bin/python" "$D/bin/{cmd}"'.encode("utf-8")
+    if exec_line not in data:
         raise InspectFailure("import", f"{path} baked exec line missing")
-    replaced = text.replace(
-        exec_line,
-        f'printf "%s\\n" "$D/bin/python" "$D/bin/{cmd}"',
-        1,
-    )
-    if replaced == text:
+    replaced = data.replace(exec_line, replacement, 1)
+    if replaced == data:
         raise InspectFailure("import", f"{path} could not rewrite exec")
-    proc = run(
-        ["/bin/sh", "-c", replaced, path],
-        env={**os.environ, "PYENV_ROOT": root},
-        timeout=_remaining(deadline),
-    )
+    fd, tmp = tempfile.mkstemp(prefix="engram-baked-probe-")
+    try:
+        os.write(fd, replaced)
+        os.close(fd)
+        fd = -1
+        os.chmod(tmp, 0o755)
+        proc = _launch(
+            [tmp],
+            path=path,
+            env={**os.environ, "PYENV_ROOT": root},
+            timeout=_remaining(deadline),
+        )
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     if proc.returncode != 0:
         raise InspectFailure(
             "import",
@@ -958,6 +1003,7 @@ def _probe_launcher(
     sha: str,
     kind: str,
     deadline: float | None,
+    data: bytes | None = None,
 ) -> None:
     if kind == KIND_CURRENT:
         _probe_current(path, cmd, root, deadline)
@@ -966,7 +1012,8 @@ def _probe_launcher(
         _probe_f026(path, sha, root, deadline)
         return
     if kind == KIND_BAKED:
-        _probe_baked(path, cmd, root, deadline)
+        body = data if data is not None else _read_dispatcher_bytes(path)
+        _probe_baked(path, cmd, root, deadline, body)
         return
     raise InspectFailure("import", f"unsupported dispatcher kind {kind!r} at {path}")
 
@@ -983,14 +1030,16 @@ def verify_routes(
     stable_dir = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
     for cmd in COMMANDS:
         dispatcher = dispatcher_path(root, cmd)
-        kind = _require_dispatcher_file(dispatcher, cmd, root)
+        kind, data = _require_dispatcher_file(dispatcher, cmd, root)
         link = os.path.join(stable_dir, cmd)
         if require_stable or os.path.lexists(link):
             _require_stable_link(link, dispatcher)
         if probe:
-            _probe_launcher(dispatcher, cmd, root, sha, kind, deadline)
+            _probe_launcher(dispatcher, cmd, root, sha, kind, deadline, data)
             if os.path.lexists(link):
-                _probe_launcher(link, cmd, root, sha, kind, deadline)
+                _probe_launcher(
+                    link, cmd, root, sha, kind, deadline, _read_dispatcher_bytes(link)
+                )
 
 
 def cmd_stage(sha: str, repo: str | None = None) -> int:
@@ -1793,18 +1842,24 @@ def release_verdict(root: str, deadline: float) -> dict[str, Any]:
             verify_routes(root, sha, deadline, probe=True, require_stable=True)
         except InspectFailure as exc:
             failures[exc.bucket] += 1
+        except OSError:
+            failures["import"] += 1
         info = None
         try:
             info = inspect_release(phys, sha, deadline, selected_root=root)
         except InspectFailure as exc:
             failures[exc.bucket] += 1
+            if exc.stamp:
+                stamp = exc.stamp
+        except OSError:
+            failures["import"] += 1
         if info:
             stamp = str(info.get("sha") or "")
             version = str(info.get("version") or "")
             imported = str(info.get("origin") or "")
         ready = read_ready(phys) or {}
         version = version or str(ready.get("version") or "")
-        if stamp and sha and stamp != sha:
+        if info and stamp and sha and stamp != sha:
             failures["metadata"] += 1
         end_phys = physical_current(root)
         end_sha = selected_sha(root)
@@ -1828,6 +1883,13 @@ def release_verdict(root: str, deadline: float) -> dict[str, Any]:
             "mapping": mapping or imported,
             "next_launch": f"{version} ({(sha or stamp or '')[:7]})".strip(),
         }
+    except (OSError, BridgeError) as exc:
+        if isinstance(exc, InspectFailure):
+            failures[exc.bucket] += 1
+            if exc.stamp:
+                stamp = exc.stamp
+        else:
+            failures["import"] += 1
 
     phys = physical_current(root)
     total = failures["link"] + failures["metadata"] + failures["import"]
@@ -1886,6 +1948,13 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
             "failures": {"link": 0, "metadata": 0, "import": 0},
             "host_root": chosen,
         }
+    except (OSError, BridgeError) as exc:
+        return {
+            "state": "UNKNOWN",
+            "error": str(exc),
+            "failures": {"link": 0, "metadata": 0, "import": 1},
+            "host_root": chosen,
+        }
 
 
 def cmd_probe() -> int:
@@ -1922,7 +1991,14 @@ def cmd_versions(inventory_path: str, ssh: str, batch: int) -> int:
 
     def run_one(name: str, host: str) -> dict[str, Any]:
         if host in ("local", "localhost", "-"):
-            data = collect_probe()
+            try:
+                data = collect_probe()
+            except (OSError, BridgeError, subprocess.TimeoutExpired) as exc:
+                data = {
+                    "state": "UNKNOWN",
+                    "error": str(exc),
+                    "failures": {"link": 0, "metadata": 0, "import": 1},
+                }
             data["host"] = name
             data["via"] = "local"
             return data
@@ -1982,7 +2058,16 @@ def cmd_versions(inventory_path: str, ssh: str, batch: int) -> int:
                 results[name] = {"host": name, "state": "missing"}
                 gaps += 1
                 continue
-            data = run_one(name, host)
+            try:
+                data = run_one(name, host)
+            except (OSError, BridgeError, subprocess.TimeoutExpired) as exc:
+                data = {
+                    "host": name,
+                    "state": "UNKNOWN",
+                    "error": str(exc),
+                    "via": host,
+                    "failures": {"link": 0, "metadata": 0, "import": 1},
+                }
             results[name] = data
             fails = data.get("failures") or {}
             if (
