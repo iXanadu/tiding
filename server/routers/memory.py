@@ -1517,6 +1517,10 @@ def _decode_present_token(token, decode):
         return decode()
     except DeliveryCursorError as exc:
         raise http_cursor_error(exc) from exc
+    except ValueError as exc:
+        raise http_cursor_error(
+            DeliveryCursorError("delivery token is not v1 JSON")
+        ) from exc
 
 
 def _decode_stream(token, *, stream: str, context: str):

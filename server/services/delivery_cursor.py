@@ -87,10 +87,10 @@ def _parse_xid(value) -> int:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise DeliveryCursorError("xid must be a decimal string")
     text = value if isinstance(value, str) else str(value)
-    if not text.isdigit():
+    if not (text.isascii() and text.isdigit()):
         raise DeliveryCursorError("xid must be a decimal string")
     n = int(text)
-    if n < 0:
+    if n >= 2**64:
         raise DeliveryCursorError("xid out of bounds")
     return n
 

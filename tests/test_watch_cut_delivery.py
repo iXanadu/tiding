@@ -1014,6 +1014,16 @@ def _tamper_issued_token(token: str) -> str:
     return "v1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
+def _rewrite_token(token: str, **fields) -> str:
+    assert token.startswith("v1.")
+    body = token[3:]
+    pad = "=" * ((4 - len(body) % 4) % 4)
+    data = json.loads(base64.urlsafe_b64decode(body + pad))
+    data.update(fields)
+    raw = json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
+    return "v1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
 @pytest.mark.asyncio
 async def test_v1_empty_and_tampered_tokens_are_422(client, db_pool):
     addr = _addr("v1tok")
@@ -1041,6 +1051,40 @@ async def test_v1_empty_and_tampered_tokens_are_422(client, db_pool):
             **extra,
         })
         assert tampered.status_code == 422, (path, field, tampered.text)
+    await _cleanup(db_pool, addr)
+
+
+@pytest.mark.asyncio
+async def test_v1_non_ascii_digit_and_overflow_xid_are_422(client, db_pool):
+    addr = _addr("v1xid")
+    await _cleanup(db_pool, addr)
+    arm = await _arm_v1(client, [addr], f"{addr}@m")
+    issued = {
+        "mail_after": arm["mail_next"],
+        "wake_after": arm["wake_next"],
+        "delivery_arm": arm["delivery_arm"],
+    }
+    endpoints = (
+        ("/memory/inbox", "mail_after", {"unread_only": False}),
+        ("/memory/inbox/wait", "mail_after", {"timeout_seconds": 0}),
+        ("/memory/wake/poll", "wake_after", {"timeout_seconds": 0}),
+        ("/memory/inbox/wait", "delivery_arm", {"timeout_seconds": 0}),
+    )
+    for path, field, extra in endpoints:
+        non_ascii = await client.post(path, json={
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "delivery_version": 1,
+            field: _rewrite_token(issued[field], h="1\u0662"),
+            **extra,
+        })
+        assert non_ascii.status_code == 422, (path, field, "non-ascii", non_ascii.text)
+        overflow = await client.post(path, json={
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "delivery_version": 1,
+            field: _rewrite_token(issued[field], h=str(2**64)),
+            **extra,
+        })
+        assert overflow.status_code == 422, (path, field, "overflow", overflow.text)
     await _cleanup(db_pool, addr)
 
 
@@ -1298,6 +1342,33 @@ async def test_v1_recheck_401_carries_no_position(client, db_pool, monkeypatch):
     await _cleanup(db_pool, addr)
 
 
+async def _read_http_headers(reader):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = await reader.read(1)
+        assert chunk, "hold closed before response headers"
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    assert rest == b""
+    return head
+
+
+async def _read_chunked_payload(reader):
+    size_line = b""
+    while not size_line.endswith(b"\r\n"):
+        chunk = await reader.read(1)
+        assert chunk, "hold closed before chunk size"
+        size_line += chunk
+    size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
+    data = b""
+    while len(data) < size + 2:
+        chunk = await reader.read(1)
+        assert chunk, "hold closed during chunk"
+        data += chunk
+    assert data.endswith(b"\r\n"), data
+    return data[:size]
+
+
 @pytest.mark.asyncio
 async def test_v1_cut_held_wait_resumes_both_streams(db_pool, monkeypatch):
     import httpx
@@ -1341,18 +1412,17 @@ async def test_v1_cut_held_wait_resumes_both_streams(db_pool, monkeypatch):
                     b"\r\n" + body
                 )
                 await writer.drain()
-                header = b""
-                while b"\r\n\r\n" not in header:
-                    chunk = await reader.read(1)
-                    assert chunk, "hold closed before response headers"
-                    header += chunk
-                buf = b""
+                head = await _read_http_headers(reader)
+                assert b"transfer-encoding: chunked" in head.lower()
+                first = await _read_chunked_payload(reader)
+                keepalive = b""
                 async with asyncio.timeout(5):
-                    while b"\n" not in buf:
-                        chunk = await reader.read(1)
-                        assert chunk, "hold closed before streamed keepalive"
-                        buf += chunk
-                assert b"{" not in buf
+                    while b"\n" not in keepalive:
+                        piece = await _read_chunked_payload(reader)
+                        assert piece, "response completed before streamed keepalive"
+                        keepalive += piece
+                body = first + keepalive
+                assert b"{" not in body
                 writer.close()
                 await writer.wait_closed()
                 mail_ids, wake_ids = [], []
