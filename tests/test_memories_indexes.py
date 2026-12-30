@@ -15,6 +15,7 @@ from server.config import settings
 from pgvector.asyncpg import register_vector
 
 from server.db import (
+    IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID,
     MEMORIES_INDEXES,
     SCHEMA_SQL,
     _render_migrate_sql,
@@ -67,6 +68,11 @@ def test_memories_indexes_are_out_of_band():
                 assert field in col
     assert not (ROOT / "scripts" / "memories-indexes.sql").exists()
     assert not (ROOT / "server" / "memories_indexes.sql").exists()
+    assert any(
+        name == "idx_memories_ns_scope_uid_delivery_xid"
+        and create == IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID
+        for name, create in memories_index_ddl()
+    )
 
 
 @asynccontextmanager
@@ -546,8 +552,10 @@ async def test_init_pool_on_empty_db_does_not_build_indexes(
             db_mod.pool = saved
             db_mod.request_log_writer_pool = saved_writer
         hits = [hit for query in executed for hit in _memories_index_ddl(query)]
-        assert hits == []
-        assert status == dict.fromkeys(MEMORIES_INDEXES, "missing")
+        assert hits == [IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID]
+        expected = dict.fromkeys(MEMORIES_INDEXES, "missing")
+        expected["idx_memories_ns_scope_uid_delivery_xid"] = "valid"
+        assert status == expected
 
 
 @pytest.mark.asyncio
@@ -679,3 +687,90 @@ assert 'idx_memories_embedding_hnsw' in dict(d.memories_index_ddl())
         env=env, cwd=str(tmp_path), timeout=30, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.asyncio
+async def test_delivery_xid_page_uses_index_at_100k(db_test_target):
+    from server.services.memory_service import INBOX_NAMESPACE, _delivery_page_sql
+
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await conn.execute(_render_migrate_sql())
+        await apply_memories_indexes(conn)
+        await conn.execute("ALTER TABLE memories DISABLE TRIGGER assign_delivery_xid")
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, search_text, delivery_xid)
+            SELECT $1, 'inbox/x' || g, 'b', 'inbox',
+                   CASE WHEN g % 2 = 0 THEN 'addr-a' ELSE 'addr-b' END,
+                   '', ((1000 + g)::text::xid8)
+            FROM generate_series(1, 100000) g
+            """,
+            INBOX_NAMESPACE,
+        )
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, search_text,
+                                  delivery_xid, expires_at)
+            SELECT $1, 'wake/x' || g, 'b', 'wake',
+                   CASE WHEN g % 2 = 0 THEN 'addr-a' ELSE 'addr-b' END,
+                   '', ((1000 + g)::text::xid8), NOW() + interval '1 hour'
+            FROM generate_series(1, 100000) g
+            """,
+            INBOX_NAMESPACE,
+        )
+        await conn.execute("ALTER TABLE memories ENABLE TRIGGER assign_delivery_xid")
+        await conn.execute("ANALYZE memories")
+        match = """
+                    FROM memories
+                    WHERE namespace = $1
+                      AND scope = $2
+                      AND user_id = addr
+                      AND COALESCE((metadata->>'archived')::bool, false) = false"""
+        sql = _delivery_page_sql(
+            match, n1="$4", sh="$5", th="$6", tp="$7", holes="$8",
+            seek="AND (memories.delivery_xid, memories.id) > ($9::text::xid8, $10::bigint)",
+        )
+        wake_match = """
+                    FROM memories
+                    WHERE namespace = $1 AND scope = $2
+                      AND user_id = addr
+                      AND expires_at > NOW()"""
+        wake_sql = _delivery_page_sql(
+            wake_match, n1="$4", sh="$5", th="$6", tp="$7", holes="$8",
+            seek="AND (memories.delivery_xid, memories.id) > ($9::text::xid8, $10::bigint)",
+        )
+        await conn.execute("SET plan_cache_mode = force_generic_plan")
+        try:
+            ns = INBOX_NAMESPACE.replace("'", "''")
+            execute_args = (
+                f"('{ns}', 'inbox', ARRAY['addr-a','addr-b']::text[], 51, "
+                "'1000', '50000', ARRAY['1200']::text[], "
+                "ARRAY['60000']::text[], '50000', 0::bigint)"
+            )
+            wake_execute_args = (
+                f"('{ns}', 'wake', ARRAY['addr-a','addr-b']::text[], 51, "
+                "'1000', '50000', ARRAY['1200']::text[], "
+                "ARRAY['60000']::text[], '50000', 0::bigint)"
+            )
+            for name, query, exec_args in (
+                ("inbox_page", sql, execute_args),
+                ("wake_page", wake_sql, wake_execute_args),
+            ):
+                await conn.execute("DEALLOCATE ALL")
+                await conn.execute(
+                    f"PREPARE {name} (text, text, text[], integer, text, text, "
+                    f"text[], text[], text, bigint) AS {query}"
+                )
+                plan_rows = await conn.fetch(
+                    f"EXPLAIN (ANALYZE, BUFFERS) EXECUTE {name}{exec_args}"
+                )
+                plan = "\n".join(r[0] for r in plan_rows)
+                assert "idx_memories_ns_scope_uid_delivery_xid" in plan, plan
+                assert not re.search(r"Seq Scan on memories\b", plan), plan
+                got = await conn.fetch(f"EXECUTE {name}{exec_args}")
+                hole_xids = [int(r["delivery_xid"]) for r in got]
+                assert hole_xids == [60000], hole_xids
+        finally:
+            await conn.execute("SET plan_cache_mode = auto")
+            await conn.execute("DEALLOCATE ALL")

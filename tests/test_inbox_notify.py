@@ -91,18 +91,18 @@ async def test_signal_during_query_is_not_lost(client, db_pool, monkeypatch):
     cause a prompt re-check. Comparing generation before/after the query
     (not Event.clear()) is what makes that true."""
     entered, resume = asyncio.Event(), asyncio.Event()
-    original = memory_router.inbox_list
+    original = memory_router.inbox_list_page
     calls = {"n": 0}
 
-    async def gated(**kwargs):
+    async def gated(*args, **kwargs):
         calls["n"] += 1
         if calls["n"] == 1:
             entered.set()
             await resume.wait()
-            return []
-        return await original(**kwargs)
+            return await original(*args, **kwargs)
+        return await original(*args, **kwargs)
 
-    monkeypatch.setattr(memory_router, "inbox_list", gated)
+    monkeypatch.setattr(memory_router, "inbox_list_page", gated)
     monkeypatch.setattr(inbox_notify, "SAFETY_INTERVAL_S", 30.0)
 
     wait = asyncio.create_task(client.post("/memory/inbox/wait", json={

@@ -683,11 +683,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: encoder change leaves old long vectors · Found: SLOW-WRITE-DUMP-1 design
 
 
-- **WATCH-CUT-DELIVERY-1**: after a cut held wait, a fallback poll returns
-  the newest 50. With more than 50 messages across the cut, one can be
-  skipped and gets no wake; unclaimed waits have no early-ack stream, so
-  an idle proxy can keep cutting them. Fix needs a server forward-window
-  inbox mode and a stream opt-in.
+- **WATCH-CUT-DELIVERY-1**: server half MERGED, not yet released (delivery_xid snapshot cursors behind the delivery_version=1 opt-in; the release needs the schema step through the guarded --migrate: column, trigger and a concurrent index). Bridge half is phase 2: use v1 tokens, an arm-only first wait, drain *_more, independent mail/wake positions. Boundary: exact-once holds for retained rows; wakes still expire at 300 s.
+- **WCD-CUT-TEST-1**: the TCP cut test in tests/test_watch_cut_delivery.py stops after the keepalive without proving the response is still open; a server that writes keepalives, the final body and the end chunk in one go still passes. Add a short read that must time out.
+- **DDL-CATALOG-ORDER-1**: tests/test_startup_ddl_lock.py's catalog fingerprint sorts functions by name only (ORDER BY 1). pgvector overloads share a name, so tie order depends on the instance, and after the delivery_xid merge test_fresh_db_matches_e24d162_catalog fails on one dev box while passing on another. Order by name and source.
   · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
 - LAPTOP-SWEEP-196137A: the owner's laptop missed the 12-30 bridge sweep (unreachable) and still runs an older bridge; sweep it when it is next up (`git -C /opt/srv/engram pull --ff-only && scripts/install-mcp-wrapper.sh`, then a one-shot watcher check). · Status: OPEN · Root: box offline at sweep · Found: 12-30 sweep
 - WATCH-SLEEP-EDGES-1: two watcher waits can exceed a short deadline: the orphan observation window (about 8 s) and the client's 0.5 s retry sleep; also an in-flight beat or presence RPC can carry a held wait past the deadline by its own duration, and a FIFO write to a full, undrained pipe blocks. · Status: OPEN · Root: inbox_wait orphan watch / client retry · Found: WATCH-EXIT-EDGES-1 review

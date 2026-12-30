@@ -24,7 +24,8 @@ BASELINE_COUNTS = {
 # SHA-256 of the exact off-mode SQL strings, including whitespace.
 BASELINE_INBOX_QUERY_SHA256 = [
     "0e29ed386a41b5d0793a8fc5d6ab45ea67ecd613c9346ef5445e60b0af604976",  # list
-    "80a08f172b5d5ddcb4a975c9fd3317b14c7e951a6e7beb3c120ac25f72ca8a32",  # cursor list
+    "74e1577255fe571ec2f82c3805e87b055ed512b354a51bb8a43f96bb92f2673e",  # wait forward-window mail
+    "33d0be40219df3102813122b74f5f34ef95059240d3f1f7fa4730f2c5afa5c0f",  # wait forward-window wakes
     "79f861cb1548a996387a185c04aa7c788e91d5d2ddf3df578dfc73637f482663",  # unread count
     "f8181bbaf216aff56e4adad7604953696712ec09fc57512981c8295739ae2dcb",  # unread by sender
     "56e4192ea5ef94b04724e6e4ba79593898cb515fe6196dcad43e2d83d1ae63c6",  # get
@@ -344,8 +345,9 @@ async def test_long_poll_authorizes_addresses_once_across_database_rounds(
         # Count the reservation lookup, excluding the aliases loaded by token auth.
         assert sum(") names WHERE address = ANY(" in sql for sql in statements) == 1
         # Two listing passes: t=0 and the timeout edge. A connected waiter
-        # no longer re-queries every 2 s (PERF-POLL-1).
-        assert sum("AND created_at >" in sql and "recent ORDER BY" in sql for sql in statements) == 2
+        # no longer re-queries every 2 s (PERF-POLL-1). Each pass has a
+        # per-address FETCH and a global FETCH.
+        assert sum("FETCH FIRST $6 ROWS WITH TIES" in sql for sql in statements) == 2
     finally:
         await db_pool.execute("DELETE FROM principals WHERE name = $1", principal)
 

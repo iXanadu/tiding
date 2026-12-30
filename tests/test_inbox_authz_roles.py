@@ -95,9 +95,9 @@ async def test_role_handover_refreshes_in_flight_wait(role_mailbox, monkeypatch)
     clock = 100.0
     started, resume = asyncio.Event(), asyncio.Event()
     reads = []
-    original_list = memory.inbox_list
+    original_list = memory.inbox_list_page
 
-    async def observe_read(**kwargs):
+    async def observe_read(*args, **kwargs):
         nonlocal clock
         reads.append(kwargs["listen_set"])
         if len(reads) == 1:
@@ -105,10 +105,10 @@ async def test_role_handover_refreshes_in_flight_wait(role_mailbox, monkeypatch)
             await resume.wait()
         else:
             clock = 131.0
-        return await original_list(**kwargs)
+        return await original_list(*args, **kwargs)
 
     monkeypatch.setattr(memory, "monotonic", lambda: clock)
-    monkeypatch.setattr(memory, "inbox_list", observe_read)
+    monkeypatch.setattr(memory, "inbox_list_page", observe_read)
     wait = asyncio.create_task(inbox(client, actors["holder"], [role], "/memory/inbox/wait",
                                      since="2020-01-01T00:00:00Z", timeout_seconds=31))
     try:

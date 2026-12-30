@@ -30,6 +30,13 @@ from server.embeddings import embed
 from server.models import InboxMessage, MemoryItem, SenderBinding
 from server.services.display_names import display_address
 from server.services.inbox_authz import PRINCIPAL_RENAME_ALIASES_SQL, Decision, held_addresses, lock_names
+from server.services.delivery_cursor import (
+    DeliveryPosition,
+    DeliverySnapshot,
+    delivery_bind_args,
+    next_delivery_position,
+    normalize_delivery_addresses,
+)
 
 # NS-1: inbox/presence rows live in the primary (provider-agnostic) namespace.
 INBOX_NAMESPACE = settings.primary_namespace
@@ -1892,8 +1899,96 @@ async def _mark_delivered(conn, messages, reader_identity: str | None) -> None:
 
 async def inbox_list(*args, **kwargs) -> list[InboxMessage]:
     """Waiters and previews need only the bounded message window."""
-    messages, _ = await inbox_list_page(*args, **kwargs, count_hidden=False)
+    messages, *_ = await inbox_list_page(*args, **kwargs, count_hidden=False)
     return messages
+
+
+# Postgres timestamptz is microsecond resolution. A short forward page
+# advances to watermark − 1µs so the next since still sees a row stamped
+# AT the watermark after that transaction commits.
+WATERMARK_CURSOR_SLACK = timedelta(microseconds=1)
+FORWARD_WINDOW_LIMIT = 50
+
+
+def _delivery_page_sql(match: str, *, n1: str, sh: str, th: str, tp: str,
+                       holes: str, seek: str) -> str:
+    """UNNEST + LATERAL Limit, range UNION ALL per-hole equality, outer top-N.
+
+    ``match`` is ``FROM memories WHERE ... AND user_id = addr ...``. Indexed
+    ``delivery_xid`` comparisons stay on the table column; xid8 bounds arrive
+    as text casts. Outer ORDER BY qualifies ``page.delivery_xid`` so Postgres
+    cannot resolve the sort to the text output alias.
+    """
+    cols = "id, key, value, user_id, metadata, created_at, delivery_xid"
+    return f"""
+            SELECT id, key, value, user_id, metadata, created_at,
+                   page.delivery_xid::text AS delivery_xid FROM (
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT * FROM (
+                        (
+                            SELECT {cols}{match}
+                              AND memories.delivery_xid >= {sh}::text::xid8
+                              AND memories.delivery_xid < {th}::text::xid8
+                              AND NOT (memories.delivery_xid = ANY({tp}::text[]::xid8[]))
+                              {seek}
+                            ORDER BY memories.delivery_xid ASC, memories.id ASC
+                            LIMIT {n1}
+                        )
+                        UNION ALL
+                        (
+                            SELECT hole_rows.*
+                            FROM unnest({holes}::text[]::xid8[]) AS hole(x)
+                            CROSS JOIN LATERAL (
+                                SELECT {cols}{match}
+                                  AND memories.delivery_xid = hole.x
+                                  {seek}
+                                ORDER BY memories.delivery_xid ASC, memories.id ASC
+                                LIMIT {n1}
+                            ) hole_rows
+                        )
+                    ) branches
+                    ORDER BY branches.delivery_xid ASC, branches.id ASC
+                    LIMIT {n1}
+                ) mail
+            ) page
+            ORDER BY page.delivery_xid ASC, page.id ASC
+            LIMIT {n1}
+            """
+
+
+async def prepare_delivery_addresses(
+    listen_set: list[str], *, expand_addresses: bool,
+) -> list[str]:
+    """Normalize, expand, then lower/strip/dict.fromkeys before UNNEST."""
+    addresses = normalize_delivery_addresses(listen_set)
+    if expand_addresses:
+        addresses += admin_listen_expansion(addresses)
+        addresses += await expand_listen_set(addresses)
+    return list(dict.fromkeys(
+        a.strip().lower() for a in addresses if a and a.strip()
+    ))
+
+
+def forward_page_frontier(
+    raw_count: int,
+    last_created_at: datetime | None,
+    watermark: datetime,
+    limit: int,
+) -> datetime:
+    """Cursor that never skips an unscanned span.
+
+    A full page (WITH TIES may return more than ``limit``) stops at the last
+    raw timestamp so the next ``since`` is exclusive of every row already
+    scanned, including timestamp ties. A short page has scanned up to the
+    watermark; watermark − 1µs still sees a row stamped AT the watermark
+    after that transaction commits. Computed from the raw page, before
+    self/fyi filtering, so an all-filtered page still advances.
+    """
+    if raw_count >= limit and last_created_at is not None:
+        return last_created_at
+    return watermark - WATERMARK_CURSOR_SLACK
 
 
 async def inbox_list_page(
@@ -1913,7 +2008,11 @@ async def inbox_list_page(
     sent_to: list[str] | None = None,
     count_hidden: bool = True,
     authz: Decision | None = None,
-) -> tuple[list[InboxMessage], int]:
+    created_before: "datetime | None" = None,
+    forward_window: bool = False,
+    delivery_start: DeliveryPosition | None = None,
+    delivery_stop: DeliverySnapshot | None = None,
+) -> tuple:
     """List inbox messages addressed to any member of ``listen_set``.
 
     When ``unread_only`` is True and ``reader_identity`` is given, messages
@@ -1934,9 +2033,32 @@ async def inbox_list_page(
 
     ``created_after`` restricts the window to messages strictly newer than
     the cursor. Equal timestamps are ordered by row id in the same direction.
+
+    ``forward_window`` is the held-wait / fallback page: ``created_after <
+    created_at < created_before``, earliest ``limit`` rows ascending, WITH
+    TIES on the timestamp at both the per-address and global limits. Returns
+    ``(messages, hidden_count, frontier)``. The default listing is unchanged.
+
+    ``delivery_start`` / ``delivery_stop`` is the v1 snapshot-difference page:
+    XID holes and range, ``LIMIT n+1``, consume n RAW. Returns
+    ``(messages, hidden_count, next_position, more)``.
     """
+    delivery = delivery_start is not None
+    if delivery and delivery_stop is None:
+        raise ValueError("delivery_start requires delivery_stop")
     listen_set = [addr.lower() for addr in listen_set]
     if not listen_set and not sent_to:
+        if delivery:
+            _, more, nxt = next_delivery_position(
+                start=delivery_start, stop=delivery_stop, raw_rows=[],
+                limit=limit, stream=delivery_start.stream or "mail",
+                context=delivery_start.context or "",
+            )
+            return [], 0, nxt, more
+        if forward_window:
+            if created_before is None:
+                raise ValueError("forward_window requires created_before")
+            return [], 0, forward_page_frontier(0, None, created_before, limit)
         return [], 0
     # ADMIN-ADDR-1: a reader on the bare shared role also receives the
     # DECLARED broadcast form `admin@fleet`. Done here, server-side, so the
@@ -1950,7 +2072,10 @@ async def inbox_list_page(
         listen_set += await expand_listen_set(listen_set)
     # A row outside its address's newest N cannot be in the global newest N.
     # Each address must contribute only once, even when both routes match.
-    addresses = list(dict.fromkeys(listen_set + (sent_to or [])))
+    extra = [] if (delivery or forward_window) else (sent_to or [])
+    addresses = list(dict.fromkeys(
+        a.strip().lower() for a in (listen_set + extra) if a and a.strip()
+    ))
     display_order = "DESC" if newest_first else "ASC"
     read_by = _inbox_read_by_sql(9, scoped=scoped_reader is not None)
     sender_clause = ""
@@ -1964,9 +2089,18 @@ async def inbox_list_page(
         sender_clause = f"""AND (addr = ANY($10::text[]) OR metadata->>'from_principal' = $9::text
                                  {former_sender})"""
         scope_args = (scoped_reader, listen_set)
+    if forward_window and created_before is None and not delivery:
+        raise ValueError("forward_window requires created_before")
     # Keep the cursor a range bound even in a cached generic plan.
-    after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""
-    after_args = (created_after,) if created_after is not None else ()
+    after_clause = ""
+    after_args: tuple = ()
+    if not delivery:
+        after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""
+        after_args = (created_after,) if created_after is not None else ()
+        if created_before is not None:
+            bound = 9 + len(scope_args) + len(after_args)
+            after_clause = (after_clause + " " if after_clause else "") + f"AND created_at < ${bound}"
+            after_args += (created_before,)
     match = f"""
                     FROM memories
                     WHERE namespace = $1
@@ -1988,19 +2122,64 @@ async def inbox_list_page(
                       {after_clause}"""
     # Handled verdicts depend on replies outside this mailbox. Apply the
     # limit to surviving asks only after the batched verdict lookup.
+    # Forward/v1 pages limit RAW even for unhandled_only; filter after.
+    # unhandled_only matches the legacy listing: ASK-class intents only,
+    # never open FYIs.
     if unhandled_only:
         intent_param = 9 + len(scope_args) + len(after_args)
         match += f" AND lower(trim(metadata->>'intent')) = ANY(${intent_param}::text[])"
         after_args += (list(ASK_INTENTS),)
+    raw_limit = limit if (forward_window or delivery or not unhandled_only) else None
     args = (
         INBOX_NAMESPACE, INBOX_SCOPE, addresses, unread_only, reader_identity,
-        None if unhandled_only else limit, include_resolved, INBOX_OPEN,
+        raw_limit, include_resolved, INBOX_OPEN,
         *scope_args, *after_args,
     )
-    pool = await get_pool()
-    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
-        rows = await conn.fetch(
-            f"""
+    if delivery:
+        binds = delivery_bind_args(delivery_start, delivery_stop)
+        n1 = limit + 1
+        args = list(args)
+        args[5] = n1
+
+        def _bind(value):
+            args.append(value)
+            return f"${len(args)}"
+
+        n1_ph = "$6"
+        sh_ph = _bind(binds["sh"])
+        th_ph = _bind(binds["th"])
+        tp_ph = _bind(binds["tp"])
+        holes_ph = _bind(binds["holes"])
+        seek = ""
+        if binds["has_last"]:
+            lx_ph = _bind(binds["lx"])
+            lid_ph = _bind(binds["lid"])
+            seek = (
+                f"AND (memories.delivery_xid, memories.id) > "
+                f"({lx_ph}::text::xid8, {lid_ph}::bigint)"
+            )
+        window_sql = _delivery_page_sql(
+            match, n1=n1_ph, sh=sh_ph, th=th_ph, tp=tp_ph,
+            holes=holes_ph, seek=seek,
+        )
+        args = tuple(args)
+    elif forward_window:
+        inner_order = "ORDER BY created_at ASC FETCH FIRST $6 ROWS WITH TIES"
+        window_sql = f"""
+            SELECT key, value, user_id, metadata, created_at FROM (
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT id, key, value, user_id, metadata, created_at{match}
+                    {inner_order}
+                ) mail
+                ORDER BY created_at ASC
+                FETCH FIRST $6 ROWS WITH TIES
+            ) page
+            ORDER BY created_at ASC, id ASC
+            """
+    else:
+        window_sql = f"""
             SELECT key, value, user_id, metadata, created_at FROM (
                 SELECT mail.*
                 FROM unnest($3::text[]) AS addresses(addr)
@@ -2013,17 +2192,37 @@ async def inbox_list_page(
                 LIMIT $6
             ) recent
             ORDER BY created_at {display_order}, id {display_order}
-            """,
-            *args,
-        )
+            """
+    pool = await get_pool()
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
+        rows = await conn.fetch(window_sql, *args)
+        frontier = None
+        delivery_next = None
+        delivery_more = False
+        if delivery:
+            consumed, delivery_more, delivery_next = next_delivery_position(
+                start=delivery_start, stop=delivery_stop, raw_rows=rows,
+                limit=limit, stream=delivery_start.stream or "mail",
+                context=delivery_start.context or "",
+            )
+            rows = consumed
+        elif forward_window:
+            last_ts = rows[-1]["created_at"] if rows else None
+            frontier = forward_page_frontier(len(rows), last_ts, created_before, limit)
         messages = [_row_to_inbox_message(dict(r)) for r in rows]
         await _mark_handled(conn, messages)
         hidden_count = 0
         if unhandled_only:
-            messages = [m for m in messages if m.handled is not True and m.status == INBOX_OPEN]
-            hidden_count = max(0, len(messages) - limit)
-            messages = messages[:limit] if newest_first else messages[hidden_count:]
-        elif count_hidden and len(messages) == limit:
+            asks = {i.lower() for i in ASK_INTENTS}
+            messages = [
+                m for m in messages
+                if m.handled is not True and m.status == INBOX_OPEN
+                and (m.intent or "").strip().lower() in asks
+            ]
+            if not forward_window and not delivery:
+                hidden_count = max(0, len(messages) - limit)
+                messages = messages[:limit] if newest_first else messages[hidden_count:]
+        elif count_hidden and not forward_window and not delivery and len(messages) == limit:
             hidden_count = await conn.fetchval(
                 f"""
                 SELECT greatest(count(*) - $6::bigint, 0)
@@ -2051,6 +2250,10 @@ async def inbox_list_page(
                     authz.observe_session("session_sender_mismatch")
         if mark_delivered:
             await _mark_delivered(conn, messages, reader_identity)
+    if delivery:
+        return messages, hidden_count, delivery_next, delivery_more
+    if forward_window:
+        return messages, hidden_count, frontier
     return messages, hidden_count
 
 
@@ -4147,15 +4350,44 @@ async def wake_list_fresh(
     reader_identity: str | None = None,
     *, expand_addresses: bool = True,
     connection=None,
-) -> list[dict]:
+    created_before: "datetime | None" = None,
+    forward_window: bool = False,
+    delivery_start: DeliveryPosition | None = None,
+    delivery_stop: DeliverySnapshot | None = None,
+):
     """Unexpired wake rows for the listen_set, newest first.
 
     Self-echo excluded the same way mail wakes are: your own wake must not
-    wake you. `since` is the caller's cursor (arm time / last event)."""
-    listen = [a.lower() for a in listen_set if a]
+    wake you. `since` is the caller's cursor (arm time / last event).
+
+    ``forward_window`` is the held-wait page: earliest 50 ascending, WITH
+    TIES on the timestamp, ``since < created_at < created_before``. Returns
+    ``(events, frontier)`` computed from the raw page before self-echo
+    filtering. The default listing is unchanged.
+
+    ``delivery_start`` / ``delivery_stop`` is the v1 snapshot-difference page.
+    Returns ``(events, next_position, more)`` from the RAW page (self-echo
+    is filtered after the cursor advances).
+    """
+    delivery = delivery_start is not None
+    if delivery and delivery_stop is None:
+        raise ValueError("delivery_start requires delivery_stop")
+    listen = [a.strip().lower() for a in listen_set if a and a.strip()]
     if expand_addresses:
         listen += await expand_listen_set(listen)
+    listen = list(dict.fromkeys(a.strip().lower() for a in listen if a and a.strip()))
     if not listen:
+        if delivery:
+            _, more, nxt = next_delivery_position(
+                start=delivery_start, stop=delivery_stop, raw_rows=[],
+                limit=FORWARD_WINDOW_LIMIT, stream=delivery_start.stream or "wake",
+                context=delivery_start.context or "",
+            )
+            return [], nxt, more
+        if forward_window:
+            if created_before is None:
+                raise ValueError("forward_window requires created_before")
+            return [], forward_page_frontier(0, None, created_before, FORWARD_WINDOW_LIMIT)
         return []
     # Self-echo, both forms (amendment 6, completed): mail filters on the
     # reader identity AND its bare name — a speaker stamps from_=<seat>
@@ -4169,12 +4401,74 @@ async def wake_list_fresh(
     # inbox_list's created_after) — rows newer than `since` are a prefix of
     # the DESC order, so the LIMIT window keeps exactly what the Python check
     # below used to keep. That check stays as belt-and-braces.
-    since_clause = "AND created_at > $4" if since else ""
-    since_args = (since,) if since else ()
-    pool = await get_pool()
-    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
-        rows = await conn.fetch(
-            f"""
+    if delivery:
+        binds = delivery_bind_args(delivery_start, delivery_stop)
+        n1 = FORWARD_WINDOW_LIMIT + 1
+        args = [INBOX_NAMESPACE, WAKE_SCOPE, listen, n1]
+
+        def _bind(value):
+            args.append(value)
+            return f"${len(args)}"
+
+        n1_ph = "$4"
+        sh_ph = _bind(binds["sh"])
+        th_ph = _bind(binds["th"])
+        tp_ph = _bind(binds["tp"])
+        holes_ph = _bind(binds["holes"])
+        seek = ""
+        if binds["has_last"]:
+            lx_ph = _bind(binds["lx"])
+            lid_ph = _bind(binds["lid"])
+            seek = (
+                f"AND (memories.delivery_xid, memories.id) > "
+                f"({lx_ph}::text::xid8, {lid_ph}::bigint)"
+            )
+        match = f"""
+                    FROM memories
+                    WHERE namespace = $1 AND scope = $2
+                      AND user_id = addr
+                      AND expires_at > NOW()"""
+        sql = _delivery_page_sql(
+            match, n1=n1_ph, sh=sh_ph, th=th_ph, tp=tp_ph,
+            holes=holes_ph, seek=seek,
+        )
+        sql_args = tuple(args)
+    elif forward_window:
+        if created_before is None:
+            raise ValueError("forward_window requires created_before")
+        bound_sql = ""
+        bound_args: tuple = ()
+        n = 4
+        if since is not None:
+            bound_sql += f"AND created_at > ${n} "
+            bound_args += (since,)
+            n += 1
+        bound_sql += f"AND created_at < ${n}"
+        bound_args += (created_before,)
+        sql = f"""
+            SELECT key, value, user_id, metadata, created_at FROM (
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT id, key, value, user_id, metadata, created_at
+                    FROM memories
+                    WHERE namespace = $1 AND scope = $2
+                      AND user_id = addr
+                      AND expires_at > NOW()
+                      {bound_sql}
+                    ORDER BY created_at ASC
+                    FETCH FIRST {FORWARD_WINDOW_LIMIT} ROWS WITH TIES
+                ) mail
+                ORDER BY created_at ASC
+                FETCH FIRST {FORWARD_WINDOW_LIMIT} ROWS WITH TIES
+            ) page
+            ORDER BY created_at ASC, id ASC
+            """
+        sql_args = (INBOX_NAMESPACE, WAKE_SCOPE, listen, *bound_args)
+    else:
+        since_clause = "AND created_at > $4" if since else ""
+        since_args = (since,) if since else ()
+        sql = f"""
             SELECT key, value, user_id, metadata, created_at FROM memories
             WHERE namespace = $1 AND scope = $2
               AND user_id = ANY($3::text[])
@@ -4182,9 +4476,25 @@ async def wake_list_fresh(
                   -- physical DELETE is the hourly cleanup's business
               {since_clause}
             ORDER BY created_at DESC LIMIT 50
-            """,
-            INBOX_NAMESPACE, WAKE_SCOPE, listen, *since_args,
+            """
+        sql_args = (INBOX_NAMESPACE, WAKE_SCOPE, listen, *since_args)
+    pool = await get_pool()
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
+        rows = await conn.fetch(sql, *sql_args)
+    frontier = None
+    delivery_next = None
+    delivery_more = False
+    if delivery:
+        consumed, delivery_more, delivery_next = next_delivery_position(
+            start=delivery_start, stop=delivery_stop, raw_rows=rows,
+            limit=FORWARD_WINDOW_LIMIT, stream=delivery_start.stream or "wake",
+            context=delivery_start.context or "",
         )
+        rows = consumed
+    elif forward_window:
+        last_ts = rows[-1]["created_at"] if rows else None
+        frontier = forward_page_frontier(
+            len(rows), last_ts, created_before, FORWARD_WINDOW_LIMIT)
     out = []
     for r in rows:
         md = r["metadata"]
@@ -4210,6 +4520,10 @@ async def wake_list_fresh(
             "note": r["value"],
             "at": r["created_at"].isoformat() if r["created_at"] else None,
         })
+    if delivery:
+        return out, delivery_next, delivery_more
+    if forward_window:
+        return out, frontier
     return out
 
 
