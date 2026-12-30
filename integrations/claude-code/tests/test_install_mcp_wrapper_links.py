@@ -143,8 +143,23 @@ def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
     env["PATH"] = str(h["path_bin"]) + os.pathsep + env["PATH"]
     env["STABLE_BIN_DIR"] = str(stable)
     env["SUDO_ASKPASS"] = "/usr/bin/false"
+    helper = (
+        h["script"].resolve().parents[1]
+        / "integrations"
+        / "claude-code"
+        / "src"
+        / "engram_mcp"
+        / "stable_links.py"
+    )
     return subprocess.run(
-        ["bash", str(h["script"])],
+        [
+            str(h["venv_bin"] / "python"),
+            str(helper),
+            "--venv-python",
+            str(h["venv_bin"] / "python"),
+            "--stable-bin-dir",
+            str(stable),
+        ],
         capture_output=True,
         text=True,
         env=env,
@@ -1081,9 +1096,11 @@ def test_probe_and_automatic_sudo_pin_bin_ln_once(tmp_path, monkeypatch, capsys)
     capsys.readouterr()
 
     probes.clear()
-    h["stable"].chmod(0o555)
+    ro = tmp_path / "ro-stable"
+    ro.mkdir()
+    ro.chmod(0o555)
     try:
-        rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(ro))
         assert rc == 0
         assert len(probes) == 1
         assert probes[0][0] == "/bin/ln"
@@ -1093,7 +1110,7 @@ def test_probe_and_automatic_sudo_pin_bin_ln_once(tmp_path, monkeypatch, capsys)
             assert rest[0] == "/bin/ln"
             assert "ln" not in rest[:1]
     finally:
-        h["stable"].chmod(0o755)
+        ro.chmod(0o755)
 
 
 def test_fake_working_sudo_rejects_bare_ln(tmp_path):
@@ -1108,3 +1125,35 @@ def test_fake_working_sudo_rejects_bare_ln(tmp_path):
     )
     assert result.returncode != 0
     assert not dest.exists()
+
+
+def test_skip_correct_links_before_sudo(tmp_path):
+    """Root-owned (or otherwise unwritable) links that already samefile
+    to this venv must not invoke sudo. Helper still exits 0."""
+    h = _harness(tmp_path)
+    for cmd in CMDS:
+        (h["stable"] / cmd).symlink_to(h["venv_bin"] / cmd)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        for cmd in CMDS:
+            assert os.path.samefile(h["stable"] / cmd, h["venv_bin"] / cmd)
+        assert h["sudo_log"].read_text().strip() == ""
+        done = _done_text(result)
+        assert PICKUP_LINE in done
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_helper_returns_zero_even_for_blockers(tmp_path):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("blocker\n")
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+    assert rc == 0
+    assert dest.read_text() == "blocker\n"
+    assert not dest.is_symlink()

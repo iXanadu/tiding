@@ -638,12 +638,41 @@ def _admin_fallback_banner() -> str:
     )
 
 
-def _get_version() -> str:
-    """Return version string with git short hash, e.g. '0.2.0 (abc1234)'.
+def _dist_version() -> str:
+    try:
+        from importlib.metadata import version as _pkg_version
+        return _pkg_version("engram-mcp")
+    except Exception:
+        return "0.2.0"
 
-    Falls back to just the version number if git is unavailable.
+
+def _managed_bridge_sha() -> str | None:
+    """Stamp written into the wheel at stage time. Absent on a source tree."""
+    try:
+        from engram_mcp._build import SHA as _sha
+    except Exception:
+        return None
+    if isinstance(_sha, str) and _sha:
+        return _sha
+    return None
+
+
+def _managed_bridge_build() -> bool:
+    return _managed_bridge_sha() is not None
+
+
+def _get_version() -> str:
+    """Process build: stamp + dist version at import.
+
+    Git is used only for a source layout (no stamp). This value is fixed for
+    the life of the process — distinct from /health (the server) and from
+    whatever the next launch will load after a selector flip.
     """
-    version = "0.2.0"
+    version = _dist_version()
+    sha = _managed_bridge_sha()
+    if sha:
+        short = sha[:7] if len(sha) >= 7 else sha
+        return f"{version} ({short})"
     try:
         repo_root = Path(__file__).resolve().parents[4]  # up to engram root
         commit = subprocess.check_output(
@@ -1362,6 +1391,27 @@ def _wake_covered_line(attach: str) -> str:
     )
 
 
+def _watcher_command(project_dir: str | None, fifo: str) -> list[str]:
+    """Spawn argv for the inbox watcher.
+
+    Managed (stamped) builds use this process's physical interpreter with
+    ``-I``. Never resolve the python symlink to the pyenv base and never
+    reread ``engram-bridge/current`` — a selector flip must not move an
+    already-running parent. A source/dev layout keeps the un-isolated
+    ``-m`` form so PYTHONPATH=src tests and checkouts still work.
+    """
+    args = [
+        "-m", "engram_mcp.inbox_wait",
+        "--follow", "--claim",
+        "--project-dir", (project_dir or os.getcwd()),
+        "--fifo", fifo,
+    ]
+    # sys.executable as given — never follow that path to the pyenv base.
+    if _managed_bridge_build():
+        return [sys.executable, "-I", *args]
+    return [sys.executable, *args]
+
+
 def _watcher_supervisor_thread(project_dir: str | None) -> None:
     """Runs in a DAEMON THREAD, deliberately not on the event loop.
 
@@ -1394,10 +1444,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
             with _WATCHER_GATE, open(log_path, "a") as logf:
                 _WATCHER_GATE.wait_for(_watcher_allowed)
                 started = _t.monotonic()
-                cmd = [sys.executable, "-m", "engram_mcp.inbox_wait",
-                       "--follow", "--claim",
-                       "--project-dir", (project_dir or os.getcwd()),
-                       "--fifo", fifo]
+                cmd = _watcher_command(project_dir, fifo)
                 # test/ops hook, not a knob agents set: the acceptance
                 # harness cannot wait 45s per poll to prove a wake arrives
                 poll_override = os.environ.get("ENGRAM_WATCHER_POLL_INTERVAL")

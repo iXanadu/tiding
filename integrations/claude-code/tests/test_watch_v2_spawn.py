@@ -8,6 +8,7 @@ it. Import checks prove parsing; only execution proves execution.
 import asyncio
 import os
 import stat
+import sys
 
 import pytest
 
@@ -21,10 +22,14 @@ def test_supervisor_references_resolve():
     and the full suite, then NameErrors on first real spawn."""
     import inspect
     src = inspect.getsource(server._watcher_supervisor_thread)
+    cmd_src = inspect.getsource(server._watcher_command)
     ns = vars(server)
     for name in ("sys", "os", "resolve_session_key"):
         assert name in ns, f"supervisor uses {name} but module doesn't bind it"
-    assert "sys.executable" in src  # the line that was dead code
+    assert "_watcher_command" in src
+    assert "sys.executable" in cmd_src  # the line that was dead code
+    assert "os.readlink" not in cmd_src
+    assert "os.path.realpath" not in cmd_src
 
 
 def test_fifo_open_blocks_until_reader_attaches(tmp_path):
@@ -439,3 +444,41 @@ def test_fifo_reader_probe_sees_absence_and_presence(tmp_path):
         os.close(r)
     assert _fifo_has_reader(fifo) is False          # reader gone again
     assert _fifo_has_reader(None) is True           # not in FIFO mode
+
+
+def test_managed_watcher_uses_isolated_physical_python(monkeypatch):
+    monkeypatch.setattr(server, "_managed_bridge_build", lambda: True)
+    frozen = "/release/cc-memory-3.12-abc/bin/python"
+    monkeypatch.setattr(server.sys, "executable", frozen)
+    cmd = server._watcher_command("/proj", "/tmp/wake.fifo")
+    assert cmd[0] == frozen
+    assert cmd[1] == "-I"
+    assert cmd[2:4] == ["-m", "engram_mcp.inbox_wait"]
+    assert "--fifo" in cmd and "/tmp/wake.fifo" in cmd
+    assert "--claim" in cmd
+
+
+def test_dev_watcher_keeps_unisolated_module_form(monkeypatch):
+    monkeypatch.setattr(server, "_managed_bridge_build", lambda: False)
+    cmd = server._watcher_command("/proj", "/tmp/wake.fifo")
+    assert cmd[0] == sys.executable
+    assert "-I" not in cmd
+    assert cmd[1:3] == ["-m", "engram_mcp.inbox_wait"]
+
+
+def test_watcher_cmd_does_not_reread_current_after_selector_flip(
+    tmp_path, monkeypatch
+):
+    """A parent already running on A must respawn its watcher on A's python
+    after current flips to B — never by re-resolving the selector."""
+    monkeypatch.setattr(server, "_managed_bridge_build", lambda: True)
+    frozen = str(tmp_path / "A" / "bin" / "python")
+    monkeypatch.setattr(server.sys, "executable", frozen)
+    first = server._watcher_command("/p", "/f")
+    (tmp_path / "engram-bridge").mkdir()
+    (tmp_path / "engram-bridge" / "current").symlink_to(tmp_path / "B")
+    monkeypatch.setenv("PYENV_ROOT", str(tmp_path))
+    second = server._watcher_command("/p", "/f")
+    assert first == second
+    assert first[0] == frozen
+    assert first[1] == "-I"

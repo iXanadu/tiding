@@ -93,8 +93,8 @@ case "$KIND" in
 # ~/.claude.json → mcpServers
 "claude-memory": {
   "type": "stdio",
-  "command": "<pyenv>/versions/cc-memory-3.12/bin/python",
-  "args": ["-m", "engram_mcp.server"],
+  "command": "<pyenv>/versions/cc-memory-3.12/bin/engram-mcp",
+  "args": [],
   "env": { "ENGRAM_IDENTITY": "$NAME", "ENGRAM_PROVIDER": "claude" }
 }
 EOF
@@ -103,8 +103,8 @@ EOF
     cat <<EOF
 # ~/.grok/config.toml
 [mcp_servers.engram]
-command = "<pyenv>/versions/cc-memory-3.12/bin/python"
-args = ["-m", "engram_mcp.server"]
+command = "<pyenv>/versions/cc-memory-3.12/bin/engram-mcp"
+args = []
 enabled = true
 
 [mcp_servers.engram.env]

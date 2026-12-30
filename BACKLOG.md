@@ -654,6 +654,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   after a move an old bridge runs a new watcher until the seat restarts.
   The box's bridge tree is whatever the venv's editable mapping names;
   read that mapping, never a clone's HEAD.
+  Tooling built; per-box migration is an operator step that needs admin's GO.
   · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
 
 - **PREFLIGHT-TIMEOUT-PLAN-1** *(pinned 2026-12-29)* DEGRADING. Preflight

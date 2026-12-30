@@ -52,12 +52,15 @@ scripts/wire-provider.sh gpt --kind http --admin-token "$ADMIN_TOKEN"
 scripts/wire-provider.sh grok --kind grok --token engram_xxx
 ```
 
-The shared plumbing (the bridge package in its venv) is installed once by
-`scripts/install.sh`; every provider on the box reuses it. Per provider, the
+The shared plumbing (the bridge package in its selected release venv) is
+installed by `scripts/install-mcp-wrapper.sh`, never by `scripts/install.sh`
+or `scripts/restart.sh`. Every provider on the box reuses the dispatcher at
+`cc-memory-3.12/bin/engram-mcp`. Per provider, the
 bridge needs an identity file and an environment block with the selector
 and provider name. For details,
 see [design/provider-credentials.md](design/provider-credentials.md) for the
-resolution rules.
+resolution rules. A box's MCP bridge moves only when the bridge sweep
+moves `$PYENV_ROOT/engram-bridge/current`.
 
 **Project-side, the reference layout is provider-neutral** (a live example
 pattern):
@@ -542,3 +545,58 @@ cross-project coalition is a fan-out list). See
   exception: a team address binds to the codebase, not a session.)
 - One provider = one principal. One project = one memory bucket. Identity
   discriminates; access does not.
+
+## Bridge release runbook
+
+A box's MCP bridge is one non-editable wheel in an immutable pyenv
+virtualenv named `cc-memory-3.12-<full SHA>`. The selector
+`$PYENV_ROOT/engram-bridge/current` is the only thing a launch follows.
+`scripts/install.sh` and `scripts/restart.sh` are server-only: they must
+not stage, activate, or pip-install the bridge. There is no editable
+install option.
+
+**Who runs it.** A user runs the wrapper against their personal pyenv
+(`~/.pyenv`). Admin runs it against the protected system pyenv
+(`/usr/local/pyenv`). Fresh user installs may set
+`STABLE_BIN_DIR=$HOME/.local/bin`; fleet boxes keep `/usr/local/bin`.
+
+**Tooling (this repo).** `scripts/install-mcp-wrapper.sh` (`--status`,
+`--stage FULL_SHA`, `--activate FULL_SHA`, `--migrate OLD_SHA`). Stage
+always `git archive`s the exact commit's `integrations/claude-code` into a
+throwaway checkout, stamps `engram_mcp/_build.py`, builds a wheel, and
+installs it into a fresh final-name venv. `--activate` is also rollback.
+`--migrate` is resumable. `scripts/bridge-versions.sh --inventory FILE`
+is the read-only fleet probe for the release note.
+
+**Item 4 — per-box cutover (operator; needs admin's GO). Not performed
+by this change.**
+
+1. Canary first, outside launcher relaunches.
+2. Resolve the existing `cc-memory-3.12` python before any `--root`
+   fallback (dual roots). Confirm launch commands and stable links agree.
+3. Inspect the old python: `python -I` package `__file__` plus
+   `direct_url.json`. Confirm a clean mapped source commit **A** with the
+   tree owner. Stop on ambiguity.
+4. Freeze pulls on that box.
+5. `install-mcp-wrapper.sh --stage A` then `--stage B` (approved new SHA).
+6. Pause starts and drain legacy seats **once** — old parents cannot be
+   retrofitted.
+7. `--migrate A` sets the selector to A, uninstalls the legacy editable
+   with the old python (`python -I -m pip uninstall -y engram-mcp`),
+   writes dispatchers into the old `cc-memory-3.12/bin`, and verifies
+   links. Re-run if it stops; the state file resumes.
+8. Rewire any remaining `python -m engram_mcp.server` clients to the
+   dispatcher (`cc-memory-3.12/bin/engram-mcp` or `/usr/local/bin/engram-mcp`)
+   before resuming.
+9. Verify A. `--activate B`. `--status`. Relaunch the canary and check
+   claim / wake / respawn.
+10. `scripts/bridge-versions.sh --inventory FILE` and paste the timestamped
+    host / next-launch / origin / state lines into the release note.
+    `LEGACY` (actual mapping), `DRIFT`, `UNKNOWN`, `UNREACHABLE`, or
+    missing are explicit; the probe continues and exits nonzero on gaps.
+11. Rollback either layout with `--activate A` and recycle affected seats.
+    Never revert to editable.
+
+The wrapper skips stable links that already samefile-resolve to the
+dispatcher, so a correct root-owned link does not invoke sudo. The helper
+still exits 0 when a blocker remains.
