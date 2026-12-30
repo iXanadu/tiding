@@ -678,17 +678,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   counts.
   · Status: OPEN · Root: encoder change leaves old long vectors · Found: SLOW-WRITE-DUMP-1 design
 
-- **RENAME-PROJECT-ROWS-1** *(measured 2026-12-28)* BLOCKING for one
-  agent. An audited principal rename moved inbox, seat and other rows but
-  left that principal's `scope=project` rows under the OLD name as user_id.
-  Since person partitioning went live (12-27), a principal with no person
-  reads only its own name, so those rows are invisible to it (64 rows,
-  one project). Nothing is lost. Fix: (a) an audited repair script that
-  re-partitions project rows from an audited rename's old name to the new
-  name, dry-run by default and refusing on key conflicts; (b) make the
-  rename path move project-scope rows too, with a test. The repair runs on
-  prod only with admin's go.
-  · Status: OPEN · Root: principal rename · Found: affected agent report
 
 - **WATCH-CUT-DELIVERY-1**: after a cut held wait, a fallback poll returns
   the newest 50. With more than 50 messages across the cut, one can be
@@ -795,6 +784,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   lock-id formula) the same day. Next: 2c (writer conversion, the remaining
   writers' lock order, one Python and SQL lock-name primitive, a drained
   activation; it needs a prod roles plan signed off by the owner).
+  When the route returns, the rename must move the principal's scope=project rows in the same transaction (the RENAME-PROJECT-ROWS-1 symptom), selecting them by provenance (the rows' recorded owner is the renamed principal), never by user_id alone, and stamping its own provenance keys rather than relabel's moved_from; and it must fence in-flight memory writes that resolved the old partition. Branch rename-project-rows-r2 holds a reviewed starting point (shared mover, destination and owner guards). 
   · Status: OPEN (PR 2c next) · Root: principal rename · Found: test pass and review
 
 - **ALIAS-FOLD-MISROUTE-1** *(DEGRADING, found 2026-12-27)* Inbox routing can
