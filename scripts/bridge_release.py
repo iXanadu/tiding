@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from typing import Any
 
@@ -38,8 +39,25 @@ DISPATCHER_TEMPLATE = """\
 # Permanent dispatcher under {legacy}/bin. The physical release is selected
 # by $PYENV_ROOT/engram-bridge/current; this file must not follow python to
 # the pyenv base, and it must not reread current after the first resolve.
+# Resolve THIS file (follow a stable-bin symlink) so dirname is the venv
+# bin, never /usr/local/bin or $HOME/.local/bin.
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+target=$0
+case $target in
+  /*) ;;
+  *) target=$(pwd)/$target ;;
+esac
+n=0
+while [ -L "$target" ] && [ "$n" -lt 32 ]; do
+  link=$(readlink "$target")
+  dir=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
+  case $link in
+    /*) target=$link ;;
+    *) target="$dir/$link" ;;
+  esac
+  n=$((n + 1))
+done
+here=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
 venv=$(CDPATH= cd -- "$here/.." && pwd)
 versions=$(CDPATH= cd -- "$venv/.." && pwd)
 root=$(CDPATH= cd -- "$versions/.." && pwd)
@@ -53,6 +71,15 @@ if [ "${{ENGRAM_DISPATCHER_PROBE:-}}" = "1" ]; then
   exec "$D/bin/python" -I -c "from engram_mcp._build import SHA; print(SHA)"
 fi
 exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"
+"""
+
+PROBE_TIMEOUT_DEFAULT = 20.0
+LEGACY_NEXT_STEPS = """\
+next_steps:
+  1. freeze the mapped tree (no git pull on that checkout)
+  2. get the tooling from a separate checkout
+  3. scripts/install-mcp-wrapper.sh --stage <40-char-sha>
+  4. scripts/install-mcp-wrapper.sh --migrate <40-char-sha>
 """
 
 
@@ -74,21 +101,63 @@ def app_dir() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 
 
-def pyenv_root() -> str:
+def candidate_pyenv_roots() -> list[str]:
+    """Search order when PYENV_ROOT is unset: user then system roots."""
     env = os.environ.get("PYENV_ROOT")
     if env:
-        return os.path.abspath(env)
+        return [os.path.abspath(env)]
+    found: list[str] = []
+    for candidate in (
+        os.path.expanduser("~/.pyenv"),
+        "/usr/local/pyenv",
+        "/opt/pyenv",
+    ):
+        if os.path.isdir(candidate) and candidate not in found:
+            found.append(candidate)
     resolver = os.path.join(app_dir(), "scripts", "resolve-venv-python.sh")
     if os.path.isfile(resolver):
         proc = subprocess.run(
             [resolver, "--root"], capture_output=True, text=True
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
-    home = os.path.expanduser("~/.pyenv")
-    if os.path.isdir(home):
-        return home
+            resolved = proc.stdout.strip()
+            if resolved not in found:
+                found.insert(0, resolved)
+    return found
+
+
+def pyenv_root() -> str:
+    env = os.environ.get("PYENV_ROOT")
+    if env:
+        return os.path.abspath(env)
+    found = candidate_pyenv_roots()
+    if found:
+        return found[0]
     raise BridgeError("no PYENV_ROOT (set PYENV_ROOT or install pyenv)")
+
+
+def probe_timeout() -> float:
+    raw = os.environ.get("ENGRAM_BRIDGE_PROBE_TIMEOUT", str(PROBE_TIMEOUT_DEFAULT))
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return PROBE_TIMEOUT_DEFAULT
+
+
+def root_from_venv_python(python: str) -> str:
+    """.../versions/<venv>/bin/python → pyenv root."""
+    return os.path.abspath(
+        os.path.join(os.path.dirname(python), os.pardir, os.pardir, os.pardir)
+    )
+
+
+def is_our_dispatcher(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(2000)
+    except OSError:
+        return False
+    return "engram-bridge/current" in text and os.access(path, os.X_OK)
 
 
 def pyenv_bin(root: str) -> str:
@@ -161,6 +230,11 @@ def read_ready(venv: str) -> dict[str, Any] | None:
 
 def write_ready(venv: str, payload: dict[str, Any]) -> None:
     path = ready_path(venv)
+    python = os.path.join(venv, "bin", "python")
+    if not os.path.isfile(python) or not os.access(python, os.X_OK):
+        raise BridgeError(f"READY requires a runnable venv python at {python}")
+    proc = run([python, "-I", "-c", "import sys; print(sys.executable)"], timeout=probe_timeout())
+    require_ok(proc, "READY python -I probe")
     if os.path.exists(path):
         existing = read_ready(venv)
         if existing and existing.get("sha") == payload.get("sha"):
@@ -197,8 +271,10 @@ def is_python_script(path: str) -> bool:
     return first.startswith("#!") and "python" in first.lower()
 
 
-def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, text=True, capture_output=True, **kwargs)
+def run(cmd: list[str], timeout: float | None = None, **kwargs) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, text=True, capture_output=True, timeout=timeout, **kwargs
+    )
 
 
 def require_ok(proc: subprocess.CompletedProcess[str], what: str) -> None:
@@ -228,13 +304,48 @@ def pick_base_python(root: str, pyenv: str) -> str:
     raise BridgeError("no Python 3.12.x in pyenv to clone a release venv from")
 
 
+def _is_selected_venv(root: str, dest: str) -> bool:
+    phys = physical_current(root)
+    if not phys:
+        return False
+    try:
+        if os.path.lexists(dest) and os.path.samefile(phys, dest):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(phys) == os.path.realpath(dest)
+
+
+def _remove_incomplete_venv(dest: str) -> None:
+    """Drop a half-built dest. Unlink pyenv aliases; rmtree real trees."""
+    if os.path.islink(dest):
+        os.unlink(dest)
+        return
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+        return
+    if os.path.lexists(dest):
+        os.unlink(dest)
+
+
 def create_release_venv(root: str, pyenv: str, sha: str) -> str:
     name = release_name(sha)
     dest = venv_dir(root, name)
-    if os.path.isdir(dest) and read_ready(dest):
+    existing = read_ready(dest) if os.path.lexists(dest) else None
+    if existing and existing.get("sha") == sha:
         return dest
-    if os.path.isdir(dest):
-        shutil.rmtree(dest)
+    if existing and existing.get("sha") != sha:
+        raise BridgeError(
+            f"READY at {dest} is for {existing.get('sha')}, not {sha}; "
+            "refuse to install into an existing venv"
+        )
+    if _is_selected_venv(root, dest):
+        raise BridgeError(
+            f"refusing to mutate the selected release at {dest} "
+            "(current still points here; restore READY or activate another SHA first)"
+        )
+    if os.path.lexists(dest):
+        _remove_incomplete_venv(dest)
     base = pick_base_python(root, pyenv)
     env = {**os.environ, "PYENV_ROOT": root}
     proc = run([pyenv, "virtualenv", base, name], env=env)
@@ -393,10 +504,13 @@ def verify_isolated(python: str, sha: str) -> None:
 
 
 def verify_entry_points(venv: str) -> None:
+    python = venv_python(venv)
     for cmd in COMMANDS:
         path = os.path.join(venv, "bin", cmd)
         if not is_python_script(path):
             raise BridgeError(f"{cmd} is missing or not a Python script at {path}")
+        proc = run([python, "-I", "-m", "py_compile", path], timeout=probe_timeout())
+        require_ok(proc, f"py_compile {cmd}")
 
 
 def cmd_stage(sha: str, repo: str | None = None) -> int:
@@ -406,10 +520,19 @@ def cmd_stage(sha: str, repo: str | None = None) -> int:
     pyenv = pyenv_bin(root)
     with release_lock(root):
         dest = venv_dir(root, release_name(sha))
-        existing = read_ready(dest) if os.path.isdir(dest) else None
+        existing = read_ready(dest) if os.path.lexists(dest) else None
         if existing and existing.get("sha") == sha:
             print(f"already staged {sha} at {dest}")
             return 0
+        if existing and existing.get("sha") != sha:
+            raise BridgeError(
+                f"READY at {dest} is for {existing.get('sha')}, not {sha}; "
+                "refuse to install into an existing venv"
+            )
+        if _is_selected_venv(root, dest) and not (existing and existing.get("sha") == sha):
+            raise BridgeError(
+                f"refusing to mutate the selected release at {dest}"
+            )
         with tempfile.TemporaryDirectory(prefix="engram-bridge-stage-") as td:
             pkg = extract_commit_package(repo, sha, os.path.join(td, "src"))
             stamp_build(pkg, sha)
@@ -458,28 +581,56 @@ def physical_current(root: str) -> str | None:
         return None
 
 
+def dispatcher_path(root: str, cmd: str = "engram-mcp") -> str:
+    return os.path.join(venv_dir(root, LEGACY_VENV), "bin", cmd)
+
+
+def preflight_release(root: str, sha: str) -> str:
+    """Validate a staged venv before the selector moves."""
+    venv = venv_dir(root, release_name(sha))
+    ready = read_ready(venv)
+    if not ready or ready.get("sha") != sha:
+        raise BridgeError(f"no READY manifest for {sha} at {venv}")
+    python = venv_python(venv)
+    verify_isolated(python, sha)
+    verify_entry_points(venv)
+    return venv
+
+
+def _probe_launcher(path: str, sha: str, env: dict[str, str]) -> None:
+    proc = run([path], env=env, timeout=probe_timeout())
+    if proc.returncode != 0 or proc.stdout.strip() != sha:
+        tail = (proc.stderr or proc.stdout or "").strip()[-500:]
+        raise BridgeError(
+            f"{path} probe failed (exit {proc.returncode}, "
+            f"got {proc.stdout.strip()!r}, expected {sha}): {tail}"
+        )
+
+
 def verify_through_dispatcher(root: str, sha: str) -> None:
-    legacy_bin = os.path.join(venv_dir(root, LEGACY_VENV), "bin")
-    dispatcher = os.path.join(legacy_bin, "engram-mcp")
+    dispatcher = dispatcher_path(root)
     env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
-    if os.path.isfile(dispatcher) and os.access(dispatcher, os.X_OK):
-        proc = run([dispatcher], env=env)
-        if proc.returncode == 0 and proc.stdout.strip() == sha:
-            return
-        # Dispatcher may be the pre-migration console script; fall through.
+    if not is_our_dispatcher(dispatcher):
+        raise BridgeError(
+            f"no permanent dispatcher at {dispatcher}; "
+            "activate/migrate must write dispatchers before selecting a release"
+        )
+    _probe_launcher(dispatcher, sha, env)
     phys = physical_current(root)
     if not phys:
         raise BridgeError("selector current does not resolve")
     python = os.path.join(phys, "bin", "python")
-    proc = run(
-        [python, "-I", "-c", "from engram_mcp._build import SHA; print(SHA)"],
-        env={k: v for k, v in env.items() if k != "PYTHONPATH"},
-    )
-    require_ok(proc, "verify selected python -I")
-    if proc.stdout.strip() != sha:
-        raise BridgeError(
-            f"selected build stamp is {proc.stdout.strip()!r}, expected {sha}"
-        )
+    if not os.path.isfile(python):
+        raise BridgeError(f"selected python missing at {python}")
+    verify_entry_points(phys)
+    stable = os.environ.get("STABLE_BIN_DIR")
+    if stable:
+        link = os.path.join(stable, "engram-mcp")
+        # Exercise a samefile-correct stable launcher. A blocker or a link
+        # pointing elsewhere is a nonfatal helper condition, not an
+        # activation failure.
+        if is_our_dispatcher(link):
+            _probe_launcher(link, sha, env)
 
 
 def cmd_activate(sha: str) -> int:
@@ -491,11 +642,15 @@ def cmd_activate(sha: str) -> int:
     return 0
 
 
-def _activate_locked(root: str, sha: str) -> None:
-    venv = venv_dir(root, release_name(sha))
-    ready = read_ready(venv)
-    if not ready or ready.get("sha") != sha:
-        raise BridgeError(f"no READY manifest for {sha} at {venv}")
+def _activate_locked(
+    root: str, sha: str, *, through_dispatcher: bool = True
+) -> None:
+    venv = preflight_release(root, sha)
+    if through_dispatcher:
+        # Fresh activate (no pending pip uninstall) writes dispatchers first
+        # so post-swap verify cannot fall back to a raw python.
+        install_dispatchers(root)
+        relink_stable(root)
     current = current_path(root)
     os.makedirs(os.path.dirname(current), exist_ok=True)
     if os.path.lexists(current) and not os.path.islink(current):
@@ -517,8 +672,12 @@ def _activate_locked(root: str, sha: str) -> None:
             pass
         raise
     try:
-        verify_through_dispatcher(root, sha)
-    except Exception:
+        if through_dispatcher:
+            verify_through_dispatcher(root, sha)
+        else:
+            verify_isolated(venv_python(venv), sha)
+            verify_entry_points(venv)
+    except (Exception, KeyboardInterrupt):
         _restore_selector(current, old)
         raise
 
@@ -530,13 +689,19 @@ def _restore_selector(current: str, old: str | None) -> None:
             if os.path.lexists(current):
                 os.unlink(current)
             return
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
         os.symlink(old, tmp)
         os.replace(tmp, current)
-    except OSError:
+    except OSError as exc:
         try:
-            os.unlink(tmp)
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
         except OSError:
             pass
+        raise BridgeError(
+            f"failed to restore selector to {old!r} at {current}: {exc}"
+        ) from exc
 
 
 def find_legacy_python(root: str) -> str:
@@ -601,12 +766,26 @@ print("DIRECT", json.dumps(direct))
             }
         if dirty.stdout.strip():
             return {"ok": False, "reason": f"mapped tree is dirty: {path}"}
+        file_real = os.path.realpath(file_line) if file_line else ""
+        map_real = os.path.realpath(path)
+        if not file_real or not (
+            file_real == map_real
+            or file_real.startswith(map_real.rstrip(os.sep) + os.sep)
+        ):
+            return {
+                "ok": False,
+                "reason": (
+                    f"import path {file_line!r} disagrees with direct_url "
+                    f"mapping {path!r}"
+                ),
+            }
         return {
             "ok": True,
             "kind": "editable",
             "path": path,
             "file": file_line,
             "sha": head,
+            "python": python,
         }
     # Already a wheel? Accept if the stamp matches.
     stamp = run(
@@ -649,14 +828,21 @@ def uninstall_legacy(python: str) -> None:
 
 
 def relink_stable(root: str) -> int:
-    src = os.path.join(app_dir(), "integrations", "claude-code", "src")
-    if src not in sys.path:
-        sys.path.insert(0, src)
-    from engram_mcp.stable_links import install_and_summarize
+    import importlib.util
 
+    path = os.path.join(
+        app_dir(), "integrations", "claude-code", "src", "engram_mcp", "stable_links.py"
+    )
+    if not os.path.isfile(path):
+        raise BridgeError(f"stable_links.py missing at {path}")
+    spec = importlib.util.spec_from_file_location("_engram_stable_links", path)
+    if spec is None or spec.loader is None:
+        raise BridgeError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     python = os.path.join(venv_dir(root, LEGACY_VENV), "bin", "python")
     stable = os.environ.get("STABLE_BIN_DIR", "/usr/local/bin")
-    return install_and_summarize(os.path.dirname(python), stable)
+    return mod.install_and_summarize(os.path.dirname(python), stable)
 
 
 def migrate_state_path(root: str) -> str:
@@ -684,15 +870,31 @@ def save_migrate_state(root: str, data: dict[str, Any]) -> None:
     os.replace(tmp, migrate_state_path(root))
 
 
+def _legacy_python_or_none(root: str) -> str | None:
+    try:
+        return find_legacy_python(root)
+    except BridgeError:
+        return None
+
+
 def cmd_migrate(sha: str) -> int:
     sha = full_sha(sha)
-    root = pyenv_root()
+    preferred = pyenv_root()
+    found_python = _legacy_python_or_none(preferred)
+    # Bind every migrate step to the root that actually holds the live
+    # cc-memory-3.12 python. An empty preferred PYENV_ROOT must not inspect
+    # one tree and uninstall/write dispatchers in another.
+    if found_python:
+        root = root_from_venv_python(found_python)
+    else:
+        root = preferred
     with release_lock(root):
         state = load_migrate_state(root)
         if state.get("sha") not in (None, sha):
             # A different migration is recorded; start a new one.
             state = {"sha": sha, "done": []}
         state["sha"] = sha
+        state["root"] = root
         done = list(state.get("done") or [])
 
         def mark(step: str) -> None:
@@ -701,24 +903,54 @@ def cmd_migrate(sha: str) -> int:
             state["done"] = done
             save_migrate_state(root, state)
 
+        python: str | None = state.get("python") or found_python
+        fresh = python is None
+
         if "inspect" not in done:
-            python = find_legacy_python(root)
-            info = inspect_legacy(python, sha)
-            if not info.get("ok"):
-                raise BridgeError(
-                    f"inspect refused (ambiguity or mismatch): {info.get('reason')}"
-                )
-            print(f"inspect: {info.get('kind')} at {info.get('file')}")
-            mark("inspect")
+            if fresh:
+                print("inspect: fresh install (no legacy python)")
+                mark("inspect")
+            else:
+                info = inspect_legacy(python, sha)
+                if not info.get("ok"):
+                    raise BridgeError(
+                        f"inspect refused (ambiguity or mismatch): {info.get('reason')}"
+                    )
+                print(f"inspect: {info.get('kind')} at {info.get('file')}")
+                # Keep the venv wrapper path. realpath(python) follows the
+                # venv symlink to the pyenv base, which is the wrong interpreter.
+                state["python"] = python
+                state["mapping"] = info.get("path") or info.get("file")
+                mark("inspect")
 
         if "activate" not in done:
-            _activate_locked(root, sha)
+            # Do not write dispatchers yet: pip uninstall of the legacy
+            # editable would delete console-script names we just wrote.
+            _activate_locked(root, sha, through_dispatcher=False)
             mark("activate")
 
         if "uninstall" not in done:
-            python = find_legacy_python(root)
-            uninstall_legacy(python)
-            mark("uninstall")
+            if fresh:
+                mark("uninstall")
+            else:
+                pinned = state.get("python")
+                live = _legacy_python_or_none(root)
+                if not pinned or not live:
+                    raise BridgeError(
+                        "uninstall refused: inspected python is no longer bound"
+                    )
+                if os.path.normpath(live) != os.path.normpath(pinned):
+                    raise BridgeError(
+                        f"uninstall refused: live python {live} is not the "
+                        f"inspected python {pinned}"
+                    )
+                info = inspect_legacy(pinned, sha)
+                if not info.get("ok"):
+                    raise BridgeError(
+                        f"revalidate before uninstall refused: {info.get('reason')}"
+                    )
+                uninstall_legacy(pinned)
+                mark("uninstall")
 
         if "dispatchers" not in done:
             install_dispatchers(root)
@@ -787,15 +1019,22 @@ def cmd_status() -> int:
     current = current_path(root)
     phys = physical_current(root)
     origin = origin_of(root)
+    mapping = legacy_mapping(root) if origin == "legacy-editable" else ""
     version = ""
     if phys:
         ready = read_ready(phys)
         if ready:
             version = str(ready.get("version") or "")
             sha = sha or str(ready.get("sha") or "")
-    state = "READY" if sha and phys and read_ready(phys) else origin
-    if origin in ("legacy-editable",) and not sha:
+    dispatchers_ok = dispatchers_run(root, sha or "")
+    python_ok = bool(phys and os.path.isfile(os.path.join(phys, "bin", "python")))
+    state = "UNKNOWN"
+    if origin == "legacy-editable" and not (sha and dispatchers_ok):
         state = "LEGACY"
+    elif sha and phys and read_ready(phys) and python_ok and dispatchers_ok:
+        state = "READY"
+    elif origin:
+        state = origin
     print(f"pyenv_root: {root}")
     print(f"current: {current}")
     print(f"physical: {phys or ''}")
@@ -803,43 +1042,198 @@ def cmd_status() -> int:
     print(f"version: {version}")
     print(f"origin: {origin}")
     print(f"state: {state}")
+    if mapping:
+        print(f"mapping: {mapping}")
     print(f"next_launch: {version} ({(sha or '')[:7]})".rstrip() if sha else "next_launch:")
+    if state == "LEGACY":
+        print(LEGACY_NEXT_STEPS.rstrip())
     return 0
 
 
-def collect_probe(root: str | None = None) -> dict[str, Any]:
-    """Read-only local probe for bridge-versions.sh."""
+def legacy_mapping(root: str) -> str:
+    python = _legacy_python_or_none(root)
+    if not python:
+        return ""
+    code = r"""
+import json
+from importlib.metadata import distribution
+import engram_mcp
+direct = None
+try:
+    dist = distribution("engram-mcp")
+    for p in dist.files or []:
+        if str(p).endswith("direct_url.json"):
+            direct = json.loads(open(dist.locate_file(p), encoding="utf-8").read())
+            break
+except Exception:
+    pass
+url = ""
+if isinstance(direct, dict):
+    url = direct.get("url") or ""
+print(engram_mcp.__file__)
+print(url)
+"""
     try:
-        root = root or pyenv_root()
+        proc = run([python, "-I", "-c", code], timeout=probe_timeout())
+    except subprocess.TimeoutExpired:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    imported = lines[0] if lines else ""
+    url = lines[1] if len(lines) > 1 else ""
+    path = url[7:] if url.startswith("file://") else url
+    return path or imported
+
+
+def dispatchers_run(root: str, sha: str) -> bool:
+    dispatcher = dispatcher_path(root)
+    if not is_our_dispatcher(dispatcher):
+        return False
+    if not sha:
+        return False
+    env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
+    try:
+        proc = run([dispatcher], env=env, timeout=probe_timeout())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == sha
+
+
+def collect_probe(root: str | None = None) -> dict[str, Any]:
+    """Read-only local probe for bridge-versions.sh.
+
+    Starts from the configured dispatcher (never python -m). Counts link,
+    metadata and import failures. Overall timeout. When PYENV_ROOT is unset,
+    searches user then system pyenv roots.
+    """
+    deadline = time.monotonic() + probe_timeout()
+
+    def remaining() -> float:
+        return max(0.1, deadline - time.monotonic())
+
+    def timed_run(cmd: list[str], env: dict[str, str] | None = None):
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(cmd, probe_timeout())
+        return run(cmd, timeout=remaining(), env=env)
+
+    try:
+        if root:
+            roots = [root]
+        else:
+            roots = candidate_pyenv_roots() or [pyenv_root()]
     except BridgeError as exc:
         return {"state": "UNKNOWN", "error": str(exc)}
+
+    try:
+        chosen = roots[0]
+        for candidate in roots:
+            if is_our_dispatcher(dispatcher_path(candidate)):
+                chosen = candidate
+                break
+            if _legacy_python_or_none(candidate):
+                chosen = candidate
+                break
+        root = chosen
+    except subprocess.TimeoutExpired:
+        return {
+            "state": "UNKNOWN",
+            "error": "probe timeout",
+            "failures": {"link": 0, "metadata": 0, "import": 0},
+        }
+
+    failures = {"link": 0, "metadata": 0, "import": 0}
     current = current_path(root)
     phys = physical_current(root)
     sha = selected_sha(root)
-    origin = origin_of(root)
     version = ""
     stamp = ""
     imported = ""
-    if phys and os.path.isfile(os.path.join(phys, "bin", "python")):
-        python = os.path.join(phys, "bin", "python")
-        proc = run(
-            [
-                python,
-                "-I",
-                "-c",
-                "from engram_mcp._build import SHA; import engram_mcp, importlib.metadata as m; "
-                "print(SHA); print(engram_mcp.__file__); print(m.version('engram-mcp'))",
-            ]
-        )
-        if proc.returncode == 0:
-            parts = proc.stdout.splitlines()
-            stamp = parts[0] if parts else ""
-            imported = parts[1] if len(parts) > 1 else ""
-            version = parts[2] if len(parts) > 2 else ""
-        ready = read_ready(phys) or {}
-        version = version or str(ready.get("version") or "")
+    origin = "unknown"
+    mapping = ""
+    try:
+        origin = origin_of(root)
+        mapping = legacy_mapping(root) if origin == "legacy-editable" else ""
+        dispatcher = dispatcher_path(root)
+        env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
+        if is_our_dispatcher(dispatcher):
+            proc = timed_run([dispatcher], env=env)
+            if proc.returncode == 0 and proc.stdout.strip():
+                stamp = proc.stdout.strip()
+            else:
+                failures["import"] += 1
+        else:
+            failures["link"] += 1
+
+        for cmd in COMMANDS:
+            path = dispatcher_path(root, cmd)
+            if not is_our_dispatcher(path):
+                failures["link"] += 1
+            stable = os.environ.get("STABLE_BIN_DIR")
+            if stable:
+                link = os.path.join(stable, cmd)
+                if not os.path.lexists(link):
+                    failures["link"] += 1
+                elif is_our_dispatcher(path):
+                    try:
+                        if not os.path.samefile(link, path):
+                            failures["link"] += 1
+                    except OSError:
+                        failures["link"] += 1
+
+        if phys and os.path.isfile(os.path.join(phys, "bin", "python")):
+            python = os.path.join(phys, "bin", "python")
+            proc = timed_run(
+                [
+                    python,
+                    "-I",
+                    "-c",
+                    "from engram_mcp._build import SHA; import engram_mcp, importlib.metadata as m; "
+                    "print(SHA); print(engram_mcp.__file__); print(m.version('engram-mcp'))",
+                ]
+            )
+            if proc.returncode == 0:
+                parts = proc.stdout.splitlines()
+                imported = parts[1] if len(parts) > 1 else ""
+                version = parts[2] if len(parts) > 2 else ""
+                imported_stamp = parts[0] if parts else ""
+                if stamp and imported_stamp and imported_stamp != stamp:
+                    failures["import"] += 1
+                if not stamp:
+                    stamp = imported_stamp
+                if not version:
+                    failures["metadata"] += 1
+            else:
+                failures["import"] += 1
+            ready = read_ready(phys) or {}
+            version = version or str(ready.get("version") or "")
+            if not ready or (sha and ready.get("sha") not in (None, sha)):
+                failures["metadata"] += 1
+            if sha and stamp and stamp != sha:
+                failures["metadata"] += 1
+        else:
+            if origin != "legacy-editable":
+                failures["metadata"] += 1
+
+        if origin == "legacy-editable" and not mapping:
+            failures["metadata"] += 1
+            mapping = imported
+    except subprocess.TimeoutExpired:
+        return {
+            "state": "UNKNOWN",
+            "error": "probe timeout",
+            "sha": sha or "",
+            "origin": origin,
+            "failures": failures,
+            "host_root": root,
+        }
+
     state = "READY"
-    if origin == "legacy-editable":
+    python_ok = bool(phys and os.path.isfile(os.path.join(phys, "bin", "python")))
+    dispatchers_ok = is_our_dispatcher(dispatcher_path(root)) and (
+        not sha or stamp == sha
+    )
+    if origin == "legacy-editable" and not dispatchers_ok:
         state = "LEGACY"
     elif not phys:
         state = "UNKNOWN"
@@ -847,12 +1241,10 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
         state = "DRIFT"
     elif not sha:
         state = "UNKNOWN"
-    links_ok = True
-    legacy_bin = os.path.join(venv_dir(root, LEGACY_VENV), "bin")
-    for cmd in COMMANDS:
-        path = os.path.join(legacy_bin, cmd)
-        if not os.path.isfile(path):
-            links_ok = False
+    elif not (python_ok and dispatchers_ok and read_ready(phys or "")):
+        state = "UNKNOWN" if state == "READY" else state
+
+    imported_out = mapping or imported
     return {
         "state": state,
         "sha": sha or "",
@@ -861,9 +1253,12 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
         "physical": phys or "",
         "current": current,
         "stamp": stamp,
-        "imported": imported,
-        "links_ok": links_ok,
+        "imported": imported_out,
+        "mapping": mapping or imported_out,
+        "links_ok": failures["link"] == 0,
+        "failures": failures,
         "next_launch": f"{version} ({(sha or stamp or '')[:7]})".strip(),
+        "host_root": root,
     }
 
 
@@ -967,7 +1362,10 @@ def cmd_versions(inventory_path: str, ssh: str, batch: int) -> int:
             f"state={data.get('state')}"
         )
         if data.get("state") == "LEGACY":
-            print(f"  LEGACY mapping: {data.get('imported') or data.get('physical') or ''}")
+            print(
+                f"  LEGACY mapping: "
+                f"{data.get('mapping') or data.get('imported') or data.get('physical') or ''}"
+            )
     missing = [n for n in expected if n not in results]
     for name in missing:
         print(f"{now} {name} next= state=missing")

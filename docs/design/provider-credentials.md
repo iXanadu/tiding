@@ -97,8 +97,10 @@ WRITE Y only"). Fixed alongside this standard:
 
 ## Migration (per box)
 
-1. Deploy the bridge with selector support (git pull the serving checkout; new
-   sessions pick it up — no server restart required for the bridge part).
+1. Deploy the bridge with `scripts/install-mcp-wrapper.sh --stage/--activate`
+   (legacy editable boxes: freeze the mapped tree, run the tooling from a
+   separate checkout, then `--stage SHA` and `--migrate SHA`). New sessions
+   pick it up — no server restart required for the bridge part.
 2. For each provider with inline creds: create `identities/<name>` (token +
    any per-identity prefs), then strip the provider's env block down to the
    selector and provider name. **Remove any `memory_namespace` / `memory_read_namespaces` lines

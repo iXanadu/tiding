@@ -223,11 +223,14 @@ matter on day one:
 
 A common working setup: a dev clone (e.g. `~/projects/engram`) where you
 edit, and a serving clone (e.g. `/opt/srv/engram`) the service runs from.
-Both can be `pip install -e` into the same virtualenvs — **the last install
-wins** for import resolution, so pick one as the serving install and deploy
-by `git pull` in the serving clone (+ `restart.sh` when `server/` changed;
-bridge-only changes just need new sessions). Single-checkout setups skip all
-of this.
+The **server** is installed from the serving clone (`pip install -e` of
+`server/` into the server venv). The **MCP bridge** is a separate immutable
+release: `scripts/install-mcp-wrapper.sh --stage/--activate`. A pull of
+either checkout does not move the bridge. Legacy editable boxes must freeze
+the mapped tree, run the wrapper from a separate checkout, then `--stage`
+and `--migrate`. Deploy the server by `git pull` in the serving clone
+(`restart.sh` when `server/` changed). Single-checkout setups skip the
+two-clone layout; they still sweep the bridge with the wrapper.
 
 ## Multi-machine
 

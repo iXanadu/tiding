@@ -120,6 +120,8 @@ echo "Running preflight self-check..."
 
 echo "NOTE: MCP bridge is not installed by this script (PROD-TREE-BRIDGE-1)."
 echo "      Sweep it with scripts/install-mcp-wrapper.sh --stage/--activate."
+echo "      Legacy prerequisite: freeze the mapped tree, run the wrapper from"
+echo "      a separate checkout, then --stage SHA and --migrate SHA."
 
 # --- Service installation ---
 

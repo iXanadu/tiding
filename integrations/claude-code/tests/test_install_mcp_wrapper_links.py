@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -37,6 +38,37 @@ def _write_exec(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _plant_release(pyenv_root: Path, sha: str) -> Path:
+    dest = pyenv_root / "versions" / f"cc-memory-3.12-{sha}"
+    subprocess.run(
+        [sys.executable, "-m", "venv", str(dest)],
+        check=True,
+        capture_output=True,
+    )
+    sp = next(dest.glob("lib/python*/site-packages"))
+    pkg = sp / "engram_mcp"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "_build.py").write_text(f'SHA = "{sha}"\n')
+    (pkg / "server.py").write_text("def main():\n    print('ok')\n")
+    (pkg / "inbox_wait.py").write_text("def main():\n    print('ok')\n")
+    (pkg / "doctor.py").write_text("def main():\n    print('ok')\n")
+    python = dest / "bin" / "python"
+    for cmd, mod in (
+        ("engram-mcp", "server"),
+        ("engram-inbox-wait", "inbox_wait"),
+        ("engram-doctor", "doctor"),
+    ):
+        script = dest / "bin" / cmd
+        script.write_text(
+            f"#!{python}\nfrom engram_mcp.{mod} import main\nmain()\n"
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    ready = {"sha": sha, "version": "0.2.0", "wheel_digest": "sha256:dead"}
+    (dest / "engram-bridge-READY").write_text(json.dumps(ready) + "\n")
+    return dest
+
+
 def _harness(tmp_path: Path, *, venv_bin: Path | None = None) -> dict[str, Path]:
     repo = tmp_path / "repo"
     scripts = repo / "scripts"
@@ -45,11 +77,22 @@ def _harness(tmp_path: Path, *, venv_bin: Path | None = None) -> dict[str, Path]
     scripts.mkdir(parents=True)
     pkg.mkdir(parents=True)
     (mcp / "pyproject.toml").write_text('[project]\nname = "engram-mcp"\n')
+    (pkg / "__init__.py").write_text("")
     shutil.copy(INSTALLER, scripts / "install-mcp-wrapper.sh")
+    shutil.copy(
+        INSTALLER.parent / "bridge_release.py",
+        scripts / "bridge_release.py",
+    )
     shutil.copy(HELPER, pkg / "stable_links.py")
 
+    pyenv_root = tmp_path / "pyenv"
+    pyenv_bin_dir = pyenv_root / "bin"
+    pyenv_bin_dir.mkdir(parents=True)
+    (pyenv_root / "versions").mkdir(parents=True)
+    sha = "a" * 40
+    _plant_release(pyenv_root, sha)
     if venv_bin is None:
-        venv_bin = tmp_path / "venv" / "bin"
+        venv_bin = pyenv_root / "versions" / "cc-memory-3.12" / "bin"
     venv_bin.mkdir(parents=True)
     for name in (*CMDS, "pip"):
         _write_exec(venv_bin / name, "#!/bin/sh\nexit 0\n")
@@ -59,14 +102,11 @@ def _harness(tmp_path: Path, *, venv_bin: Path | None = None) -> dict[str, Path]
         f"exec {shlex.quote(sys.executable)} \"$@\"\n",
     )
 
-    pyenv_root = tmp_path / "pyenv"
-    pyenv_bin_dir = pyenv_root / "bin"
-    pyenv_bin_dir.mkdir(parents=True)
     pyenv = pyenv_bin_dir / "pyenv"
     _write_exec(
         pyenv,
         "#!/bin/sh\n"
-        'if [ "$1" = versions ]; then echo cc-memory-3.12; fi\n'
+        'if [ "$1" = versions ]; then echo cc-memory-3.12; echo 3.12.16; fi\n'
         "exit 0\n",
     )
 
@@ -99,6 +139,10 @@ def _harness(tmp_path: Path, *, venv_bin: Path | None = None) -> dict[str, Path]
         "stable": stable,
         "path_bin": path_bin,
         "sudo_log": sudo_log,
+        "pyenv_root": pyenv_root,
+        "pyenv": pyenv,
+        "repo": repo,
+        "sha": sha,
     }
 
 
@@ -138,7 +182,7 @@ def _write_working_sudo(path_bin: Path, sudo_log: Path) -> None:
     )
 
 
-def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
+def _run_helper(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PATH"] = str(h["path_bin"]) + os.pathsep + env["PATH"]
     env["STABLE_BIN_DIR"] = str(stable)
@@ -160,6 +204,27 @@ def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
             "--stable-bin-dir",
             str(stable),
         ],
+        capture_output=True,
+        text=True,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
+    """End-to-end: installer → bridge_release --activate → relink."""
+    env = os.environ.copy()
+    env["PATH"] = str(h["path_bin"]) + os.pathsep + env["PATH"]
+    env["STABLE_BIN_DIR"] = str(stable)
+    env["SUDO_ASKPASS"] = "/usr/bin/false"
+    env["PYENV_ROOT"] = str(h["pyenv_root"])
+    env["ENGRAM_BRIDGE_APP_DIR"] = str(h["repo"])
+    env["ENGRAM_BRIDGE_PYTHON"] = sys.executable
+    env["ENGRAM_BRIDGE_PYENV_BIN"] = str(h["pyenv"])
+    env["ENGRAM_BRIDGE_BASE_PYTHON"] = sys.executable
+    env.pop("PYTHONPATH", None)
+    return subprocess.run(
+        ["bash", str(h["script"]), "--activate", str(h["sha"])],
         capture_output=True,
         text=True,
         env=env,
@@ -483,7 +548,7 @@ def test_missing_venv_script_previous_install_points_at_realpath(tmp_path):
     (h["venv_bin"] / "engram-mcp").unlink()
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         target = os.path.realpath(dest)
         assert target == str((prev_bin / "engram-mcp").resolve())
@@ -524,7 +589,7 @@ def test_dangling_absolute_link_not_claimed(tmp_path):
     src.unlink()
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         assert dest.is_symlink()
         assert not src.exists()
         assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
@@ -595,7 +660,7 @@ def test_path_with_space_quotes_remedy(tmp_path):
 def test_missing_source_script_no_link_line(tmp_path):
     h = _harness(tmp_path)
     (h["venv_bin"] / "engram-doctor").unlink()
-    result = _run(h, h["stable"])
+    result = _run_helper(h, h["stable"])
     done = _done_text(result)
     src = str(h["venv_bin"] / "engram-doctor")
     dest = str(h["stable"] / "engram-doctor")
@@ -713,7 +778,7 @@ def test_directory_source_is_missing_not_claimed(tmp_path):
     dest.symlink_to(src)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         assert dest.is_symlink()
         assert not _link_ok(h["stable"], h["venv_bin"], "engram-doctor")
@@ -774,7 +839,7 @@ def test_dir_symlink_repair_executes_without_nesting(tmp_path):
 def test_trailing_newline_target_name(tmp_path):
     venv_bin = tmp_path / "venv_nl\n" / "bin"
     h = _harness(tmp_path, venv_bin=venv_bin)
-    result = _run(h, h["stable"])
+    result = _run_helper(h, h["stable"])
     src = venv_bin / "engram-mcp"
     dest = h["stable"] / "engram-mcp"
     assert "\n" in str(src)
@@ -915,7 +980,7 @@ def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
     src.unlink()
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         assert f"{dest} is dangling" in done
         assert f"{dest} points at {src}, which isn't installed" not in done
@@ -931,7 +996,7 @@ def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
     src_doctor = h["venv_bin"] / "engram-doctor"
     src_doctor.unlink()
     dest_doctor.write_text("blocker\n")
-    result = _run(h, h["stable"])
+    result = _run_helper(h, h["stable"])
     done = _done_text(result)
     assert "engram-doctor isn't installed in the venv" in done
     assert f"blocked by existing regular file: {dest_doctor}" in done
@@ -940,7 +1005,7 @@ def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
 
     file_dir = tmp_path / "stable-as-file"
     file_dir.write_text("not a directory\n")
-    result = _run(h, file_dir)
+    result = _run_helper(h, file_dir)
     done = _done_text(result)
     assert result.returncode == 0
     assert f"blocked by existing regular file: {file_dir}" in done
@@ -1034,7 +1099,7 @@ def test_symlink_dotdot_names_realpath_not_dangling(tmp_path):
     src.unlink()
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         assert result.returncode == 0
         assert f"{dest} points at {resolved}" in done

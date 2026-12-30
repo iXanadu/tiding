@@ -412,8 +412,8 @@ per-session block is the whole configuration and this file should not exist:
 ```json
 { "mcpServers": { "engram": {
     "type": "stdio",
-    "command": "<venv>/bin/python",
-    "args": ["-m", "engram_mcp.server"],
+    "command": "<pyenv>/versions/cc-memory-3.12/bin/engram-mcp",
+    "args": [],
     "env": { "ENGRAM_IDENTITY": "cursor", "ENGRAM_PROVIDER": "cursor" }
 } } }
 ```
