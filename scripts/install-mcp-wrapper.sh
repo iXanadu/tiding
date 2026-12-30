@@ -106,17 +106,42 @@ for cmd in engram-mcp engram-inbox-wait engram-doctor; do
     fi
 done
 
+# Fully resolve a path (python3 os.path.realpath). macOS readlink has no -f
+# on older systems, so we do not use it here.
+_realpath() {
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+# A stable-bin entry counts only when it is a symlink whose fully resolved
+# target exists, is executable, and equals the fully resolved venv script.
+_stable_link_ok() {
+    local dest="$1" src="$2"
+    local resolved_dest resolved_src
+    [ -L "$dest" ] || return 1
+    [ -x "$src" ] || return 1
+    resolved_dest="$(_realpath "$dest")" || return 1
+    resolved_src="$(_realpath "$src")" || return 1
+    [ -x "$resolved_dest" ] || return 1
+    [ "$resolved_dest" = "$resolved_src" ]
+}
+
 echo ""
 echo "=== Done ==="
 linked=""
 for cmd in engram-mcp engram-inbox-wait engram-doctor; do
     src="$VENV_BIN_DIR/$cmd"
     dest="$STABLE_BIN_DIR/$cmd"
-    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+    if _stable_link_ok "$dest" "$src"; then
         linked="${linked:+$linked }$dest"
+    elif [ ! -x "$src" ]; then
+        echo "$cmd isn't installed in the venv"
     else
-        echo "Run $cmd from: $src"
-        echo "  ln -sf $src $dest"
+        echo "Run $cmd from: $(printf %q "$src")"
+        if [ -w "$STABLE_BIN_DIR" ]; then
+            echo "  ln -sf $(printf %q "$src") $(printf %q "$dest")"
+        else
+            echo "  sudo ln -sf $(printf %q "$src") $(printf %q "$dest")  # needs an administrator"
+        fi
     fi
 done
 if [ -n "$linked" ]; then
