@@ -617,6 +617,10 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   as three child blockers; non-strict realpath can collapse a
   missing-directory `../file` path; a stale link to a plain data file is
   called "a different install" when the current script is missing.
+  Seen in the 12-30 sweep on three Linux boxes: when a root-owned link
+  already points at the right venv, the installer prints "could not
+  symlink" for it and then lists it as a stable command (true, but the
+  warning reads as a failure).
   `stable_links.py`.
   · Status: OPEN · Root: installer closing summary edges · Found: WRAPPER-LINKS-CLAIM-1 r7
 
