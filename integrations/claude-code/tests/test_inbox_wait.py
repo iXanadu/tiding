@@ -1680,6 +1680,41 @@ async def test_g4_healthy_timeout_exit_has_no_final_poll(
     assert wake.call_count == 0
 
 
+@pytest.mark.parametrize("first_status", [404, 405, 500, 504])
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_g4_slow_wake_emit_crossing_deadline_still_final_polls(
+        respx_mock, capsys, monkeypatch, first_status):
+    """Both fallback RPCs return at t=0; a slow wake emit must not stamp
+    completion past the deadline and skip the final poll."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    polls = {"n": 0}
+    inner = iw._emit_wake
+    wake = _wake("wake/g4-slow-wake")
+
+    async def slow_emit_wake(w, **kw):
+        clock.t += 11
+        await inner(w, **kw)
+
+    def wait_responder(request):
+        return httpx.Response(first_status, json={"detail": "cut"})
+
+    def wake_responder(request):
+        polls["n"] += 1
+        return httpx.Response(200, json={"wakes": [wake]})
+
+    monkeypatch.setattr(iw, "_emit_wake", slow_emit_wake)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert polls["n"] == 2
+    assert _emitted_ids(capsys).count("wake/g4-slow-wake") == 1
+
+
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
 async def test_g4_slow_emit_crossing_deadline_still_final_polls(
         respx_mock, monkeypatch):

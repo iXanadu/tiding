@@ -218,9 +218,11 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
                            since: str | None = None) -> tuple[list, bool]:
     """One-shot wake fetch (fallback / non-follow). Auth errors propagate.
 
-    Returns ``(wakes, completed)``. A swallowed transport error is not
-    completed for the final-poll rule: both inbox list and wake/poll must
-    return.
+    Returns ``(wakes, completed)``. Does not emit: the caller stamps
+    completion when both fallback RPCs have returned, then emits. A
+    swallowed transport error is not completed for the final-poll rule:
+    both inbox list and wake/poll must return. ``seen`` is updated here
+    so a later poll cannot emit the same wake twice.
     """
     try:
         wresp = await client.wake_poll(
@@ -235,7 +237,6 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
         if not wid or wid in seen:
             continue
         seen.add(wid)
-        await _emit_wake(w, client=client)
         wakes.append(w)
     return wakes, True
 
@@ -369,10 +370,11 @@ async def _held_wait_interruptible(
 async def _fallback_poll_and_emit(
     client, listen_set, reader_identity, seen, since, *, claim_state,
 ):
-    """One fallback poll: beat if holding, list + wake_poll, emit mail.
+    """One fallback poll: beat if holding, list + wake_poll, stamp, emit.
 
     Returns ``(fresh, wakes, completed_at)``. ``completed_at`` is the
-    monotonic time both the inbox list and wake/poll returned, or None.
+    monotonic time both the inbox list and wake/poll returned, or None —
+    taken before any mail or wake emit.
     """
     if claim_state is not None and claim_state.held:
         await _check_watch_beat(client, claim_state)
@@ -384,12 +386,14 @@ async def _fallback_poll_and_emit(
     # (base ignores it).
     wakes, wake_ok = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen)
-    # G4: "completed" is both RPCs returning, stamped here — not after emit.
+    # G4: "completed" is both RPCs returning, stamped here — before ANY emit.
     completed_at = time.monotonic() if wake_ok else None
     for m in fresh:
         await _emit(m, client=client)
         if claim_state is not None:
             claim_state.record_delivery(m, reader_identity)
+    for w in wakes:
+        await _emit_wake(w, client=client)
     return fresh, wakes, completed_at
 
 
@@ -455,6 +459,8 @@ async def _fetch_cycle(
     fresh = await _poll(client, listen_set, reader_identity, seen, since=since)
     wakes, _completed = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen, since=since)
+    for w in wakes:
+        await _emit_wake(w, client=client)
     return fresh, wakes, None, False, None, False
 
 
