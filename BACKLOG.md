@@ -654,6 +654,14 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   after a move an old bridge runs a new watcher until the seat restarts.
   The box's bridge tree is whatever the venv's editable mapping names;
   read that mapping, never a clone's HEAD.
+  Tooling MERGED (bridge_release.py: immutable wheel venvs, a selector, dispatchers, offline inspection
+  verification; 9 review rounds). NOT rolled out: every box still runs its old install until the
+  per-box --migrate, an operator step that needs admin's GO. Until the server box migrates, a prod pull is
+  still a bridge rollout there.
+  Pinned: on a FRESH activation blocked by an unwritable stable dir, the printed "Run engram-mcp from"
+  fallback names a dispatcher with no selected release yet, so it fails until a release is selected
+  (verify_routes fails before the selector swap).
+  Pinned: acceptance/driver.py still launches with a source PYTHONPATH; historical wheels keep their original version string.
   · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
 
 - **PREFLIGHT-TIMEOUT-PLAN-1** *(pinned 2026-12-29)* DEGRADING. Preflight
@@ -685,7 +693,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 - **WATCH-CUT-DELIVERY-1**: server half MERGED, not yet released (delivery_xid snapshot cursors behind the delivery_version=1 opt-in; the release needs the schema step through the guarded --migrate: column, trigger and a concurrent index). Bridge half is phase 2: use v1 tokens, an arm-only first wait, drain *_more, independent mail/wake positions. Boundary: exact-once holds for retained rows; wakes still expire at 300 s.
   · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
-- LAPTOP-SWEEP-196137A: the owner's laptop missed the 12-30 bridge sweep (unreachable) and still runs an older bridge; sweep it when it is next up (`git -C /opt/srv/engram pull --ff-only && scripts/install-mcp-wrapper.sh`, then a one-shot watcher check). · Status: OPEN · Root: box offline at sweep · Found: 12-30 sweep
+- LAPTOP-SWEEP-196137A: the owner's laptop missed the 12-30 bridge sweep (unreachable) and still runs an older bridge; sweep it when it is next up from a tooling checkout (`scripts/install-mcp-wrapper.sh --stage <40-char-sha> && scripts/install-mcp-wrapper.sh --activate <40-char-sha>`, or `--migrate` on a still-legacy box, then a one-shot watcher check). Do not `git pull` the mapped tree. · Status: OPEN · Root: box offline at sweep · Found: 12-30 sweep
 - WATCH-SLEEP-EDGES-1: two watcher waits can exceed a short deadline: the orphan observation window (about 8 s) and the client's 0.5 s retry sleep; also an in-flight beat or presence RPC can carry a held wait past the deadline by its own duration, and a FIFO write to a full, undrained pipe blocks. · Status: OPEN · Root: inbox_wait orphan watch / client retry · Found: WATCH-EXIT-EDGES-1 review
 - WATCH-CADENCE-EDGES-1: at a deadline boundary G1's pair plus the G4 final poll can make four fallback polls in one 4 s window, and a legacy 404/405 whose list fails is paced as degraded; both predate the watcher restructure; and an identity change at the deadline takes the claim branch and skips the G4 final poll. · Status: OPEN · Root: inbox_wait fallback pacing · Found: WATCH-EXIT-EDGES-1 review
 
@@ -984,7 +992,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   admin sender IS the bare string, so enforcing before the sweep would refuse
   ordinary replies to admin sessions fleet-wide.
   Remaining, in order:
-  (b) sweep every box's bridge (`git pull` + `scripts/install-mcp-wrapper.sh`) so
+  (b) sweep every box's bridge (`scripts/install-mcp-wrapper.sh --stage SHA` then
+      `--activate SHA`, or `--migrate SHA` on a still-legacy box, from a
+      tooling checkout — never `git pull` the mapped tree) so
       replies resolve host-qualified and admin sessions declare `admin@fleet`;
   (c) census live bridges per box and confirm none is still pre-sweep — the
       Band-A gate shape, and a long-lived admin session on a quiet box is exactly
@@ -1235,8 +1245,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 - **CTX-1-SWEEP** The once-per-session banner/guidance bridge (afcc010,
   2026-08-21) is live on hosta only; spokes run the ec39872 bridge until
-  the sweep (`git -C /opt/srv/engram pull --ff-only && scripts/install-mcp-wrapper.sh`
-  per box, lands per session at next bridge start). Residual on the same
+  the sweep (`scripts/install-mcp-wrapper.sh --stage SHA &&
+  scripts/install-mcp-wrapper.sh --activate SHA`, or `--migrate SHA` on a
+  still-legacy box, per box from a tooling
+  checkout, never `git pull` on the mapped tree; lands per session at next
+  bridge start). Residual on the same
   theme, server-side: the inbox guidance WORDING itself (polling-cadence
   essay, addressing essay) is still long on its first showing — trim it in
   `server/services/inbox_guidance.py` when a prod bounce is already

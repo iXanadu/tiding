@@ -114,16 +114,14 @@ echo "Running preflight self-check..."
 # docs/design/provider-credentials.md for what to add.
 
 # --- Claude Code MCP sub-package (engram-mcp) ---
-# Delegated to install-mcp-wrapper.sh (single owner of bridge install +
-# /usr/local/bin symlinks). Non-fatal: a bridge hiccup shouldn't sink the
-# server install.
+# The box's MCP bridge is a separate, immutable release. A server install or
+# pull must not move it. Stage and activate with scripts/install-mcp-wrapper.sh
+# (--stage FULL_SHA, --activate FULL_SHA); see docs/multi-provider.md.
 
-if [ -d "$APP_DIR/integrations/claude-code" ]; then
-    "$SCRIPT_DIR/install-mcp-wrapper.sh" || \
-        echo "WARNING: engram-mcp install reported issues — run scripts/install-mcp-wrapper.sh manually"
-else
-    echo "NOTE: No integrations/claude-code/ found — skipping MCP install"
-fi
+echo "NOTE: MCP bridge is not installed by this script (PROD-TREE-BRIDGE-1)."
+echo "      Sweep it with scripts/install-mcp-wrapper.sh --stage/--activate."
+echo "      Legacy prerequisite: freeze the mapped tree, run the wrapper from"
+echo "      a separate checkout, then --stage SHA and --migrate SHA."
 
 # --- Service installation ---
 

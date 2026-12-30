@@ -273,6 +273,9 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
         if not is_exec_regular_file(src):
             print(f"WARNING: {cmd} not found in venv — skipping symlink")
             continue
+        if link_resolves_to(dest, src):
+            # Already the right link (samefile). Never sudo, never rewrite.
+            continue
         if inspect_error is not None or dir_kind is not None:
             continue
         kind = blocker_kind(dest)

@@ -28,7 +28,7 @@
 set -euo pipefail
 
 NAME="${1:-}"; shift || true
-[ -n "$NAME" ] || { echo "usage: wire-provider.sh <name> [--kind claude|grok|http] ..."; exit 2; }
+[ -n "$NAME" ] || { echo "usage: wire-provider.sh <name> [--kind claude|grok|cursor|http] ..."; exit 2; }
 
 KIND="http"; SERVER="http://localhost:8920"; TOKEN=""; ADMIN_TOKEN=""
 READ_NS="fleet"; WRITE_NS="fleet"
@@ -93,8 +93,8 @@ case "$KIND" in
 # ~/.claude.json → mcpServers
 "claude-memory": {
   "type": "stdio",
-  "command": "<pyenv>/versions/cc-memory-3.12/bin/python",
-  "args": ["-m", "engram_mcp.server"],
+  "command": "<pyenv>/versions/cc-memory-3.12/bin/engram-mcp",
+  "args": [],
   "env": { "ENGRAM_IDENTITY": "$NAME", "ENGRAM_PROVIDER": "claude" }
 }
 EOF
@@ -103,13 +103,24 @@ EOF
     cat <<EOF
 # ~/.grok/config.toml
 [mcp_servers.engram]
-command = "<pyenv>/versions/cc-memory-3.12/bin/python"
-args = ["-m", "engram_mcp.server"]
+command = "<pyenv>/versions/cc-memory-3.12/bin/engram-mcp"
+args = []
 enabled = true
 
 [mcp_servers.engram.env]
 ENGRAM_IDENTITY = "$NAME"
 ENGRAM_PROVIDER = "grok"
+EOF
+    ;;
+  cursor)
+    cat <<EOF
+# ~/.cursor/mcp.json  (hand-launched Cursor only; never with a driver)
+{ "mcpServers": { "engram": {
+    "type": "stdio",
+    "command": "<pyenv>/versions/cc-memory-3.12/bin/engram-mcp",
+    "args": [],
+    "env": { "ENGRAM_IDENTITY": "$NAME", "ENGRAM_PROVIDER": "cursor" }
+} } }
 EOF
     ;;
   http|*)

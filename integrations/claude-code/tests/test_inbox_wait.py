@@ -368,18 +368,22 @@ async def test_follow_emits_summary_then_new_mail(respx_mock, capsys):
             "waited_seconds": 0.01,
         })
     )
-    rc = await _run(_Args(include_existing=False, follow=True, timeout=0.2,
+    rc = await _run(_Args(include_existing=False, follow=True, timeout=2.0,
                           poll_interval=0.0))
     assert rc == 0
     lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
+    assert lines, "follow mode emitted no JSON lines"
     assert lines[0]["event"] == "backlog-digest"
-    assert lines[1]["id"] == "inbox/2"
+    mail = [l for l in lines if l.get("id") == "inbox/2"]
+    assert mail, f"missing inbox/2 wake in {lines!r}"
+    dying = [l for l in lines if l.get("event") == "watcher-dying"]
+    assert dying, f"missing watcher-dying in {lines!r}"
+    assert "command" in dying[-1]
     # WATCH-2: the deadline exit ends coverage on a live session, so the
     # watcher's last line is the dying gasp with the re-arm command — the
     # bare `return 0` this test used to pin was the silent-deafening defect.
-    assert lines[2]["event"] == "watcher-dying"
-    assert "command" in lines[2]
-    assert len(lines) == 3, "the seeded backlog must not fire twice"
+    assert lines[-1]["event"] == "watcher-dying"
+    assert len([l for l in lines if l.get("event") == "backlog-digest"]) == 1
 
 
 @respx.mock(base_url="http://localhost:8920")

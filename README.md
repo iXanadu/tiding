@@ -650,11 +650,17 @@ Pyscript client + Blueprint for HA voice assistants. See [integrations/homeassis
 
 ### Claude Code
 
-MCP server for Claude Code lives in [integrations/claude-code/](integrations/claude-code/). Install it with the wrapper installer — it creates the `cc-memory-3.12` virtualenv if needed, installs the package (editable), and symlinks the console scripts to stable paths:
+MCP server for Claude Code lives in [integrations/claude-code/](integrations/claude-code/). The bridge is an immutable wheel in a SHA-named venv (`cc-memory-3.12-<full SHA>`). `$PYENV_ROOT/engram-bridge/current` selects the live release. `cc-memory-3.12/bin/{engram-mcp,engram-inbox-wait,engram-doctor}` are permanent dispatchers — they exec the selected physical python with `-I`. A server pull does not move the bridge.
 
 ```bash
-./scripts/install-mcp-wrapper.sh
+./scripts/install-mcp-wrapper.sh --status
+./scripts/install-mcp-wrapper.sh --stage <40-char-sha>
+./scripts/install-mcp-wrapper.sh --activate <40-char-sha>
+# first cutover from a legacy editable install (resumable):
+./scripts/install-mcp-wrapper.sh --migrate <40-char-sha>
 ```
+
+Fresh user installs may set `STABLE_BIN_DIR=$HOME/.local/bin`. Fleet boxes keep `/usr/local/bin`. Rollback is `--activate` of the previous SHA, never an editable reinstall. Runbook: [docs/multi-provider.md](docs/multi-provider.md#bridge-release-runbook).
 
 This gives every box the same three commands regardless of where pyenv lives (`~/.pyenv` on macOS, `/usr/local/pyenv` on shared Linux installs):
 
@@ -664,7 +670,7 @@ This gives every box the same three commands regardless of where pyenv lives (`~
 /usr/local/bin/engram-doctor       # client-side self-check
 ```
 
-(Need the raw venv path for something? `./scripts/resolve-venv-python.sh cc-memory-3.12 <binary>` prints it.)
+(Need the physical release interpreter? `./scripts/resolve-venv-python.sh --bridge-python` follows the dispatcher → selector. The legacy venv path is `./scripts/resolve-venv-python.sh cc-memory-3.12 <binary>`.)
 
 Then register in `~/.claude.json` using the stable path:
 

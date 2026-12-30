@@ -138,6 +138,9 @@ async def run() -> int:
 
 
 def main() -> int:
+    from engram_mcp import maybe_print_build_stamp
+
+    maybe_print_build_stamp()
     return asyncio.run(run())
 
 

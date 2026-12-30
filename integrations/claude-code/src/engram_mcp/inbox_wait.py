@@ -3415,6 +3415,9 @@ def _install_signal_handlers() -> None:
 
 
 def main() -> None:
+    from engram_mcp import maybe_print_build_stamp
+
+    maybe_print_build_stamp()
     _install_log_clock()  # LOG-NO-CLOCK-1 — before anything can log
     p = argparse.ArgumentParser(
         prog="engram-inbox-wait",

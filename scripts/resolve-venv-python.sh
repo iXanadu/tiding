@@ -11,6 +11,10 @@
 #                                                 # the venv (default: python)
 #   resolve-venv-python.sh --root                 # the pyenv root directory
 #   resolve-venv-python.sh --pyenv-bin            # the pyenv executable
+#   resolve-venv-python.sh --bridge-python        # physical python of the
+#                                                 # selected bridge release
+#                                                 # (dispatcher → current),
+#                                                 # else cc-memory-3.12 python
 #
 # Exit codes: 0 = printed a path; 1 = not found (message on stderr).
 #
@@ -76,9 +80,35 @@ resolve_venv_binary() {
     return 1
 }
 
+resolve_bridge_python() {
+    # Existing cc-memory-3.12 python wins over a --root that does not hold it
+    # (dual roots). Then follow engram-bridge/current to the physical release.
+    local py root D
+    if py="$(resolve_venv_binary cc-memory-3.12 python 2>/dev/null)"; then
+        root="$(CDPATH= cd -- "$(dirname "$py")/../../.." && pwd)"
+        if [ -e "$root/engram-bridge/current" ]; then
+            D="$(cd -P "$root/engram-bridge/current" && pwd -P)" || true
+            if [ -n "${D:-}" ] && [ -x "$D/bin/python" ]; then
+                echo "$D/bin/python"
+                return 0
+            fi
+        fi
+        echo "$py"
+        return 0
+    fi
+    while IFS= read -r root; do
+        [ -e "$root/engram-bridge/current" ] || continue
+        D="$(cd -P "$root/engram-bridge/current" && pwd -P)" || continue
+        [ -x "$D/bin/python" ] && { echo "$D/bin/python"; return 0; }
+    done < <(_roots)
+    echo "ERROR: no bridge python (cc-memory-3.12 or engram-bridge/current)" >&2
+    return 1
+}
+
 case "${1:-}" in
     --root)      resolve_root ;;
     --pyenv-bin) resolve_pyenv_bin ;;
+    --bridge-python) resolve_bridge_python ;;
     ""|--help|-h)
         grep '^# ' "$0" | sed 's/^# \{0,1\}//'
         [ "${1:-}" = "" ] && exit 1 || exit 0

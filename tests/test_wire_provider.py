@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize("kind", ["claude", "grok"])
+@pytest.mark.parametrize("kind", ["claude", "grok", "cursor"])
 def test_registration_declares_harness(tmp_path, kind):
     curl = tmp_path / "curl"
     curl.write_text("""#!/bin/sh
@@ -18,5 +18,12 @@ echo '{"name":"example"}'
         env={**os.environ, "HOME": str(tmp_path), "PATH": f"{tmp_path}:{os.environ['PATH']}"},
         text=True,
     )
-    expected = '"ENGRAM_PROVIDER": "claude"' if kind == "claude" else 'ENGRAM_PROVIDER = "grok"'
+    if kind == "claude":
+        expected = '"ENGRAM_PROVIDER": "claude"'
+    elif kind == "grok":
+        expected = 'ENGRAM_PROVIDER = "grok"'
+    else:
+        expected = '"ENGRAM_PROVIDER": "cursor"'
     assert expected in snippet
+    assert "cc-memory-3.12/bin/engram-mcp" in snippet
+    assert "-m" not in snippet or "engram_mcp.server" not in snippet

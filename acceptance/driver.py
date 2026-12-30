@@ -38,11 +38,13 @@ class BridgePythonUnavailable(RuntimeError):
 def bridge_python() -> str:
     resolver = REPO_ROOT / "scripts" / "resolve-venv-python.sh"
     result = subprocess.run(
-        [str(resolver), "cc-memory-3.12", "python"],
+        [str(resolver), "--bridge-python"],
         capture_output=True, text=True, timeout=30,
     )
     if result.returncode == 1:
-        raise BridgePythonUnavailable(result.stderr.strip() or "No cc-memory-3.12 python found")
+        raise BridgePythonUnavailable(
+            result.stderr.strip() or "No bridge python found"
+        )
     result.check_returncode()
     return result.stdout.strip()
 
