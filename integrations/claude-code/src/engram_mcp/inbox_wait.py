@@ -228,10 +228,6 @@ class WatchRun:
         if self.client is None:
             self._orphan_observed = True
             return
-        global _WATCHED
-        if _WATCHED is None:
-            _WATCHED = discover_session_process()
-            _record_probe(_WATCHED)
         await _orphan_observe(self.client)
 
     async def finish(self) -> int:
@@ -280,7 +276,6 @@ class WatchRun:
         self._cleanup_done = True
         st = self.claim_state
         client = self.client
-        task = asyncio.current_task()
         try:
             if st is not None and st.held and client is not None:
                 try:
@@ -291,16 +286,7 @@ class WatchRun:
                     pass
         finally:
             if client is not None:
-                pending_cancel = task.cancelling() if task is not None else 0
-                if task is not None:
-                    while task.cancelling():
-                        task.uncancel()
-                try:
-                    await client.close()
-                finally:
-                    if task is not None:
-                        for _ in range(pending_cancel):
-                            task.cancel()
+                await asyncio.shield(client.close())
 
 
 def _latch_primary_auth(status: int) -> None:
@@ -574,15 +560,7 @@ async def _check_watch_beat(client, claim_state):
 
 
 def _live_reader_identity() -> str | None:
-    """Identity at farewell time: the live seat, not the arm-time snapshot."""
-    run = _current_run()
-    args = run.args if run is not None else None
-    if args is not None and not getattr(args, "address", ""):
-        try:
-            ident, _listen = compute_identity(args.project_dir or None)
-            return ident
-        except Exception:
-            pass
+    """Identity at farewell time: the last accepted seat, not a raw recompute."""
     return _WATCHED_READER_IDENTITY
 
 
@@ -595,7 +573,7 @@ async def _orphan_observe(client) -> None:
         run._orphan_observed = True
         run.record("ORPHAN")
     global _WATCHED
-    if _WATCHED is None:
+    if _WATCHED is _WATCHED_UNSET:
         _WATCHED = discover_session_process()
         _record_probe(_WATCHED)
     print("inbox-wait: bridge is gone (ppid 1) — observing the "
@@ -2016,7 +1994,7 @@ async def _observe_exit_then_farewell(
     group kill that motivates it never reaches us any more (the watcher now
     runs in its own session) — the bridge is simply gone and we are ppid 1.
     """
-    if watched is None or not reader_identity:
+    if not isinstance(watched, tuple) or not reader_identity:
         return False
     window = FAREWELL_ON_SIGNAL_WINDOW if window is None else window
     poll = FAREWELL_ON_SIGNAL_POLL if poll is None else poll
@@ -2060,7 +2038,10 @@ _ACTIVE_CLAIM: "_WatchClaimState | None" = None
 # for, and every shut-down seat read `running` for 48h of retention
 # (measured 2026-08-21: owner restarted both sessions, walked the dog an
 # hour, came back to peers still routing around his own dead seats).
-_WATCHED: "tuple[int, str] | None" = None
+# _WATCHED_UNSET: discovery has not been attempted. None: it ran and found
+# no session — that result is sticky; the observer must not rediscover.
+_WATCHED_UNSET = object()
+_WATCHED: "tuple[int, str] | None | object" = _WATCHED_UNSET
 _WATCHED_READER_IDENTITY: str | None = None
 _WATCHED_PROJECT_DIR: str | None = None
 # How long the dying watcher waits for a concurrently-exiting session to be
@@ -2814,6 +2795,7 @@ async def _run(args) -> int:
 
 async def _run_loop(args) -> None:
     global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
+    _WATCHED = _WATCHED_UNSET
     # This process's cwd is whatever shell launched it, not the session's
     # project root, so `--project-dir` is the only authoritative anchor the
     # watcher has. Declare it once, before any identity is computed — the
@@ -2907,8 +2889,8 @@ async def _run_loop(args) -> None:
     # later lookup could resolve a recycled pid or find nothing and read that
     # as a death. None means "no session identified", which stays permanently
     # distinct from "the session is gone": we simply never report a farewell.
-    # The orphan observer also discovers if this has not run yet (a held-claim
-    # retry that orphans before we get here).
+    # _WATCHED_UNSET means this has not run yet; the observer discovers only
+    # then (a held-claim retry that orphans before we get here).
     _identity.LAST_PROBE = None
     _identity.LAST_PROBE_PID = None
     _identity.LAST_PROBE_AT = None
@@ -3356,7 +3338,7 @@ def _farewell_after_signal(
     """
     watched = _WATCHED
     ident = _WATCHED_READER_IDENTITY
-    if watched is None or not ident:
+    if not isinstance(watched, tuple) or not ident:
         return False
     window = FAREWELL_ON_SIGNAL_WINDOW if window is None else window
     poll = FAREWELL_ON_SIGNAL_POLL if poll is None else poll

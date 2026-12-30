@@ -3602,3 +3602,201 @@ async def test_orphan_farewell_uses_live_identity_after_reseat(
                           timeout=0.3, poll_interval=45.0))
     assert rc == 0
     assert farewells == ["review-b@host"]
+
+
+# --- WATCH-EXIT-EDGES-1 r6 --------------------------------------------------
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_orphan_farewell_ignores_foreign_identity(
+        respx_mock, monkeypatch, capsys):
+    """Foreign other-project identity after hold is ignored; farewell stays review-a."""
+    n = {"i": 0}
+
+    def ident(project_dir=None):
+        n["i"] += 1
+        if n["i"] >= 2:
+            return "otherproj-grok@host", ["otherproj-grok"]
+        return "review-a@host", ["review-a"]
+
+    def conflict(identity, project, explicit):
+        if identity.startswith("review-a"):
+            return None
+        return "foreign"
+
+    hang = asyncio.Event()
+
+    async def hanging_wait(*_a, **_k):
+        await hang.wait()
+        return {"status": "timeout", "messages": [], "wakes": []}
+
+    farewells = []
+    _arm_orphan_farewell(monkeypatch, farewells)
+    monkeypatch.setattr(iw, "compute_identity", ident)
+    monkeypatch.setattr(iw, "_identity_conflict", conflict)
+    monkeypatch.setattr(MemoryClient, "inbox_wait", hanging_wait)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: (
+        (r := iw._current_run()) is not None and r.budget.expired()
+    ))
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *_a, **_k: None)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, address="",
+                          timeout=0.3, poll_interval=45.0))
+    assert rc == 0
+    assert farewells == ["review-a@host"]
+    err = capsys.readouterr().err
+    assert "IGNORING seat change" in err
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_arm_time_none_does_not_rediscover_on_orphan(
+        respx_mock, monkeypatch, capsys):
+    """None at arm time stays None: one observation, no farewell, even if a
+    later discover would return a live tuple and probes are positive."""
+    discoveries = {"n": 0}
+
+    def discover():
+        discoveries["n"] += 1
+        if discoveries["n"] == 1:
+            return None
+        return (9999, "later")
+
+    hang = asyncio.Event()
+
+    async def hanging_wait(*_a, **_k):
+        await hang.wait()
+        return {"status": "timeout", "messages": [], "wakes": []}
+
+    farewells = []
+
+    async def capture(_client, ident, _project_dir):
+        farewells.append(ident)
+
+    monkeypatch.setattr(iw, "discover_session_process", discover)
+    monkeypatch.setattr(iw, "process_is_gone", lambda *a, **k: True)
+    monkeypatch.setattr(iw, "FAREWELL_ON_SIGNAL_WINDOW", 0.05)
+    monkeypatch.setattr(iw, "FAREWELL_ON_SIGNAL_POLL", 0.0)
+    monkeypatch.setattr(iw, "_farewell", capture)
+    monkeypatch.setattr(MemoryClient, "inbox_wait", hanging_wait)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: (
+        (r := iw._current_run()) is not None and r.budget.expired()
+    ))
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *_a, **_k: None)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.3,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert discoveries["n"] == 1
+    assert farewells == []
+    err = capsys.readouterr().err
+    assert err.count("observing the session") == 1
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_held_claim_retry_orphan_discovers_when_never_attempted(
+        respx_mock, monkeypatch, capsys):
+    """Initial held-claim retry (discovery never attempted) still discovers."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    discoveries = {"n": 0}
+
+    def discover():
+        discoveries["n"] += 1
+        return (1234, "tok")
+
+    farewells = []
+
+    async def capture(_client, ident, _project_dir):
+        farewells.append(ident)
+
+    monkeypatch.setattr(iw, "discover_session_process", discover)
+    monkeypatch.setattr(iw, "process_is_gone", lambda *a, **k: True)
+    monkeypatch.setattr(iw, "FAREWELL_ON_SIGNAL_WINDOW", 0.05)
+    monkeypatch.setattr(iw, "FAREWELL_ON_SIGNAL_POLL", 0.0)
+    monkeypatch.setattr(iw, "_farewell", capture)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *_a, **_k: None)
+    monkeypatch.setattr(iw, "_orphaned", lambda: clock.t >= 1.0)
+    respx_mock.post("/session/watch/claim").respond(
+        200, json={
+            "verdict": "held", "retry_after_seconds": 30,
+            "holder_armed_by": "other",
+        })
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=1.0, poll_interval=45.0))
+    assert rc == iw.EXIT_DISPLACED
+    assert discoveries["n"] == 1
+    assert len(farewells) == 1
+    err = capsys.readouterr().err
+    assert err.count("observing the session") == 1
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_cancel_during_release_no_second_cancellederror(
+        respx_mock, monkeypatch):
+    """Cancel once during blocked release; catch around await _run(); sleep(0)
+    is clean; the client is closed."""
+    release_started = asyncio.Event()
+
+    async def hanging_release(self, client):
+        release_started.set()
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(iw._WatchClaimState, "release", hanging_release)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": [_msg(1)]})
+    closed = {"n": 0}
+    orig_close = MemoryClient.close
+
+    async def tracking_close(self):
+        closed["n"] += 1
+        return await orig_close(self)
+
+    monkeypatch.setattr(MemoryClient, "close", tracking_close)
+    me = asyncio.current_task()
+
+    async def cancel_when_release():
+        await release_started.wait()
+        me.cancel()
+
+    helper = asyncio.create_task(cancel_when_release())
+    try:
+        await _run(_Args(include_existing=True, follow=False, claim=True,
+                         timeout=5.0))
+        raise AssertionError("expected CancelledError")
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0)
+    assert closed["n"] == 1
+    await helper
