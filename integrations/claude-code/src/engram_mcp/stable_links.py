@@ -12,6 +12,7 @@ import argparse
 import os
 import secrets
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,12 +20,17 @@ import tempfile
 
 COMMANDS = ("engram-mcp", "engram-inbox-wait", "engram-doctor")
 ADMIN_LABEL = "# needs an administrator"
+LN = "/bin/ln"
 PICKUP_LINE = (
     "New Claude Code sessions will pick up the updated wrapper automatically"
 )
 PICKUP_NOTE = (
     "(the MCP bridge is spawned per-session; no restart needed)."
 )
+NOFOLLOW_BLOCK = (
+    "/bin/ln supports neither -sfh nor -sfn; no pasteable no-follow repair"
+)
+SUDO_MISSING_BLOCK = "sudo is not available"
 
 
 def is_exec_regular_file(path: str) -> bool:
@@ -51,6 +57,25 @@ def blocker_kind(path: str) -> str | None:
     return "entry"
 
 
+def bin_dir_blocker(path: str) -> str | None:
+    """If path cannot be used as a directory, name that path's kind."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "entry"
+    if stat.S_ISDIR(st.st_mode):
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        if os.path.isdir(path):
+            return None
+        return "entry"
+    if stat.S_ISREG(st.st_mode):
+        return "regular file"
+    return "entry"
+
+
 def link_resolves_to(dest: str, src: str) -> bool:
     try:
         st = os.lstat(dest)
@@ -66,18 +91,26 @@ def link_resolves_to(dest: str, src: str) -> bool:
         return False
 
 
+def _literal_target_is(dest: str, src: str) -> bool:
+    try:
+        raw = os.readlink(dest)
+    except OSError:
+        return False
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.path.dirname(dest) or ".", raw)
+    return os.path.normpath(raw) == os.path.normpath(src)
+
+
 def _quote_cmd(parts: list[str]) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
-def detect_ln_nofollow_flag() -> str:
-    """Return -sfh or -sfn after probing ln; never guess from the OS name."""
+def detect_ln_nofollow_flag() -> str | None:
+    """Return -sfh or -sfn after probing /bin/ln; never guess from the OS name."""
     for flag in ("-sfh", "-sfn"):
         if _ln_flag_replaces_dir_symlink(flag):
             return flag
-    raise RuntimeError(
-        "ln supports neither -sfh nor -sfn; cannot print a no-follow repair"
-    )
+    return None
 
 
 def _ln_flag_replaces_dir_symlink(flag: str) -> bool:
@@ -89,11 +122,14 @@ def _ln_flag_replaces_dir_symlink(flag: str) -> bool:
         os.mkdir(realdir)
         dest = os.path.join(td, "dest")
         os.symlink(realdir, dest)
-        result = subprocess.run(
-            ["ln", flag, src, dest],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                [LN, flag, src, dest],
+                capture_output=True,
+                text=True,
+            )
+        except OSError:
+            return False
         if result.returncode != 0:
             return False
         nested = os.path.join(realdir, "srcfile")
@@ -138,11 +174,14 @@ def atomic_symlink(src: str, dest: str) -> None:
 
 
 def _sudo_ln(src: str, dest: str, flag: str) -> bool:
-    result = subprocess.run(
-        ["sudo", "-n", "ln", flag, src, dest],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["sudo", "-n", LN, flag, src, dest],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        return False
     return result.returncode == 0
 
 
@@ -155,16 +194,48 @@ def _print_admin_ln(src: str, dest: str, flag: str, *, mkdir_dir: str | None) ->
     if mkdir_dir is not None:
         line = (
             f"{_quote_cmd(['sudo', 'mkdir', '-p', mkdir_dir])}"
-            f" && {_quote_cmd(['sudo', 'ln', flag, src, dest])}"
+            f" && {_quote_cmd(['sudo', LN, flag, src, dest])}"
         )
     else:
-        line = _quote_cmd(["sudo", "ln", flag, src, dest])
+        line = _quote_cmd(["sudo", LN, flag, src, dest])
     print(f"  {line}")
+
+
+def _print_repair(
+    src: str,
+    dest: str,
+    flag: str | None,
+    *,
+    dir_exists: bool,
+    dir_writable: bool,
+    stable_bin_dir: str,
+) -> None:
+    if flag is None:
+        print(f"  {NOFOLLOW_BLOCK}")
+        return
+    if not dir_exists:
+        _print_admin_ln(src, dest, flag, mkdir_dir=stable_bin_dir)
+        return
+    if dir_writable:
+        print(f"  {_quote_cmd([LN, flag, src, dest])}")
+        return
+    if shutil.which("sudo") is None:
+        print(f"  {SUDO_MISSING_BLOCK}")
+        return
+    _print_admin_ln(src, dest, flag, mkdir_dir=None)
+
+
+def _dest_state(dest: str) -> os.stat_result | None:
+    try:
+        return os.lstat(dest)
+    except OSError:
+        return None
 
 
 def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
     flag = detect_ln_nofollow_flag()
-    dir_exists = os.path.isdir(stable_bin_dir)
+    dir_kind = bin_dir_blocker(stable_bin_dir)
+    dir_exists = dir_kind is None and os.path.isdir(stable_bin_dir)
     dir_writable = dir_exists and os.access(stable_bin_dir, os.W_OK)
 
     for cmd in COMMANDS:
@@ -172,6 +243,8 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
         dest = os.path.join(stable_bin_dir, cmd)
         if not is_exec_regular_file(src):
             print(f"WARNING: {cmd} not found in venv — skipping symlink")
+            continue
+        if dir_kind is not None:
             continue
         kind = blocker_kind(dest)
         if kind is not None:
@@ -189,7 +262,7 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
                 continue
             print(f"Symlink: {dest} -> {src}")
             continue
-        if _sudo_ln(src, dest, flag):
+        if flag is not None and _sudo_ln(src, dest, flag):
             print(f"Symlink: {dest} -> {src}")
         else:
             print(
@@ -207,27 +280,38 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
         if link_resolves_to(dest, src):
             linked.append(dest)
             continue
-        try:
-            st = os.lstat(dest)
-        except OSError:
-            st = None
-        if st is not None and stat.S_ISLNK(st.st_mode):
+        st = _dest_state(dest)
+        src_ok = is_exec_regular_file(src)
+        if (
+            st is not None
+            and stat.S_ISLNK(st.st_mode)
+            and _literal_target_is(dest, src)
+            and not src_ok
+        ):
+            print(f"{dest} points at {src}, which isn't installed")
+        elif st is not None and stat.S_ISLNK(st.st_mode) and src_ok:
             elsewhere.append(dest)
-        if not is_exec_regular_file(src):
+        if not src_ok:
             print(f"{cmd} isn't installed in the venv")
+        else:
+            print(f"Run {cmd} from: {shlex.quote(src)}")
+        if dir_kind is not None:
+            _print_blocker(stable_bin_dir, dir_kind)
             continue
-        print(f"Run {cmd} from: {shlex.quote(src)}")
         kind = blocker_kind(dest)
         if kind is not None:
             _print_blocker(dest, kind)
             continue
-        if not dir_exists:
-            _print_admin_ln(src, dest, flag, mkdir_dir=stable_bin_dir)
+        if not src_ok:
             continue
-        if dir_writable:
-            print(f"  {_quote_cmd(['ln', flag, src, dest])}")
-            continue
-        _print_admin_ln(src, dest, flag, mkdir_dir=None)
+        _print_repair(
+            src,
+            dest,
+            flag,
+            dir_exists=dir_exists,
+            dir_writable=dir_writable,
+            stable_bin_dir=stable_bin_dir,
+        )
 
     if linked:
         print("Stable commands: " + " ".join(linked))

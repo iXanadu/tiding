@@ -12,7 +12,13 @@ from pathlib import Path
 
 import pytest
 
-from engram_mcp.stable_links import PICKUP_LINE, detect_ln_nofollow_flag, link_resolves_to
+from engram_mcp.stable_links import (
+    LN,
+    NOFOLLOW_BLOCK,
+    PICKUP_LINE,
+    SUDO_MISSING_BLOCK,
+    link_resolves_to,
+)
 
 CMDS = ("engram-mcp", "engram-inbox-wait", "engram-doctor")
 INSTALLER = (
@@ -116,7 +122,7 @@ def _write_working_sudo(path_bin: Path, sudo_log: Path) -> None:
         'while [ "$1" = "-n" ]; do shift; done\n'
         'restore=""\n'
         'restore_mode=""\n'
-        'if [ "$1" = "ln" ]; then\n'
+        'if [ "$1" = "ln" ] || [ "$1" = "/bin/ln" ]; then\n'
         '  dest="${4:-}"\n'
         '  dir=$(dirname "$dest")\n'
         '  if [ -d "$dir" ] && [ ! -w "$dir" ]; then\n'
@@ -208,10 +214,6 @@ def _ln_lines(done: str) -> list[str]:
     return lines
 
 
-def _ln_flag() -> str:
-    return detect_ln_nofollow_flag()
-
-
 def _assert_ln_one_arg_per_path(
     line: str, src: str, dest: str, *, sudo: bool, mkdir: str | None = None
 ) -> None:
@@ -229,7 +231,7 @@ def _assert_ln_one_arg_per_path(
         parts = parts[1:]
     else:
         assert parts[0] != "sudo", line
-    assert parts[0] == "ln", line
+    assert parts[0] == LN, line
     assert parts[1] in ("-sfh", "-sfn"), line
     assert parts[2] == src, line
     assert parts[3] == dest, line
@@ -249,26 +251,6 @@ def _execute_repair(line: str, path_bin: Path) -> None:
         env=env,
     )
     assert result.returncode == 0, result.stderr + result.stdout
-
-
-def _zsh_words(line: str) -> list[str]:
-    zsh = shutil.which("zsh")
-    if zsh is None:
-        pytest.skip("zsh is not available")
-    result = subprocess.run(
-        [
-            zsh,
-            "-f",
-            "-c",
-            'args=(${(z)1}); printf "%s\\n" "${args[@]}"',
-            "--",
-            line.strip(),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    return [w for w in result.stdout.splitlines() if w]
 
 
 def _fs_case_insensitive(path: Path) -> bool:
@@ -554,28 +536,34 @@ def test_summary_uses_venv_python_when_bare_python3_fails(tmp_path):
 
 def test_sudo_repair_line_is_zsh_paste_safe(tmp_path):
     h = _harness(tmp_path)
-    h["stable"].chmod(0o555)
+    stable = tmp_path / "stable bin; $`* リンク"
+    stable.mkdir()
+    stable.chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run(h, stable)
         done = _done_text(result)
-        flag = _ln_flag()
+        lines = _ln_lines(done)
+        assert len(lines) == len(CMDS), done
+        _write_working_sudo(h["path_bin"], h["sudo_log"])
         for cmd in CMDS:
             src = str(h["venv_bin"] / cmd)
-            dest = str(h["stable"] / cmd)
+            dest = str(stable / cmd)
             matching = [
                 line for line in _ln_lines(done) if dest in shlex.split(line)
             ]
             assert len(matching) == 1, done
             line = matching[0]
             assert "#" not in line, line
-            words = _zsh_words(line)
-            assert words == ["sudo", "ln", flag, src, dest], words
-            lines = [ln.strip() for ln in done.splitlines()]
-            idx = lines.index(line)
-            assert lines[idx - 1] == "# needs an administrator"
-            assert words[-4:] != ["#", "needs", "an", "administrator"]
+            _assert_ln_one_arg_per_path(line, src, dest, sudo=True)
+            lines_txt = [ln.strip() for ln in done.splitlines()]
+            idx = lines_txt.index(line)
+            assert lines_txt[idx - 1] == "# needs an administrator"
+            _execute_repair(line, h["path_bin"])
+        for cmd in CMDS:
+            assert os.path.samefile(stable / cmd, h["venv_bin"] / cmd)
+            assert (stable / cmd).is_symlink()
     finally:
-        h["stable"].chmod(0o755)
+        stable.chmod(0o755)
 
 
 def test_existing_directory_blocks_without_ln(tmp_path):
@@ -766,3 +754,107 @@ def test_plain_file_blocker_named_and_preserved(tmp_path):
     ]
     _assert_no_rm(done)
     _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+
+
+def test_capability_failures_degrade_never_abort(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    real_run = sl.subprocess.run
+    orig_probe = sl._ln_flag_replaces_dir_symlink
+    orig_which = sl.shutil.which
+
+    def run_sudo_missing(argv, *args, **kwargs):
+        if argv and argv[0] == "sudo":
+            raise FileNotFoundError(2, "No such file or directory", "sudo")
+        return real_run(argv, *args, **kwargs)
+
+    def which_no_sudo(name, *args, **kwargs):
+        if name == "sudo":
+            return None
+        return orig_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(sl.subprocess, "run", run_sudo_missing)
+    monkeypatch.setattr(sl.shutil, "which", which_no_sudo)
+    monkeypatch.setattr(sl, "_ln_flag_replaces_dir_symlink", lambda _flag: False)
+
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+    assert rc == 0
+    for cmd in CMDS:
+        assert (h["stable"] / cmd).is_symlink()
+        assert os.path.samefile(h["stable"] / cmd, h["venv_bin"] / cmd)
+    writable_out = capsys.readouterr().out
+    assert "=== Done ===" in writable_out
+    assert PICKUP_LINE in writable_out
+
+    ro = tmp_path / "ro-bin"
+    ro.mkdir()
+    ro.chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(ro))
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "=== Done ===" in out
+        assert PICKUP_LINE not in out.split("=== Done ===", 1)[1]
+        assert NOFOLLOW_BLOCK in out
+        for cmd in CMDS:
+            assert not (ro / cmd).exists()
+    finally:
+        ro.chmod(0o755)
+
+    monkeypatch.setattr(sl, "_ln_flag_replaces_dir_symlink", orig_probe)
+    ro2 = tmp_path / "ro-bin-sudo-missing"
+    ro2.mkdir()
+    ro2.chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(ro2))
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "=== Done ===" in out
+        assert SUDO_MISSING_BLOCK in out
+        for cmd in CMDS:
+            assert not (ro2 / cmd).exists()
+    finally:
+        ro2.chmod(0o755)
+
+
+def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(src)
+    src.unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert f"{dest} points at {src}, which isn't installed" in done
+        assert f"Stable link points elsewhere: {dest}" not in done
+        assert "engram-mcp isn't installed in the venv" in done
+        assert str(dest) not in _claimed_line(done)
+    finally:
+        h["stable"].chmod(0o755)
+        dest.unlink()
+        _write_exec(src, "#!/bin/sh\nexit 0\n")
+
+    dest_doctor = h["stable"] / "engram-doctor"
+    src_doctor = h["venv_bin"] / "engram-doctor"
+    src_doctor.unlink()
+    dest_doctor.write_text("blocker\n")
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert "engram-doctor isn't installed in the venv" in done
+    assert f"blocked by existing regular file: {dest_doctor}" in done
+    dest_doctor.unlink()
+    _write_exec(src_doctor, "#!/bin/sh\nexit 0\n")
+
+    file_dir = tmp_path / "stable-as-file"
+    file_dir.write_text("not a directory\n")
+    result = _run(h, file_dir)
+    done = _done_text(result)
+    assert result.returncode == 0
+    assert f"blocked by existing regular file: {file_dir}" in done
+    for cmd in CMDS:
+        child = file_dir / cmd
+        assert f": {child}" not in done
+    assert PICKUP_LINE not in done
