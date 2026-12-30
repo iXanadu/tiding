@@ -373,6 +373,12 @@ def _cli_env(db_test_target, name):
     return env
 
 
+def _point_cli_settings(monkeypatch, db_test_target, name):
+    for field in ("host", "port", "user", "password"):
+        monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
+    monkeypatch.setattr(settings, "db_name", name)
+
+
 def _run_db_cli(args, db_test_target, name, extra_env=None):
     env = _cli_env(db_test_target, name)
     if extra_env:
@@ -1190,10 +1196,28 @@ async def test_migrate_dry_run_changes_nothing(db_test_target, monkeypatch):
 
 
 def test_migrate_stmt_allowed_by_shape_not_first_keyword():
-    assert migrate_stmt_allowed("CREATE TABLE IF NOT EXISTS scratch (id int)")
-    assert migrate_stmt_allowed(
+    assert migrate_stmt_allowed("CREATE TABLE IF NOT EXISTS scratch (id integer)")
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS scratch AS SELECT 1 AS id"
+    )
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS scratch (id integer); DROP TABLE scratch"
+    )
+    assert not migrate_stmt_allowed(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_x ON t (a) WHERE a IS NOT NULL"
     )
+    packaged_indexes = [
+        stmt for stmt in (
+            split_sql_statements(SCHEMA_SQL) + split_sql_statements(MIGRATE_SQL)
+        )
+        if re.match(
+            r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b",
+            stmt.strip(), re.I,
+        )
+    ]
+    assert packaged_indexes
+    for stmt in packaged_indexes:
+        assert migrate_stmt_allowed(stmt), stmt
     assert migrate_stmt_allowed("CREATE EXTENSION IF NOT EXISTS vector")
     assert migrate_stmt_allowed(
         "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT"
@@ -1203,8 +1227,18 @@ def test_migrate_stmt_allowed_by_shape_not_first_keyword():
         "is_key_admin BOOLEAN NOT NULL DEFAULT FALSE"
     )
     assert migrate_stmt_allowed(
+        "ALTER TABLE principals ADD COLUMN IF NOT EXISTS "
+        "assign_roles BOOLEAN NOT NULL DEFAULT false"
+    )
+    assert migrate_stmt_allowed(
         "ALTER TABLE principal_keys ADD COLUMN IF NOT EXISTS "
         "issuer JSONB NOT NULL DEFAULT '{\"is_admin\": true}'"
+    )
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c serial"
+    )
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT NOT NULL DEFAULT NULL"
     )
     assert not migrate_stmt_allowed("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_x ON t (a)")
     assert not migrate_stmt_allowed("LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE")
@@ -1375,4 +1409,191 @@ async def test_preflight_and_migrate_same_lock_same_outcome(
             if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()
             db_mod.pool = saved
+
+
+async def _init_scratch(db_test_target, monkeypatch, name):
+    saved = db_mod.pool
+    await _init_on(name, db_test_target, monkeypatch)
+    await _close_init(saved)
+    return db_mod.pool
+
+
+@pytest.mark.asyncio
+async def test_migrate_refuses_ctas(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            fp = await _fingerprint(conn)
+            monkeypatch.setattr(
+                db_mod, "SCHEMA_SQL",
+                SCHEMA_SQL + (
+                    "\nCREATE TABLE IF NOT EXISTS mig_ctas_probe "
+                    "AS SELECT 1 AS id;\n"
+                ),
+            )
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 3
+            assert await _fingerprint(conn) == fp
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'mig_ctas_probe'
+                )
+                """
+            )
+            assert not exists
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_refuses_multi_statement(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            fp = await _fingerprint(conn)
+            extra = (
+                "CREATE TABLE IF NOT EXISTS mig_multi_probe (id integer); "
+                "DROP TABLE IF EXISTS request_log"
+            )
+            monkeypatch.setattr(
+                db_mod, "SCHEMA_SQL", SCHEMA_SQL + "\n" + extra + ";\n",
+            )
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 3
+            assert await _fingerprint(conn) == fp
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'mig_multi_probe'
+                )
+                """
+            )
+            assert not exists
+            assert await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'request_log'
+                )
+                """
+            )
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_refuses_serial_add_column(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            fp = await _fingerprint(conn)
+            monkeypatch.setattr(
+                db_mod, "MIGRATE_SQL",
+                MIGRATE_SQL + (
+                    "\nALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+                    "mig_serial serial;\n"
+                ),
+            )
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 3
+            assert await _fingerprint(conn) == fp
+            assert "mig_serial" not in await _request_log_cols(conn)
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_refuses_not_null_default_null(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            fp = await _fingerprint(conn)
+            monkeypatch.setattr(
+                db_mod, "MIGRATE_SQL",
+                MIGRATE_SQL + (
+                    "\nALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+                    "mig_nnnull TEXT NOT NULL DEFAULT NULL;\n"
+                ),
+            )
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 3
+            assert await _fingerprint(conn) == fp
+            assert "mig_nnnull" not in await _request_log_cols(conn)
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_applies_not_null_default_false(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            await conn.execute(
+                "ALTER TABLE request_log DROP COLUMN IF EXISTS via_public"
+            )
+            assert "via_public" not in await _request_log_cols(conn)
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert "via_public" in await _request_log_cols(conn)
+            check = _run_db_cli(["--preflight"], db_test_target, name)
+            assert check.returncode == 0, check.stdout + check.stderr
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_index_name_collision_rolls_back_column(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            await conn.execute(
+                "ALTER TABLE request_log DROP COLUMN IF EXISTS machine"
+            )
+            await conn.execute(
+                "CREATE TABLE idx_request_log_machine (id integer)"
+            )
+            fp = await _fingerprint(conn)
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode == 1, proc.stdout + proc.stderr
+            assert "still needed after apply" in proc.stdout
+            assert "idx_request_log_machine" in proc.stdout
+            assert await _fingerprint(conn) == fp
+            assert "machine" not in await _request_log_cols(conn)
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
 

@@ -89,10 +89,10 @@ serves):
    is `needed`. A needed migration is a separate, deliberate step, never a
    side effect of restart.
 
-   Point the CLI at the live database with `ENGRAM_DB_HOST`,
-   `ENGRAM_DB_PORT`, `ENGRAM_DB_USER`, `ENGRAM_DB_NAME`, and
-   `ENGRAM_DB_PASSWORD` from the **new** tree's environment, or the same
-   keys in the serving clone's `.env`. Do not print the password.
+   Run `python -m server.db` from the serving clone's directory, or export
+   that clone's `ENGRAM_DB_HOST`, `ENGRAM_DB_PORT`, `ENGRAM_DB_USER`,
+   `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. The CLI reads `.env` from
+   its working directory. Do not print the values.
 
    From the **new** tree, before `restart.sh`, when preflight reports
    `needed`:
@@ -100,23 +100,33 @@ serves):
    `python -m server.db --migrate`
 
    Classification reuses preflight's connect and timeout path. `--migrate`
-   applies **only** plain additive DDL, all in **one** transaction:
-   `CREATE TABLE IF NOT EXISTS`, `CREATE [UNIQUE] INDEX IF NOT EXISTS`
-   (not `CONCURRENTLY`), `CREATE EXTENSION IF NOT EXISTS`, and
-   `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with no default or a constant
-   default that is catalog-only on PostgreSQL 11+. Anything else that is
-   `needed` (DO blocks, `LOCK`, `DROP`, other `ALTER`,
-   `CREATE OR REPLACE FUNCTION`/`TRIGGER`, `UPDATE`, `INSERT`) prints
+   applies **only** needed statements that fully match a closed additive
+   grammar, all in **one** transaction: `CREATE TABLE IF NOT EXISTS … ( … )`
+   (no `AS`/`LIKE`/`INHERITS`/`PARTITION`), `CREATE [UNIQUE] INDEX IF NOT
+   EXISTS` that appears verbatim in `SCHEMA_SQL` or `MIGRATE_SQL` (not
+   `CONCURRENTLY`), `CREATE EXTENSION IF NOT EXISTS`, and
+   `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with a listed type and optional
+   `DEFAULT` of a non-null literal (`NOT NULL` only together with that
+   default). One statement per item: a leftover `;` refuses the run.
+   Anything else that is `needed` (DO blocks, `LOCK`, `DROP`, other
+   `ALTER`, `CREATE OR REPLACE FUNCTION`/`TRIGGER`, `UPDATE`, `INSERT`,
+   `serial`, function-call defaults) prints
    `refused <stmt>: needs startup or a reviewed manual step`, applies
    nothing, and exits 3. `--dry-run` prints the same plan, including
    refusals, and applies nothing; it exits 1 when allowed statements are
    still pending.
 
-   Exit codes: **0** current (nothing applied); **1** apply error or
-   timeout (the transaction rolled back; catalog unchanged) or dry-run
-   with pending allowed DDL; **3** at least one needed statement is
-   refused (nothing applied). On a non-zero exit: do not restart; fix or
-   get a reviewed manual step; re-run preflight.
+   After apply, still inside that transaction, `--migrate` re-runs the
+   shared classifier. If any statement is still `needed`, it rolls back
+   and exits 1, naming the statement. A rollback means nothing from this
+   run is kept.
+
+   Exit codes: **0** applied (or nothing needed) and preflight is now
+   current; **1** apply error, timeout, verify failure, or dry-run with
+   pending allowed DDL (the transaction rolled back; catalog unchanged);
+   **3** at least one needed statement is refused (nothing applied). On a
+   non-zero exit: do not restart; fix or get a reviewed manual step;
+   re-run preflight.
 
    The principals read that decides whether the default-key copy still
    has work is **bounded** (`lock_timeout` 2s) and fails closed

@@ -215,6 +215,10 @@ class StartupWaitXactTimeout(RuntimeError):
 class StartupDdlTimeout(RuntimeError):
     """Startup DDL waited more than lock_timeout for a relation lock."""
 
+
+class MigrateStillNeeded(RuntimeError):
+    """Apply ran, but the classifier still reports needed DDL; rollback."""
+
 # Keep server.standby.SCHEMA_COLUMNS in sync when changing the schema.
 SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -1089,77 +1093,254 @@ def _is_do_block(stmt: str) -> bool:
 
 
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
-_ADD_COLUMN_IF = re.compile(
-    rf"^ALTER\s+TABLE\s+({_IDENT})\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+({_IDENT})\s+",
-    re.I,
+_MIGRATE_REFUSED = "needs startup or a reviewed manual step"
+_MIGRATE_COL_TYPE = (
+    r"(?:text(?:\s*\[\s*\])?|integer|bigint|boolean|uuid|timestamptz|"
+    r"jsonb|double\s+precision|real|vector\s*\(\s*\d+\s*\))"
 )
-_ADD_FORBIDDEN = re.compile(
-    r"\b(CHECK|REFERENCES|UNIQUE|PRIMARY|GENERATED|CONSTRAINT|COLLATE|USING|IDENTITY)\b",
-    re.I,
+_CREATE_TABLE_COL_TYPE = rf"(?:{_MIGRATE_COL_TYPE}|serial|bigserial)"
+_SQL_NONNULL_LITERAL = (
+    r"(?:TRUE|FALSE|"
+    r"[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|"
+    r"'(?:[^']|'')*')"
 )
-_SQL_CONSTANT = re.compile(
-    r"""
-    ^(?:
-        NULL | TRUE | FALSE |
-        [+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)? |
-        '(?:[^']|'')*'
-        (?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\(\s*\d+\s*\))?)?
-    )
+_CREATE_TABLE_DEFAULT = (
+    rf"(?:{_SQL_NONNULL_LITERAL}|NOW\s*\(\s*\)|CURRENT_TIMESTAMP|"
+    rf"gen_random_uuid\s*\(\s*\))"
+)
+_CREATE_EXT_FULL = re.compile(
+    rf"^CREATE\s+EXTENSION\s+IF\s+NOT\s+EXISTS\s+{_IDENT}$", re.I
+)
+_ADD_COLUMN_FULL = re.compile(
+    rf"""
+    ^ALTER\s+TABLE\s+{_IDENT}\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s+
+    {_MIGRATE_COL_TYPE}
+    (?:
+        \s+NOT\s+NULL\s+DEFAULT\s+{_SQL_NONNULL_LITERAL}
+      | \s+DEFAULT\s+{_SQL_NONNULL_LITERAL}\s+NOT\s+NULL
+      | \s+DEFAULT\s+{_SQL_NONNULL_LITERAL}
+    )?
+    $
     """,
     re.I | re.X,
 )
-_SQL_TYPE = re.compile(
-    rf"^{_IDENT}(?:\s+{_IDENT})*(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$",
-    re.I,
+_CREATE_INDEX_HEAD = re.compile(
+    rf"""
+    ^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s+ON\s+{_IDENT}
+    (?:\s+USING\s+(?:btree|gin|gist|hnsw|ivfflat))?
+    \s*\(
+    """,
+    re.I | re.X,
 )
-_MIGRATE_REFUSED = "needs startup or a reviewed manual step"
+_CREATE_TABLE_HEAD = re.compile(
+    rf"^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s*\(", re.I
+)
 
 
-def _constant_sql_consumed(text: str) -> bool:
-    m = _SQL_CONSTANT.match(text.strip())
-    return bool(m) and text.strip()[m.end():].strip() == ""
+def _strip_sql_line_comments(sql: str) -> str:
+    """Drop -- comments; keep quotes and dollar-quotes, same as the splitter."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    dollar: str | None = None
+    while i < n:
+        if dollar is not None:
+            end = sql.find(dollar, i)
+            if end < 0:
+                out.append(sql[i:])
+                break
+            out.append(sql[i:end + len(dollar)])
+            i = end + len(dollar)
+            dollar = None
+            continue
+        ch = sql[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            out.append("\n")
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            m = _DOLLAR_TAG.match(sql, i)
+            if m:
+                dollar = m.group(0)
+                out.append(dollar)
+                i = m.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
-def _add_column_rest_allowed(rest: str) -> bool:
-    """True when ADD COLUMN remainder is type, optional NOT NULL + constant DEFAULT.
+def _closing_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    in_single = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
 
-    PostgreSQL 11+ stores a constant DEFAULT in the catalog and does not rewrite
-    the table. Volatile defaults and extra constraints are not catalog-only.
-    NOT NULL without a constant DEFAULT is refused (rewrite / fail on rows).
-    """
-    work = rest.strip()
-    if not work or _ADD_FORBIDDEN.search(work):
+
+def _split_top_level_commas(body: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and body[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                items.append(item)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _trailing_paren_list(text: str) -> bool:
+    work = text.strip()
+    if not work.startswith("("):
         return False
-    had_default = False
-    default_m = re.search(r"\bDEFAULT\b", work, re.I)
-    if default_m:
-        after = work[default_m.end():].strip()
-        nm = re.search(r"\bNOT\s+NULL\s*$", after, re.I)
-        if nm:
-            after = after[: nm.start()].strip()
-        if not _constant_sql_consumed(after):
-            return False
-        had_default = True
-        work = work[: default_m.start()].strip()
-    nm = re.search(r"\bNOT\s+NULL\s*$", work, re.I)
-    if nm:
-        if not had_default:
-            return False
-        work = work[: nm.start()].strip()
-    return bool(work) and _SQL_TYPE.match(work) is not None
+    close = _closing_paren(work, 0)
+    return close == len(work) - 1
+
+
+def _create_table_item_allowed(item: str) -> bool:
+    if re.match(rf"^PRIMARY\s+KEY\s*\(", item, re.I):
+        return _trailing_paren_list(item[item.find("("):])
+    um = re.match(rf"^UNIQUE(?:\s+NULLS\s+NOT\s+DISTINCT)?\s*\(", item, re.I)
+    if um:
+        return _trailing_paren_list(item[item.find("("):])
+    m = re.match(rf"^{_IDENT}\s+", item, re.I)
+    if not m:
+        return False
+    rest = item[m.end():]
+    tm = re.match(rf"{_CREATE_TABLE_COL_TYPE}\b", rest, re.I)
+    if not tm:
+        return False
+    rest = rest[tm.end():].strip()
+    if not rest:
+        return True
+    cons = re.compile(
+        rf"^(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_CREATE_TABLE_DEFAULT})"
+        rf"(?:\s+(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_CREATE_TABLE_DEFAULT}))*$",
+        re.I,
+    )
+    return cons.match(rest) is not None
+
+
+def _create_table_allowed(text: str) -> bool:
+    m = _CREATE_TABLE_HEAD.match(text)
+    if not m:
+        return False
+    close = _closing_paren(text, m.end() - 1)
+    if close < 0 or text[close + 1:].strip():
+        return False
+    items = _split_top_level_commas(text[m.end():close])
+    return bool(items) and all(_create_table_item_allowed(item) for item in items)
+
+
+def _create_index_allowed(text: str) -> bool:
+    if re.search(r"\bCONCURRENTLY\b", text, re.I):
+        return False
+    m = _CREATE_INDEX_HEAD.match(text)
+    if not m:
+        return False
+    close = _closing_paren(text, m.end() - 1)
+    if close < 0:
+        return False
+    rest = text[close + 1:].strip()
+    if rest and not re.match(r"^WHERE\s+\S", rest, re.I):
+        return False
+    if rest.upper().startswith("WHERE") and re.search(
+        r"\b(INCLUDE|TABLESPACE|NULLS\s+NOT\s+DISTINCT)\b", rest, re.I
+    ):
+        return False
+    return text in SCHEMA_SQL or text in MIGRATE_SQL
 
 
 def migrate_stmt_allowed(stmt: str) -> bool:
-    """Plain additive DDL --migrate may apply. Shape, not first keyword."""
-    text = stmt.strip()
-    if re.search(r"\bCONCURRENTLY\b", text, re.I):
+    """True only when the whole statement matches the additive migrate grammar."""
+    text = _strip_sql_line_comments(stmt).strip()
+    if not text or ";" in text:
         return False
-    if _CREATE_EXT.match(text) or _CREATE_TABLE.match(text) or _CREATE_INDEX.match(text):
+    if _CREATE_EXT_FULL.match(text):
         return True
-    m = _ADD_COLUMN_IF.match(text)
-    if not m:
-        return False
-    return _add_column_rest_allowed(text[m.end():])
+    if _CREATE_TABLE_HEAD.match(text):
+        return _create_table_allowed(text)
+    if _CREATE_INDEX_HEAD.match(text) or (
+        text.upper().startswith("CREATE") and "INDEX" in text.upper()
+    ):
+        return _create_index_allowed(text)
+    return _ADD_COLUMN_FULL.match(text) is not None
 
 
 def _migrate_refusal_line(stmt: str) -> str:
@@ -1783,6 +1964,17 @@ async def migrate_main(*, dry_run: bool = False) -> int:
                 for stmt in allowed:
                     failed = stmt
                     await conn.execute(stmt)
+                failed = None
+                classified = await classify_startup_statements(conn)
+                still = [stmt for stmt, status in classified if status == "needed"]
+                if still:
+                    print(
+                        "migrate: still needed after apply: "
+                        f"{_stmt_preview(still[0])}"
+                    )
+                    raise MigrateStillNeeded(still[0])
+        except MigrateStillNeeded:
+            return 1
         except Exception as exc:
             preview = _stmt_preview(failed or allowed[0])
             timed_out = isinstance(
@@ -1796,11 +1988,6 @@ async def migrate_main(*, dry_run: bool = False) -> int:
                 )
             else:
                 print(f"migrate: {preview}: {exc}")
-            return 1
-        classified = await classify_startup_statements(conn)
-        still = sum(1 for _stmt, status in classified if status == "needed")
-        if still:
-            print(f"migrate: {still} needed statement(s) remain")
             return 1
         print("migrate: all startup DDL current")
         return 0
