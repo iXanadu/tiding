@@ -209,6 +209,7 @@ HISTORICAL_DOCTOR = textwrap.dedent(
 )
 C15FDDA = "c15fdda7ea088a4e7e691e8481ffe954143d64f7"
 F026793 = "f0267931b8d1a1863f5910dd74ef6e139049c8c1"
+R3 = "93e876ac64ccae68bf148c3a254c75bff60a0284"
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -917,7 +918,7 @@ def test_failing_dispatcher_does_not_fallback(env, monkeypatch):
     assert br.cmd_stage(sha_b, repo=str(repo)) == 0
     assert br.cmd_activate(sha_a) == 0
     def boom(*_a, **_k):
-        raise br.BridgeError("dispatcher probe failed")
+        raise br.InspectFailure("import", "dispatcher probe failed")
     monkeypatch.setattr(br, "_probe_launcher", boom)
     with pytest.raises(br.BridgeError, match="dispatcher probe failed"):
         br.cmd_activate(sha_b)
@@ -1695,72 +1696,137 @@ def test_stage_real_c15fdda_commit(env):
     assert out.stdout.strip() == C15FDDA
 
 
-def test_offline_rollback_to_f026793_tooling_release(env, monkeypatch):
-    """Finding 1: activate a release staged by f026793 tooling, then roll back to it."""
-    repo = env["tmp"] / "hist-repo"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "bridge-test@example.com")
-    _git(repo, "config", "user.name", "Bridge Test")
-    (repo / "scripts").mkdir()
-    shutil.copy(SCRIPTS / "bridge_release.py", repo / "scripts" / "bridge_release.py")
-    shutil.copy(SCRIPTS / "install-mcp-wrapper.sh", repo / "scripts" / "install-mcp-wrapper.sh")
-    shutil.copy(SCRIPTS / "resolve-venv-python.sh", repo / "scripts" / "resolve-venv-python.sh")
-    _write_stub_package(repo, "H", historical=True)
-    shutil.copy(
-        REPO / "integrations" / "claude-code" / "src" / "engram_mcp" / "stable_links.py",
-        repo / "integrations" / "claude-code" / "src" / "engram_mcp" / "stable_links.py",
+def _tool_script(tmp: Path, sha: str) -> Path:
+    dest = tmp / f"bridge_release-{sha[:7]}.py"
+    dest.write_bytes(
+        subprocess.check_output(
+            ["git", "-C", str(REPO), "show", f"{sha}:scripts/bridge_release.py"]
+        )
     )
-    (repo / ".gitignore").write_text("*.egg-info/\n__pycache__/\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "historical")
-    sha_hist = _sha(repo)
+    dest.chmod(0o755)
+    return dest
 
-    r2_path = env["tmp"] / "r2_bridge_release.py"
-    r2_path.write_bytes(
-        subprocess.check_output(["git", "-C", str(REPO), "show", f"{F026793}:scripts/bridge_release.py"])
-    )
-    r2_env = {
+
+def _tool_env(env) -> dict[str, str]:
+    return {
         **os.environ,
         "PYENV_ROOT": str(env["root"]),
-        "ENGRAM_BRIDGE_APP_DIR": str(repo),
+        "ENGRAM_BRIDGE_APP_DIR": str(REPO),
         "ENGRAM_BRIDGE_PYENV_BIN": str(env["pyenv"]),
         "ENGRAM_BRIDGE_BASE_PYTHON": sys.executable,
         "ENGRAM_BRIDGE_PYTHON": sys.executable,
         "STABLE_BIN_DIR": str(env["stable"]),
     }
-    proc = subprocess.run(
-        [sys.executable, str(r2_path), "--stage", sha_hist, "--repo", str(repo)],
-        capture_output=True, text=True, env=r2_env,
-    )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    proc = subprocess.run(
-        [sys.executable, str(r2_path), "--activate", sha_hist],
-        capture_output=True, text=True, env=r2_env,
-    )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert br.selected_sha(str(env["root"])) == sha_hist
 
-    _write_stub_package(repo, "N", historical=False)
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "new")
-    sha_new = _sha(repo)
-    monkeypatch.setenv("ENGRAM_BRIDGE_APP_DIR", str(repo))
-    assert br.cmd_stage(sha_new, repo=str(repo)) == 0
-    assert br.cmd_activate(sha_new) == 0
-    assert br.selected_sha(str(env["root"])) == sha_new
-    assert br.cmd_activate(sha_hist) == 0
-    assert br.selected_sha(str(env["root"])) == sha_hist
-    ready_hist = br.read_ready(
-        br.venv_dir(str(env["root"]), br.release_name(sha_hist))
+
+def _run_tool(script: Path, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(script), *args],
+        capture_output=True,
+        text=True,
+        env=env,
     )
-    assert ready_hist is not None
-    assert not br.ready_is_stamped(ready_hist)
-    data = br.collect_probe(str(env["root"]))
-    assert data["state"] == "READY", data
-    assert data["failures"]["import"] == 0, data
-    assert data["sha"] == sha_hist
-    assert data["stamp"] == sha_hist
+
+
+def _streamed_probe(env) -> dict:
+    proc = subprocess.run(
+        [sys.executable, "-", "--probe"],
+        input=Path(br.__file__).read_text(),
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    return data
+
+
+def _assert_selected(env, sha: str) -> None:
+    phys = os.path.realpath(br.current_path(str(env["root"])))
+    want = os.path.realpath(br.venv_dir(str(env["root"]), br.release_name(sha)))
+    assert phys == want
+    python = os.path.join(phys, "bin", "python")
+    stamp = subprocess.run(
+        [python, "-I", "-B", "-c", "from engram_mcp._build import SHA; print(SHA)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert stamp == sha
+    local = br.collect_probe(str(env["root"]))
+    assert local["state"] == "READY", local
+    assert local["failures"] == {"link": 0, "metadata": 0, "import": 0}, local
+    assert local["sha"] == sha
+    assert local["stamp"] == sha
+    streamed = _streamed_probe(env)
+    assert streamed["state"] == "READY", streamed
+    assert streamed["failures"] == {"link": 0, "metadata": 0, "import": 0}, streamed
+    assert streamed["sha"] == sha
+    assert streamed["stamp"] == sha
+
+
+def test_real_git_archive_rollback_head_old_head(env, monkeypatch):
+    """Stage real commits with age-matching tools; roll back offline."""
+    monkeypatch.setenv("ENGRAM_BRIDGE_APP_DIR", str(REPO))
+    tool_env = _tool_env(env)
+    head = _git(REPO, "rev-parse", "HEAD").stdout.strip()
+    r2 = _tool_script(env["tmp"], F026793)
+    r3 = _tool_script(env["tmp"], R3)
+
+    assert br.cmd_stage(C15FDDA, repo=str(REPO)) == 0
+    ready_c15 = br.read_ready(br.venv_dir(str(env["root"]), br.release_name(C15FDDA)))
+    assert ready_c15 and ready_c15["sha"] == C15FDDA
+
+    proc = _run_tool(r2, ["--stage", F026793, "--repo", str(REPO)], tool_env)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    proc = _run_tool(r2, ["--activate", F026793], tool_env)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert br.selected_sha(str(env["root"])) == F026793
+
+    probe_env = {**tool_env, "ENGRAM_DISPATCHER_PROBE": "1"}
+    for cmd in br.COMMANDS:
+        for path in (
+            Path(br.dispatcher_path(str(env["root"]), cmd)),
+            env["stable"] / cmd,
+        ):
+            assert path.exists()
+            body = path.read_text()
+            assert body == br._render_dispatcher(
+                br.F026793_DISPATCHER_TEMPLATE, cmd, str(env["root"])
+            )
+            probed = subprocess.run(
+                [str(path)], capture_output=True, text=True, env=probe_env
+            )
+            assert probed.returncode == 0, probed.stderr
+            assert probed.stdout.strip().splitlines()[-1] == F026793
+
+    proc = _run_tool(r3, ["--stage", R3, "--repo", str(REPO)], tool_env)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    ready_r3 = br.read_ready(br.venv_dir(str(env["root"]), br.release_name(R3)))
+    assert ready_r3 and set(ready_r3) >= {"sha", "version", "wheel_digest"}
+    assert "build_stamp" not in ready_r3
+    assert ready_r3["sha"] == R3
+
+    assert br.cmd_stage(head, repo=str(REPO)) == 0
+
+    monkeypatch.setenv("MEMORY_API_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    real_run = br.run
+
+    def guarded_run(cmd, *a, **k):
+        joined = " ".join(str(x) for x in cmd)
+        if "pip" in joined and (
+            "install" in joined or "uninstall" in joined or "wheel" in joined
+        ):
+            raise AssertionError(f"pip invoked during rollback: {cmd!r}")
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(br, "run", guarded_run)
+    for target in (head, C15FDDA, head, F026793, head, R3, head):
+        assert br.cmd_activate(target) == 0
+        _assert_selected(env, target)
 
 
 def test_stamped_doctor_startup_error_refuses_activate(env):
@@ -1877,3 +1943,163 @@ def test_migrate_retry_uninstall_started_refuses_replacement(env):
     )
     assert still.returncode == 0
     assert str(clone) in os.path.realpath(still.stdout.strip())
+
+
+def _stage_ab(env):
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    sha_b = _commit_b(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_stage(sha_b, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_a) == 0
+    return sha_a, sha_b
+
+
+def _venv(env, sha: str) -> Path:
+    return Path(br.venv_dir(str(env["root"]), br.release_name(sha)))
+
+
+def _site_file(venv: Path, rel: str) -> Path:
+    return next(venv.glob(f"lib/python*/site-packages/{rel}"))
+
+
+def _corrupt_after_relink(monkeypatch, mutator):
+    real = br.relink_stable
+
+    def wrapped(root):
+        rc = real(root)
+        mutator(root)
+        return rc
+
+    monkeypatch.setattr(br, "relink_stable", wrapped)
+
+
+def _assert_rejected_keeps(env, sha_a: str, sha_b: str) -> None:
+    with pytest.raises(br.BridgeError):
+        br.cmd_activate(sha_b)
+    assert br.selected_sha(str(env["root"])) == sha_a
+    assert os.path.realpath(br.current_path(str(env["root"]))) == os.path.realpath(
+        br.venv_dir(str(env["root"]), br.release_name(sha_a))
+    )
+
+
+def _assert_not_ready_and_fleet_fails(env, tmp_path) -> None:
+    data = br.collect_probe(str(env["root"]))
+    assert data["state"] != "READY", data
+    total = sum(data["failures"].values())
+    assert total >= 1, data
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "bridge_release.py"), "--probe"],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert proc.returncode != 0
+    inventory = tmp_path / "inv-fault"
+    inventory.write_text("local-box local\n")
+    fleet = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "bridge_release.py"),
+            "--versions", str(inventory), "--batch", "1",
+        ],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert fleet.returncode != 0
+
+
+def test_missing_callable_refuses_activate(env):
+    sha_a, sha_b = _stage_ab(env)
+    doctor = _site_file(_venv(env, sha_b), "engram_mcp/doctor.py")
+    doctor.write_text("main = 'not-callable'\n")
+    _assert_rejected_keeps(env, sha_a, sha_b)
+
+
+def test_r3_wrapper_version_42_help_0_refuses_activate(env, tmp_path):
+    sha_a, sha_b = _stage_ab(env)
+    sentinel = tmp_path / "wrapper-ran"
+    wrapper = _venv(env, sha_b) / "bin" / "engram-doctor"
+    wrapper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"open({str(sentinel)!r}, 'w').write('ran ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(42 if sys.argv[1:] == ['--version'] else 0)\n"
+    )
+    wrapper.chmod(0o755)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+    assert not sentinel.exists()
+
+
+def test_wrong_or_missing_sha_refuses_activate(env):
+    sha_a, sha_b = _stage_ab(env)
+    build = _site_file(_venv(env, sha_b), "engram_mcp/_build.py")
+    build.write_text('SHA = "' + "d" * 40 + '"\n')
+    _assert_rejected_keeps(env, sha_a, sha_b)
+    build.write_text("SHA = None\n")
+    _assert_rejected_keeps(env, sha_a, sha_b)
+
+
+def test_marked_dispatcher_exit_42_after_relink(env, monkeypatch):
+    sha_a, sha_b = _stage_ab(env)
+
+    def mutate(root):
+        dest = Path(br.dispatcher_path(root, "engram-mcp"))
+        dest.write_text("#!/bin/sh\n# engram-bridge/current\nexit 42\n")
+        dest.chmod(0o755)
+
+    _corrupt_after_relink(monkeypatch, mutate)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+
+
+def test_wrong_command_root_returning_0_after_relink(env, monkeypatch):
+    sha_a, sha_b = _stage_ab(env)
+
+    def mutate(root):
+        dest = Path(br.dispatcher_path(root, "engram-mcp"))
+        dest.write_text(br.dispatcher_body("engram-doctor", root))
+        dest.chmod(0o755)
+
+    _corrupt_after_relink(monkeypatch, mutate)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+
+    def mutate_root(root):
+        dest = Path(br.dispatcher_path(root, "engram-mcp"))
+        dest.write_text(br.dispatcher_body("engram-mcp", "/wrong/pyenv-root"))
+        dest.chmod(0o755)
+
+    _corrupt_after_relink(monkeypatch, mutate_root)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+
+
+def test_bad_link_after_relink_refuses_activate(env, monkeypatch):
+    sha_a, sha_b = _stage_ab(env)
+
+    def mutate(_root):
+        dest = env["stable"] / "engram-mcp"
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(env["tmp"] / "missing-target")
+
+    _corrupt_after_relink(monkeypatch, mutate)
+    _assert_rejected_keeps(env, sha_a, sha_b)
+
+
+def test_selected_route_fault_never_ready_and_fleet_fails(env, tmp_path):
+    sha_a, _sha_b = _stage_ab(env)
+    dest = Path(br.dispatcher_path(str(env["root"]), "engram-mcp"))
+    dest.write_text("#!/bin/sh\n# engram-bridge/current\nexit 42\n")
+    dest.chmod(0o755)
+    _assert_not_ready_and_fleet_fails(env, tmp_path)
+    assert br.selected_sha(str(env["root"])) == sha_a
+
+
+def test_selected_bad_link_never_ready(env, tmp_path):
+    sha_a, _sha_b = _stage_ab(env)
+    dest = env["stable"] / "engram-doctor"
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    dest.write_text("#!/bin/sh\nexit 0\n")
+    dest.chmod(0o755)
+    _assert_not_ready_and_fleet_fails(env, tmp_path)
+    assert br.selected_sha(str(env["root"])) == sha_a

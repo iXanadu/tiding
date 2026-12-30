@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import shlex
@@ -71,6 +73,41 @@ def _plant_release(pyenv_root: Path, sha: str) -> Path:
             "    main()\n"
         )
         script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    dist = sp / "engram_mcp-0.2.0.dist-info"
+    dist.mkdir()
+    metadata = (
+        "Metadata-Version: 2.1\n"
+        "Name: engram-mcp\n"
+        "Version: 0.2.0\n"
+    )
+    entry_points = (
+        "[console_scripts]\n"
+        "engram-mcp = engram_mcp.server:main\n"
+        "engram-inbox-wait = engram_mcp.inbox_wait:main\n"
+        "engram-doctor = engram_mcp.doctor:main\n"
+    )
+    (dist / "METADATA").write_text(metadata)
+    (dist / "entry_points.txt").write_text(entry_points)
+
+    def _rec(rel: str, data: bytes) -> str:
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+        return f"{rel},sha256={digest},{len(data)}"
+
+    records = [
+        _rec("engram_mcp/__init__.py", (pkg / "__init__.py").read_bytes()),
+        _rec("engram_mcp/_build.py", (pkg / "_build.py").read_bytes()),
+        _rec("engram_mcp/server.py", (pkg / "server.py").read_bytes()),
+        _rec("engram_mcp/inbox_wait.py", (pkg / "inbox_wait.py").read_bytes()),
+        _rec("engram_mcp/doctor.py", (pkg / "doctor.py").read_bytes()),
+        _rec("engram_mcp-0.2.0.dist-info/METADATA", metadata.encode()),
+        _rec("engram_mcp-0.2.0.dist-info/entry_points.txt", entry_points.encode()),
+    ]
+    for cmd in ("engram-mcp", "engram-inbox-wait", "engram-doctor"):
+        path = dest / "bin" / cmd
+        rel = os.path.relpath(path, sp).replace(os.sep, "/")
+        records.append(_rec(rel, path.read_bytes()))
+    records.append("engram_mcp-0.2.0.dist-info/RECORD,,")
+    (dist / "RECORD").write_text("\n".join(records) + "\n")
     ready = {"sha": sha, "version": "0.2.0", "wheel_digest": "sha256:dead"}
     (dest / "engram-bridge-READY").write_text(json.dumps(ready) + "\n")
     return dest
@@ -190,6 +227,7 @@ def _write_working_sudo(path_bin: Path, sudo_log: Path) -> None:
 
 
 def _run_helper(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
+    """stable_links.py only: summary/repair, including incomplete links."""
     env = os.environ.copy()
     env["PATH"] = str(h["path_bin"]) + os.pathsep + env["PATH"]
     env["STABLE_BIN_DIR"] = str(stable)
@@ -219,7 +257,7 @@ def _run_helper(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess
 
 
 def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
-    """End-to-end: installer → bridge_release --activate → relink."""
+    """End-to-end --activate. Requires a complete stable relink (READY gate)."""
     env = os.environ.copy()
     env["PATH"] = str(h["path_bin"]) + os.pathsep + env["PATH"]
     env["STABLE_BIN_DIR"] = str(stable)
@@ -448,7 +486,7 @@ def test_summary_when_no_links_possible(tmp_path):
     h = _harness(tmp_path)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         for cmd in CMDS:
             assert not (h["stable"] / cmd).exists()
         _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
@@ -462,7 +500,7 @@ def test_printed_sudo_repair_executes(tmp_path):
     h = _harness(tmp_path)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         lines = _ln_lines(done)
         assert len(lines) == len(CMDS), done
@@ -483,7 +521,7 @@ def test_summary_ignores_preexisting_link_pointing_elsewhere(tmp_path):
     (h["stable"] / "engram-mcp").symlink_to(wrong)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         assert os.path.samefile(h["stable"] / "engram-mcp", wrong)
         assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
         for cmd in CMDS[1:]:
@@ -516,7 +554,7 @@ def test_upgrade_previous_venv_summary_names_this_venv_none(tmp_path):
         (h["stable"] / cmd).symlink_to(prev_bin / cmd)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         assert "Stable commands: (none on disk)" not in done
         assert "Stable commands linked to this venv: none" in done
@@ -555,7 +593,7 @@ def test_missing_venv_script_previous_install_points_at_realpath(tmp_path):
     (h["venv_bin"] / "engram-mcp").unlink()
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         target = os.path.realpath(dest)
         assert target == str((prev_bin / "engram-mcp").resolve())
@@ -579,7 +617,7 @@ def test_wrong_tree_link_withholds_pickup(tmp_path):
     (h["stable"] / "engram-mcp").symlink_to(wrong)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         assert PICKUP_LINE not in done
         assert f"Stable link points elsewhere: {h['stable'] / 'engram-mcp'}" in done
@@ -620,7 +658,7 @@ def test_relative_link_to_right_script_is_claimed(tmp_path):
     dest.symlink_to(os.path.relpath(src, start=h["stable"]))
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         assert dest.is_symlink()
         assert not os.path.isabs(os.readlink(dest))
         assert os.path.samefile(dest, src)
@@ -643,7 +681,7 @@ def test_path_with_space_quotes_remedy(tmp_path):
     stable.mkdir()
     stable.chmod(0o555)
     try:
-        result = _run(h, stable)
+        result = _run_helper(h, stable)
         done = _done_text(result)
         writable = os.access(stable, os.W_OK)
         assert not writable
@@ -697,7 +735,7 @@ def test_sudo_repair_line_is_zsh_paste_safe(tmp_path):
     stable.mkdir()
     stable.chmod(0o555)
     try:
-        result = _run(h, stable)
+        result = _run_helper(h, stable)
         done = _done_text(result)
         lines = _ln_lines(done)
         assert len(lines) == len(CMDS), done
@@ -727,7 +765,7 @@ def test_existing_directory_blocks_without_ln(tmp_path):
     h = _harness(tmp_path)
     dest = h["stable"] / "engram-mcp"
     dest.mkdir()
-    result = _run(h, h["stable"])
+    result = _run_helper(h, h["stable"])
     done = _done_text(result)
     nested = dest / "engram-mcp"
     assert dest.is_dir()
@@ -751,7 +789,7 @@ def test_existing_regular_file_blocks_without_ln(tmp_path):
     dest = h["stable"] / "engram-mcp"
     dest.write_text("not-a-symlink\n")
     dest.chmod(0o755)
-    result = _run(h, h["stable"])
+    result = _run_helper(h, h["stable"])
     done = _done_text(result)
     assert dest.is_file()
     assert not dest.is_symlink()
@@ -823,7 +861,7 @@ def test_dir_symlink_repair_executes_without_nesting(tmp_path):
     dest.symlink_to(real)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         done = _done_text(result)
         matching = [
             line for line in _ln_lines(done) if str(dest) in shlex.split(line)
@@ -866,7 +904,7 @@ def test_case_alias_on_case_insensitive_fs(tmp_path):
     dest.symlink_to(alias)
     h["stable"].chmod(0o555)
     try:
-        result = _run(h, h["stable"])
+        result = _run_helper(h, h["stable"])
         assert os.path.samefile(dest, src)
         assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
         done = _done_text(result)
@@ -880,7 +918,7 @@ def test_absent_stable_dir_repair_executes(tmp_path):
     h = _harness(tmp_path)
     stable = tmp_path / "missing-stable"
     assert not stable.exists()
-    result = _run(h, stable)
+    result = _run_helper(h, stable)
     done = _done_text(result)
     assert not stable.exists()
     assert PICKUP_LINE not in done
@@ -901,7 +939,7 @@ def test_plain_file_blocker_named_and_preserved(tmp_path):
     dest = h["stable"] / "engram-mcp"
     dest.write_text("keep-me\n")
     dest.chmod(0o644)
-    result = _run(h, h["stable"])
+    result = _run_helper(h, h["stable"])
     done = _done_text(result)
     assert dest.read_text() == "keep-me\n"
     assert not dest.is_symlink()
@@ -1122,7 +1160,7 @@ def test_unsearchable_stable_dir_one_inspect_error(tmp_path):
     stable.mkdir()
     parent.chmod(0)
     try:
-        result = _run(h, stable)
+        result = _run_helper(h, stable)
         assert result.returncode == 0
         done = _done_text(result)
         msg = f"cannot inspect {stable}: permission denied"

@@ -49,8 +49,76 @@ D=$(cd -P "$root/engram-bridge/current" && pwd -P) || {{
 }}
 unset PYTHONPATH || true
 export PYTHONSAFEPATH=1
+if [ "${{ENGRAM_DISPATCHER_PROBE:-}}" = "1" ]; then
+  printf '%s\\n' "$D/bin/python" "$D/bin/{cmd}"
+  exit 0
+fi
 exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"
 """
+# 93e876a / 42b0e46 / ad8c5f9: byte-identical baked root, no probe branch.
+BAKED_DISPATCHER_TEMPLATE = """\
+#!/bin/sh
+# Permanent dispatcher under {legacy}/bin. The physical release is selected
+# by the recorded pyenv root's engram-bridge/current. That root is written
+# at stage/migrate time from the real install location; never walk $0
+# (a pyenv alias would redirect that walk to versions/<base>/envs/...).
+set -eu
+root='{root}'
+D=$(cd -P "$root/engram-bridge/current" && pwd -P) || {{
+  echo "{cmd}: no selected bridge release at $root/engram-bridge/current" >&2
+  exit 1
+}}
+unset PYTHONPATH || true
+export PYTHONSAFEPATH=1
+exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"
+"""
+# f026793 walked $0 and probed the installed SHA.
+F026793_DISPATCHER_TEMPLATE = """\
+#!/bin/sh
+# Permanent dispatcher under {legacy}/bin. The physical release is selected
+# by $PYENV_ROOT/engram-bridge/current; this file must not follow python to
+# the pyenv base, and it must not reread current after the first resolve.
+# Resolve THIS file (follow a stable-bin symlink) so dirname is the venv
+# bin, never /usr/local/bin or $HOME/.local/bin.
+set -eu
+target=$0
+case $target in
+  /*) ;;
+  *) target=$(pwd)/$target ;;
+esac
+n=0
+while [ -L "$target" ] && [ "$n" -lt 32 ]; do
+  link=$(readlink "$target")
+  dir=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
+  case $link in
+    /*) target=$link ;;
+    *) target="$dir/$link" ;;
+  esac
+  n=$((n + 1))
+done
+here=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
+venv=$(CDPATH= cd -- "$here/.." && pwd)
+versions=$(CDPATH= cd -- "$venv/.." && pwd)
+root=$(CDPATH= cd -- "$versions/.." && pwd)
+D=$(cd -P "$root/engram-bridge/current" && pwd -P) || {{
+  echo "{cmd}: no selected bridge release at $root/engram-bridge/current" >&2
+  exit 1
+}}
+unset PYTHONPATH || true
+export PYTHONSAFEPATH=1
+if [ "${{ENGRAM_DISPATCHER_PROBE:-}}" = "1" ]; then
+  exec "$D/bin/python" -I -c "from engram_mcp._build import SHA; print(SHA)"
+fi
+exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"
+"""
+KIND_CURRENT = "current"
+KIND_BAKED = "baked"
+KIND_F026 = "f026793"
+ENTRY_TARGETS = {
+    "engram-mcp": "engram_mcp.server:main",
+    "engram-inbox-wait": "engram_mcp.inbox_wait:main",
+    "engram-doctor": "engram_mcp.doctor:main",
+}
 BAKED_ROOT_RE = re.compile(r"^root='([^']+)'", re.M)
 
 PROBE_TIMEOUT_DEFAULT = 20.0
@@ -66,6 +134,19 @@ next_steps:
 
 class BridgeError(Exception):
     """Operator-facing failure; message is printed, exit 1."""
+
+
+class InspectFailure(BridgeError):
+    """Release inspection or route check failed.
+
+    bucket is one of: link, import, metadata.
+    """
+
+    def __init__(self, bucket: str, message: str) -> None:
+        super().__init__(message)
+        if bucket not in ("link", "import", "metadata"):
+            bucket = "import"
+        self.bucket = bucket
 
 
 def full_sha(value: str) -> str:
@@ -219,19 +300,6 @@ def read_ready(venv: str) -> dict[str, Any] | None:
     if not isinstance(data, dict) or not data.get("sha"):
         return None
     return data
-
-
-def ready_is_stamped(ready: dict[str, Any] | None) -> bool:
-    """True when READY records a current-tooling _build stamp.
-
-    Pre-r3 tooling (f026793 and earlier) wrote sha/version/wheel_digest
-    only. Current tooling writes build_stamp when console scripts print
-    the SHA on --version. Absence of that field is the pre-r3 signal.
-    """
-    if not isinstance(ready, dict):
-        return False
-    stamp = ready.get("build_stamp")
-    return bool(isinstance(stamp, str) and stamp) or stamp is True
 
 
 def write_ready(venv: str, payload: dict[str, Any]) -> None:
@@ -492,150 +560,437 @@ def origin_is_noneditable(venv: str, python: str) -> None:
             raise BridgeError("installed origin is editable (direct_url.json)")
 
 
-def verify_isolated(python: str, sha: str, *, require_stamp: bool = True) -> None:
-    code = (
-        "import engram_mcp, engram_mcp.server, engram_mcp.inbox_wait, engram_mcp.doctor\n"
-        "stamp = ''\n"
-        "try:\n"
-        "    from engram_mcp._build import SHA as _SHA\n"
-        "    stamp = _SHA or ''\n"
-        "except Exception:\n"
-        "    pass\n"
-        "print('STAMP', stamp)\n"
-        "print(engram_mcp.__file__)\n"
-    )
-    proc = run([python, "-I", "-c", code])
-    require_ok(proc, "isolated import")
-    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    stamp = ""
-    imported = ""
-    for raw in lines:
-        if raw.startswith("STAMP "):
-            stamp = raw[6:]
-        elif not imported:
-            imported = raw
-    if stamp:
-        if stamp != sha:
-            raise BridgeError(f"stamp mismatch: got {stamp!r}, expected {sha}")
-    elif require_stamp:
-        raise BridgeError(f"stamp mismatch: got {stamp!r}, expected {sha}")
-    if "site-packages" not in imported.replace("\\", "/"):
-        raise BridgeError(f"import is not from site-packages: {imported}")
+def _remaining(deadline: float | None) -> float:
+    if deadline is None:
+        return probe_timeout()
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired("inspect_release", probe_timeout())
+    return max(0.1, left)
 
 
-def _run_console_flag(
-    argv: list[str],
-    flag: str,
-    *,
-    what: str,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
+INSPECT_SOURCE = r"""
+import base64, hashlib, json, os, re, stat, sys, sysconfig
+from importlib.metadata import distribution
+from pathlib import Path
+
+spec = json.loads(sys.argv[1])
+
+def fail(bucket, msg):
+    print(json.dumps({"ok": False, "bucket": bucket, "error": msg}), flush=True)
+    raise SystemExit(1)
+
+try:
+    venv = spec["venv"]
+    expected = spec["sha"]
+    commands = spec["commands"]
+    targets = spec["targets"]
+    prefix = sys.prefix
+    if os.path.realpath(prefix) != os.path.realpath(venv):
+        fail("metadata", f"sys.prefix {prefix!r} is not venv {venv!r}")
+    venv_real = os.path.realpath(venv)
+    purelib = sysconfig.get_path("purelib")
+    pure_real = os.path.realpath(purelib)
     try:
-        return run([*argv, flag], env=env, timeout=probe_timeout())
-    except subprocess.TimeoutExpired as exc:
-        raise BridgeError(f"{what} {flag} timed out") from exc
+        if os.path.commonpath([pure_real, venv_real]) != venv_real:
+            fail("metadata", f"site-packages {purelib!r} not under venv {venv!r}")
+    except ValueError:
+        fail("metadata", f"site-packages {purelib!r} not under venv {venv!r}")
 
+    for dirpath, _dirnames, filenames in os.walk(os.path.join(venv, "lib")):
+        for name in filenames:
+            if name.endswith(".egg-link") or name == "__editable__.pth":
+                fail("metadata", f"editable residue at {os.path.join(dirpath, name)}")
+            if name.startswith("__editable___") and name.endswith(".pth"):
+                fail("metadata", f"editable residue at {os.path.join(dirpath, name)}")
 
-def _console_script_ran(
-    argv: list[str],
-    *,
-    what: str,
-    env: dict[str, str] | None = None,
-    sha: str | None = None,
-    stamped: bool = True,
-) -> None:
-    """Probe a console script.
+    dist = distribution("engram-mcp")
+    dist_path = str(getattr(dist, "_path", "") or dist.locate_file(""))
+    try:
+        if os.path.commonpath([os.path.realpath(dist_path), venv_real]) != venv_real:
+            fail("metadata", f"dist origin {dist_path!r} not under venv")
+    except ValueError:
+        fail("metadata", f"dist origin {dist_path!r} not under venv")
 
-    Stamped (current tooling, READY.build_stamp set): --version must exit 0
-    and print the SHA, exactly as in r3.
-    Pre-r3 (no build_stamp in READY): --help must exit 0.
-    Non-zero is always a failure. Timeout is always a failure.
-    """
-    if stamped:
-        proc = _run_console_flag(argv, "--version", what=what, env=env)
-        require_ok(proc, f"{what} --version")
-        got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-        if sha and got != sha:
-            raise BridgeError(
-                f"{what} --version stamp {got!r} != {sha}"
-            )
-        return
-    proc = _run_console_flag(argv, "--help", what=what, env=env)
-    require_ok(proc, f"{what} --help")
+    direct = None
+    for p in dist.files or []:
+        if str(p).endswith("direct_url.json"):
+            direct = json.loads(Path(dist.locate_file(p)).read_text())
+            break
+    if isinstance(direct, dict) and (direct.get("dir_info") or {}).get("editable"):
+        fail("metadata", "installed origin is editable (direct_url.json)")
 
+    import engram_mcp
+    import engram_mcp.server
+    import engram_mcp.inbox_wait
+    import engram_mcp.doctor
+    import engram_mcp._build
 
-def _console_scripts_compat(venv: str) -> None:
-    """Stage-only fallback for source trees that neither print a SHA nor
-    exit 0 on --help (c15fdda doctor runs the live probe). Fail on missing
-    modules or syntax errors; a timeout or non-zero is "the wrapper ran".
-    """
-    python = venv_python(venv)
-    for cmd in COMMANDS:
-        path = os.path.join(venv, "bin", cmd)
-        if not is_python_script(path):
-            raise BridgeError(f"{cmd} is missing or not a Python script at {path}")
-        launched = False
-        last_tail = ""
-        for flag in ("--version", "--help"):
+    for mod in (engram_mcp, engram_mcp.server, engram_mcp.inbox_wait, engram_mcp.doctor, engram_mcp._build):
+        origin = getattr(mod, "__file__", None) or ""
+        if not origin:
+            fail("import", f"{mod.__name__} has no __file__")
+        real = os.path.realpath(origin)
+        try:
+            under = os.path.commonpath([real, pure_real]) == pure_real
+        except ValueError:
+            under = False
+        if not under or "site-packages" not in origin.replace("\\", "/"):
+            fail("import", f"{mod.__name__} origin {origin!r} not under site-packages")
+
+    eps = list(dist.entry_points.select(group="console_scripts"))
+    for cmd in commands:
+        hits = [ep for ep in eps if ep.name == cmd]
+        if len(hits) != 1:
+            fail("import", f"console_scripts {cmd!r} count {len(hits)}")
+        ep = hits[0]
+        want = targets[cmd]
+        got = ep.value
+        if got != want:
+            fail("import", f"{cmd} entry point {got!r} != {want!r}")
+        obj = ep.load()
+        if not callable(obj):
+            fail("import", f"{cmd} loaded {obj!r} is not callable")
+
+    sha = getattr(engram_mcp._build, "SHA", None)
+    if not isinstance(sha, str) or not sha:
+        fail("metadata", "missing/invalid stamp")
+    if sha != expected:
+        fail("metadata", f"stamp mismatch: got {sha!r}, expected {expected}")
+
+    build_py = None
+    for p in dist.files or []:
+        rel = str(p).replace("\\", "/")
+        if rel.endswith("engram_mcp/_build.py"):
+            build_py = Path(dist.locate_file(p))
+            break
+    if build_py is None:
+        loaded = Path(getattr(engram_mcp._build, "__file__", "") or "")
+        if loaded.suffix == ".pyc":
+            loaded = loaded.with_suffix(".py")
+        build_py = loaded
+    if not build_py or not build_py.is_file():
+        fail("metadata", "missing/invalid stamp file")
+    source = build_py.read_bytes()
+    compile(source, str(build_py), "exec")
+    match = re.search(r'^SHA\s*=\s*["\']([0-9a-f]{40})["\']', source.decode("utf-8"), re.M)
+    if not match or match.group(1) != sha:
+        fail("metadata", "stamp source disagrees with loaded SHA")
+
+    def b64_sha256(data):
+        return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+
+    def norm(p):
+        return os.path.normcase(os.path.normpath(os.path.realpath(p)))
+
+    def record_entry(dest):
+        dest_n = norm(dest)
+        for p in dist.files or []:
             try:
-                proc = run(
-                    [python, "-I", path, flag], timeout=probe_timeout()
-                )
-            except subprocess.TimeoutExpired:
-                launched = True
-                break
-            launched = True
-            text = (proc.stderr or "") + (proc.stdout or "")
-            last_tail = text.strip()[-500:]
-            if "ModuleNotFoundError" in text or "SyntaxError" in text:
-                raise BridgeError(
-                    f"{cmd} {flag} failed (exit {proc.returncode}): {last_tail}"
-                )
-            if proc.returncode == 0:
-                break
-        if not launched:
-            raise BridgeError(f"{cmd} did not run")
+                located = str(dist.locate_file(p))
+            except Exception:
+                continue
+            if norm(located) == dest_n:
+                return p
+        return None
+
+    def check_recorded(path, executable):
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            fail("import", f"{path} is not a regular file")
+        if executable and not os.access(path, os.X_OK):
+            fail("import", f"{path} is not executable")
+        rec = record_entry(path)
+        if rec is None:
+            fail("import", f"{path} missing from RECORD")
+        h = rec.hash
+        if h is None:
+            fail("import", f"{path} RECORD hash absent")
+        mode = getattr(h, "mode", None)
+        value = getattr(h, "value", None)
+        if not mode or not value:
+            fail("import", f"{path} RECORD hash absent")
+        if mode != "sha256":
+            fail("import", f"{path} RECORD hash mode {mode!r}")
+        data = open(path, "rb").read()
+        try:
+            compile(data, path, "exec")
+        except SyntaxError as exc:
+            fail("import", f"{path} does not compile: {exc}")
+        if b64_sha256(data) != value:
+            fail("import", f"{path} RECORD hash mismatch")
+
+    for cmd in commands:
+        check_recorded(os.path.join(venv, "bin", cmd), True)
+    check_recorded(str(build_py), False)
+
+    print(json.dumps({
+        "ok": True,
+        "sha": sha,
+        "version": dist.version,
+        "origin": engram_mcp.__file__,
+        "prefix": prefix,
+        "purelib": purelib,
+    }), flush=True)
+except SystemExit:
+    raise
+except Exception as exc:
+    print(json.dumps({"ok": False, "bucket": "import", "error": type(exc).__name__ + ": " + str(exc)}), flush=True)
+    raise SystemExit(1)
+"""
 
 
-def _package_prints_version_stamp(python: str) -> bool:
-    proc = run(
-        [python, "-I", "-c", "from engram_mcp import maybe_print_build_stamp"],
-        timeout=probe_timeout(),
+def inspect_release(
+    venv: str,
+    expected_sha: str,
+    deadline: float | None = None,
+    *,
+    selected_root: str | None = None,
+) -> dict[str, Any]:
+    """Offline identity + integrity of a staged venv. Never calls main."""
+    expected_sha = full_sha(expected_sha)
+    venv_abs = os.path.abspath(venv)
+    want_name = release_name(expected_sha)
+    if os.path.basename(os.path.realpath(venv_abs)) != want_name:
+        raise InspectFailure(
+            "metadata",
+            f"venv {venv_abs} is not {want_name}",
+        )
+    if selected_root is not None:
+        want = venv_dir(selected_root, want_name)
+        if os.path.realpath(venv_abs) != os.path.realpath(want):
+            raise InspectFailure(
+                "metadata",
+                f"selected directory {venv_abs} is not {want}",
+            )
+        phys = physical_current(selected_root)
+        if not phys or os.path.realpath(phys) != os.path.realpath(venv_abs):
+            raise InspectFailure(
+                "metadata",
+                f"selector does not point at {want}",
+            )
+    ready = read_ready(venv_abs)
+    if ready is not None and ready.get("sha") != expected_sha:
+        raise InspectFailure(
+            "metadata",
+            f"READY.sha {ready.get('sha')!r} != {expected_sha}",
+        )
+    python = venv_python(venv_abs)
+    payload = json.dumps(
+        {
+            "venv": venv_abs,
+            "sha": expected_sha,
+            "commands": list(COMMANDS),
+            "targets": dict(ENTRY_TARGETS),
+        }
     )
-    return proc.returncode == 0
+    try:
+        proc = run(
+            [python, "-I", "-B", "-c", INSPECT_SOURCE, payload],
+            timeout=_remaining(deadline),
+        )
+    except subprocess.TimeoutExpired:
+        raise
+    data = None
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            data = parsed
+            break
+    if not isinstance(data, dict):
+        tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-2000:]
+        raise InspectFailure(
+            "import",
+            f"inspect returned no JSON (exit {proc.returncode}): {tail}",
+        )
+    if proc.returncode != 0 or not data.get("ok"):
+        bucket = str(data.get("bucket") or "import")
+        raise InspectFailure(bucket, str(data.get("error") or "inspect failed"))
+    for key in ("sha", "version", "origin"):
+        if key not in data:
+            raise InspectFailure("import", f"inspect JSON missing {key}")
+    if data["sha"] != expected_sha:
+        raise InspectFailure(
+            "metadata", f"stamp mismatch: got {data['sha']!r}, expected {expected_sha}"
+        )
+    return data
 
 
-def verify_entry_points(
-    venv: str, sha: str | None = None, *, stamped: bool = True
-) -> None:
-    """Run every console script of the staged release (not just syntax)."""
-    python = venv_python(venv)
-    for cmd in COMMANDS:
-        path = os.path.join(venv, "bin", cmd)
-        if not is_python_script(path):
-            raise BridgeError(f"{cmd} is missing or not a Python script at {path}")
-        _console_script_ran(
-            [python, "-I", path],
-            what=f"{cmd} via {path}",
-            sha=sha,
-            stamped=stamped,
+def _render_dispatcher(template: str, cmd: str, root: str) -> str:
+    if "'" in root or "\n" in root or "\r" in root:
+        raise BridgeError(f"pyenv root contains unsafe characters: {root!r}")
+    return template.format(cmd=cmd, legacy=LEGACY_VENV, root=root)
+
+
+def classify_dispatcher_body(text: str, cmd: str, root: str) -> str | None:
+    if text == _render_dispatcher(DISPATCHER_TEMPLATE, cmd, root):
+        return KIND_CURRENT
+    if text == _render_dispatcher(BAKED_DISPATCHER_TEMPLATE, cmd, root):
+        return KIND_BAKED
+    if text == _render_dispatcher(F026793_DISPATCHER_TEMPLATE, cmd, root):
+        return KIND_F026
+    return None
+
+
+def _require_dispatcher_file(path: str, cmd: str, root: str) -> str:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise InspectFailure("link", f"dispatcher missing at {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode) or not os.access(path, os.X_OK):
+        raise InspectFailure(
+            "link", f"dispatcher is not a regular executable at {path}"
+        )
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        raise InspectFailure("link", f"cannot read {path}: {exc}") from exc
+    kind = classify_dispatcher_body(text, cmd, root)
+    if kind is None:
+        raise InspectFailure("import", f"unsupported dispatcher body at {path}")
+    return kind
+
+
+def _require_stable_link(link: str, dispatcher: str) -> None:
+    if not os.path.lexists(link):
+        raise InspectFailure("link", f"stable launcher missing at {link}")
+    if not os.path.islink(link):
+        raise InspectFailure("link", f"stable launcher {link} is not a symlink")
+    try:
+        if not os.path.samefile(link, dispatcher):
+            raise InspectFailure(
+                "link",
+                f"stable launcher {link} does not resolve to {dispatcher}",
+            )
+    except OSError as exc:
+        raise InspectFailure(
+            "link",
+            f"stable launcher {link} is not samefile {dispatcher}: {exc}",
+        ) from exc
+
+
+def _probe_current(path: str, cmd: str, root: str, deadline: float | None) -> None:
+    env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
+    proc = run([path], env=env, timeout=_remaining(deadline))
+    if proc.returncode != 0:
+        raise InspectFailure(
+            "import",
+            f"{path} probe exit {proc.returncode}: {(proc.stderr or proc.stdout or '')[-500:]}",
+        )
+    lines = [ln for ln in (proc.stdout or "").splitlines() if ln != ""]
+    phys = physical_current(root)
+    if not phys:
+        raise InspectFailure("link", "selector current does not resolve")
+    want_py = os.path.join(phys, "bin", "python")
+    want_cmd = os.path.join(phys, "bin", cmd)
+    if len(lines) < 2 or lines[0] != want_py or lines[1] != want_cmd:
+        raise InspectFailure(
+            "import",
+            f"{path} probe paths {lines[:2]!r} != {[want_py, want_cmd]!r}",
         )
 
 
-def _stage_entry_points(venv: str, sha: str) -> bool:
-    """Verify scripts at stage time. Return True when they print the stamp."""
+def _probe_f026(path: str, sha: str, root: str, deadline: float | None) -> None:
+    env = {**os.environ, "ENGRAM_DISPATCHER_PROBE": "1", "PYENV_ROOT": root}
+    proc = run([path], env=env, timeout=_remaining(deadline))
+    if proc.returncode != 0:
+        raise InspectFailure(
+            "import",
+            f"{path} probe exit {proc.returncode}: {(proc.stderr or proc.stdout or '')[-500:]}",
+        )
+    got = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    if got != sha:
+        raise InspectFailure("import", f"{path} probe SHA {got!r} != {sha}")
+
+
+def _probe_baked(
+    path: str, cmd: str, root: str, deadline: float | None
+) -> None:
     try:
-        verify_entry_points(venv, sha, stamped=True)
-        return True
-    except BridgeError:
-        if _package_prints_version_stamp(venv_python(venv)):
-            raise
-    try:
-        verify_entry_points(venv, sha, stamped=False)
-        return False
-    except BridgeError:
-        _console_scripts_compat(venv)
-        return False
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        raise InspectFailure("link", f"cannot read {path}: {exc}") from exc
+    exec_line = f'exec "$D/bin/python" -I "$D/bin/{cmd}" "$@"'
+    if exec_line not in text:
+        raise InspectFailure("import", f"{path} baked exec line missing")
+    replaced = text.replace(
+        exec_line,
+        f'printf "%s\\n" "$D/bin/python" "$D/bin/{cmd}"',
+        1,
+    )
+    if replaced == text:
+        raise InspectFailure("import", f"{path} could not rewrite exec")
+    proc = run(
+        ["/bin/sh", "-c", replaced, path],
+        env={**os.environ, "PYENV_ROOT": root},
+        timeout=_remaining(deadline),
+    )
+    if proc.returncode != 0:
+        raise InspectFailure(
+            "import",
+            f"{path} simulated probe exit {proc.returncode}: {(proc.stderr or proc.stdout or '')[-500:]}",
+        )
+    lines = [ln for ln in (proc.stdout or "").splitlines() if ln != ""]
+    phys = physical_current(root)
+    if not phys:
+        raise InspectFailure("link", "selector current does not resolve")
+    want_py = os.path.join(phys, "bin", "python")
+    want_cmd = os.path.join(phys, "bin", cmd)
+    if len(lines) < 2 or lines[0] != want_py or lines[1] != want_cmd:
+        raise InspectFailure(
+            "import",
+            f"{path} simulated paths {lines[:2]!r} != {[want_py, want_cmd]!r}",
+        )
+
+
+def _probe_launcher(
+    path: str,
+    cmd: str,
+    root: str,
+    sha: str,
+    kind: str,
+    deadline: float | None,
+) -> None:
+    if kind == KIND_CURRENT:
+        _probe_current(path, cmd, root, deadline)
+        return
+    if kind == KIND_F026:
+        _probe_f026(path, sha, root, deadline)
+        return
+    if kind == KIND_BAKED:
+        _probe_baked(path, cmd, root, deadline)
+        return
+    raise InspectFailure("import", f"unsupported dispatcher kind {kind!r} at {path}")
+
+
+def verify_routes(
+    root: str,
+    sha: str,
+    deadline: float | None = None,
+    *,
+    probe: bool = True,
+    require_stable: bool = True,
+) -> None:
+    """Exact dispatcher bodies and stable symlinks. Optional live probe."""
+    stable_dir = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
+    for cmd in COMMANDS:
+        dispatcher = dispatcher_path(root, cmd)
+        kind = _require_dispatcher_file(dispatcher, cmd, root)
+        link = os.path.join(stable_dir, cmd)
+        if require_stable or os.path.lexists(link):
+            _require_stable_link(link, dispatcher)
+        if probe:
+            _probe_launcher(dispatcher, cmd, root, sha, kind, deadline)
+            if os.path.lexists(link):
+                _probe_launcher(link, cmd, root, sha, kind, deadline)
 
 
 def cmd_stage(sha: str, repo: str | None = None) -> int:
@@ -647,6 +1002,7 @@ def cmd_stage(sha: str, repo: str | None = None) -> int:
         dest = venv_dir(root, release_name(sha))
         existing = read_ready(dest) if os.path.lexists(dest) else None
         if existing and existing.get("sha") == sha:
+            inspect_release(dest, sha)
             print(f"already staged {sha} at {dest}")
             return 0
         if existing and existing.get("sha") != sha:
@@ -667,18 +1023,15 @@ def cmd_stage(sha: str, repo: str | None = None) -> int:
             install_wheel(venv, wheel)
             python = venv_python(venv)
             origin_is_noneditable(venv, python)
-            verify_isolated(python, sha)
-            stamped = _stage_entry_points(venv, sha)
-            version = _dist_version(python)
-            payload: dict[str, Any] = {
-                "sha": sha,
-                "version": version,
-                "wheel_digest": digest,
-                "pre_r3_tooling": False,
-            }
-            if stamped:
-                payload["build_stamp"] = sha
-            write_ready(venv, payload)
+            info = inspect_release(venv, sha)
+            write_ready(
+                venv,
+                {
+                    "sha": sha,
+                    "version": info["version"],
+                    "wheel_digest": digest,
+                },
+            )
         print(f"staged {sha} -> {venv_dir(root, release_name(sha))}")
         return 0
 
@@ -711,85 +1064,24 @@ def dispatcher_path(root: str, cmd: str = "engram-mcp") -> str:
     return os.path.join(venv_dir(root, LEGACY_VENV), "bin", cmd)
 
 
-def preflight_release(root: str, sha: str) -> str:
-    """Validate a staged venv before the selector moves.
-
-    SHA comes from the READY manifest. Relaxed --help checks apply only
-    when READY shows pre-r3 tooling (no build_stamp field).
-    """
+def preflight_release(root: str, sha: str, deadline: float | None = None) -> str:
+    """Validate a staged venv before the selector moves."""
     venv = venv_dir(root, release_name(sha))
     ready = read_ready(venv)
     if not ready or ready.get("sha") != sha:
         raise BridgeError(f"no READY manifest for {sha} at {venv}")
-    python = venv_python(venv)
-    stamped = ready_is_stamped(ready)
-    verify_isolated(python, sha, require_stamp=stamped)
-    verify_entry_points(venv, sha, stamped=stamped)
+    inspect_release(venv, sha, deadline)
     return venv
 
 
-def _probe_launcher(
-    path: str,
-    sha: str,
-    env: dict[str, str],
-    *,
-    stamped: bool = True,
+def verify_through_dispatcher(
+    root: str, sha: str, deadline: float | None = None
 ) -> None:
-    _console_script_ran(
-        [path], what=path, env=env, sha=sha, stamped=stamped
-    )
-
-
-def verify_through_dispatcher(root: str, sha: str) -> None:
-    env = {**os.environ, "PYENV_ROOT": root}
     phys = physical_current(root)
     if not phys:
-        raise BridgeError("selector current does not resolve")
-    ready = read_ready(phys)
-    stamped = ready_is_stamped(ready)
-    for cmd in COMMANDS:
-        dispatcher = dispatcher_path(root, cmd)
-        if not is_our_dispatcher(dispatcher):
-            raise BridgeError(
-                f"no permanent dispatcher at {dispatcher}; "
-                "activate/migrate must write dispatchers before selecting a release"
-            )
-        _probe_launcher(dispatcher, sha, env, stamped=stamped)
-    python = os.path.join(phys, "bin", "python")
-    if not os.path.isfile(python):
-        raise BridgeError(f"selected python missing at {python}")
-    verify_isolated(python, sha, require_stamp=stamped)
-    verify_entry_points(phys, sha, stamped=stamped)
-    _probe_stable_launchers(
-        root, sha, env, require_dispatcher=False, stamped=stamped
-    )
-
-
-def _probe_stable_launchers(
-    root: str,
-    sha: str,
-    env: dict[str, str],
-    *,
-    require_dispatcher: bool,
-    stamped: bool | None = None,
-) -> None:
-    if stamped is None:
-        phys = physical_current(root)
-        stamped = ready_is_stamped(read_ready(phys) if phys else None)
-    stable = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
-    for cmd in COMMANDS:
-        link = os.path.join(stable, cmd)
-        if not os.path.lexists(link):
-            if require_dispatcher:
-                raise BridgeError(f"stable launcher missing at {link}")
-            continue
-        if not is_our_dispatcher(link):
-            if require_dispatcher:
-                raise BridgeError(
-                    f"stable launcher {link} is not the bridge dispatcher"
-                )
-            continue
-        _probe_launcher(link, sha, env, stamped=stamped)
+        raise InspectFailure("link", "selector current does not resolve")
+    inspect_release(phys, sha, deadline, selected_root=root)
+    verify_routes(root, sha, deadline, probe=True, require_stable=True)
 
 
 def cmd_activate(sha: str) -> int:
@@ -804,12 +1096,14 @@ def cmd_activate(sha: str) -> int:
 def _activate_locked(
     root: str, sha: str, *, through_dispatcher: bool = True
 ) -> None:
-    venv = preflight_release(root, sha)
+    deadline = time.monotonic() + probe_timeout()
+    venv = preflight_release(root, sha, deadline)
     if through_dispatcher:
         # Fresh activate (no pending pip uninstall) writes dispatchers first
         # so post-swap verify cannot fall back to a raw python.
         install_dispatchers(root)
         relink_stable(root)
+        verify_routes(root, sha, deadline, probe=False, require_stable=True)
     current = current_path(root)
     os.makedirs(os.path.dirname(current), exist_ok=True)
     if os.path.lexists(current) and not os.path.islink(current):
@@ -860,11 +1154,9 @@ def _activate_locked(
                 pass
             raise
         if through_dispatcher:
-            verify_through_dispatcher(root, sha)
+            verify_through_dispatcher(root, sha, deadline)
         else:
-            stamped = ready_is_stamped(read_ready(venv))
-            verify_isolated(venv_python(venv), sha, require_stamp=stamped)
-            verify_entry_points(venv, sha, stamped=stamped)
+            inspect_release(venv, sha, deadline)
     except (Exception, KeyboardInterrupt):
         rollback()
         raise
@@ -999,9 +1291,7 @@ print("DIRECT", json.dumps(direct))
 
 
 def dispatcher_body(cmd: str, root: str) -> str:
-    if "'" in root or "\n" in root or "\r" in root:
-        raise BridgeError(f"pyenv root contains unsafe characters: {root!r}")
-    return DISPATCHER_TEMPLATE.format(cmd=cmd, legacy=LEGACY_VENV, root=root)
+    return _render_dispatcher(DISPATCHER_TEMPLATE, cmd, root)
 
 
 def baked_root_from_dispatcher(path: str) -> str | None:
@@ -1273,9 +1563,9 @@ def cmd_migrate(sha: str) -> int:
                 "stable links incorrect on retry; on-disk check is not skipped"
             )
 
-        env = {**os.environ, "PYENV_ROOT": root}
-        _probe_stable_launchers(root, sha, env, require_dispatcher=True)
-        verify_through_dispatcher(root, sha)
+        deadline = time.monotonic() + probe_timeout()
+        verify_routes(root, sha, deadline, probe=True, require_stable=True)
+        verify_through_dispatcher(root, sha, deadline)
         mark("done")
         print(f"migrated selector to {sha}")
         return 0
@@ -1336,37 +1626,20 @@ else:
 
 def cmd_status() -> int:
     root = pyenv_root()
-    sha = selected_sha(root)
-    current = current_path(root)
-    phys = physical_current(root)
-    origin = origin_of(root)
-    mapping = legacy_mapping(root) if origin == "legacy-editable" else ""
-    version = ""
-    if phys:
-        ready = read_ready(phys)
-        if ready:
-            version = str(ready.get("version") or "")
-            sha = sha or str(ready.get("sha") or "")
-    dispatchers_ok = dispatchers_run(root, sha or "")
-    python_ok = bool(phys and os.path.isfile(os.path.join(phys, "bin", "python")))
-    state = "UNKNOWN"
-    if origin == "legacy-editable" and not (sha and dispatchers_ok):
-        state = "LEGACY"
-    elif sha and phys and read_ready(phys) and python_ok and dispatchers_ok:
-        state = "READY"
-    elif origin:
-        state = origin
+    data = release_verdict(root, time.monotonic() + probe_timeout())
     print(f"pyenv_root: {root}")
-    print(f"current: {current}")
-    print(f"physical: {phys or ''}")
-    print(f"sha: {sha or ''}")
-    print(f"version: {version}")
-    print(f"origin: {origin}")
-    print(f"state: {state}")
-    if mapping:
-        print(f"mapping: {mapping}")
-    print(f"next_launch: {version} ({(sha or '')[:7]})".rstrip() if sha else "next_launch:")
-    if state == "LEGACY":
+    print(f"current: {data.get('current') or ''}")
+    print(f"physical: {data.get('physical') or ''}")
+    print(f"sha: {data.get('sha') or ''}")
+    print(f"version: {data.get('version') or ''}")
+    print(f"origin: {data.get('origin') or ''}")
+    print(f"state: {data.get('state') or 'UNKNOWN'}")
+    if data.get("mapping"):
+        print(f"mapping: {data['mapping']}")
+    sha = data.get("sha") or ""
+    version = data.get("version") or ""
+    print(f"next_launch: {version} ({sha[:7]})".rstrip() if sha else "next_launch:")
+    if data.get("state") == "LEGACY":
         print(LEGACY_NEXT_STEPS.rstrip())
     return 0
 
@@ -1411,25 +1684,178 @@ print(url)
 
 
 def dispatchers_run(root: str, sha: str) -> bool:
-    dispatcher = dispatcher_path(root)
-    if not is_our_dispatcher(dispatcher):
-        return False
     if not sha:
         return False
-    env = {**os.environ, "PYENV_ROOT": root}
-    phys = physical_current(root)
-    stamped = ready_is_stamped(read_ready(phys) if phys else None)
-    flag = "--version" if stamped else "--help"
+    data = release_verdict(root, time.monotonic() + probe_timeout())
+    return (
+        data.get("state") == "READY"
+        and data.get("sha") == sha
+        and (data.get("failures") or {}).get("link", 1) == 0
+        and (data.get("failures") or {}).get("import", 1) == 0
+        and (data.get("failures") or {}).get("metadata", 1) == 0
+    )
+
+
+def _choose_probe_root(
+    root: str | None, deadline: float
+) -> str:
+    if root:
+        return os.path.abspath(root)
+
+    def remaining() -> float:
+        return max(0.1, deadline - time.monotonic())
+
+    chosen = None
+    stable_dir = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
+    for cmd in COMMANDS:
+        link = os.path.join(stable_dir, cmd)
+        baked = baked_root_from_dispatcher(link)
+        if baked and os.path.isdir(baked):
+            chosen = os.path.abspath(baked)
+            break
+    if chosen is None:
+        roots = candidate_pyenv_roots(timeout=remaining()) or [pyenv_root()]
+        chosen = roots[0]
+        for candidate in roots:
+            try:
+                _require_dispatcher_file(
+                    dispatcher_path(candidate), "engram-mcp", candidate
+                )
+                chosen = candidate
+                break
+            except InspectFailure:
+                pass
+            found_py = _legacy_python_or_none(candidate, timeout=remaining())
+            if found_py:
+                found_root = root_from_venv_python(found_py)
+                chosen = found_root if os.path.isdir(found_root) else candidate
+                break
+    return chosen
+
+
+def release_verdict(root: str, deadline: float) -> dict[str, Any]:
+    """Shared READY/failure verdict for status, probe, dispatchers and fleet."""
+    failures = {"link": 0, "metadata": 0, "import": 0}
+    current = current_path(root)
+    start_phys = physical_current(root)
+    sha = selected_sha(root)
+    version = ""
+    stamp = ""
+    imported = ""
+    origin = "unknown"
+    mapping = ""
+    selector_ok = True
     try:
-        proc = run([dispatcher, flag], env=env, timeout=probe_timeout())
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if proc.returncode != 0:
-        return False
-    if not stamped:
-        return True
-    got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-    return got == sha
+        origin = origin_of(root, timeout=_remaining(deadline))
+        mapping = (
+            legacy_mapping(root, timeout=_remaining(deadline))
+            if origin == "legacy-editable"
+            else ""
+        )
+        phys = start_phys
+        if origin == "legacy-editable" and not sha:
+            if not mapping:
+                failures["metadata"] += 1
+            state = "LEGACY"
+            return {
+                "state": state,
+                "sha": "",
+                "version": "",
+                "origin": origin,
+                "physical": phys or "",
+                "current": current,
+                "stamp": "",
+                "imported": mapping,
+                "mapping": mapping,
+                "links_ok": failures["link"] == 0,
+                "failures": failures,
+                "next_launch": "",
+                "host_root": root,
+            }
+        if not phys or not sha:
+            failures["metadata"] += 1
+            return {
+                "state": "UNKNOWN",
+                "sha": sha or "",
+                "version": "",
+                "origin": origin,
+                "physical": phys or "",
+                "current": current,
+                "stamp": "",
+                "imported": mapping,
+                "mapping": mapping,
+                "links_ok": False,
+                "failures": failures,
+                "next_launch": "",
+                "host_root": root,
+            }
+        try:
+            verify_routes(root, sha, deadline, probe=True, require_stable=True)
+        except InspectFailure as exc:
+            failures[exc.bucket] += 1
+        info = None
+        try:
+            info = inspect_release(phys, sha, deadline, selected_root=root)
+        except InspectFailure as exc:
+            failures[exc.bucket] += 1
+        if info:
+            stamp = str(info.get("sha") or "")
+            version = str(info.get("version") or "")
+            imported = str(info.get("origin") or "")
+        ready = read_ready(phys) or {}
+        version = version or str(ready.get("version") or "")
+        if stamp and sha and stamp != sha:
+            failures["metadata"] += 1
+        end_phys = physical_current(root)
+        end_sha = selected_sha(root)
+        if os.path.realpath(end_phys or "") != os.path.realpath(start_phys or "") or end_sha != sha:
+            selector_ok = False
+            failures["metadata"] += 1
+    except subprocess.TimeoutExpired:
+        return {
+            "state": "UNKNOWN",
+            "error": "probe timeout",
+            "sha": sha or "",
+            "origin": origin,
+            "failures": failures,
+            "links_ok": failures["link"] == 0,
+            "host_root": root,
+            "current": current,
+            "physical": start_phys or "",
+            "stamp": stamp,
+            "version": version,
+            "imported": mapping or imported,
+            "mapping": mapping or imported,
+            "next_launch": f"{version} ({(sha or stamp or '')[:7]})".strip(),
+        }
+
+    phys = physical_current(root)
+    total = failures["link"] + failures["metadata"] + failures["import"]
+    links_ok = failures["link"] == 0
+    if stamp and sha and stamp != sha:
+        state = "DRIFT"
+    elif origin == "legacy-editable" and total:
+        state = "LEGACY"
+    elif total == 0 and selector_ok and sha and phys and read_ready(phys or ""):
+        state = "READY"
+    else:
+        state = "UNKNOWN"
+    imported_out = mapping or imported
+    return {
+        "state": state,
+        "sha": sha or "",
+        "version": version,
+        "origin": origin,
+        "physical": phys or "",
+        "current": current,
+        "stamp": stamp or sha or "",
+        "imported": imported_out,
+        "mapping": mapping or imported_out,
+        "links_ok": links_ok,
+        "failures": failures,
+        "next_launch": f"{version} ({(sha or stamp or '')[:7]})".strip(),
+        "host_root": root,
+    }
 
 
 def collect_probe(root: str | None = None) -> dict[str, Any]:
@@ -1440,44 +1866,8 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
     searches user then system pyenv roots.
     """
     deadline = time.monotonic() + probe_timeout()
-
-    def remaining() -> float:
-        return max(0.1, deadline - time.monotonic())
-
-    def timed_run(cmd: list[str], env: dict[str, str] | None = None):
-        if time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired(cmd, probe_timeout())
-        return run(cmd, timeout=remaining(), env=env)
-
     try:
-        if root:
-            chosen = os.path.abspath(root)
-        else:
-            chosen = None
-            stable_dir = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
-            for cmd in COMMANDS:
-                link = os.path.join(stable_dir, cmd)
-                baked = baked_root_from_dispatcher(link)
-                if baked and os.path.isdir(baked):
-                    chosen = os.path.abspath(baked)
-                    break
-            if chosen is None:
-                roots = candidate_pyenv_roots(timeout=remaining()) or [pyenv_root()]
-                chosen = roots[0]
-                for candidate in roots:
-                    if is_our_dispatcher(dispatcher_path(candidate)):
-                        chosen = candidate
-                        break
-                    found_py = _legacy_python_or_none(
-                        candidate, timeout=remaining()
-                    )
-                    if found_py:
-                        found_root = root_from_venv_python(found_py)
-                        chosen = (
-                            found_root if os.path.isdir(found_root) else candidate
-                        )
-                        break
-        root = chosen
+        chosen = _choose_probe_root(root, deadline)
     except BridgeError as exc:
         return {"state": "UNKNOWN", "error": str(exc), "host_root": root or ""}
     except subprocess.TimeoutExpired:
@@ -1487,146 +1877,24 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
             "failures": {"link": 0, "metadata": 0, "import": 0},
             "host_root": root or "",
         }
-
-    failures = {"link": 0, "metadata": 0, "import": 0}
-    current = current_path(root)
-    phys = physical_current(root)
-    sha = selected_sha(root)
-    version = ""
-    stamp = ""
-    imported = ""
-    origin = "unknown"
-    mapping = ""
     try:
-        origin = origin_of(root, timeout=remaining())
-        mapping = (
-            legacy_mapping(root, timeout=remaining())
-            if origin == "legacy-editable"
-            else ""
-        )
-        dispatcher = dispatcher_path(root)
-        env = {**os.environ, "PYENV_ROOT": root}
-        ready_now = read_ready(phys) if phys else None
-        stamped = ready_is_stamped(ready_now)
-        if is_our_dispatcher(dispatcher):
-            proc = timed_run([dispatcher, "--version"], env=env)
-            got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-            if proc.returncode == 0 and sha and got == sha:
-                stamp = got
-            elif proc.returncode == 0 and got and stamped:
-                stamp = got
-            elif stamped:
-                failures["import"] += 1
-            # Pre-r3: blank (or non-SHA) --version is expected. Stamp
-            # comes from the installed _build module below.
-        else:
-            failures["link"] += 1
-
-        for cmd in COMMANDS:
-            path = dispatcher_path(root, cmd)
-            if not is_our_dispatcher(path):
-                failures["link"] += 1
-            stable = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
-            if stable:
-                link = os.path.join(stable, cmd)
-                if not os.path.lexists(link):
-                    failures["link"] += 1
-                elif is_our_dispatcher(path):
-                    try:
-                        if not os.path.samefile(link, path):
-                            failures["link"] += 1
-                    except OSError:
-                        failures["link"] += 1
-
-        if phys and os.path.isfile(os.path.join(phys, "bin", "python")):
-            python = os.path.join(phys, "bin", "python")
-            proc = timed_run(
-                [
-                    python,
-                    "-I",
-                    "-c",
-                    "from engram_mcp._build import SHA; import engram_mcp, importlib.metadata as m; "
-                    "print(SHA); print(engram_mcp.__file__); print(m.version('engram-mcp'))",
-                ]
-            )
-            if proc.returncode == 0:
-                parts = proc.stdout.splitlines()
-                imported = parts[1] if len(parts) > 1 else ""
-                version = parts[2] if len(parts) > 2 else ""
-                imported_stamp = parts[0] if parts else ""
-                if stamp and imported_stamp and imported_stamp != stamp:
-                    failures["import"] += 1
-                if not stamp:
-                    stamp = imported_stamp
-                if not version:
-                    failures["metadata"] += 1
-            else:
-                failures["import"] += 1
-            ready = read_ready(phys) or {}
-            version = version or str(ready.get("version") or "")
-            if not ready or (sha and ready.get("sha") not in (None, sha)):
-                failures["metadata"] += 1
-            if sha and stamp and stamp != sha:
-                failures["metadata"] += 1
-        else:
-            if origin != "legacy-editable":
-                failures["metadata"] += 1
-
-        if origin == "legacy-editable" and not mapping:
-            failures["metadata"] += 1
-            mapping = imported
+        return release_verdict(chosen, deadline)
     except subprocess.TimeoutExpired:
         return {
             "state": "UNKNOWN",
             "error": "probe timeout",
-            "sha": sha or "",
-            "origin": origin,
-            "failures": failures,
-            "host_root": root,
+            "failures": {"link": 0, "metadata": 0, "import": 0},
+            "host_root": chosen,
         }
-
-    state = "READY"
-    python_ok = bool(phys and os.path.isfile(os.path.join(phys, "bin", "python")))
-    dispatchers_ok = is_our_dispatcher(dispatcher_path(root)) and (
-        not sha or stamp == sha
-    )
-    if origin == "legacy-editable" and not dispatchers_ok:
-        state = "LEGACY"
-    elif not phys:
-        state = "UNKNOWN"
-    elif sha and stamp and stamp != sha:
-        state = "DRIFT"
-    elif not sha:
-        state = "UNKNOWN"
-    elif not (python_ok and dispatchers_ok and read_ready(phys or "")):
-        state = "UNKNOWN" if state == "READY" else state
-    links_ok = failures["link"] == 0
-    if not links_ok and state == "READY":
-        state = "UNKNOWN"
-
-    imported_out = mapping or imported
-    return {
-        "state": state,
-        "sha": sha or "",
-        "version": version,
-        "origin": origin,
-        "physical": phys or "",
-        "current": current,
-        "stamp": stamp,
-        "imported": imported_out,
-        "mapping": mapping or imported_out,
-        "links_ok": links_ok,
-        "failures": failures,
-        "next_launch": f"{version} ({(sha or stamp or '')[:7]})".strip(),
-        "host_root": root,
-    }
 
 
 def cmd_probe() -> int:
     data = collect_probe()
     json.dump(data, sys.stdout)
     sys.stdout.write("\n")
-    if data.get("state") != "READY" or not data.get("links_ok", False):
+    failures = data.get("failures") or {}
+    total = sum(int(failures.get(k, 0) or 0) for k in ("link", "metadata", "import"))
+    if data.get("state") != "READY" or not data.get("links_ok", False) or total:
         return 1
     return 0
 
@@ -1716,13 +1984,12 @@ def cmd_versions(inventory_path: str, ssh: str, batch: int) -> int:
                 continue
             data = run_one(name, host)
             results[name] = data
-            if data.get("state") in (
-                "UNREACHABLE",
-                "UNKNOWN",
-                "DRIFT",
-                "LEGACY",
-                "missing",
-            ) or data.get("links_ok") is False:
+            fails = data.get("failures") or {}
+            if (
+                data.get("state") != "READY"
+                or data.get("links_ok") is False
+                or any(fails.get(k, 0) for k in ("link", "metadata", "import"))
+            ):
                 gaps += 1
 
     for name in expected:
