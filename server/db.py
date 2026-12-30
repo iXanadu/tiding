@@ -1988,6 +1988,15 @@ STARTUP_BACKFILL_COUNT_SQL = (
 )
 
 
+def iter_startup_statements() -> list[str]:
+    """Statements --preflight classifies: SCHEMA_SQL plus rendered MIGRATE_SQL.
+
+    Same sources as execute_startup_sql / classify_startup_statements. A
+    statement added to either string is included automatically.
+    """
+    return split_sql_statements(SCHEMA_SQL) + split_sql_statements(_render_migrate_sql())
+
+
 async def classify_startup_statements(conn) -> list[tuple[str, str]]:
     """Classify each startup statement. DDL: current or needed. DML is dml.
 
@@ -1995,9 +2004,8 @@ async def classify_startup_statements(conn) -> list[tuple[str, str]]:
     UPDATE and INSERT are `dml`, not `needed`: --migrate skips them and does
     not exit 3; startup still applies those backfills.
     """
-    migrate = _render_migrate_sql()
     rows = []
-    for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
+    for stmt in iter_startup_statements():
         if _is_dml(stmt):
             rows.append((stmt, "dml"))
             continue
