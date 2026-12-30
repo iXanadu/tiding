@@ -799,6 +799,31 @@ async def test_follow_wait_404_falls_back_to_poll(respx_mock, capsys):
     assert "inbox/9" in capsys.readouterr().out
 
 
+def _wait_status_error(code: int) -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", "http://localhost:8920/memory/inbox/wait")
+    resp = httpx.Response(code, request=req, json={"detail": "err"})
+    return httpx.HTTPStatusError(f"{code}", request=req, response=resp)
+
+
+@pytest.mark.parametrize("code", [502, 503, 504, 524])
+def test_gateway_status_is_transient_held_wait_failure(code):
+    assert iw._wait_fallback_error(_wait_status_error(code))
+    assert not iw._auth_error_code(_wait_status_error(code))
+
+
+def test_truncated_stream_and_reset_are_transient_held_wait_failures():
+    assert iw._wait_fallback_error(httpx.RemoteProtocolError("incomplete chunked read"))
+    assert iw._wait_fallback_error(httpx.ReadError("Connection reset by peer"))
+
+
+def test_401_is_not_transient_held_wait_failure():
+    err = _wait_status_error(401)
+    assert not iw._wait_fallback_error(err)
+    assert iw._auth_error_code(err) == 401
+    assert not iw._wait_fallback_error(_wait_status_error(400))
+    assert not iw._wait_fallback_error(_wait_status_error(422))
+
+
 @respx.mock(base_url="http://localhost:8920")
 async def test_follow_wait_401_dies_loudly(respx_mock, capsys):
     from engram_mcp import inbox_wait as iw
@@ -811,6 +836,136 @@ async def test_follow_wait_401_dies_loudly(respx_mock, capsys):
     assert rc == iw.EXIT_AUTH_FAILED
     err = capsys.readouterr().err
     assert "FATAL" in err and "~/.config/engram/identity" in err
+    assert "falling back to poll" not in err
+
+
+@pytest.mark.parametrize("cut", [502, 503, 504, 524, "truncated", "reset"])
+@respx.mock(base_url="http://localhost:8920")
+async def test_gateway_cut_falls_back_with_unchanged_cursor(respx_mock, capsys, cut):
+    cursor = "2026-12-28T12:00:00Z"
+    waits = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        body = json.loads(request.content)
+        if waits["n"] == 1:
+            assert "since" not in body
+            return httpx.Response(200, json={
+                "status": "timeout", "messages": [], "wakes": [],
+                "cursor": cursor, "waited_seconds": 0.01,
+            })
+        assert body.get("since") == cursor
+        if cut == "truncated":
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+        if cut == "reset":
+            raise httpx.ReadError("Connection reset by peer")
+        return httpx.Response(cut, json={"detail": "gateway cut"})
+
+    respx_mock.post("/memory/presence").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    inbox = respx_mock.post("/memory/inbox").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "messages": [_msg(3)]})
+    )
+    respx_mock.post("/memory/wake/poll").mock(
+        return_value=httpx.Response(200, json={"wakes": []})
+    )
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.4,
+                          poll_interval=0.0))
+    assert rc == 0
+    assert waits["n"] >= 2
+    assert inbox.called
+    assert "inbox/3" in capsys.readouterr().out
+    for call in respx_mock.calls:
+        if call.request.url.path == "/memory/inbox/wait":
+            since = json.loads(call.request.content).get("since")
+            if since is not None:
+                assert since == cursor
+
+
+class _TruncatedWaitBody(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b'{"status":"timeout","messages":[]'
+        raise httpx.RemoteProtocolError("incomplete chunked read")
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_truncated_stream_held_wait_falls_back_same_cursor(respx_mock, capsys):
+    cursor = "2026-12-28T12:00:05Z"
+    waits = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        body = json.loads(request.content)
+        if waits["n"] == 1:
+            return httpx.Response(200, headers={"X-Watch-Status": "renewed"}, json={
+                "status": "timeout", "watch_status": "renewed",
+                "messages": [], "wakes": [], "cursor": cursor,
+            })
+        assert body.get("since") == cursor
+        return httpx.Response(
+            200, headers={"X-Watch-Status": "renewed"}, stream=_TruncatedWaitBody())
+
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": [_msg(4)]})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=0.4, poll_interval=0.0))
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "inbox/4" in captured.out
+    assert waits["n"] >= 2
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_four_consecutive_gateway_cuts_still_deliver_via_fallback(
+        respx_mock, capsys):
+    waits = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        return httpx.Response(504, json={"detail": "gateway timeout"})
+
+    def inbox_responder(request):
+        if waits["n"] >= 4:
+            return httpx.Response(200, json={"status": "ok", "messages": [_msg(8)]})
+        return httpx.Response(200, json={"status": "ok", "messages": []})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=1.0,
+                          poll_interval=0.0))
+    assert rc == 0
+    assert waits["n"] >= 4
+    captured = capsys.readouterr()
+    assert "inbox/8" in captured.out
+    assert "falling back to poll" in captured.err
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_plain_held_wait_uses_idle_budget_cap(respx_mock):
+    wait = respx_mock.post("/memory/inbox/wait").respond(200, json={
+        "status": "timeout", "messages": [], "wakes": [], "waited_seconds": 0.01,
+    })
+    client = MemoryClient()
+    try:
+        await iw._fetch_cycle(
+            client, ["engram"], "engram@host", set(), None, follow=True,
+            deadline=None, poll_interval=0, claim_state=None, project_dir=None,
+            watched=None)
+    finally:
+        await client.close()
+    body = json.loads(wait.calls[0].request.content)
+    assert body["timeout_seconds"] == iw.PLAIN_HELD_WAIT_MAX_SECONDS
+    assert body["timeout_seconds"] < 60.0
 
 
 @respx.mock(base_url="http://localhost:8920")

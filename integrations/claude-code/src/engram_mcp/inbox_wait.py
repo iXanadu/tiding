@@ -41,7 +41,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from engram_mcp.client import MemoryClient
+from engram_mcp.client import MemoryClient, is_transient_held_wait_failure
 from engram_mcp.config import settings
 from engram_mcp.session_token import watcher_token_source
 from engram_mcp.fence import _defang, _fence_body, _owner_badge
@@ -133,6 +133,11 @@ def _auth_error_code(e: Exception) -> int | None:
 
 # InboxWaitRequest.timeout_seconds is capped at 300 server-side.
 HELD_WAIT_TIMEOUT_SECONDS = 300.0
+# Shortest verified idle budget at the 2026-12-28 front door: nginx/ALB
+# default read/idle timeout is 60s (HTTP 504). Cloudflare 524 is 100s.
+# A plain (non-streamed) hold sends no bytes until it returns, so stay under
+# that 60s floor. Streamed waits (early-ack keepalives) keep the 300s cap.
+PLAIN_HELD_WAIT_MAX_SECONDS = 55.0
 # Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
 WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
 WATCH_READER_BEAT_SECONDS = 60.0  # inside the server's 150s reader freshness window
@@ -143,12 +148,15 @@ WATCHER_PRESENCE_EVERY_SECONDS = 100.0
 
 
 def _wait_fallback_error(e: Exception) -> bool:
-    """Pre-slice-1 / standby / transport-timeout: use today's poll this cycle."""
+    """Held wait failed transiently: short-poll this cycle, then re-hold.
+
+    404/405: pre-slice-1 / standby. Gateway cuts, resets, truncated bodies,
+    and transport timeouts: same in-path fallback (WATCH-GATEWAY-CUT-1).
+    Auth 401/403 and other 4xx stay fatal / current handling.
+    """
     if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 405):
         return True
-    if isinstance(e, httpx.TimeoutException):
-        return True
-    return False
+    return is_transient_held_wait_failure(e)
 
 
 def _parse_ts(value: str | None) -> _dt.datetime | None:
@@ -342,9 +350,14 @@ async def _fetch_cycle(
     client, listen_set, reader_identity, seen, since, *,
     follow, deadline, poll_interval, claim_state, project_dir, watched,
 ):
-    """Follow: one held wait. Else (or on 404/405/timeout): list + wake_poll."""
+    """Follow: one held wait. Else (or on 404/405/timeout/gateway cut): list + wake_poll."""
     if follow:
-        hold = HELD_WAIT_TIMEOUT_SECONDS
+        # Early-ack streamed waits send bytes during the hold. Plain waits do
+        # not, so they take the idle-budget cap even when HTTP_PROXY is set
+        # (the client still prefers the stream transport in that case).
+        streamed = claim_state is not None and claim_state.held
+        hold = HELD_WAIT_TIMEOUT_SECONDS if streamed else min(
+            HELD_WAIT_TIMEOUT_SECONDS, PLAIN_HELD_WAIT_MAX_SECONDS)
         if deadline is not None:
             hold = min(hold, max(0.05, deadline - time.monotonic()))
         try:

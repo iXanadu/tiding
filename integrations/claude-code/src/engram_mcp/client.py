@@ -3,6 +3,7 @@ import email.utils
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
 from collections.abc import Callable
@@ -67,6 +68,32 @@ _STANDBY_URL_WARNING = (
     "or HTTP with a loopback, 100.64.0.0/10, or .ts.net host."
 )
 _UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
+
+# Proxy 502/503/504/524 before origin headers, a reset, or a truncated
+# chunked body: the held wait failed transiently. Auth (401/403) and other
+# 4xx are not in this set.
+TRANSIENT_GATEWAY_STATUSES = frozenset({502, 503, 504, 524})
+_PROXY_ENV_KEYS = (
+    "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy",
+    "HTTP_PROXY", "http_proxy",
+)
+_HELD_WAIT_CUT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    json.JSONDecodeError,
+)
+
+
+def http_proxy_configured() -> bool:
+    return any((os.environ.get(key) or "").strip() for key in _PROXY_ENV_KEYS)
+
+
+def is_transient_held_wait_failure(exc: Exception) -> bool:
+    """True when a held /memory/inbox/wait should fall back, not escape."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in TRANSIENT_GATEWAY_STATUSES
+    return isinstance(exc, _HELD_WAIT_CUT_ERRORS)
 
 
 def _allowed_standby_url(value: str) -> bool:
@@ -550,20 +577,26 @@ class MemoryClient:
         http_timeout = httpx.Timeout(timeout_seconds + 30.0, connect=10.0)
         if watch_nonce:
             payload["watch_nonce"] = watch_nonce
-        if watch_nonce and watch_renewed is not None:
+        early_ack = watch_nonce and watch_renewed is not None
+        # Slice-3 streamed wait (early headers + keepalive newlines) is the
+        # one a proxy will not idle-cut. Prefer it whenever a proxy is set.
+        if early_ack or http_proxy_configured():
             path = "/memory/inbox/wait"
+            headers = {"X-Watch-Ack": "early"} if early_ack else None
             async with self._client.stream(
                 "POST", path, json=payload, timeout=http_timeout,
-                headers={"X-Watch-Ack": "early"},
+                headers=headers,
             ) as response:
                 if response.is_success and response.headers.get("X-Watch-Status") == "renewed":
-                    watch_renewed()
+                    if watch_renewed is not None:
+                        watch_renewed()
                     content = bytearray()
                     async for chunk in response.aiter_bytes():
                         # Only leading newlines acknowledge refreshes. HTTP chunks
                         # may combine several of them with the final JSON.
                         if not content and chunk.startswith(b"\n"):
-                            watch_renewed()
+                            if watch_renewed is not None:
+                                watch_renewed()
                             chunk = chunk.lstrip(b"\n")
                         content.extend(chunk)
                     return _decode_response(response, primary_path=path, content=content)
