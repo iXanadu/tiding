@@ -1235,6 +1235,12 @@ def _is_do_block(stmt: str) -> bool:
 
 
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+# Unquoted names that PostgreSQL can treat as table elements, not columns.
+_COL_NAME_RESERVED = frozenset({
+    "like", "constraint", "check", "unique", "primary", "foreign",
+    "exclude", "references", "default", "generated", "inherits",
+    "partition", "table", "as",
+})
 _MIGRATE_REFUSED = "needs startup or a reviewed manual step"
 # CREATE TABLE vs ADD COLUMN: a new table has no rows, so column NOT NULL
 # and column PRIMARY KEY/UNIQUE backfill nothing and are allowed. ADD COLUMN
@@ -1412,10 +1418,15 @@ def _migrate_coldef_allowed(text: str, *, new_table: bool) -> bool:
 
     CREATE TABLE may use NOT NULL / PRIMARY KEY / UNIQUE without DEFAULT.
     ADD COLUMN allows NOT NULL only with a literal DEFAULT.
+    The name must be an unquoted identifier that is not a table-element
+    keyword (LIKE, CONSTRAINT, PRIMARY, …); otherwise `(LIKE text)` would
+    parse as a column named LIKE.
     """
     work = text.strip()
-    m = re.match(rf"^{_IDENT}\s+", work)
+    m = re.match(rf"^({_IDENT})\s+", work)
     if not m:
+        return False
+    if m.group(1).lower() in _COL_NAME_RESERVED:
         return False
     rest = work[m.end():]
     tm = _MIGRATE_COL_TYPE_RE.match(rest)

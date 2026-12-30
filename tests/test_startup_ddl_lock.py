@@ -1318,6 +1318,24 @@ def test_migrate_accepts_text_array_and_vector_in_both_forms():
     )
 
 
+def test_migrate_refuses_like_as_column_name():
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (LIKE text)"
+    )
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS like text"
+    )
+
+
+def test_migrate_refuses_constraint_as_column_name():
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (constraint text)"
+    )
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS CONSTRAINT text"
+    )
+
+
 async def _memories_uniques(conn) -> set[str]:
     rows = await conn.fetch(
         """
@@ -1493,6 +1511,42 @@ async def test_migrate_refuses_ctas(db_test_target, monkeypatch):
                     SELECT 1 FROM pg_class c
                     JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = 'public' AND c.relname = 'mig_ctas_probe'
+                )
+                """
+            )
+            assert not exists
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_mixed_allowed_and_like_applies_nothing(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            fp = await _fingerprint(conn)
+            extra = (
+                "\nALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+                "mig_r5_extra TEXT;\n"
+                "CREATE TABLE IF NOT EXISTS mig_like_probe (LIKE text);\n"
+            )
+            monkeypatch.setattr(db_mod, "SCHEMA_SQL", SCHEMA_SQL + extra)
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 3
+            assert await _fingerprint(conn) == fp
+            assert "mig_r5_extra" not in await _request_log_cols(conn)
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'mig_like_probe'
                 )
                 """
             )

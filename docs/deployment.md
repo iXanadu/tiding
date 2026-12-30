@@ -89,16 +89,18 @@ serves):
    is `needed`. A needed migration is a separate, deliberate step, never a
    side effect of restart.
 
-   Run `python -m server.db` from the serving clone's directory, or export
-   that clone's `ENGRAM_DB_HOST`, `ENGRAM_DB_PORT`, `ENGRAM_DB_USER`,
-   `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. Process env `TIDING_DB_*`
-   overrides `ENGRAM_DB_*` (`server/config.py`). The CLI reads `.env` from
-   its working directory. Do not print the values.
+   Run `python -m server.db --preflight` or
+   `python -m server.db --migrate [--dry-run]` from the serving clone's
+   directory, or export that clone's `ENGRAM_DB_HOST`, `ENGRAM_DB_PORT`,
+   `ENGRAM_DB_USER`, `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. A bare
+   `python -m server.db` exits 2. Process env `TIDING_DB_*` overrides
+   `ENGRAM_DB_*` (`server/config.py`). The CLI reads `.env` from its working
+   directory. Do not print the values.
 
    From the **new** tree, before `restart.sh`, when preflight reports
    `needed`:
 
-   `python -m server.db --migrate`
+   `python -m server.db --migrate [--dry-run]`
 
    Classification reuses preflight's connect and timeout path. Apply uses
    `lock_timeout` and `statement_timeout` of 2s (`STARTUP_DDL_LOCK_TIMEOUT`).
@@ -137,7 +139,9 @@ serves):
    allowed DDL (rollback means catalog unchanged unless commit is
    unknown); **3** at least one needed statement is refused (nothing
    applied). On a non-zero exit: do not restart; fix or get a reviewed
-   manual step; re-run preflight.
+   manual step; re-run preflight. Under a held lock, `--preflight` and
+   `--migrate` can both exit 1 with a `TimeoutError` before printing any
+   plan (PREFLIGHT-TIMEOUT-PLAN-1).
 
    The principals read that decides whether the default-key copy still
    has work is **bounded** (`lock_timeout` 2s) and fails closed
