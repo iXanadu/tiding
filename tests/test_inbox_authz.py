@@ -451,9 +451,9 @@ async def test_long_poll_refreshes_after_seat_release(secured_inbox, monkeypatch
     clock = 100.0
     reads = []
     started, resume = asyncio.Event(), asyncio.Event()
-    original_list = memory.inbox_list
+    original_list = memory.inbox_list_page
 
-    async def observe_read(**kwargs):
+    async def observe_read(*args, **kwargs):
         nonlocal clock
         reads.append(kwargs["listen_set"])
         if len(reads) == 1:
@@ -461,10 +461,10 @@ async def test_long_poll_refreshes_after_seat_release(secured_inbox, monkeypatch
             await resume.wait()
         else:
             clock = 131.0
-        return await original_list(**kwargs)
+        return await original_list(*args, **kwargs)
 
     monkeypatch.setattr(memory, "monotonic", lambda: clock)
-    monkeypatch.setattr(memory, "inbox_list", observe_read)
+    monkeypatch.setattr(memory, "inbox_list_page", observe_read)
     wait = asyncio.create_task(client.post("/memory/inbox/wait", headers=actors["holder"],
                                            json={"listen_set": [seat], "timeout_seconds": 31}))
     try:

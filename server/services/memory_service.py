@@ -1892,8 +1892,35 @@ async def _mark_delivered(conn, messages, reader_identity: str | None) -> None:
 
 async def inbox_list(*args, **kwargs) -> list[InboxMessage]:
     """Waiters and previews need only the bounded message window."""
-    messages, _ = await inbox_list_page(*args, **kwargs, count_hidden=False)
+    messages, *_ = await inbox_list_page(*args, **kwargs, count_hidden=False)
     return messages
+
+
+# Postgres timestamptz is microsecond resolution. A short forward page
+# advances to watermark − 1µs so the next since still sees a row stamped
+# AT the watermark after that transaction commits.
+WATERMARK_CURSOR_SLACK = timedelta(microseconds=1)
+FORWARD_WINDOW_LIMIT = 50
+
+
+def forward_page_frontier(
+    raw_count: int,
+    last_created_at: datetime | None,
+    watermark: datetime,
+    limit: int,
+) -> datetime:
+    """Cursor that never skips an unscanned span.
+
+    A full page (WITH TIES may return more than ``limit``) stops at the last
+    raw timestamp so the next ``since`` is exclusive of every row already
+    scanned, including timestamp ties. A short page has scanned up to the
+    watermark; watermark − 1µs still sees a row stamped AT the watermark
+    after that transaction commits. Computed from the raw page, before
+    self/fyi filtering, so an all-filtered page still advances.
+    """
+    if raw_count >= limit and last_created_at is not None:
+        return last_created_at
+    return watermark - WATERMARK_CURSOR_SLACK
 
 
 async def inbox_list_page(
@@ -1913,7 +1940,9 @@ async def inbox_list_page(
     sent_to: list[str] | None = None,
     count_hidden: bool = True,
     authz: Decision | None = None,
-) -> tuple[list[InboxMessage], int]:
+    created_before: "datetime | None" = None,
+    forward_window: bool = False,
+) -> tuple:
     """List inbox messages addressed to any member of ``listen_set``.
 
     When ``unread_only`` is True and ``reader_identity`` is given, messages
@@ -1934,9 +1963,18 @@ async def inbox_list_page(
 
     ``created_after`` restricts the window to messages strictly newer than
     the cursor. Equal timestamps are ordered by row id in the same direction.
+
+    ``forward_window`` is the held-wait / fallback page: ``created_after <
+    created_at < created_before``, earliest ``limit`` rows ascending, WITH
+    TIES on the timestamp at both the per-address and global limits. Returns
+    ``(messages, hidden_count, frontier)``. The default listing is unchanged.
     """
     listen_set = [addr.lower() for addr in listen_set]
     if not listen_set and not sent_to:
+        if forward_window:
+            if created_before is None:
+                raise ValueError("forward_window requires created_before")
+            return [], 0, forward_page_frontier(0, None, created_before, limit)
         return [], 0
     # ADMIN-ADDR-1: a reader on the bare shared role also receives the
     # DECLARED broadcast form `admin@fleet`. Done here, server-side, so the
@@ -1964,9 +2002,15 @@ async def inbox_list_page(
         sender_clause = f"""AND (addr = ANY($10::text[]) OR metadata->>'from_principal' = $9::text
                                  {former_sender})"""
         scope_args = (scoped_reader, listen_set)
+    if forward_window and created_before is None:
+        raise ValueError("forward_window requires created_before")
     # Keep the cursor a range bound even in a cached generic plan.
     after_clause = f"AND created_at > ${9 + len(scope_args)}" if created_after is not None else ""
     after_args = (created_after,) if created_after is not None else ()
+    if created_before is not None:
+        bound = 9 + len(scope_args) + len(after_args)
+        after_clause = (after_clause + " " if after_clause else "") + f"AND created_at < ${bound}"
+        after_args += (created_before,)
     match = f"""
                     FROM memories
                     WHERE namespace = $1
@@ -1997,10 +2041,23 @@ async def inbox_list_page(
         None if unhandled_only else limit, include_resolved, INBOX_OPEN,
         *scope_args, *after_args,
     )
-    pool = await get_pool()
-    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
-        rows = await conn.fetch(
-            f"""
+    if forward_window:
+        inner_order = "ORDER BY created_at ASC FETCH FIRST $6 ROWS WITH TIES"
+        window_sql = f"""
+            SELECT key, value, user_id, metadata, created_at FROM (
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT id, key, value, user_id, metadata, created_at{match}
+                    {inner_order}
+                ) mail
+                ORDER BY created_at ASC
+                FETCH FIRST $6 ROWS WITH TIES
+            ) page
+            ORDER BY created_at ASC, id ASC
+            """
+    else:
+        window_sql = f"""
             SELECT key, value, user_id, metadata, created_at FROM (
                 SELECT mail.*
                 FROM unnest($3::text[]) AS addresses(addr)
@@ -2013,9 +2070,14 @@ async def inbox_list_page(
                 LIMIT $6
             ) recent
             ORDER BY created_at {display_order}, id {display_order}
-            """,
-            *args,
-        )
+            """
+    pool = await get_pool()
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
+        rows = await conn.fetch(window_sql, *args)
+        frontier = None
+        if forward_window:
+            last_ts = rows[-1]["created_at"] if rows else None
+            frontier = forward_page_frontier(len(rows), last_ts, created_before, limit)
         messages = [_row_to_inbox_message(dict(r)) for r in rows]
         await _mark_handled(conn, messages)
         hidden_count = 0
@@ -2051,6 +2113,8 @@ async def inbox_list_page(
                     authz.observe_session("session_sender_mismatch")
         if mark_delivered:
             await _mark_delivered(conn, messages, reader_identity)
+    if forward_window:
+        return messages, hidden_count, frontier
     return messages, hidden_count
 
 
@@ -4147,15 +4211,27 @@ async def wake_list_fresh(
     reader_identity: str | None = None,
     *, expand_addresses: bool = True,
     connection=None,
-) -> list[dict]:
+    created_before: "datetime | None" = None,
+    forward_window: bool = False,
+):
     """Unexpired wake rows for the listen_set, newest first.
 
     Self-echo excluded the same way mail wakes are: your own wake must not
-    wake you. `since` is the caller's cursor (arm time / last event)."""
+    wake you. `since` is the caller's cursor (arm time / last event).
+
+    ``forward_window`` is the held-wait page: earliest 50 ascending, WITH
+    TIES on the timestamp, ``since < created_at < created_before``. Returns
+    ``(events, frontier)`` computed from the raw page before self-echo
+    filtering. The default listing is unchanged.
+    """
     listen = [a.lower() for a in listen_set if a]
     if expand_addresses:
         listen += await expand_listen_set(listen)
     if not listen:
+        if forward_window:
+            if created_before is None:
+                raise ValueError("forward_window requires created_before")
+            return [], forward_page_frontier(0, None, created_before, FORWARD_WINDOW_LIMIT)
         return []
     # Self-echo, both forms (amendment 6, completed): mail filters on the
     # reader identity AND its bare name — a speaker stamps from_=<seat>
@@ -4169,12 +4245,42 @@ async def wake_list_fresh(
     # inbox_list's created_after) — rows newer than `since` are a prefix of
     # the DESC order, so the LIMIT window keeps exactly what the Python check
     # below used to keep. That check stays as belt-and-braces.
-    since_clause = "AND created_at > $4" if since else ""
-    since_args = (since,) if since else ()
-    pool = await get_pool()
-    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
-        rows = await conn.fetch(
-            f"""
+    if forward_window:
+        if created_before is None:
+            raise ValueError("forward_window requires created_before")
+        bound_sql = ""
+        bound_args: tuple = ()
+        n = 4
+        if since is not None:
+            bound_sql += f"AND created_at > ${n} "
+            bound_args += (since,)
+            n += 1
+        bound_sql += f"AND created_at < ${n}"
+        bound_args += (created_before,)
+        sql = f"""
+            SELECT key, value, user_id, metadata, created_at FROM (
+                SELECT mail.*
+                FROM unnest($3::text[]) AS addresses(addr)
+                CROSS JOIN LATERAL (
+                    SELECT id, key, value, user_id, metadata, created_at
+                    FROM memories
+                    WHERE namespace = $1 AND scope = $2
+                      AND user_id = addr
+                      AND expires_at > NOW()
+                      {bound_sql}
+                    ORDER BY created_at ASC
+                    FETCH FIRST {FORWARD_WINDOW_LIMIT} ROWS WITH TIES
+                ) mail
+                ORDER BY created_at ASC
+                FETCH FIRST {FORWARD_WINDOW_LIMIT} ROWS WITH TIES
+            ) page
+            ORDER BY created_at ASC, id ASC
+            """
+        sql_args = (INBOX_NAMESPACE, WAKE_SCOPE, listen, *bound_args)
+    else:
+        since_clause = "AND created_at > $4" if since else ""
+        since_args = (since,) if since else ()
+        sql = f"""
             SELECT key, value, user_id, metadata, created_at FROM memories
             WHERE namespace = $1 AND scope = $2
               AND user_id = ANY($3::text[])
@@ -4182,9 +4288,16 @@ async def wake_list_fresh(
                   -- physical DELETE is the hourly cleanup's business
               {since_clause}
             ORDER BY created_at DESC LIMIT 50
-            """,
-            INBOX_NAMESPACE, WAKE_SCOPE, listen, *since_args,
-        )
+            """
+        sql_args = (INBOX_NAMESPACE, WAKE_SCOPE, listen, *since_args)
+    pool = await get_pool()
+    async with (contextlib.nullcontext(connection) if connection else pool.acquire()) as conn:
+        rows = await conn.fetch(sql, *sql_args)
+    frontier = None
+    if forward_window:
+        last_ts = rows[-1]["created_at"] if rows else None
+        frontier = forward_page_frontier(
+            len(rows), last_ts, created_before, FORWARD_WINDOW_LIMIT)
     out = []
     for r in rows:
         md = r["metadata"]
@@ -4210,6 +4323,8 @@ async def wake_list_fresh(
             "note": r["value"],
             "at": r["created_at"].isoformat() if r["created_at"] else None,
         })
+    if forward_window:
+        return out, frontier
     return out
 
 

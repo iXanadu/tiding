@@ -1462,15 +1462,15 @@ async def test_inbox_wait_rejects_invalidated_credential(
     monkeypatch.setattr(memory, "_INBOX_WAIT_AUTHZ_TTL", ttl)
     monkeypatch.setattr(memory, "monotonic", lambda: clock)
     polling, resume = asyncio.Event(), asyncio.Event()
-    original_list = memory.inbox_list
+    original_list = memory.inbox_list_page
 
-    async def pause_first_read(**kwargs):
+    async def pause_first_read(*args, **kwargs):
         if not polling.is_set():
             polling.set()
             await resume.wait()
-        return await original_list(**kwargs)
+        return await original_list(*args, **kwargs)
 
-    monkeypatch.setattr(memory, "inbox_list", pause_first_read)
+    monkeypatch.setattr(memory, "inbox_list_page", pause_first_read)
     name = f"wait-auth-{uuid4().hex[:12]}"
     principal, _ = await ps.create_principal(
         name=name, type="agent", read_namespaces=[INBOX_NAMESPACE],

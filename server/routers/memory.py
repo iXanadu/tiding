@@ -94,6 +94,8 @@ from server.services.project_partition import (
 from server.services.memory_service import (
     commit_watermark,
     compute_version,
+    FORWARD_WINDOW_LIMIT,
+    WATERMARK_CURSOR_SLACK,
     WAKE_SCOPE,
     wake_list_fresh,
     wake_send,
@@ -109,7 +111,6 @@ from server.services.memory_service import (
     inbox_banner,
     inbox_counts,
     inbox_unread_by_sender,
-    inbox_list,
     inbox_list_page,
     inbox_resolve,
     inbox_resolve_thread,
@@ -1559,27 +1560,52 @@ async def list_inbox(req: InboxListRequest, request: Request):
         await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
         requested = listen_set
         enforced = policy.mode == "enforce"
+        watch_since = req.watch_since
+        mail_cursor = None
         async with inbox_read_scope(policy, listen_set, admin_expansion=True) as (allowed, refused, conn):
-            messages, hidden_count = await inbox_list_page(
-                listen_set=allowed,
-                reader_identity=req.reader_identity,
-                unread_only=req.unread_only,
-                limit=req.limit,
-                include_resolved=req.include_resolved,
-                newest_first=req.newest_first,
-                unhandled_only=req.unhandled_only,
-                mark_delivered=req.mark_delivered,
-                expand_addresses=not enforced,
-                scoped_reader=policy.name if enforced else None,
-                connection=conn,
-                sent_to=requested if enforced and not is_owner_relay(_principal) else None,
-                authz=policy,
-            )
+            if watch_since is not None:
+                watermark = await commit_watermark(connection=conn)
+                messages, hidden_count, mail_cursor = await inbox_list_page(
+                    listen_set=allowed,
+                    reader_identity=req.reader_identity,
+                    unread_only=req.unread_only,
+                    limit=req.limit,
+                    include_resolved=req.include_resolved,
+                    newest_first=False,
+                    unhandled_only=req.unhandled_only,
+                    mark_delivered=False,
+                    created_after=watch_since,
+                    created_before=watermark,
+                    forward_window=True,
+                    expand_addresses=not enforced,
+                    scoped_reader=policy.name if enforced else None,
+                    connection=conn,
+                    sent_to=requested if enforced and not is_owner_relay(_principal) else None,
+                    authz=policy,
+                    count_hidden=False,
+                )
+            else:
+                messages, hidden_count = await inbox_list_page(
+                    listen_set=allowed,
+                    reader_identity=req.reader_identity,
+                    unread_only=req.unread_only,
+                    limit=req.limit,
+                    include_resolved=req.include_resolved,
+                    newest_first=req.newest_first,
+                    unhandled_only=req.unhandled_only,
+                    mark_delivered=req.mark_delivered,
+                    expand_addresses=not enforced,
+                    scoped_reader=policy.name if enforced else None,
+                    connection=conn,
+                    sent_to=requested if enforced and not is_owner_relay(_principal) else None,
+                    authz=policy,
+                )
             counts = await inbox_counts(allowed, expand_addresses=not enforced, connection=conn)
         return InboxListResponse(
             hidden_count=hidden_count,
             status="ok",
             messages=messages,
+            mail_cursor=mail_cursor,
             **_inbox_refusal_fields(refused),
             guidance=inbox_list_guidance(
                 reader_identity=req.reader_identity or "(unknown)",
@@ -1862,7 +1888,7 @@ async def _recheck_delivery(credential):
 
 
 _INBOX_WAIT_AUTHZ_TTL = 30.0
-_WATERMARK_CURSOR_SLACK = timedelta(microseconds=1)
+_WAIT_STREAM_INTERVAL_S = 30.0
 
 
 def _wait_cursor(watermark: datetime) -> datetime:
@@ -1878,7 +1904,16 @@ def _wait_cursor(watermark: datetime) -> datetime:
     inclusive — old clients pass their newest returned created_at and
     would be re-delivered.
     """
-    return watermark - _WATERMARK_CURSOR_SLACK
+    return watermark - WATERMARK_CURSOR_SLACK
+
+
+def _wake_at(wake: dict) -> datetime | None:
+    at = wake.get("at")
+    if not at:
+        return None
+    if isinstance(at, datetime):
+        return at
+    return datetime.fromisoformat(at)
 
 
 @router.post("/inbox/wait", response_model=InboxWaitResponse)
@@ -1914,10 +1949,15 @@ class _RenewedWait(Response):
     Only opted-in watchers receive early headers. The final JSON still
     carries displacement, and any later auth refusal must travel in-band
     because the HTTP status is already committed.
+
+    Unclaimed waits that opt into ``X-Wait-Stream: 1`` use the same early
+    headers and keepalive newlines, with no ``X-Watch-Status`` and no claim
+    beats.
     """
 
-    def __init__(self, poll):
-        super().__init__(media_type="application/json", headers={"X-Watch-Status": "renewed"})
+    def __init__(self, poll, *, watch_status: str | None = "renewed"):
+        headers = {"X-Watch-Status": watch_status} if watch_status else None
+        super().__init__(media_type="application/json", headers=headers)
         del self.headers["content-length"]
         self.poll = poll
 
@@ -1950,6 +1990,19 @@ async def _watch_disconnected(request: Request) -> bool:
         return False
 
 
+def _wait_response(req, *, nonce, refused, status, messages, waited, wakes=None,
+                   cursor=None, arm=None, guidance, watch_status=None):
+    return InboxWaitResponse(
+        watch_status=watch_status if watch_status is not None else ("renewed" if nonce else None),
+        **_inbox_refusal_fields(refused),
+        status=status, messages=messages, waited_seconds=round(waited, 1),
+        wakes=[WakeEvent(**w) for w in wakes] if wakes else [],
+        cursor=cursor,
+        arm=arm,
+        guidance=guidance,
+    )
+
+
 async def _held_wait(req, request, policy, listen_set, *, include_messages: bool):
     """Sleep on the coarse inbox-change signal instead of a 2 s query loop.
 
@@ -1959,7 +2012,12 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
     """
     enforced = policy.mode == "enforce"
     started = monotonic()
-    since = req.since or datetime.now(timezone.utc)
+    arm = None
+    if req.since is None:
+        arm = datetime.now(timezone.utc)
+        since = arm
+    else:
+        since = req.since
     own = {a.lower() for a in listen_set}
     if req.reader_identity:
         own.add(req.reader_identity.strip().lower())
@@ -1970,6 +2028,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
     refresh_at = (started if policy.checking or policy.name or credential is not None or nonce
                   else float("inf"))
     allowed, refused = listen_set, []
+    stream_keepalives = (not nonce) and request.headers.get("X-Wait-Stream") == "1"
 
     async def refresh(now):
         nonlocal refresh_at, allowed, refused
@@ -1988,9 +2047,11 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                     return
                 status = "displaced"
             return InboxWaitResponse(status="timeout", watch_status=status, messages=[],
-                                     waited_seconds=round(monotonic() - started, 1))
+                                     waited_seconds=round(monotonic() - started, 1),
+                                     arm=arm)
 
     async def poll(renewed=None):
+        last_stream = monotonic()
         while True:
             now = monotonic()
             if now >= refresh_at:
@@ -1998,26 +2059,33 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                 if stopped:
                     await _recheck_delivery(credential)
                     return stopped
-                if renewed is not None:
+                if renewed is not None and not stream_keepalives:
                     await renewed()
             msgs = []
+            mail_frontier = None
             # Snapshot BEFORE the listing so a NOTIFY during the query is not lost.
             gen = inbox_notify.generation()
             # Read the watermark BEFORE the listing: a row committed between
             # the two reads is then either held back or safely below it.
             watermark = await commit_watermark()
+            slack_cursor = _wait_cursor(watermark)
             if include_messages and monotonic() < refresh_at:
-                msgs = await inbox_list(
+                msgs, _, mail_frontier = await inbox_list_page(
                     listen_set=allowed,
                     reader_identity=req.reader_identity,
                     unread_only=True,
-                    limit=50,
-                    newest_first=True,
-                    # IDLE-CPU-1: cursor in SQL, not after it — see inbox_list.
+                    limit=FORWARD_WINDOW_LIMIT,
+                    newest_first=False,
                     created_after=since,
+                    created_before=watermark,
+                    forward_window=True,
                     expand_addresses=not enforced,
                     scoped_reader=policy.name if enforced else None,
+                    count_hidden=False,
                 )
+            if mail_frontier is None:
+                mail_frontier = slack_cursor
+            # Frontier is the raw page, before self/fyi filtering.
             fresh = [
                 m for m in msgs
                 if m.created_at and since < m.created_at < watermark
@@ -2028,24 +2096,29 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             # is a wake for the HTTP-loop harnesses too. Additive field;
             # pre-10a clients never look at it.
             wakes = []
+            wake_frontier = slack_cursor
             if monotonic() < refresh_at:
-                wakes = await wake_list_fresh(
-                    listen_set=allowed, since=since,
+                wakes, wake_frontier = await wake_list_fresh(
+                    listen_set=allowed, since=since, created_before=watermark,
+                    forward_window=True,
                     reader_identity=req.reader_identity, expand_addresses=not enforced)
-                wakes = [w for w in wakes
-                         if not w["at"] or datetime.fromisoformat(w["at"]) < watermark]
+            cursor = min(mail_frontier, wake_frontier)
+            fresh = [m for m in fresh if m.created_at and m.created_at <= cursor]
+            wakes = [w for w in wakes
+                     if (at := _wake_at(w)) is None or at <= cursor]
             now = monotonic()
             waited = now - started
+            mail_full = mail_frontier != slack_cursor
+            wake_full = wake_frontier != slack_cursor
             # A database read can straddle expiry. Recheck before returning its results.
-            if now < refresh_at and (fresh or wakes):
+            if now < refresh_at and (fresh or wakes or mail_full or wake_full):
                 await _recheck_delivery(credential)
                 fresh.sort(key=lambda m: m.created_at)  # oldest-first reading order
-                return InboxWaitResponse(
-                    watch_status="renewed" if nonce else None,
-                    **_inbox_refusal_fields(refused),
-                    status="ok", messages=fresh, waited_seconds=round(waited, 1),
-                    wakes=[WakeEvent(**w) for w in wakes],
-                    cursor=_wait_cursor(watermark),
+                return _wait_response(
+                    req, nonce=nonce, refused=refused,
+                    status="ok" if (fresh or wakes) else "timeout",
+                    messages=fresh, waited=waited, wakes=wakes, cursor=cursor,
+                    arm=arm,
                     guidance=(
                         "New mail. Ack/reply/resolve what you handle, then wait "
                         "again passing since=<cursor from this response> as "
@@ -2053,15 +2126,17 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
                         if fresh else
                         "Wake (not a letter): read what `ref` points at — the "
                         "record lives there, nothing landed in your inbox."
+                        if wakes else
+                        "No new mail. Re-issue the wait to keep listening."
                     ),
                 )
             if waited >= req.timeout_seconds:
                 await _recheck_delivery(credential)
-                return InboxWaitResponse(
-                    watch_status="renewed" if nonce else None,
-                    **_inbox_refusal_fields(refused if now < refresh_at else []),
-                    status="timeout", messages=[], waited_seconds=round(waited, 1),
-                    cursor=_wait_cursor(watermark),
+                return _wait_response(
+                    req, nonce=nonce,
+                    refused=refused if now < refresh_at else [],
+                    status="timeout", messages=[], waited=waited,
+                    cursor=cursor, arm=arm,
                     guidance="No new mail. Re-issue the wait to keep listening.",
                 )
             # DEPLOY-3: a held long-poll is an in-flight request, and uvicorn
@@ -2082,16 +2157,26 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             )
             sleep_for = min(interval, max(0, refresh_at - now),
                             max(0.05, req.timeout_seconds - waited))
+            if stream_keepalives and renewed is not None:
+                until_beat = _WAIT_STREAM_INTERVAL_S - (monotonic() - last_stream)
+                if until_beat <= 0:
+                    await renewed()
+                    last_stream = monotonic()
+                    continue
+                sleep_for = min(sleep_for, max(0.05, until_beat))
             await inbox_notify.wait_for_change(gen, sleep_for)
+            if stream_keepalives and renewed is not None:
+                if monotonic() - last_stream >= _WAIT_STREAM_INTERVAL_S:
+                    await renewed()
+                    last_stream = monotonic()
             if shutting_down.is_set():
                 await _recheck_delivery(credential)
                 now = monotonic()
-                return InboxWaitResponse(
-                    watch_status="renewed" if nonce else None,
-                    **_inbox_refusal_fields(refused if now < refresh_at else []),
-                    status="timeout", messages=[],
-                    waited_seconds=round(now - started, 1),
-                    cursor=_wait_cursor(watermark),
+                return _wait_response(
+                    req, nonce=nonce,
+                    refused=refused if now < refresh_at else [],
+                    status="timeout", messages=[], waited=now - started,
+                    cursor=cursor, arm=arm,
                     guidance="Server is restarting — re-issue the wait to keep listening.",
                 )
 
@@ -2101,6 +2186,8 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             await _recheck_delivery(credential)
             return stopped
         return _RenewedWait(poll)
+    if stream_keepalives:
+        return _RenewedWait(poll, watch_status=None)
     return await poll()
 
 
