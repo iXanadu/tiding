@@ -221,7 +221,7 @@ def _expand_key(key: str) -> str:
 
 
 def _build_search_text(key: str, value: str, tags: str) -> str:
-    """Build the combined text that gets embedded and trigram-indexed."""
+    """Build the combined text stored for search. ``value`` is included in full."""
     key_expanded = _expand_key(key)
     parts = [key_expanded, key, value]
     if tags:
