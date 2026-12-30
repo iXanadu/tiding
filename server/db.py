@@ -1562,21 +1562,32 @@ STARTUP_BACKFILL_COUNT_SQL = (
 )
 
 
-async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
-    """Classify each startup statement. DDL: current or needed. DML is dml."""
+async def classify_startup_statements(conn) -> list[tuple[str, str]]:
+    """Classify each startup statement. DDL: current or needed. DML is dml.
+
+    Single classifier for --preflight and --migrate. Returns (statement, status).
+    """
     migrate = _render_migrate_sql()
     rows = []
     for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
         if _is_dml(stmt):
-            rows.append((_stmt_preview(stmt), "dml"))
+            rows.append((stmt, "dml"))
             continue
         try:
             noop = await startup_statement_is_noop(conn, stmt)
         except asyncpg.LockNotAvailableError:
-            rows.append((_stmt_preview(stmt), "needed"))
+            rows.append((stmt, "needed"))
             continue
-        rows.append((_stmt_preview(stmt), "current" if noop else "needed"))
+        rows.append((stmt, "current" if noop else "needed"))
     return rows
+
+
+async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
+    """Classify each startup statement. DDL: current or needed. DML is dml."""
+    return [
+        (_stmt_preview(stmt), status)
+        for stmt, status in await classify_startup_statements(conn)
+    ]
 
 
 async def fetch_blocking_xacts(conn, age_s: int):
@@ -1628,6 +1639,63 @@ async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: flo
     ms = max(1, int(float(statement_timeout_s) * 1000))
     await conn.execute(f"SET statement_timeout = '{ms}ms'")
     return conn
+
+
+def _lock_timeout_seconds() -> float:
+    text = STARTUP_DDL_LOCK_TIMEOUT.strip().lower()
+    if text.endswith("ms"):
+        return float(text[:-2]) / 1000.0
+    if text.endswith("s"):
+        return float(text[:-1])
+    return float(text)
+
+
+async def _cli_connect_migrate(*, dry_run: bool):
+    """Writable apply connection; dry-run stays read-only.
+
+    No session statement_timeout: each apply is bounded by
+    STARTUP_DDL_LOCK_TIMEOUT via _execute_bounded_ddl. Client
+    command_timeout sits above that bound so lock_timeout wins.
+    """
+    lock_s = _lock_timeout_seconds()
+    conn = await asyncpg.connect(
+        dsn=settings.dsn,
+        timeout=RESTART_CONNECT_TIMEOUT_S,
+        command_timeout=max(15.0, lock_s + 5.0),
+    )
+    if dry_run:
+        await conn.execute("SET default_transaction_read_only = on")
+    await conn.execute(f"SET lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
+    return conn
+
+
+async def migrate_main(*, dry_run: bool = False) -> int:
+    conn = await _cli_connect_migrate(dry_run=dry_run)
+    try:
+        classified = await classify_startup_statements(conn)
+        needed = [stmt for stmt, status in classified if status == "needed"]
+        for stmt in needed:
+            print(f"apply {_stmt_preview(stmt)}")
+        if dry_run:
+            print("migrate: dry-run (nothing applied)")
+        else:
+            for stmt in needed:
+                try:
+                    await _execute_bounded_ddl(conn, stmt)
+                except StartupDdlTimeout as exc:
+                    print(f"migrate: {exc}")
+                    return 1
+        classified = await classify_startup_statements(conn)
+        still = sum(1 for _stmt, status in classified if status == "needed")
+        if still:
+            print(
+                f"migrate: {still} needed statement(s) remain"
+            )
+            return 1
+        print("migrate: all startup DDL current")
+        return 0
+    finally:
+        await conn.close()
 
 
 async def preflight_main() -> int:
@@ -1710,9 +1778,21 @@ def run_cli(argv: list[str] | None = None) -> int:
         "--wait-xact", action="store_true",
         help="wait, then refuse if old transactions hold locks on memories or request_log",
     )
+    group.add_argument(
+        "--migrate", action="store_true",
+        help="apply statements preflight classifies as needed; never dml",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="with --migrate, print the apply plan and apply nothing",
+    )
     args = parser.parse_args(argv)
+    if args.dry_run and not args.migrate:
+        parser.error("--dry-run requires --migrate")
     if args.preflight:
         return asyncio.run(preflight_main())
+    if args.migrate:
+        return asyncio.run(migrate_main(dry_run=args.dry_run))
     return asyncio.run(wait_xact_main())
 
 

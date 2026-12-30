@@ -19,12 +19,15 @@ from server.config import settings
 from server.db import (
     EXPECTED_TRIGGERDEF,
     MIGRATE_SQL,
+    STARTUP_DDL_LOCK_TIMEOUT,
     pin_catalog_render,
     SCHEMA_SQL,
     STARTUP_BACKFILL_COUNT_SQL,
     _LONG_XACT_SQL,
     _is_dml,
+    classify_startup_statements,
     init_pool,
+    migrate_main,
     preflight_startup_ddl,
     split_sql_statements,
     wait_blocking_xacts,
@@ -963,6 +966,219 @@ async def test_quote_all_identifiers_database_guc_is_pinned(
                 )
             finally:
                 await admin.close()
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+SEAT_ACT_REQUEST_LOG_COLS = ("machine", "project", "seat", "principal_key")
+
+
+async def _request_log_cols(conn) -> set[str]:
+    rows = await conn.fetch(
+        """
+        SELECT a.attname
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = 'request_log'
+          AND a.attnum > 0 AND NOT a.attisdropped
+        """
+    )
+    return {r["attname"] for r in rows}
+
+
+def _lock_timeout_s() -> float:
+    text = STARTUP_DDL_LOCK_TIMEOUT.strip().lower()
+    if text.endswith("ms"):
+        return float(text[:-2]) / 1000.0
+    if text.endswith("s"):
+        return float(text[:-1])
+    return float(text)
+
+
+@pytest.mark.asyncio
+async def test_migrate_adds_missing_seat_act_request_log_columns(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            before = await _request_log_cols(conn)
+            assert set(SEAT_ACT_REQUEST_LOG_COLS) <= before
+            for col in SEAT_ACT_REQUEST_LOG_COLS:
+                await conn.execute(f"ALTER TABLE request_log DROP COLUMN {col}")
+            missing = await _request_log_cols(conn)
+            assert not (set(SEAT_ACT_REQUEST_LOG_COLS) & missing)
+            pre = _run_db_cli(["--preflight"], db_test_target, name)
+            assert pre.returncode == 1
+            needed_previews = [
+                line.split(None, 1)[1]
+                for line in pre.stdout.splitlines()
+                if line.startswith("needed")
+            ]
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            apply_lines = [
+                line[len("apply "):]
+                for line in proc.stdout.splitlines()
+                if line.startswith("apply ")
+            ]
+            assert apply_lines == needed_previews
+            for col in SEAT_ACT_REQUEST_LOG_COLS:
+                assert any(col in line for line in apply_lines)
+            extra_alters = [
+                line for line in apply_lines
+                if "ADD COLUMN" in line.upper()
+                and not any(col in line for col in SEAT_ACT_REQUEST_LOG_COLS)
+            ]
+            assert extra_alters == []
+            after = await _request_log_cols(conn)
+            assert set(SEAT_ACT_REQUEST_LOG_COLS) <= after
+            assert after - missing == set(SEAT_ACT_REQUEST_LOG_COLS)
+            check = _run_db_cli(["--preflight"], db_test_target, name)
+            assert check.returncode == 0, check.stdout + check.stderr
+            assert "preflight: all startup DDL current" in check.stdout
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_current_db_applies_nothing(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            fp = await _fingerprint(conn)
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert [ln for ln in proc.stdout.splitlines() if ln.startswith("apply ")] == []
+            assert "migrate: all startup DDL current" in proc.stdout
+            assert await _fingerprint(conn) == fp
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_lock_timeout_applies_nothing_further(
+    db_test_target, monkeypatch,
+):
+    bound = _lock_timeout_s()
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        holder = None
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            for col in SEAT_ACT_REQUEST_LOG_COLS:
+                await conn.execute(f"ALTER TABLE request_log DROP COLUMN {col}")
+            holder = await asyncpg.connect(**{**db_test_target, "database": name})
+            await holder.execute("BEGIN")
+            await holder.execute("LOCK TABLE request_log")
+            t0 = time.monotonic()
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            elapsed = time.monotonic() - t0
+            assert proc.returncode != 0, proc.stdout + proc.stderr
+            assert elapsed >= bound - 0.5
+            assert elapsed < bound + 8
+            assert STARTUP_DDL_LOCK_TIMEOUT in proc.stdout
+            assert "request_log" in proc.stdout
+            still = await _request_log_cols(conn)
+            assert not (set(SEAT_ACT_REQUEST_LOG_COLS) & still)
+        finally:
+            if holder is not None:
+                await holder.execute("ROLLBACK")
+                await holder.close()
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_never_executes_dml(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            row_id = await conn.fetchval(
+                """
+                INSERT INTO memories (namespace, key, value, metadata)
+                VALUES (
+                    'mig-dml', 'k', 'v',
+                    '{"principal": "held-principal"}'::jsonb
+                )
+                RETURNING id
+                """
+            )
+            classified = await classify_startup_statements(conn)
+            dml_stmts = [stmt for stmt, status in classified if status == "dml"]
+            assert dml_stmts, "classifier must still report dml backfills"
+            executed = []
+            original = asyncpg.Connection.execute
+
+            async def spy(self, query, *args, **kwargs):
+                executed.append(query)
+                return await original(self, query, *args, **kwargs)
+
+            monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+            for field in ("host", "port", "user", "password"):
+                monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
+            monkeypatch.setattr(settings, "db_name", name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 0
+            collapsed = [
+                re.sub(r"\s+", " ", q.strip())
+                for q in executed
+                if isinstance(q, str)
+            ]
+            for stmt in dml_stmts:
+                needle = re.sub(r"\s+", " ", stmt.strip())
+                assert all(needle not in q for q in collapsed)
+            assert not any(
+                isinstance(q, str)
+                and re.match(r"(INSERT|UPDATE|DELETE)\b", q.strip(), re.I)
+                for q in executed
+            )
+            owner = await conn.fetchval(
+                "SELECT owner FROM memories WHERE id = $1", row_id,
+            )
+            assert owner is None
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_dry_run_changes_nothing(db_test_target, monkeypatch):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            for col in SEAT_ACT_REQUEST_LOG_COLS:
+                await conn.execute(f"ALTER TABLE request_log DROP COLUMN {col}")
+            fp = await _fingerprint(conn)
+            proc = _run_db_cli(["--migrate", "--dry-run"], db_test_target, name)
+            assert "apply " in proc.stdout
+            assert "dry-run" in proc.stdout
+            assert await _fingerprint(conn) == fp
+            still = await _request_log_cols(conn)
+            assert not (set(SEAT_ACT_REQUEST_LOG_COLS) & still)
+        finally:
             if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()
             db_mod.pool = saved

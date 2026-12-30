@@ -87,9 +87,19 @@ serves):
    uses, no relation-locking DDL. Each startup statement prints as `current`
    or `needed` (`dml` backfills are restart-safe). Exit 0 only when nothing
    is `needed`. A needed migration is a separate, deliberate step, never a
-   side effect of restart. The principals read that decides whether the
-   default-key copy still has work is **bounded** (`lock_timeout` 2s) and
-   fails closed (`needed`), not lock-free.
+   side effect of restart. From the **new** tree, before `restart.sh`:
+
+   `python -m server.db --migrate`
+
+   That uses the same classifier as `--preflight`, prints each statement it
+   will apply (`apply ...`), runs only `needed` statements (never `dml`
+   backfills; those stay with startup), each under the same lock timeout
+   as startup (`STARTUP_DDL_LOCK_TIMEOUT`), then re-classifies and exits 0
+   only if nothing is still `needed`. `--dry-run` prints the plan and
+   applies nothing. On a lock timeout it stops, applies nothing further,
+   and exits non-zero naming the statement. The principals read that
+   decides whether the default-key copy still has work is **bounded**
+   (`lock_timeout` 2s) and fails closed (`needed`), not lock-free.
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
@@ -100,8 +110,9 @@ serves):
    close only. On timeout it prints `pid`, `age_s`, and
    `application_name` — never query text — and refuses to stop.
 
-**If preflight or wait-xact fails:** the old process is still serving. Fix
-the needed DDL or wait for the writer, then rerun `restart.sh`.
+**If preflight or wait-xact fails:** the old process is still serving. Run
+`python -m server.db --migrate` from the new tree (or wait for the writer),
+then rerun `restart.sh`.
 
 **If those pass and the new process then fails to start:** `restart.sh`
 succeeds only when the supervisor command exited 0 **and** `/health`
