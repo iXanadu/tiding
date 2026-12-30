@@ -2824,6 +2824,12 @@ async def _run_loop(args) -> None:
             run.explicit_rc = EXIT_IDENTITY_CONFLICT
         return
 
+    # Validated before FIFO attach: an ENXIO orphan can exit here, and the
+    # observer must already know the accepted identity. Later accepted
+    # updates (claim re-resolve, mid-run reseat) still overwrite these.
+    _WATCHED_READER_IDENTITY = reader_identity
+    _WATCHED_PROJECT_DIR = args.project_dir or None
+
     if args.address:
         listen_set = [a.strip() for a in args.address.split(",") if a.strip()]
 

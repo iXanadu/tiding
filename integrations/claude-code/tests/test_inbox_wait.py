@@ -5,12 +5,14 @@ import asyncio
 import inspect
 import itertools
 import json
+import os
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import respx
 
+from engram_mcp import identity
 from engram_mcp import inbox_wait as iw
 from engram_mcp.client import MemoryClient
 from engram_mcp.inbox_wait import (
@@ -3800,3 +3802,63 @@ async def test_cancel_during_release_no_second_cancellederror(
     await asyncio.sleep(0)
     assert closed["n"] == 1
     await helper
+
+
+# --- WATCH-EXIT-EDGES-1 r7 --------------------------------------------------
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_fifo_enxio_orphan_before_claim_farewells_inferred_identity(
+        respx_mock, monkeypatch, tmp_path, capsys):
+    """FIFO ENXIO orphan before claim still farewells the conflict-checked identity.
+
+    A real FIFO with no reader, --claim, inferred review-a@host. The open
+    hits ENXIO, _orphaned is True, discover returns (1234, "original"),
+    process_is_gone is True twice → two probes, one review-a farewell, rc 0.
+    """
+    fifo = str(tmp_path / "seat.fifo")
+    os.mkfifo(fifo, 0o600)
+    probes = []
+    farewells = []
+
+    def gone(pid, start):
+        probes.append((pid, start))
+        return True
+
+    async def capture(_client, ident, _project_dir):
+        farewells.append(ident)
+
+    monkeypatch.setattr(iw, "_WATCHED", iw._WATCHED_UNSET)
+    monkeypatch.setattr(iw, "_WATCHED_READER_IDENTITY", None)
+    monkeypatch.setattr(iw, "_WATCHED_PROJECT_DIR", None)
+    monkeypatch.setattr(iw, "_FIFO_PATH", None)
+    monkeypatch.setattr(iw, "_FIFO_FILE", None)
+    monkeypatch.setattr(iw, "_FIFO_FD", None)
+    monkeypatch.setattr(identity, "_IDENTITY_ANCHOR", identity._IDENTITY_ANCHOR)
+    monkeypatch.setattr(iw, "_MIRROR_TO_STDOUT", False)
+    monkeypatch.setattr(iw, "compute_identity",
+                        lambda d: ("review-a@host", ["review-a"]))
+    monkeypatch.setattr(iw, "_identity_conflict", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "discover_session_process",
+                        lambda: (1234, "original"))
+    monkeypatch.setattr(iw, "process_is_gone", gone)
+    monkeypatch.setattr(iw, "FAREWELL_ON_SIGNAL_WINDOW", 0.05)
+    monkeypatch.setattr(iw, "FAREWELL_ON_SIGNAL_POLL", 0.0)
+    monkeypatch.setattr(iw, "_farewell", capture)
+    monkeypatch.setattr(iw, "_orphaned", lambda: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_ensure_probe_publisher", lambda: None)
+    monkeypatch.setattr(iw, "_warn_plaintext_url", lambda *a, **k: None)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda *_a, **_k: None)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    rc = await _run(_Args(
+        fifo=fifo, claim=True, follow=True, address="", identity="",
+        project_dir=str(tmp_path), include_existing=False, timeout=5.0,
+        poll_interval=45.0,
+    ))
+    assert rc == 0
+    assert probes == [(1234, "original"), (1234, "original")]
+    assert farewells == ["review-a@host"]
+    err = capsys.readouterr().err
+    assert "the watched session exited too" in err
+    assert "session still alive" not in err
