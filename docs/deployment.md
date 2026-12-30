@@ -91,7 +91,8 @@ serves):
 
    Run `python -m server.db` from the serving clone's directory, or export
    that clone's `ENGRAM_DB_HOST`, `ENGRAM_DB_PORT`, `ENGRAM_DB_USER`,
-   `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. The CLI reads `.env` from
+   `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. Process env `TIDING_DB_*`
+   overrides `ENGRAM_DB_*` (`server/config.py`). The CLI reads `.env` from
    its working directory. Do not print the values.
 
    From the **new** tree, before `restart.sh`, when preflight reports
@@ -99,18 +100,23 @@ serves):
 
    `python -m server.db --migrate`
 
-   Classification reuses preflight's connect and timeout path. `--migrate`
-   applies **only** needed statements that fully match a closed additive
-   grammar, all in **one** transaction: `CREATE TABLE IF NOT EXISTS … ( … )`
-   (no `AS`/`LIKE`/`INHERITS`/`PARTITION`), `CREATE [UNIQUE] INDEX IF NOT
-   EXISTS` that appears verbatim in `SCHEMA_SQL` or `MIGRATE_SQL` (not
-   `CONCURRENTLY`), `CREATE EXTENSION IF NOT EXISTS`, and
+   Classification reuses preflight's connect and timeout path. Apply uses
+   `lock_timeout` and `statement_timeout` of 2s (`STARTUP_DDL_LOCK_TIMEOUT`).
+   A large index build needs a reviewed maintenance step, not `--migrate`.
+
+   `--migrate` applies **only** needed statements that are either in the
+   `MIGRATE_APPROVED` opt-in registry or match a closed additive grammar,
+   all in **one** transaction with `search_path = public`: simple
+   `CREATE TABLE IF NOT EXISTS` (no serial, function defaults, CHECK, or
+   FK), `CREATE EXTENSION IF NOT EXISTS` for `vector` and `pg_trgm` only,
    `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with a listed type and optional
    `DEFAULT` of a non-null literal (`NOT NULL` only together with that
-   default). One statement per item: a leftover `;` refuses the run.
+   default), and indexes listed as named constants in `MIGRATE_APPROVED`.
+   Membership in `SCHEMA_SQL`/`MIGRATE_SQL` never approves a statement.
+   One statement per item: a leftover `;` refuses the run.
    Anything else that is `needed` (DO blocks, `LOCK`, `DROP`, other
    `ALTER`, `CREATE OR REPLACE FUNCTION`/`TRIGGER`, `UPDATE`, `INSERT`,
-   `serial`, function-call defaults) prints
+   `serial`, function-call defaults, unapproved indexes) prints
    `refused <stmt>: needs startup or a reviewed manual step`, applies
    nothing, and exits 3. `--dry-run` prints the same plan, including
    refusals, and applies nothing; it exits 1 when allowed statements are
@@ -119,14 +125,17 @@ serves):
    After apply, still inside that transaction, `--migrate` re-runs the
    shared classifier. If any statement is still `needed`, it rolls back
    and exits 1, naming the statement. A rollback means nothing from this
-   run is kept.
+   run is kept. Success is printed only after COMMIT returns. If the
+   COMMIT response is lost, it prints
+   `outcome unknown: re-run --preflight before retrying`.
 
-   Exit codes: **0** applied (or nothing needed) and preflight is now
-   current; **1** apply error, timeout, verify failure, or dry-run with
-   pending allowed DDL (the transaction rolled back; catalog unchanged);
-   **3** at least one needed statement is refused (nothing applied). On a
-   non-zero exit: do not restart; fix or get a reviewed manual step;
-   re-run preflight.
+   Exit codes: **0** means no needed DDL at verification (applied, or
+   nothing needed) — not proof of index validity; **1** apply error,
+   timeout, verify failure, unknown commit, or dry-run with pending
+   allowed DDL (rollback means catalog unchanged unless commit is
+   unknown); **3** at least one needed statement is refused (nothing
+   applied). On a non-zero exit: do not restart; fix or get a reviewed
+   manual step; re-run preflight.
 
    The principals read that decides whether the default-key copy still
    has work is **bounded** (`lock_timeout` 2s) and fails closed

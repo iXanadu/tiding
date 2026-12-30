@@ -18,6 +18,9 @@ from server import main
 from server.config import settings
 from server.db import (
     EXPECTED_TRIGGERDEF,
+    IDX_AUDIT_LOG_SESSION_MINT,
+    IDX_PRINCIPAL_KEYS_ACTIVE_NAME,
+    MIGRATE_APPROVED,
     MIGRATE_SQL,
     STARTUP_DDL_LOCK_TIMEOUT,
     pin_catalog_render,
@@ -1197,6 +1200,7 @@ async def test_migrate_dry_run_changes_nothing(db_test_target, monkeypatch):
 
 def test_migrate_stmt_allowed_by_shape_not_first_keyword():
     assert migrate_stmt_allowed("CREATE TABLE IF NOT EXISTS scratch (id integer)")
+    assert not migrate_stmt_allowed("CREATE TABLE IF NOT EXISTS scratch (id int)")
     assert not migrate_stmt_allowed(
         "CREATE TABLE IF NOT EXISTS scratch AS SELECT 1 AS id"
     )
@@ -1206,19 +1210,13 @@ def test_migrate_stmt_allowed_by_shape_not_first_keyword():
     assert not migrate_stmt_allowed(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_x ON t (a) WHERE a IS NOT NULL"
     )
-    packaged_indexes = [
-        stmt for stmt in (
-            split_sql_statements(SCHEMA_SQL) + split_sql_statements(MIGRATE_SQL)
-        )
-        if re.match(
-            r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b",
-            stmt.strip(), re.I,
-        )
-    ]
-    assert packaged_indexes
-    for stmt in packaged_indexes:
-        assert migrate_stmt_allowed(stmt), stmt
+    assert migrate_stmt_allowed(IDX_PRINCIPAL_KEYS_ACTIVE_NAME)
+    assert IDX_PRINCIPAL_KEYS_ACTIVE_NAME in MIGRATE_APPROVED
+    assert not migrate_stmt_allowed(IDX_AUDIT_LOG_SESSION_MINT)
+    assert IDX_AUDIT_LOG_SESSION_MINT not in MIGRATE_APPROVED
     assert migrate_stmt_allowed("CREATE EXTENSION IF NOT EXISTS vector")
+    assert migrate_stmt_allowed("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    assert not migrate_stmt_allowed("CREATE EXTENSION IF NOT EXISTS citext")
     assert migrate_stmt_allowed(
         "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS machine TEXT"
     )
@@ -1556,12 +1554,36 @@ async def test_migrate_applies_not_null_default_false(
         try:
             saved = await _init_scratch(db_test_target, monkeypatch, name)
             await conn.execute(
-                "ALTER TABLE request_log DROP COLUMN IF EXISTS via_public"
+                "ALTER TABLE principals DROP COLUMN IF EXISTS assign_roles"
             )
-            assert "via_public" not in await _request_log_cols(conn)
+            has_col = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'principals'
+                      AND a.attname = 'assign_roles' AND a.attnum > 0
+                      AND NOT a.attisdropped
+                )
+                """
+            )
+            assert not has_col
             proc = _run_db_cli(["--migrate"], db_test_target, name)
             assert proc.returncode == 0, proc.stdout + proc.stderr
-            assert "via_public" in await _request_log_cols(conn)
+            has_col = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'principals'
+                      AND a.attname = 'assign_roles' AND a.attnum > 0
+                      AND NOT a.attisdropped
+                )
+                """
+            )
+            assert has_col
             check = _run_db_cli(["--preflight"], db_test_target, name)
             assert check.returncode == 0, check.stdout + check.stderr
         finally:
@@ -1579,18 +1601,88 @@ async def test_migrate_index_name_collision_rolls_back_column(
         try:
             saved = await _init_scratch(db_test_target, monkeypatch, name)
             await conn.execute(
-                "ALTER TABLE request_log DROP COLUMN IF EXISTS machine"
+                "ALTER TABLE principals DROP COLUMN IF EXISTS assign_roles"
             )
+            await conn.execute("DROP INDEX IF EXISTS idx_principals_type")
             await conn.execute(
-                "CREATE TABLE idx_request_log_machine (id integer)"
+                "CREATE TABLE idx_principals_type (id integer)"
             )
             fp = await _fingerprint(conn)
             proc = _run_db_cli(["--migrate"], db_test_target, name)
             assert proc.returncode == 1, proc.stdout + proc.stderr
             assert "still needed after apply" in proc.stdout
-            assert "idx_request_log_machine" in proc.stdout
+            assert "idx_principals_type" in proc.stdout
             assert await _fingerprint(conn) == fp
-            assert "machine" not in await _request_log_cols(conn)
+            has_col = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'principals'
+                      AND a.attname = 'assign_roles' AND a.attnum > 0
+                      AND NOT a.attisdropped
+                )
+                """
+            )
+            assert not has_col
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_refuses_unapproved_index_in_startup_source(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            await conn.execute("DROP INDEX IF EXISTS idx_audit_log_session_mint")
+            fp = await _fingerprint(conn)
+            assert IDX_AUDIT_LOG_SESSION_MINT in MIGRATE_SQL
+            assert IDX_AUDIT_LOG_SESSION_MINT not in MIGRATE_APPROVED
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode == 3, proc.stdout + proc.stderr
+            assert "refused " in proc.stdout
+            assert "idx_audit_log_session_mint" in proc.stdout
+            assert await _fingerprint(conn) == fp
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_namespace_default_legacy_rolls_back(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            await conn.execute(
+                "ALTER TABLE memories ALTER COLUMN namespace SET DEFAULT 'legacy'"
+            )
+            fp = await _fingerprint(conn)
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode in (1, 3), proc.stdout + proc.stderr
+            assert await _fingerprint(conn) == fp
+            default = await conn.fetchval(
+                """
+                SELECT pg_get_expr(ad.adbin, ad.adrelid)
+                FROM pg_attrdef ad
+                JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'memories'
+                  AND a.attname = 'namespace'
+                """
+            )
+            assert default is not None
+            assert "legacy" in default
         finally:
             if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()
