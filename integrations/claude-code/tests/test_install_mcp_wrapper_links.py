@@ -197,7 +197,10 @@ def _done_text(result: subprocess.CompletedProcess[str]) -> str:
 
 def _claimed_line(done: str) -> str:
     stable_lines = [
-        line for line in done.splitlines() if line.startswith("Stable commands:")
+        line
+        for line in done.splitlines()
+        if line.startswith("Stable commands:")
+        or line.startswith("Stable commands linked to this venv:")
     ]
     assert len(stable_lines) == 1, done
     return stable_lines[0]
@@ -406,6 +409,77 @@ def test_summary_ignores_preexisting_link_pointing_elsewhere(tmp_path):
         assert dest not in claimed
         assert PICKUP_LINE not in done
         assert f"Stable link points elsewhere: {dest}" in done
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_upgrade_previous_venv_summary_names_this_venv_none(tmp_path):
+    """Routine upgrade: links run the previous venv; summary does not say none on disk."""
+    prev_bin = tmp_path / "prev-venv" / "bin"
+    prev_bin.mkdir(parents=True)
+    h = _harness(tmp_path)
+    for cmd in CMDS:
+        marker = tmp_path / f"ran-{cmd}"
+        _write_exec(
+            prev_bin / cmd,
+            "#!/bin/sh\n"
+            f"touch {shlex.quote(str(marker))}\n"
+            "exit 0\n",
+        )
+        (h["stable"] / cmd).symlink_to(prev_bin / cmd)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert "Stable commands: (none on disk)" not in done
+        assert "Stable commands linked to this venv: none" in done
+        for cmd in CMDS:
+            dest = h["stable"] / cmd
+            target = os.path.realpath(dest)
+            assert target == str((prev_bin / cmd).resolve())
+            assert f"Stable link points elsewhere: {dest} -> {target}" in done
+            ran = subprocess.run(
+                [str(dest)],
+                capture_output=True,
+                text=True,
+            )
+            assert ran.returncode == 0, ran.stderr
+            assert (tmp_path / f"ran-{cmd}").exists()
+        _assert_sudo_never_prompts(h["sudo_log"])
+        assert PICKUP_LINE not in done
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_missing_venv_script_previous_install_points_at_realpath(tmp_path):
+    """Link still runs a previous install; do not call that path uninstalled."""
+    prev_bin = tmp_path / "prev-venv" / "bin"
+    prev_bin.mkdir(parents=True)
+    h = _harness(tmp_path)
+    marker = tmp_path / "ran-engram-mcp"
+    _write_exec(
+        prev_bin / "engram-mcp",
+        "#!/bin/sh\n"
+        f"touch {shlex.quote(str(marker))}\n"
+        "exit 0\n",
+    )
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(prev_bin / "engram-mcp")
+    (h["venv_bin"] / "engram-mcp").unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        target = os.path.realpath(dest)
+        assert target == str((prev_bin / "engram-mcp").resolve())
+        assert f"{dest} points at {target} (a different install)" in done
+        assert f"{dest} points at {target}, which isn't installed" not in done
+        assert "engram-mcp isn't installed in the venv" in done
+        ran = subprocess.run([str(dest)], capture_output=True, text=True)
+        assert ran.returncode == 0, ran.stderr
+        assert marker.exists()
+        _assert_sudo_never_prompts(h["sudo_log"])
+        assert PICKUP_LINE not in done
     finally:
         h["stable"].chmod(0o755)
 

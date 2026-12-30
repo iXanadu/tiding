@@ -611,6 +611,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 
 ## Blocking-ish — ops gaps that cost live sessions today
 
+- **WRAPPER-LINKS-EDGE-1** *(DEGRADING; do not fix with WRAPPER-LINKS-CLAIM-1)*
+  Rarer stable-link cases left unfixed: GNU `ln` tries two flags while a
+  test counts one probe; an unsearchable stable-bin directory is reported
+  as three child blockers; non-strict realpath can collapse a
+  missing-directory `../file` path. `stable_links.py`.
+  · Status: OPEN · Root: installer closing summary edges · Found: WRAPPER-LINKS-CLAIM-1 r7
+
 - **SEAT-AUTHZ-MODES-1** Seat-route authorization is only safe in
   `inbox_authz_mode=enforce`; `report` and `off` still let one principal act
   on another's seat. Production runs enforce. Fix: make seat authorization

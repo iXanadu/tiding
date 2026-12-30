@@ -317,9 +317,9 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
             if not os.path.exists(target):
                 print(f"{dest} is dangling")
             elif not src_ok:
-                print(f"{dest} points at {target}, which isn't installed")
+                print(f"{dest} points at {target} (a different install)")
             else:
-                elsewhere.append(dest)
+                elsewhere.append((dest, target))
         if not src_ok:
             print(f"{cmd} isn't installed in the venv")
         else:
@@ -350,7 +350,7 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
     if linked:
         print("Stable commands: " + " ".join(linked))
     else:
-        print("Stable commands: (none on disk)")
+        print("Stable commands linked to this venv: none")
 
     expected = [
         os.path.join(stable_bin_dir, cmd)
@@ -368,8 +368,8 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
         print(PICKUP_LINE)
         print(PICKUP_NOTE)
     else:
-        for dest in elsewhere:
-            print(f"Stable link points elsewhere: {dest}")
+        for dest, target in elsewhere:
+            print(f"Stable link points elsewhere: {dest} -> {target}")
     return 0
 
 
