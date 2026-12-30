@@ -345,6 +345,57 @@
       ],
       "predicate": "expires_at IS NOT NULL",
       "reloptions": []
+    },
+    {
+      "name": "idx_memories_ns_scope_uid_delivery_xid",
+      "create": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid_delivery_xid ON memories (namespace, scope, user_id, delivery_xid, id)",
+      "amname": "btree",
+      "indisunique": false,
+      "table": "memories",
+      "keys": [
+        {
+          "expr": "namespace",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "scope",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "user_id",
+          "opclass": "text_ops",
+          "collation": "default",
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": "pg_catalog"
+        },
+        {
+          "expr": "delivery_xid",
+          "opclass": "xid8_ops",
+          "collation": null,
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": null
+        },
+        {
+          "expr": "id",
+          "opclass": "int8_ops",
+          "collation": null,
+          "indoption": 0,
+          "opclass_schema": "pg_catalog",
+          "collation_schema": null
+        }
+      ],
+      "predicate": null,
+      "reloptions": []
     }
   ]
 }

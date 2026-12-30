@@ -679,7 +679,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   · Status: OPEN · Root: encoder change leaves old long vectors · Found: SLOW-WRITE-DUMP-1 design
 
 
-- **WATCH-CUT-DELIVERY-1**: server half built; bridge half (send watch_since, freeze since through cuts, use the arm timestamp, opt into X-Wait-Stream, drop env-proxy detection, adjust the unclaimed cap) is phase 2
+- **WATCH-CUT-DELIVERY-1**: server half built (delivery_xid snapshot cursors, v1 opt-in); bridge half (use delivery_version=1 tokens, arm-only first wait, drain *_more, independent mail/wake positions) is phase 2. Boundary: exact-once holds for retained rows; wakes still expire at 300 s.
   · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
 - WATCH-SLEEP-EDGES-1: two watcher waits can exceed a short deadline: the orphan observation window (about 8 s) and the client's 0.5 s retry sleep; also an in-flight beat or presence RPC can carry a held wait past the deadline by its own duration, and a FIFO write to a full, undrained pipe blocks. · Status: OPEN · Root: inbox_wait orphan watch / client retry · Found: WATCH-EXIT-EDGES-1 review
 - WATCH-CADENCE-EDGES-1: at a deadline boundary G1's pair plus the G4 final poll can make four fallback polls in one 4 s window, and a legacy 404/405 whose list fails is paced as degraded; both predate the watcher restructure; and an identity change at the deadline takes the claim branch and skips the G4 final poll. · Status: OPEN · Root: inbox_wait fallback pacing · Found: WATCH-EXIT-EDGES-1 review

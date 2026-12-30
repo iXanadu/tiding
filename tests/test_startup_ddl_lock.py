@@ -271,6 +271,23 @@ async def test_fresh_db_matches_e24d162_catalog(db_test_target, monkeypatch):
         await legacy.execute(
             "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN"
         )
+        await legacy.execute(
+            "ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid xid8 NOT NULL DEFAULT '0'"
+        )
+        await legacy.execute("""
+CREATE OR REPLACE FUNCTION assign_delivery_xid() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.delivery_xid := pg_current_xact_id();
+    RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER assign_delivery_xid
+BEFORE INSERT ON memories
+FOR EACH ROW WHEN (NEW.scope IN ('inbox', 'wake'))
+EXECUTE FUNCTION assign_delivery_xid();
+REVOKE EXECUTE ON FUNCTION assign_delivery_xid() FROM PUBLIC;
+""")
         expected = await _fingerprint(legacy)
         async with _scratch(db_test_target) as (name, _conn):
             saved = db_mod.pool

@@ -360,6 +360,7 @@ CREATE TABLE IF NOT EXISTS memories (
     metadata        JSONB,
     owner           TEXT,
     custodian       TEXT,
+    delivery_xid    xid8 NOT NULL DEFAULT '0',
     UNIQUE NULLS NOT DISTINCT (namespace, key, scope, user_id, project)
 );
 
@@ -900,6 +901,23 @@ CREATE OR REPLACE TRIGGER preserve_sender_binding
     BEFORE UPDATE OF metadata ON memories FOR EACH ROW
     WHEN (OLD.metadata->>'from_child_key_id' IS NOT NULL)
     EXECUTE FUNCTION preserve_sender_binding();
+
+-- WATCH-CUT-DELIVERY-1: immutable insert XID for inbox/wake snapshot paging.
+-- Literal 0 is pre-trigger history (including upgrade-gap rows); the trigger
+-- does not rewrite existing rows. Metadata UPDATEs leave delivery_xid alone.
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid xid8 NOT NULL DEFAULT '0';
+CREATE OR REPLACE FUNCTION assign_delivery_xid() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.delivery_xid := pg_current_xact_id();
+    RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER assign_delivery_xid
+BEFORE INSERT ON memories
+FOR EACH ROW WHEN (NEW.scope IN ('inbox', 'wake'))
+EXECUTE FUNCTION assign_delivery_xid();
+REVOKE EXECUTE ON FUNCTION assign_delivery_xid() FROM PUBLIC;
 
 LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE;
 DO $$
@@ -1604,6 +1622,11 @@ EXPECTED_TRIGGERDEF = {
         "CREATE TRIGGER preserve_sender_binding BEFORE UPDATE OF metadata ON "
         "memories FOR EACH ROW WHEN ((old.metadata ->> 'from_child_key_id'::text) "
         "IS NOT NULL) EXECUTE FUNCTION preserve_sender_binding()"
+    ),
+    ("assign_delivery_xid", "memories"): (
+        "CREATE TRIGGER assign_delivery_xid BEFORE INSERT ON memories FOR EACH "
+        "ROW WHEN (new.scope = ANY (ARRAY['inbox'::text, 'wake'::text])) "
+        "EXECUTE FUNCTION assign_delivery_xid()"
     ),
 }
 

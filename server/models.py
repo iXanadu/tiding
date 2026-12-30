@@ -996,6 +996,8 @@ class InboxListRequest(BaseModel):
     # given, /inbox uses the forward window and returns mail_cursor. Absent,
     # the listing is unchanged. Additive; old bridges omit it.
     watch_since: datetime | None = None
+    delivery_version: int | None = Field(default=None, ge=1, le=1)
+    mail_after: str | None = Field(default=None, max_length=4096)
 
     @field_validator("watch_since")
     @classmethod
@@ -1012,6 +1014,10 @@ class InboxListResponse(BaseModel):
     refusal_code: str | None = None
     # Present only for a watch_since forward-window listing.
     mail_cursor: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    delivery_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    mail_next: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    mail_more: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    delivery_arm: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 # --- Per-sender unread summary (session-card badge) -----------------------
@@ -1055,6 +1061,10 @@ class _WaitRequest(BaseModel):
     timeout_seconds: float = 30.0   # capped server-side
     since: datetime | None = None   # only mail newer than this; default = request arrival
     include_fyi: bool = False       # fyi is informational: excluded from wakes by default
+    delivery_version: int | None = Field(default=None, ge=1, le=1)
+    mail_after: str | None = Field(default=None, max_length=4096)
+    wake_after: str | None = Field(default=None, max_length=4096)
+    delivery_arm: str | None = Field(default=None, max_length=4096)
 
     @field_validator("since")
     @classmethod
@@ -1109,6 +1119,12 @@ class InboxWaitResponse(BaseModel):
     # First hold: server clock captured BEFORE the seed listing, for the
     # bridge to use instead of local now. Absent when the client passed since.
     arm: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    delivery_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    mail_next: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    wake_next: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    mail_more: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    wake_more: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    delivery_arm: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WakeEvent(SenderBinding):

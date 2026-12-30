@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 
 import pytest
 
+from server.services.memory_service import INBOX_NAMESPACE
+
 ADDR = "commitorder-seat"
 
 
@@ -148,3 +150,119 @@ async def test_watermark_ignores_a_transaction_left_open_too_long(db_pool):
     finally:
         await tx.rollback()
         await db_pool.release(conn)
+
+
+@pytest.mark.asyncio
+async def test_v1_long_open_writer_does_not_skip_later_commit(client, db_pool):
+    """DEFAULT now() insert before arm, open >30s; later writer drains; recover once."""
+    import asyncpg
+    from server.config import settings
+
+    addr = "v1-long-open"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM memories WHERE scope IN ('inbox','wake') AND user_id = $1", addr)
+    slow = await asyncpg.connect(
+        host=settings.db_host, port=settings.db_port,
+        user=settings.db_user, database=settings.db_name,
+        password=settings.db_password or None,
+    )
+    try:
+        await slow.execute("BEGIN")
+        await slow.execute(
+            """INSERT INTO memories (key, value, scope, user_id, namespace, metadata)
+               VALUES ('inbox/v1-slow', 'slow', 'inbox', $2, $1,
+                       '{"from":"peer@elsewhere","intent":"action","status":"open"}'::jsonb)""",
+            INBOX_NAMESPACE, addr,
+        )
+        arm = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+        })
+        assert arm.status_code == 200, arm.text
+        tokens = arm.json()
+        await asyncio.sleep(31)
+        fast = await client.post("/memory/send", json={
+            "to": addr, "body": "fast", "from_": "peer@elsewhere", "intent": "action"})
+        assert fast.status_code == 200, fast.text
+        first = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+            "mail_after": tokens["mail_next"], "wake_after": tokens["wake_next"],
+            "delivery_arm": tokens["delivery_arm"],
+        })
+        bodies = [m["body"] for m in first.json()["messages"]]
+        assert bodies == ["fast"]
+        assert "slow" not in bodies
+        await slow.execute("COMMIT")
+        second = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+            "mail_after": first.json()["mail_next"],
+            "wake_after": first.json()["wake_next"],
+            "delivery_arm": tokens["delivery_arm"],
+        })
+        got = bodies + [m["body"] for m in second.json()["messages"]]
+        assert got == ["fast", "slow"]
+        empty = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+            "mail_after": second.json()["mail_next"],
+            "wake_after": second.json()["wake_next"],
+        })
+        assert empty.json()["messages"] == []
+    finally:
+        if not slow.is_closed():
+            await slow.close()
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM memories WHERE scope IN ('inbox','wake') AND user_id = $1", addr)
+
+
+@pytest.mark.asyncio
+async def test_v1_begin_before_arm_insert_after_then_commit(client, db_pool):
+    import asyncpg
+    from server.config import settings
+
+    addr = "v1-begin-before"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM memories WHERE scope IN ('inbox','wake') AND user_id = $1", addr)
+    writer = await asyncpg.connect(
+        host=settings.db_host, port=settings.db_port,
+        user=settings.db_user, database=settings.db_name,
+        password=settings.db_password or None,
+    )
+    try:
+        await writer.execute("BEGIN")
+        arm = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+        })
+        tokens = arm.json()
+        await writer.execute(
+            """INSERT INTO memories (key, value, scope, user_id, namespace, metadata)
+               VALUES ('inbox/v1-after', 'late-insert', 'inbox', $2, $1,
+                       '{"from":"peer@elsewhere","intent":"action","status":"open"}'::jsonb)""",
+            INBOX_NAMESPACE, addr,
+        )
+        before = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+            "mail_after": tokens["mail_next"], "wake_after": tokens["wake_next"],
+        })
+        assert [m["body"] for m in before.json()["messages"]] == []
+        await writer.execute("COMMIT")
+        after = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": "reader@m",
+            "timeout_seconds": 0, "delivery_version": 1,
+            "mail_after": before.json()["mail_next"],
+            "wake_after": before.json()["wake_next"],
+        })
+        assert [m["body"] for m in after.json()["messages"]] == ["late-insert"]
+    finally:
+        if not writer.is_closed():
+            await writer.close()
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM memories WHERE scope IN ('inbox','wake') AND user_id = $1", addr)

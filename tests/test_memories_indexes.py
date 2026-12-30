@@ -679,3 +679,63 @@ assert 'idx_memories_embedding_hnsw' in dict(d.memories_index_ddl())
         env=env, cwd=str(tmp_path), timeout=30, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.asyncio
+async def test_delivery_xid_page_uses_index_at_100k(db_test_target):
+    from server.services.memory_service import INBOX_NAMESPACE, _delivery_page_sql
+
+    async with _scratch(db_test_target) as (_name, conn):
+        await conn.execute(SCHEMA_SQL)
+        await conn.execute(_render_migrate_sql())
+        await apply_memories_indexes(conn)
+        await conn.execute("ALTER TABLE memories DISABLE TRIGGER assign_delivery_xid")
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, search_text, delivery_xid)
+            SELECT $1, 'inbox/x' || g, 'b', 'inbox',
+                   CASE WHEN g % 2 = 0 THEN 'addr-a' ELSE 'addr-b' END,
+                   '', ((1000 + g)::text::xid8)
+            FROM generate_series(1, 100000) g
+            """,
+            INBOX_NAMESPACE,
+        )
+        await conn.execute("ALTER TABLE memories ENABLE TRIGGER assign_delivery_xid")
+        await conn.execute("ANALYZE memories")
+        match = """
+                    FROM memories
+                    WHERE namespace = $1
+                      AND scope = $2
+                      AND user_id = addr
+                      AND COALESCE((metadata->>'archived')::bool, false) = false"""
+        sql = _delivery_page_sql(
+            match, n1="$4", sh="$5", th="$6", tp="$7", holes="$8",
+            seek="AND (delivery_xid, id) > ($9::text::xid8, $10::bigint)",
+        )
+        args = (
+            INBOX_NAMESPACE, "inbox", ["addr-a", "addr-b"], 51,
+            "1000", "50000", ["1200"], ["1100", "1300"], "2000", 0,
+        )
+        hole_sql = """
+            SELECT id FROM memories
+            WHERE namespace = $1 AND scope = $2 AND user_id = $3
+              AND delivery_xid = $4::text::xid8
+            ORDER BY delivery_xid, id LIMIT 51
+        """
+
+        async def explain(query, query_args, *, generic: bool):
+            if generic:
+                await conn.execute("SET plan_cache_mode = force_generic_plan")
+            else:
+                await conn.execute("SET plan_cache_mode = auto")
+            rows = await conn.fetch("EXPLAIN (ANALYZE, BUFFERS) " + query, *query_args)
+            return "\n".join(r[0] for r in rows)
+
+        for generic in (False, True):
+            plan = await explain(sql, args, generic=generic)
+            assert "Index Scan" in plan or "Index Only Scan" in plan, plan
+            assert "idx_memories_ns_scope_uid_delivery_xid" in plan, plan
+            hole = await explain(
+                hole_sql, (INBOX_NAMESPACE, "inbox", "addr-a", "1100"), generic=generic,
+            )
+            assert "idx_memories_ns_scope_uid_delivery_xid" in hole, hole
