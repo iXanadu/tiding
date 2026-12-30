@@ -290,7 +290,8 @@ Reserve the entire `release-smoke-` prefix for the smoke check. Keep real princi
 seats, projects, roles, and aliases out of it. **Never bind a
 `release-smoke-*` address through `/admin/signal`.** Signal bindings are
 admin-only to inspect. The check verifies the address information exposed by
-the non-admin API before each send.
+the non-admin API before each send. It stops if it sees another run's smoke
+addresses or a collision involving its own project, seat, or credential addresses.
 
 Provide the tokens in a regular file outside the checkout with permissions
 `0600`, using the JSON

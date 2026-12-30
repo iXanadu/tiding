@@ -79,6 +79,7 @@ class Smoke:
                         "session_nonce": uuid4().hex}
         self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
         self.memory = {"namespace": namespace, "scope": "user", "key": self.project}
+        self.credential_names = set()
         self.sha = None
         self.claim_attempted = False
         self.claimed = False
@@ -115,12 +116,21 @@ class Smoke:
         writer, sender = principals
         require(writer["id"] != sender["id"], "identities_must_differ")
         require(self.namespace in writer["write_namespaces"], "missing_namespace_write")
+        self.credential_names = {writer["name"], sender["name"]}
         self.memory["user_id"] = writer["name"]
 
-    async def check_addresses(self, *, claimed):
+    def guard_address(self, address):
         require(re.fullmatch(PREFIX + r"[0-9a-f]{32}", self.project)
-                and self.seat == f"{self.project}-smoke-2", "address_outside_reserved_space")
-        targets = {self.project, f"{self.project}-smoke", self.seat}
+                and address in (self.project, f"{self.project}-smoke-2"),
+                "address_outside_reserved_space")
+
+    async def check_addresses(self, *, claimed):
+        targets = {self.project, self.seat} | self.credential_names
+
+        def reserved(address):
+            base = (address or "").split("@", 1)[0].lower()
+            return base.startswith(PREFIX)
+
         for target in sorted(targets):
             project = await call(self.writer, f"/memory/project/{target}")
             require(project["canonical"] == target and not project["old_names"],
@@ -129,21 +139,31 @@ class Smoke:
             require(role is None, "role_collision")
             watch = await call(self.writer, f"/session/watch/status?seat={target}")
             require(watch["seat"] == target and watch["state"] == "uncovered"
-                    and not watch.get("last_beat"), "watch_collision")
+                    and not watch.get("last_beat") and not watch.get("listen_set"),
+                    "watch_collision")
         projects = await call(self.writer, "/session/projects")
         require(projects["status"] == "ok", "projects_unavailable")
-        require(all(row["project"] not in targets or
+        require(all(not reserved(row["project"]) or
                     (claimed and row["project"] == self.project)
                     for row in projects["projects"]), "project_collision")
         roster = await call(self.writer, "/memory/roster",
                             {"include_done": True, "include_expired": True})
         require(roster["status"] == "ok" and isinstance(roster["directory"], list),
                 "roster_unavailable")
+        watchers = set()
         for row in roster["entries"]:
-            require(row["identity"].split("@", 1)[0] not in targets
-                    and row["project"] not in targets, "presence_collision")
-        for row in roster["directory"] + (roster.get("team") or []):
-            require(row["address"].split("@", 1)[0] not in targets,
+            identity = row["identity"]
+            require(not reserved(identity) and not reserved(row["project"]), "presence_collision")
+            if (row.get("watch") or {}).get("state") in ("claimed", "expired"):
+                watchers.add(identity)
+        for row in roster["directory"]:
+            if (row["kind"] == "mailbox" and row["address"] == row["holder"]
+                    and row["address"] in self.credential_names):
+                continue
+            require(not reserved(row["address"]) and not reserved(row["holder"]),
+                    "directory_collision")
+        for row in roster.get("team") or []:
+            require(not reserved(row["address"]) and not reserved(row["holder"]),
                     "directory_collision")
         seats = await call(self.writer, "/session/seats", {})
         # The credential restriction masks session keys while retaining seat addresses.
@@ -152,12 +172,19 @@ class Smoke:
                 "seats_unavailable")
         own = 0
         for row in seats["seats"]:
-            if row["seat"].split("@", 1)[0] not in targets and row["project"] not in targets:
+            if not reserved(row["seat"]) and not reserved(row["project"]):
+                if row.get("watcher_last_seen"):
+                    watchers.add(row["seat"])
                 continue
             require(claimed and row["seat"] == self.seat and row["project"] == self.project
                     and row["session_key"] == self.session["session_key"], "seat_collision")
             own += 1
         require(own == int(claimed), "seat_not_verified")
+        for identity in sorted(watchers):
+            path = "/session/watch/status?" + str(httpx.QueryParams(seat=identity))
+            watch = await call(self.writer, path)
+            require(not any(reserved(address) for address in watch.get("listen_set") or []),
+                    "watch_collision")
 
     async def store_search(self):
         value = f"Release smoke store and search {self.project}"
@@ -174,11 +201,12 @@ class Smoke:
         return {"results": len(found["results"])}
 
     async def claim(self):
+        payload = {**self.session, "provider": "smoke", "preferred_seat": self.seat}
+        self.guard_address(payload["project"])
+        self.guard_address(payload["preferred_seat"])
         await self.check_addresses(claimed=False)
         self.claim_attempted = True
-        claim = await call(self.writer, "/session/claim", {
-            **self.session, "provider": "smoke", "preferred_seat": self.seat,
-        })
+        claim = await call(self.writer, "/session/claim", payload)
         require(claim["status"] == "ok" and claim["seat"] == self.seat
                 and claim["is_new"] and not claim.get("warning")
                 and not claim.get("reclaimed_from") and not claim.get("refusal_code"),
@@ -188,6 +216,8 @@ class Smoke:
 
     def hold(self, seconds):
         payload = {**self.reader, "timeout_seconds": seconds}
+        for address in [payload["reader_identity"], *payload["listen_set"]]:
+            self.guard_address(address)
         if self.cursor:
             payload["since"] = self.cursor
         return self.writer.stream("POST", "/memory/inbox/wait", json=payload,
@@ -204,8 +234,10 @@ class Smoke:
 
     async def send_wake(self, path):
         require(self.claimed, "seat_claim_required")
-        await self.check_addresses(claimed=True)
         thread = f"{self.project}-{path.lower()}"
+        payload = {"to": self.seat, "body": thread, "thread_id": thread, "intent": "action"}
+        self.guard_address(payload["to"])
+        await self.check_addresses(claimed=True)
         async with asyncio.timeout(WAKE_TIMEOUT + CALL_TIMEOUT):
             async with self.hold(WAKE_TIMEOUT) as response:
                 response.raise_for_status()
@@ -217,9 +249,7 @@ class Smoke:
                 started = monotonic()
                 waiter = asyncio.create_task(receive())
                 try:
-                    sent = await call(self.sender, "/memory/send", {
-                        "to": self.seat, "body": thread, "thread_id": thread, "intent": "action",
-                    })
+                    sent = await call(self.sender, "/memory/send", payload)
                     self.threads[thread] = sent.get("status") == "ok"
                     result, ended = await waiter
                 finally:
@@ -291,7 +321,9 @@ class Smoke:
                         "status", {"ok", "not_found"})
         return results, errors
 
-    async def run(self, restart):
+    async def run(self, restart, reported=None):
+        if reported is None:
+            reported = set()
         paths = [("P3", self.store_search), ("P4", self.claim),
                  ("P1", lambda: self.send_wake("P1"))]
         if restart:
@@ -315,14 +347,18 @@ class Smoke:
                     emit(path, False, self.sha, started, reason=reason(exc))
                 else:
                     emit(path, True, self.sha, started, **details)
+                reported.add(path)
         finally:
             started = monotonic()
-            results, errors = await self.cleanup()
+            try:
+                results, errors = await self.cleanup()
+            except asyncio.CancelledError:
+                results, errors = {"run_id": self.project}, ["interrupted"]
             emit("cleanup", not errors, self.sha, started, **results, errors=errors)
         return int(not ok or bool(errors))
 
 
-async def run_cli(args):
+async def run_cli(args, reported):
     writer, sender = credentials(args.credentials)
     url = httpx.URL(args.url)
     require(url.scheme == "https" or (url.scheme == "http" and url.host in
@@ -334,7 +370,7 @@ async def run_cli(args):
         httpx.AsyncClient(**options, headers={"Authorization": f"Bearer {writer}"}) as writer_client,
         httpx.AsyncClient(**options, headers={"Authorization": f"Bearer {sender}"}) as sender_client,
     ):
-        return await Smoke(writer_client, sender_client, args.namespace).run(args.across_restart)
+        return await Smoke(writer_client, sender_client, args.namespace).run(args.across_restart, reported)
 
 
 def main():
@@ -345,13 +381,15 @@ def main():
     parser.add_argument("--across-restart", action="store_true")
     args = parser.parse_args()
     started = monotonic()
+    reported = set()
     try:
-        code = asyncio.run(run_cli(args))
+        code = asyncio.run(run_cli(args, reported))
     except (Exception, KeyboardInterrupt) as exc:
         code = 1
         paths = ["P3", "P4", "P1"] + (["P8"] if args.across_restart else [])
         for path in paths:
-            emit(path, False, None, started, reason=reason(exc))
+            if path not in reported:
+                emit(path, False, None, started, reason=reason(exc))
     print(json.dumps({"exit_code": code}), flush=True)
     return code
 
