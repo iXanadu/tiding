@@ -314,10 +314,30 @@ def _link_ok(stable: Path, venv_bin: Path, cmd: str) -> bool:
     return link_resolves_to(str(stable / cmd), str(venv_bin / cmd))
 
 
+def _done_section(result: subprocess.CompletedProcess[str]) -> str:
+    assert "=== Done ===" in result.stdout, result.stdout + result.stderr
+    return result.stdout.split("=== Done ===", 1)[1]
+
+
 def _done_text(result: subprocess.CompletedProcess[str]) -> str:
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "=== Done ===" in result.stdout
-    return result.stdout.split("=== Done ===", 1)[1]
+    return _done_section(result)
+
+
+def _repair_then_activate(
+    h: dict[str, Path],
+    stable: Path,
+    result: subprocess.CompletedProcess[str],
+) -> subprocess.CompletedProcess[str]:
+    done = _done_section(result)
+    lines = _ln_lines(done)
+    assert lines, done
+    _write_working_sudo(h["path_bin"], h["sudo_log"])
+    for line in lines:
+        _execute_repair(line, h["path_bin"])
+    rerun = _run(h, stable)
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    return rerun
 
 
 def _claimed_line(done: str) -> str:
@@ -412,7 +432,7 @@ def _assert_summary_matches_disk(
     stable: Path,
     venv_bin: Path,
 ) -> None:
-    done = _done_text(result)
+    done = _done_section(result)
     claimed = _claimed_line(done)
     dir_exists = os.path.isdir(stable)
     writable = dir_exists and os.access(stable, os.W_OK)
@@ -1288,3 +1308,508 @@ def test_helper_returns_zero_even_for_blockers(tmp_path):
     assert rc == 0
     assert dest.read_text() == "blocker\n"
     assert not dest.is_symlink()
+
+
+def _assert_no_repair_for(done: str, dest: Path) -> None:
+    target = str(dest)
+    for line in _ln_lines(done):
+        assert target not in shlex.split(line), line
+    _assert_no_rm(done)
+
+
+def test_installer_unwritable_empty_suppresses_pickup_and_noninteractive_sudo(tmp_path):
+    """r6 :485 via --activate: refusal, no links, no pickup, sudo -n."""
+    h = _harness(tmp_path)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        for cmd in CMDS:
+            assert not (h["stable"] / cmd).exists()
+        done = _done_section(result)
+        assert PICKUP_LINE not in done
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+        assert h["sudo_log"].read_text().strip() != ""
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_printed_repair_zsh_paste_then_activate_succeeds(tmp_path):
+    """r6 :499 via --activate: paste the printed repair, then --activate succeeds."""
+    h = _harness(tmp_path)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        lines = _ln_lines(done)
+        assert len(lines) == len(CMDS), done
+        for cmd in CMDS:
+            src = str(h["venv_bin"] / cmd)
+            dest = str(h["stable"] / cmd)
+            matching = [line for line in lines if dest in shlex.split(line)]
+            assert len(matching) == 1, done
+            _assert_ln_one_arg_per_path(matching[0], src, dest, sudo=True)
+        rerun = _repair_then_activate(h, h["stable"], result)
+        for cmd in CMDS:
+            assert os.path.samefile(h["stable"] / cmd, h["venv_bin"] / cmd)
+            assert (h["stable"] / cmd).is_symlink()
+        assert PICKUP_LINE in _done_text(rerun)
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_preserves_wrong_target_on_denied_relink(tmp_path):
+    """r6 :517 via --activate: wrong existing target stays; pickup withheld."""
+    h = _harness(tmp_path)
+    wrong = tmp_path / "other-engram-mcp"
+    wrong.write_text("not-the-venv\n")
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(wrong)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert os.path.samefile(dest, wrong)
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+        done = _done_section(result)
+        assert str(dest) not in _claimed_line(done)
+        assert PICKUP_LINE not in done
+        assert f"Stable link points elsewhere: {dest}" in done
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_protected_previous_venv_links_still_launch(tmp_path):
+    """r6 :541 via --activate: protected previous-venv links still run."""
+    prev_bin = tmp_path / "prev-venv" / "bin"
+    prev_bin.mkdir(parents=True)
+    h = _harness(tmp_path)
+    for cmd in CMDS:
+        marker = tmp_path / f"ran-{cmd}"
+        _write_exec(
+            prev_bin / cmd,
+            "#!/bin/sh\n"
+            f"touch {shlex.quote(str(marker))}\n"
+            "exit 0\n",
+        )
+        (h["stable"] / cmd).symlink_to(prev_bin / cmd)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        assert "Stable commands linked to this venv: none" in done
+        assert PICKUP_LINE not in done
+        for cmd in CMDS:
+            dest = h["stable"] / cmd
+            target = os.path.realpath(dest)
+            assert target == str((prev_bin / cmd).resolve())
+            ran = subprocess.run([str(dest)], capture_output=True, text=True)
+            assert ran.returncode == 0, ran.stderr
+            assert (tmp_path / f"ran-{cmd}").exists()
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_protected_link_still_launches_previous_install(tmp_path):
+    """r6 :579 via --activate: a protected previous install still launches."""
+    prev_bin = tmp_path / "prev-venv" / "bin"
+    prev_bin.mkdir(parents=True)
+    h = _harness(tmp_path)
+    marker = tmp_path / "ran-engram-mcp"
+    _write_exec(
+        prev_bin / "engram-mcp",
+        "#!/bin/sh\n"
+        f"touch {shlex.quote(str(marker))}\n"
+        "exit 0\n",
+    )
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(prev_bin / "engram-mcp")
+    (h["venv_bin"] / "engram-mcp").unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        target = os.path.realpath(dest)
+        assert target == str((prev_bin / "engram-mcp").resolve())
+        ran = subprocess.run([str(dest)], capture_output=True, text=True)
+        assert ran.returncode == 0, ran.stderr
+        assert marker.exists()
+        done = _done_section(result)
+        assert PICKUP_LINE not in done
+        assert f"Stable link points elsewhere: {dest} -> {target}" in done or (
+            f"{dest} points at {target} (a different install)" in done
+        )
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_denied_relink_withholds_pickup(tmp_path):
+    """r6 :612 via --activate: pickup suppressed when relink is denied."""
+    h = _harness(tmp_path)
+    wrong = tmp_path / "other-tree"
+    wrong.write_text("#!/bin/sh\nexit 0\n")
+    wrong.chmod(wrong.stat().st_mode | stat.S_IXUSR)
+    (h["stable"] / "engram-mcp").symlink_to(wrong)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        assert PICKUP_LINE not in done
+        assert f"Stable link points elsewhere: {h['stable'] / 'engram-mcp'}" in done
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_dangling_link_not_claimed(tmp_path):
+    """r6 :629 via --activate: a dangling stable link is not claimed."""
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(h["venv_bin"] / "engram-mcp.missing")
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert dest.is_symlink()
+        assert not dest.exists()
+        done = _done_section(result)
+        assert str(dest) not in _claimed_line(done)
+        assert f"{dest} is dangling" in done
+        assert PICKUP_LINE not in done
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_keeps_relative_link_without_sudo(tmp_path):
+    """r6 :654 via --activate: relative spelling stays; no sudo."""
+    h = _harness(tmp_path)
+    for cmd in CMDS:
+        src = h["venv_bin"] / cmd
+        dest = h["stable"] / cmd
+        dest.symlink_to(os.path.relpath(src, start=h["stable"]))
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        dest = h["stable"] / "engram-mcp"
+        assert dest.is_symlink()
+        assert not os.path.isabs(os.readlink(dest))
+        assert os.path.samefile(dest, h["venv_bin"] / "engram-mcp")
+        assert h["sudo_log"].read_text().strip() == ""
+        done = _done_text(result)
+        assert str(dest) in _claimed_line(done)
+        assert PICKUP_LINE in done
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_space_path_quotes_repair_and_zsh_paste(tmp_path):
+    """r6 :678 via --activate: spaces are quoted; zsh paste repairs."""
+    h = _harness(tmp_path)
+    stable = tmp_path / "stable bin"
+    stable.mkdir()
+    stable.chmod(0o555)
+    try:
+        result = _run(h, stable)
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        for cmd in CMDS:
+            src = str(h["venv_bin"] / cmd)
+            dest = str(stable / cmd)
+            matching = [
+                line for line in _ln_lines(done) if dest in shlex.split(line)
+            ]
+            assert len(matching) == 1, done
+            _assert_ln_one_arg_per_path(matching[0], src, dest, sudo=True)
+        rerun = _repair_then_activate(h, stable, result)
+        for cmd in CMDS:
+            assert os.path.samefile(stable / cmd, h["venv_bin"] / cmd)
+        assert PICKUP_LINE in _done_text(rerun)
+    finally:
+        stable.chmod(0o755)
+
+
+def test_installer_metacharacter_path_zsh_paste_repair(tmp_path):
+    """r6 :732 via --activate: metacharacters survive a zsh paste."""
+    h = _harness(tmp_path)
+    stable = tmp_path / "stable bin; $`* リンク"
+    stable.mkdir()
+    stable.chmod(0o555)
+    try:
+        result = _run(h, stable)
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        for cmd in CMDS:
+            src = str(h["venv_bin"] / cmd)
+            dest = str(stable / cmd)
+            matching = [
+                line for line in _ln_lines(done) if dest in shlex.split(line)
+            ]
+            assert len(matching) == 1, done
+            line = matching[0]
+            assert "#" not in line, line
+            _assert_ln_one_arg_per_path(line, src, dest, sudo=True)
+        rerun = _repair_then_activate(h, stable, result)
+        for cmd in CMDS:
+            assert os.path.samefile(stable / cmd, h["venv_bin"] / cmd)
+            assert (stable / cmd).is_symlink()
+        assert PICKUP_LINE in _done_text(rerun)
+    finally:
+        stable.chmod(0o755)
+
+
+def test_installer_directory_blocker_no_nesting_no_repair(tmp_path):
+    """r6 :764 via --activate: a directory blocker is preserved; no nested ln."""
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.mkdir()
+    result = _run(h, h["stable"])
+    assert result.returncode != 0, result.stdout + result.stderr
+    nested = dest / "engram-mcp"
+    assert dest.is_dir()
+    assert not dest.is_symlink()
+    assert not nested.exists()
+    done = _done_section(result)
+    assert str(dest) not in _claimed_line(done)
+    assert f"blocked by existing directory: {dest}" in done
+    _assert_no_repair_for(done, dest)
+    assert PICKUP_LINE not in done
+    _assert_sudo_never_prompts(h["sudo_log"])
+
+
+def test_installer_executable_file_blocker_preserved_no_repair(tmp_path):
+    """r6 :787 via --activate: an executable regular file is preserved."""
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("not-a-symlink\n")
+    dest.chmod(0o755)
+    result = _run(h, h["stable"])
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert dest.is_file()
+    assert not dest.is_symlink()
+    assert dest.read_text() == "not-a-symlink\n"
+    done = _done_section(result)
+    assert str(dest) not in _claimed_line(done)
+    assert f"blocked by existing regular file: {dest}" in done
+    _assert_no_repair_for(done, dest)
+    assert PICKUP_LINE not in done
+
+
+def test_installer_directory_at_source(tmp_path):
+    """r6 :810 via --activate: a directory at the dispatcher source is kept."""
+    h = _harness(tmp_path)
+    src = h["venv_bin"] / "engram-mcp"
+    src.unlink()
+    src.mkdir()
+    src.chmod(0o755)
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(src)
+    result = _run(h, h["stable"])
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert src.is_dir()
+    assert not (src / "engram-mcp").exists()
+    assert dest.is_symlink()
+    assert os.path.samefile(dest, src)
+
+
+def test_installer_dir_symlink_printed_repair_no_nesting(tmp_path):
+    """r6 :856 via --activate: printed repair replaces a dir symlink, no nest."""
+    h = _harness(tmp_path)
+    real = tmp_path / "mcp-as-dir"
+    real.mkdir()
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(real)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        matching = [
+            line for line in _ln_lines(done) if str(dest) in shlex.split(line)
+        ]
+        assert len(matching) == 1, done
+        rerun = _repair_then_activate(h, h["stable"], result)
+        nested = real / "engram-mcp"
+        assert not nested.exists()
+        assert dest.is_symlink()
+        assert os.path.samefile(dest, h["venv_bin"] / "engram-mcp")
+        assert PICKUP_LINE in _done_text(rerun)
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_newline_bearing_target(tmp_path):
+    """r6 :880 via --activate: a newline in the stable path is linked.
+
+    --activate cannot bake a pyenv root that contains a newline (dispatcher
+    render refuses it). The operator-visible newline case is the stable dest.
+    """
+    h = _harness(tmp_path)
+    stable = tmp_path / "stable\nbin"
+    stable.mkdir()
+    result = _run(h, stable)
+    assert result.returncode == 0, result.stdout + result.stderr
+    src = h["venv_bin"] / "engram-mcp"
+    dest = stable / "engram-mcp"
+    assert "\n" in str(dest)
+    assert dest.is_symlink()
+    assert os.path.samefile(dest, src)
+    assert _link_ok(stable, h["venv_bin"], "engram-mcp")
+    assert PICKUP_LINE in _done_text(result)
+
+
+def test_installer_keeps_case_alias_without_sudo(tmp_path):
+    """r6 :894 via --activate: a case alias stays; no sudo."""
+    h = _harness(tmp_path)
+    if not _fs_case_insensitive(tmp_path):
+        pytest.skip("tmp filesystem is case-sensitive")
+    src = h["venv_bin"] / "engram-mcp"
+    alias = _case_alias(src)
+    if alias is None:
+        pytest.skip("could not form a case alias of the venv script")
+    assert str(alias) != str(src)
+    for cmd in CMDS:
+        dest = h["stable"] / cmd
+        target = alias if cmd == "engram-mcp" else (h["venv_bin"] / cmd)
+        dest.symlink_to(target)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        dest = h["stable"] / "engram-mcp"
+        assert os.readlink(dest) == str(alias)
+        assert os.path.samefile(dest, src)
+        assert h["sudo_log"].read_text().strip() == ""
+        done = _done_text(result)
+        assert str(dest) in _claimed_line(done)
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_absent_stable_dir_mkdir_relink_then_activate(tmp_path):
+    """r6 :917 via --activate: mkdir plus relink, then --activate succeeds."""
+    h = _harness(tmp_path)
+    stable = tmp_path / "missing-stable"
+    assert not stable.exists()
+    result = _run(h, stable)
+    assert result.returncode != 0, result.stdout + result.stderr
+    done = _done_section(result)
+    assert not stable.exists()
+    assert PICKUP_LINE not in done
+    lines = _ln_lines(done)
+    assert len(lines) == len(CMDS), done
+    for line in lines:
+        assert "mkdir -p" in line
+        _assert_ln_one_arg_per_path(
+            line,
+            str(h["venv_bin"] / Path(shlex.split(line)[-1]).name),
+            shlex.split(line)[-1],
+            sudo=True,
+            mkdir=str(stable),
+        )
+    rerun = _repair_then_activate(h, stable, result)
+    for cmd in CMDS:
+        dest = stable / cmd
+        assert dest.is_symlink()
+        assert os.path.samefile(dest, h["venv_bin"] / cmd)
+    assert PICKUP_LINE in _done_text(rerun)
+
+
+def test_installer_plain_file_blocker_no_repair(tmp_path):
+    """r6 :937 via --activate: plain file preserved; repair does not name it."""
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("keep-me\n")
+    dest.chmod(0o644)
+    result = _run(h, h["stable"])
+    assert result.returncode != 0, result.stdout + result.stderr
+    done = _done_section(result)
+    assert dest.read_text() == "keep-me\n"
+    assert not dest.is_symlink()
+    assert f"blocked by existing regular file: {dest}" in done
+    _assert_no_repair_for(done, dest)
+
+
+def test_installer_regular_file_in_place_of_stable_dir(tmp_path):
+    """r6 :1016 via --activate: a regular file as STABLE_BIN_DIR is preserved."""
+    h = _harness(tmp_path)
+    file_dir = tmp_path / "stable-as-file"
+    file_dir.write_text("not a directory\n")
+    result = _run(h, file_dir)
+    assert result.returncode != 0, result.stdout + result.stderr
+    done = _done_section(result)
+    assert file_dir.read_text() == "not a directory\n"
+    assert not file_dir.is_symlink()
+    assert f"blocked by existing regular file: {file_dir}" in done
+    for cmd in CMDS:
+        child = file_dir / cmd
+        assert f": {child}" not in done
+    _assert_no_repair_for(done, file_dir)
+    assert _ln_lines(done) == []
+    assert PICKUP_LINE not in done
+
+
+def test_installer_symlink_physical_dotdot_not_dangling(tmp_path):
+    """r6 :1123 via --activate: a physical '..' is named by realpath, not dangling."""
+    h = _harness(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    jump = h["venv_bin"] / "jump"
+    jump.symlink_to(elsewhere)
+    physical = tmp_path / "engram-mcp"
+    _write_exec(physical, "#!/bin/sh\nexit 0\n")
+    raw = str(jump / os.pardir / "engram-mcp")
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(raw)
+    lexical = os.path.normpath(raw)
+    resolved = os.path.realpath(dest)
+    assert lexical == str(src)
+    assert resolved == str(physical)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        assert f"{dest} points at {resolved}" in done or (
+            f"Stable link points elsewhere: {dest} -> {resolved}" in done
+        )
+        assert f"{dest} is dangling" not in done
+        assert "dangling" not in done
+        assert str(dest) not in _claimed_line(done)
+        assert os.readlink(dest) == raw
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_installer_unsearchable_parent_withholds_repair(tmp_path):
+    """r6 :1155 via --activate: an unsearchable parent withholds the repair."""
+    h = _harness(tmp_path)
+    parent = tmp_path / "locked-parent"
+    parent.mkdir()
+    stable = parent / "bin"
+    stable.mkdir()
+    parent.chmod(0)
+    try:
+        result = _run(h, stable)
+        assert result.returncode != 0, result.stdout + result.stderr
+        done = _done_section(result)
+        msg = f"cannot inspect {stable}: permission denied"
+        assert msg in done
+        assert _ln_lines(done) == []
+        assert "blocked by existing" not in done
+        assert PICKUP_LINE not in done
+    finally:
+        parent.chmod(0o755)

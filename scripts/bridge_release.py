@@ -1345,9 +1345,13 @@ def dispatcher_body(cmd: str, root: str) -> str:
 
 def baked_root_from_dispatcher(path: str) -> str | None:
     try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read(4000)
+        with open(path, "rb") as fh:
+            data = fh.read(4000)
     except OSError:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
         return None
     match = BAKED_ROOT_RE.search(text)
     return match.group(1) if match else None
@@ -1932,6 +1936,13 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
         chosen = _choose_probe_root(root, deadline)
     except BridgeError as exc:
         return {"state": "UNKNOWN", "error": str(exc), "host_root": root or ""}
+    except UnicodeDecodeError as exc:
+        return {
+            "state": "UNKNOWN",
+            "error": f"{type(exc).__name__}: {exc}",
+            "failures": {"link": 0, "metadata": 0, "import": 1},
+            "host_root": root or "",
+        }
     except subprocess.TimeoutExpired:
         return {
             "state": "UNKNOWN",

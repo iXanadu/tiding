@@ -2252,3 +2252,79 @@ def test_nonexecutable_python_probe_prints_json(env):
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     assert data["state"] != "READY", data
     assert isinstance(data.get("failures"), dict), data
+
+
+def test_non_utf8_stable_launcher_probe_json_fleet_continues(env, tmp_path, monkeypatch):
+    """A non-UTF-8 stable launcher is a JSON failure verdict; fleet continues."""
+    sha_a, _sha_b = _stage_ab(env)
+    good = tmp_path / "good-pyenv"
+    shutil.copytree(env["root"], good, symlinks=True)
+    good_current = good / "engram-bridge" / "current"
+    good_current.unlink()
+    good_current.symlink_to(br.venv_dir(str(good), br.release_name(sha_a)))
+    good_stable = tmp_path / "good-stable"
+    good_stable.mkdir()
+    monkeypatch.setenv("STABLE_BIN_DIR", str(good_stable))
+    br.install_dispatchers(str(good))
+    br.relink_stable(str(good))
+    monkeypatch.setenv("STABLE_BIN_DIR", str(env["stable"]))
+
+    link = env["stable"] / "engram-mcp"
+    target = Path(os.path.realpath(link))
+    target.write_bytes(b"#!/bin/sh\n# \xff\xfe non-utf8\nexit 1\n")
+    target.chmod(0o755)
+
+    data = br.collect_probe()
+    assert data["state"] != "READY", data
+    assert isinstance(data.get("failures"), dict), data
+    total = sum(int(data["failures"].get(k, 0) or 0) for k in ("link", "metadata", "import"))
+    assert total >= 1, data
+
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "bridge_release.py"), "--probe"],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert proc.returncode != 0
+    assert "UnicodeDecodeError" not in (proc.stderr or "")
+    probed = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert probed["state"] != "READY", probed
+    assert isinstance(probed.get("failures"), dict), probed
+
+    ssh = tmp_path / "fake-ssh"
+    ssh.write_text(
+        "#!/bin/bash\n"
+        "set -e\n"
+        "host=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) shift 2 ;;\n"
+        "    python3) break ;;\n"
+        "    *) host=\"$1\"; shift ;;\n"
+        "  esac\n"
+        "done\n"
+        f"export PYENV_ROOT={str(good)!r}\n"
+        f"export STABLE_BIN_DIR={str(good_stable)!r}\n"
+        "exec python3 - --probe\n"
+    )
+    ssh.chmod(0o755)
+    inventory = tmp_path / "inv-non-utf8"
+    inventory.write_text("broken-box local\nok-box ok-host\n")
+    fleet = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "bridge_release.py"),
+            "--versions", str(inventory), "--ssh", str(ssh), "--batch", "1",
+        ],
+        capture_output=True,
+        text=True,
+        env=_tool_env(env),
+    )
+    assert fleet.returncode != 0
+    assert "UnicodeDecodeError" not in (fleet.stderr or "")
+    assert "broken-box" in fleet.stdout, fleet.stdout
+    assert "ok-box" in fleet.stdout, fleet.stdout
+    broken_line = [ln for ln in fleet.stdout.splitlines() if "broken-box" in ln][0]
+    ok_line = [ln for ln in fleet.stdout.splitlines() if "ok-box" in ln][0]
+    assert "state=READY" not in broken_line
+    assert "state=READY" in ok_line
