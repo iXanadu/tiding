@@ -79,6 +79,14 @@ EXIT_DISPLACED = 4
 EXIT_PARTIAL_CLAIM = 5
 
 
+class WatchAuthFailed(Exception):
+    """Primary watch-call 401/403. Callers exit EXIT_AUTH_FAILED."""
+
+    def __init__(self, code: int):
+        self.code = int(code)
+        super().__init__(f"auth {self.code}")
+
+
 def _identity_conflict(reader_identity: str, project: str,
                        explicit: bool) -> str | None:
     """WATCH-1: is this watcher about to listen somewhere it wasn't pointed?
@@ -127,6 +135,8 @@ _AUTH_FAIL_MSG = (
 
 def _auth_error_code(e: Exception) -> int | None:
     """Return 401/403 when the exception is an auth rejection, else None."""
+    if isinstance(e, WatchAuthFailed):
+        return e.code
     if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403):
         return e.response.status_code
     return None
@@ -280,8 +290,19 @@ class WatchDisplacedOnDetach(WatchDisplaced):
     """Another watcher holds the seat while this watcher has no reader."""
 
 
+def _reraise_beat_auth(e: Exception) -> None:
+    """Promote a primary watch-beat 401/403; leave every other error alone."""
+    code = _auth_error_code(e)
+    if code:
+        raise WatchAuthFailed(code) from e
+
+
 async def _check_watch_beat(client, claim_state):
-    verdict = await claim_state.beat(client)
+    try:
+        verdict = await claim_state.beat(client)
+    except Exception as e:
+        _reraise_beat_auth(e)
+        raise
     if verdict == "displaced":
         claim_state.log_displacement()
         raise WatchDisplaced()
@@ -429,6 +450,8 @@ async def _fetch_cycle(
             )
         except WatchDisplaced:
             raise
+        except WatchAuthFailed:
+            raise
         except Exception as e:
             # Auth and displacement exit; every other non-fatal held-wait
             # failure (classified cut OR surfaced 500) polls once. Legacy
@@ -448,6 +471,8 @@ async def _fetch_cycle(
                     claim_state=claim_state)
                 return fresh, wakes, None, True, completed_at, not legacy
             except WatchDisplaced:
+                raise
+            except WatchAuthFailed:
                 raise
             except Exception as fe:
                 if _auth_error_code(fe):
@@ -2059,12 +2084,16 @@ class _WatchClaimState:
         Retry wait is the store's ``retry_after_seconds`` (capped at expiry,
         ~150s) so a dead holder is taken over inside one expiry, without
         dropping the FIFO or re-sending the estate-survey. The sleep is
-        clipped at ``deadline``; at the deadline a still-held claim returns
-        EXIT_DISPLACED instead of retrying forever. Auth (401/403) returns
+        clipped at ``deadline``; a claim is never started at or after the
+        deadline (EXIT_DISPLACED instead of retrying forever). A claim that
+        already started before the deadline and returns granted is success
+        even if the response arrives after it; auth (401/403) returns
         EXIT_AUTH_FAILED — it wins over displacement. Returns an EXIT_ code
         for a refused claim; None once we hold OR run unheld.
         """
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return EXIT_DISPLACED
             try:
                 r = await client.watch_claim(
                     seat=self.seat, nonce=self.nonce, armed_by="bridge",
@@ -2139,6 +2168,11 @@ class _WatchClaimState:
                     raise WatchDisplacedOnDetach()
         except TimeoutError:
             pass
+        except WatchDisplacedOnDetach:
+            raise
+        except Exception as e:
+            _reraise_beat_auth(e)
+            raise
         finally:
             # Publish a fresh observation immediately after reattachment.
             self.next_reader_beat = 0.0
@@ -2210,13 +2244,20 @@ def _orphaned() -> bool:
     return _fifo_mode() and os.getppid() == 1
 
 
-async def _sleep_unless_orphaned(seconds: float) -> None:
+async def _sleep_unless_orphaned(
+    seconds: float, *, until: float | None = None,
+) -> None:
     """SEAT-KILL-ORPHAN-WATCHER-1: sleep between polls in one-second slices
     and stop early once the bridge is gone, so the orphan path runs within a
     second instead of up to a whole poll interval (45 s) later. A launcher
     that kills a session and checks for leftovers seconds later otherwise
-    finds this watcher still holding the seat's claim."""
-    end = time.monotonic() + seconds
+    finds this watcher still holding the seat's claim.
+
+    ``until`` is an absolute monotonic endpoint computed by the caller.
+    When set, this function sleeps to that instant and does not recompute
+    it from ``seconds`` (which would drift past a deadline).
+    """
+    end = until if until is not None else time.monotonic() + seconds
     while (left := end - time.monotonic()) > 0:
         if _orphaned():
             return
@@ -2228,14 +2269,21 @@ async def _sleep_clipped_at_deadline(
 ) -> None:
     """Sleep, clipped at the remaining deadline, orphan-aware.
 
-    Zero or negative remaining time is a no-op. Callers decide what the
-    deadline means for their exit code; this helper never sleeps past it.
+    The end timestamp is computed once from the deadline (or from now plus
+    the requested duration). Zero or negative remaining time is a no-op.
+    Callers decide what the deadline means for their exit code; this helper
+    never sleeps past it.
     """
-    delay = float(seconds)
-    if deadline is not None:
-        delay = min(delay, max(0.0, deadline - time.monotonic()))
+    now = time.monotonic()
+    requested = float(seconds)
+    end = now + requested
+    clipped = deadline is not None and deadline < end
+    if clipped:
+        end = deadline
+    delay = end - now
     if delay > 0:
-        await _sleep_unless_orphaned(delay)
+        await _sleep_unless_orphaned(
+            delay if clipped else requested, until=end)
 
 
 def _open_fifo_for_write(path: str):
@@ -2447,12 +2495,16 @@ async def _run(args) -> int:
                         fifo_path=getattr(args, "fifo", "") or None, client=client)
                 except WatchDisplacedOnDetach:
                     raise
+                except WatchAuthFailed:
+                    raise
                 except Exception as se:
                     print(f"inbox-wait: estate survey skipped ({se})",
                           file=sys.stderr, flush=True)
                 if digest_hits and not args.follow:
                     return 0  # one-shot: the digest IS the wake
             except WatchDisplacedOnDetach:
+                raise
+            except WatchAuthFailed:
                 raise
             except Exception as e:  # seeding failure is non-fatal — start clean
                 if _auth_error_code(e):
@@ -2593,6 +2645,8 @@ async def _run(args) -> int:
                 )
             except WatchDisplacedOnDetach:
                 raise
+            except WatchAuthFailed:
+                raise
             except WatchDisplaced:
                 code = await _after_displaced()
                 if code is not None:
@@ -2706,6 +2760,8 @@ async def _run(args) -> int:
                                 since, claim_state=claim_state)
                         except WatchDisplacedOnDetach:
                             raise
+                        except WatchAuthFailed:
+                            raise
                         except WatchDisplaced:
                             code = await _after_displaced()
                             if code is not None:
@@ -2734,7 +2790,15 @@ async def _run(args) -> int:
                     )
                     return 0
             elif not args.follow:
-                await _sleep_unless_orphaned(args.poll_interval)
+                await _sleep_clipped_at_deadline(args.poll_interval, deadline)
+    except WatchAuthFailed as e:
+        print(_AUTH_FAIL_MSG.format(code=e.code), file=sys.stderr, flush=True)
+        _dying_gasp(
+            f"server rejected credentials "
+            f"({e.code}) — fix the token in "
+            f"~/.config/engram/identity, then re-arm"
+        )
+        return EXIT_AUTH_FAILED
     except WatchDisplacedOnDetach:
         return EXIT_DISPLACED
     except (KeyboardInterrupt, SystemExit):
@@ -2742,6 +2806,16 @@ async def _run(args) -> int:
     except Exception as e:
         # WATCH-2: an unexpected crash is the least excusable silent death —
         # say so and hand over the re-arm command before propagating.
+        # A primary beat 401/403 that escaped an inner handler is still auth.
+        if _auth_error_code(e):
+            print(_AUTH_FAIL_MSG.format(code=_auth_error_code(e)),
+                  file=sys.stderr, flush=True)
+            _dying_gasp(
+                f"server rejected credentials "
+                f"({_auth_error_code(e)}) — fix the token in "
+                f"~/.config/engram/identity, then re-arm"
+            )
+            return EXIT_AUTH_FAILED
         _dying_gasp(f"unexpected watcher crash: {e!r}")
         raise
     finally:

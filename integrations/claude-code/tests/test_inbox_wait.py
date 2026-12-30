@@ -875,9 +875,9 @@ def _install_fake_clock(monkeypatch, clock, jitter="low"):
     delays = []
     inner = iw._sleep_unless_orphaned
 
-    async def capture(seconds):
+    async def capture(seconds, *args, **kwargs):
         delays.append(seconds)
-        await inner(seconds)
+        await inner(seconds, *args, **kwargs)
 
     monkeypatch.setattr(iw, "_sleep_unless_orphaned", capture)
     return delays
@@ -1858,7 +1858,8 @@ async def test_final_beat_403_exits_auth(respx_mock, monkeypatch):
 
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
 async def test_final_displacement_reclaim_403_exits_auth(respx_mock, monkeypatch):
-    """WATCH-EXIT-EDGES-1 A: displaced final beat, then re-claim 403 → rc 2."""
+    """WATCH-EXIT-EDGES-1 A/E3: displaced before the deadline, then re-claim
+    403 → rc 2. A re-claim is not started at or after the deadline."""
     clock = _FakeClock(start=0.0)
     _install_fake_clock(monkeypatch, clock, jitter="high")
     beats = {"n": 0}
@@ -1866,7 +1867,7 @@ async def test_final_displacement_reclaim_403_exits_auth(respx_mock, monkeypatch
 
     def beat_responder(request):
         beats["n"] += 1
-        if beats["n"] >= 3:
+        if beats["n"] == 2:
             return httpx.Response(200, json={"verdict": "displaced"})
         return httpx.Response(200, json={"verdict": "holder"})
 
@@ -1891,8 +1892,8 @@ async def test_final_displacement_reclaim_403_exits_auth(respx_mock, monkeypatch
 
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
 async def test_displacement_reclaim_retry_clips_at_deadline(respx_mock, monkeypatch):
-    """WATCH-EXIT-EDGES-1 B: displaced final beat, held re-claim retry_after=150
-    at a t=10 deadline → exit by t=10 with the displacement code."""
+    """WATCH-EXIT-EDGES-1 B/E3: displaced final beat at a t=10 deadline
+    starts no re-claim (retry_after=150 never runs) and exits displaced."""
     clock = _FakeClock(start=0.0)
     _install_fake_clock(monkeypatch, clock, jitter="high")
     beats = {"n": 0}
@@ -1924,7 +1925,7 @@ async def test_displacement_reclaim_retry_clips_at_deadline(respx_mock, monkeypa
                           timeout=10.0, poll_interval=45.0))
     assert rc == iw.EXIT_DISPLACED
     assert clock.t <= 10.0
-    assert claims["n"] >= 2
+    assert claims["n"] == 1
 
 
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
@@ -1949,6 +1950,165 @@ async def test_fyi_ok_hold_clips_sleep_at_deadline(respx_mock, monkeypatch):
                           poll_interval=45.0))
     assert rc == 0
     assert clock.t <= 1.0
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_detach_beat_403_during_held_mail_emit_exits_auth(
+        respx_mock, monkeypatch):
+    """WATCH-EXIT-EDGES-1 r2: detach-beat 403 on a held-mail EPIPE → rc 2,
+    no exception."""
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda _: None)
+    monkeypatch.setattr(iw, "count_fifo_readers", lambda _: 1)
+    monkeypatch.setattr(iw, "_orphaned", lambda: False)
+
+    def broken_write(line):
+        raise BrokenPipeError()
+
+    def unexpected_reattach(*args, **kwargs):
+        pytest.fail("auth-failed detach beat tried to reattach")
+
+    monkeypatch.setattr(iw, "_write_line", broken_write)
+    monkeypatch.setattr(iw, "_reattach_fifo", unexpected_reattach)
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/session/watch/beat").mock(side_effect=[
+        httpx.Response(200, json={"verdict": "holder"}),
+        httpx.Response(403, json={"detail": "forbidden"}),
+    ])
+    respx_mock.post("/memory/inbox/wait").respond(
+        200, headers={"X-Watch-Status": "renewed"},
+        json={"watch_status": "renewed", "messages": [_msg(1)]},
+    )
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          poll_interval=45))
+    assert rc == iw.EXIT_AUTH_FAILED
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_displaced_beat_after_deadline_does_not_start_claim(
+        respx_mock, monkeypatch):
+    """WATCH-EXIT-EDGES-1 r2 E3: displaced beat at t=10.25 with deadline t=10
+    issues no re-claim and exits displaced."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    beats = {"n": 0}
+    claims = {"n": 0}
+
+    def beat_responder(request):
+        beats["n"] += 1
+        if beats["n"] >= 3:
+            clock.t = max(clock.t, 10.25)
+            return httpx.Response(200, json={"verdict": "displaced"})
+        return httpx.Response(200, json={"verdict": "holder"})
+
+    def claim_responder(request):
+        claims["n"] += 1
+        return httpx.Response(200, json={"verdict": "granted"})
+
+    respx_mock.post("/session/watch/claim").mock(side_effect=claim_responder)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").mock(side_effect=beat_responder)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=10.0, poll_interval=45.0))
+    assert rc == iw.EXIT_DISPLACED
+    assert claims["n"] == 1
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_claim_started_before_deadline_granted_after_exits_ok(
+        respx_mock, monkeypatch):
+    """WATCH-EXIT-EDGES-1 r2 E3: re-claim started at t=9.75, granted at
+    t=10.25 → rc 0."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    beats = {"n": 0}
+    claims = {"n": 0}
+
+    def beat_responder(request):
+        beats["n"] += 1
+        if beats["n"] == 2:
+            clock.t = max(clock.t, 9.75)
+            return httpx.Response(200, json={"verdict": "displaced"})
+        return httpx.Response(200, json={"verdict": "holder"})
+
+    def claim_responder(request):
+        claims["n"] += 1
+        if claims["n"] == 1:
+            return httpx.Response(200, json={"verdict": "granted"})
+        clock.t = 10.25
+        return httpx.Response(200, json={"verdict": "granted"})
+
+    respx_mock.post("/session/watch/claim").mock(side_effect=claim_responder)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").mock(side_effect=beat_responder)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=10.0, poll_interval=45.0))
+    assert rc == 0
+    assert claims["n"] >= 2
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_claim_started_before_deadline_403_exits_auth(
+        respx_mock, monkeypatch):
+    """WATCH-EXIT-EDGES-1 r2 E3: re-claim started at t=9.75 returning 403
+    → rc 2."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    beats = {"n": 0}
+    claims = {"n": 0}
+
+    def beat_responder(request):
+        beats["n"] += 1
+        if beats["n"] == 2:
+            clock.t = max(clock.t, 9.75)
+            return httpx.Response(200, json={"verdict": "displaced"})
+        return httpx.Response(200, json={"verdict": "holder"})
+
+    def claim_responder(request):
+        claims["n"] += 1
+        if claims["n"] == 1:
+            return httpx.Response(200, json={"verdict": "granted"})
+        clock.t = 10.25
+        return httpx.Response(403, json={"detail": "forbidden"})
+
+    respx_mock.post("/session/watch/claim").mock(side_effect=claim_responder)
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/session/watch/beat").mock(side_effect=beat_responder)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=10.0, poll_interval=45.0))
+    assert rc == iw.EXIT_AUTH_FAILED
+    assert claims["n"] >= 2
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_oneshot_poll_sleep_clips_at_deadline(respx_mock, monkeypatch):
+    """WATCH-EXIT-EDGES-1 r2 E2: one-shot timeout 1, interval 45 exits by t=1."""
+    clock = _FakeClock(start=0.0)
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=False, timeout=1.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert clock.t <= 1.0
+    assert delays
+    assert all(d <= 1.0 + 1e-9 for d in delays)
 
 
 @respx.mock(base_url="http://localhost:8920")
