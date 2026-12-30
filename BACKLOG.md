@@ -661,6 +661,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - PREFLIGHT-DEFAULT-KEY-1: preflight can report the default-key backfill current while some principals still carry pre-key fields, so startup skips the cleanup for them. · Status: OPEN · Root: server/db.py default-key DO block · Found: PREFLIGHT-NEW-STMT-1 review
 
 - PREFLIGHT-NEW-STMT-2: a DML backfill added to the inventory before test collection is covered only by its 'dml' label, not a seeded behaviour contract. · Status: OPEN · Root: tests/test_preflight_new_stmt.py DML contracts · Found: PREFLIGHT-NEW-STMT-1 review
+- PREFLIGHT-NEW-STMT-3: the startup DDL guard misses DDL behind a nested leading block comment, or a leading block comment holding a `--` marker on the same line. · Status: OPEN · Root: server/db.py _is_ddl comment stripping · Found: PREFLIGHT-NEW-STMT-1 review
+- EMBED-TIMING-1: tests/test_embeddings.py:102 timing bound (1 s) fails on a loaded host at base and head alike (1.2-1.5 s). · Status: OPEN · Root: test timing bound · Found: PREFLIGHT-NEW-STMT-1 review
 
 - **MIGRATE-EDGE-1** *(pinned 2026-12-30)* DEGRADING. `--migrate` refuses a
   few safe statements (a plain DEFAULT text containing `$`, a TIMESTAMPTZ
