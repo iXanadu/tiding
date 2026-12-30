@@ -156,10 +156,9 @@ def _degraded_backoff_seconds(poll_interval: float, n: int) -> float:
     """Paced sleep after a failed hold. n is consecutive degraded cycles.
 
     backoff_d = min(60, base * 2**min(n, 4)) with base = clamp(poll_interval, 5, 45).
-    Delivery is never slower than the base cadence and never faster than 4 s:
-    d_eff = min(backoff_d, max(poll_interval, 4)). Backoff can only lower the
-    rate toward that cap; it never raises the delay above poll_interval.
-    Sleep uniform(0.8 * d_eff, d_eff).
+    d_eff = min(backoff_d, max(poll_interval, 4)): never slower than the base
+    cadence; the 4 s floor applies when poll_interval is below that. Sleep
+    uniform(0.8 * d_eff, d_eff), so sleeps can go down to 3.2 s.
     """
     interval = float(poll_interval)
     base = min(45.0, max(5.0, interval))
@@ -356,6 +355,27 @@ async def _held_wait_interruptible(
     return {"status": "timeout", "messages": [], "wakes": []}
 
 
+async def _fallback_poll_and_emit(
+    client, listen_set, reader_identity, seen, since, *, claim_state,
+):
+    """One degraded poll: beat if holding, list + wake_poll, emit mail."""
+    if claim_state is not None and claim_state.held:
+        await _check_watch_beat(client, claim_state)
+    fresh = await _poll(
+        client, listen_set, reader_identity, seen, since=since)
+    # Wake poll stays at base (no since): the server honours since, and a
+    # hold that started at server-now would drop still-unexpired wakes
+    # stamped just before it. `seen` already dedupes. Inbox list keeps since
+    # (base ignores it).
+    wakes = await _wake_poll_cycle(
+        client, listen_set, reader_identity, seen)
+    for m in fresh:
+        await _emit(m, client=client)
+        if claim_state is not None:
+            claim_state.record_delivery(m, reader_identity)
+    return fresh, wakes
+
+
 async def _fetch_cycle(
     client, listen_set, reader_identity, seen, since, *,
     follow, deadline, poll_interval, claim_state, project_dir, watched,
@@ -382,17 +402,10 @@ async def _fetch_cycle(
                 raise
             print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
                   file=sys.stderr, flush=True)
-            if claim_state is not None and claim_state.held:
-                await _check_watch_beat(client, claim_state)
             try:
-                fresh = await _poll(
-                    client, listen_set, reader_identity, seen, since=since)
-                # Wake poll stays at base (no since): the server honours
-                # since, and a hold that started at server-now would drop
-                # still-unexpired wakes stamped just before it. `seen`
-                # already dedupes. Inbox list keeps since (base ignores it).
-                wakes = await _wake_poll_cycle(
-                    client, listen_set, reader_identity, seen)
+                fresh, wakes = await _fallback_poll_and_emit(
+                    client, listen_set, reader_identity, seen, since,
+                    claim_state=claim_state)
                 return fresh, wakes, None, True
             except WatchDisplaced:
                 raise
@@ -2520,16 +2533,17 @@ async def _run(args) -> int:
             if used_fallback:
                 # Cuts keep the published since frozen. Fallback emits go
                 # through `seen` so a recovered hold cannot double-wake.
+                # `_fallback_poll_and_emit` already emitted this cycle.
                 last_fallback_at = time.monotonic()
             else:
                 nxt = _wait_cursor(wait_result)
                 if nxt:
                     since = nxt
                 degraded_n = 0
-            for m in fresh:
-                await _emit(m, client=client)
-                if claim_state is not None:
-                    claim_state.record_delivery(m, reader_identity)
+                for m in fresh:
+                    await _emit(m, client=client)
+                    if claim_state is not None:
+                        claim_state.record_delivery(m, reader_identity)
             if (args.follow and not used_fallback
                     and (wait_result or {}).get("status") == "ok"
                     and not fresh and not wakes):
@@ -2582,23 +2596,13 @@ async def _run(args) -> int:
                     await _sleep_unless_orphaned(delay)
                 degraded_n += 1
                 if deadline is not None and time.monotonic() >= deadline:
-                    # One last fallback poll if the final interval had room
-                    # for a wake the sleep would otherwise drop.
-                    if (last_fallback_at is not None
-                            and time.monotonic() - last_fallback_at >= 1.0):
+                    # Always one last fallback poll unless one already
+                    # completed at or after the deadline was reached.
+                    if last_fallback_at is None or last_fallback_at < deadline:
                         try:
-                            if claim_state is not None and claim_state.held:
-                                await _check_watch_beat(client, claim_state)
-                            fresh = await _poll(
+                            await _fallback_poll_and_emit(
                                 client, listen_set, reader_identity, seen,
-                                since=since)
-                            await _wake_poll_cycle(
-                                client, listen_set, reader_identity, seen)
-                            for m in fresh:
-                                await _emit(m, client=client)
-                                if claim_state is not None:
-                                    claim_state.record_delivery(
-                                        m, reader_identity)
+                                since, claim_state=claim_state)
                         except WatchDisplacedOnDetach:
                             raise
                         except WatchDisplaced:

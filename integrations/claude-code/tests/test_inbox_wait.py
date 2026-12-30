@@ -1224,25 +1224,25 @@ async def test_degraded_fallback_emits_ttl_wake_before_expiry(
 
 
 @respx.mock(base_url="http://localhost:8920")
-async def test_degraded_timeout_emits_wake_arriving_at_t46(
+async def test_degraded_timeout_emits_wake_arriving_at_t95(
         respx_mock, capsys, monkeypatch):
-    """--timeout 100: a wake at t=46 must emit before exit (final fallback
-    poll after the last interval, not a silent deadline)."""
+    """--timeout 100: a wake at t=95 must emit on the final fallback poll
+    (after the t=90 interval), not a silent deadline."""
     clock = _FakeClock()
     delays = _install_fake_clock(monkeypatch, clock, jitter="high")
     start = clock.t
     wake = {
         "id": "wake/late",
-        "at": "2026-12-30T00:00:46Z",
+        "at": "2026-12-30T00:01:35Z",
         "from": "peer@elsewhere",
-        "note": "mid-interval",
+        "note": "after last interval",
     }
 
     def wait_responder(request):
         raise httpx.ReadTimeout("timed out")
 
     def wake_responder(request):
-        if clock.t - start < 46:
+        if clock.t - start < 95:
             return httpx.Response(200, json={"wakes": []})
         return httpx.Response(200, json={"wakes": [wake]})
 
@@ -1255,6 +1255,40 @@ async def test_degraded_timeout_emits_wake_arriving_at_t46(
     assert rc == 0
     assert all(d <= 45.0 for d in delays)
     assert _emitted_ids(capsys).count("wake/late") == 1
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_degraded_timeout_emits_wake_arriving_0_25s_before_deadline(
+        respx_mock, capsys, monkeypatch):
+    """45 s interval, deadline t=90.75, wake at t=90.5: the 1 s guard used
+    to skip the final poll and drop it. Emitted once."""
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    start = clock.t
+    wake = {
+        "id": "wake/near-deadline",
+        "at": "2026-12-30T00:01:30.5Z",
+        "from": "peer@elsewhere",
+        "note": "0.25s before deadline",
+    }
+
+    def wait_responder(request):
+        raise httpx.ReadTimeout("timed out")
+
+    def wake_responder(request):
+        if clock.t - start < 90.5:
+            return httpx.Response(200, json={"wakes": []})
+        return httpx.Response(200, json={"wakes": [wake]})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=90.75,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert all(d <= 45.0 for d in delays)
+    assert _emitted_ids(capsys).count("wake/near-deadline") == 1
 
 
 @respx.mock(base_url="http://localhost:8920")
