@@ -88,7 +88,7 @@ fi
 # reading a grok session's stream) and the acceptance harness — agents never
 # launch it themselves; the bridge spawns the watcher (watch-claim v2).
 # Best-effort: a failed symlink degrades to the venv path, never the install.
-STABLE_BIN_DIR="/usr/local/bin"
+STABLE_BIN_DIR="${STABLE_BIN_DIR:-/usr/local/bin}"
 VENV_BIN_DIR="$(dirname "$VENV_PY")"
 for cmd in engram-mcp engram-inbox-wait engram-doctor; do
     src="$VENV_BIN_DIR/$cmd"
@@ -99,7 +99,7 @@ for cmd in engram-mcp engram-inbox-wait engram-doctor; do
     if [ -w "$STABLE_BIN_DIR" ]; then
         ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src"
     elif sudo -n true 2>/dev/null || [ -t 0 ]; then
-        sudo ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src" || \
+        sudo -n ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src" || \
             echo "WARNING: could not symlink $STABLE_BIN_DIR/$cmd (continuing — venv path still works)"
     else
         echo "WARNING: $STABLE_BIN_DIR not writable and no sudo — skipping $cmd symlink"
@@ -108,6 +108,21 @@ done
 
 echo ""
 echo "=== Done ==="
-echo "Stable commands: /usr/local/bin/engram-{mcp,inbox-wait,doctor}"
+linked=""
+for cmd in engram-mcp engram-inbox-wait engram-doctor; do
+    src="$VENV_BIN_DIR/$cmd"
+    dest="$STABLE_BIN_DIR/$cmd"
+    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+        linked="${linked:+$linked }$dest"
+    else
+        echo "Run $cmd from: $src"
+        echo "  ln -sf $src $dest"
+    fi
+done
+if [ -n "$linked" ]; then
+    echo "Stable commands: $linked"
+else
+    echo "Stable commands: (none on disk)"
+fi
 echo "New Claude Code sessions will pick up the updated wrapper automatically"
 echo "(the MCP bridge is spawned per-session; no restart needed)."
