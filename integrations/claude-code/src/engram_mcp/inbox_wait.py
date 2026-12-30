@@ -221,8 +221,8 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
     Returns ``(wakes, completed)``. Does not emit: the caller stamps
     completion when both fallback RPCs have returned, then emits. A
     swallowed transport error is not completed for the final-poll rule:
-    both inbox list and wake/poll must return. ``seen`` is updated here
-    so a later poll cannot emit the same wake twice.
+    both inbox list and wake/poll must return. Does not record ids in
+    ``seen``; the caller marks each wake seen after its emit succeeds.
     """
     try:
         wresp = await client.wake_poll(
@@ -236,7 +236,6 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
         wid = w.get("id")
         if not wid or wid in seen:
             continue
-        seen.add(wid)
         wakes.append(w)
     return wakes, True
 
@@ -388,12 +387,16 @@ async def _fallback_poll_and_emit(
         client, listen_set, reader_identity, seen)
     # G4: "completed" is both RPCs returning, stamped here — before ANY emit.
     completed_at = time.monotonic() if wake_ok else None
+    for w in wakes:
+        wid = w.get("id")
+        if not wid or wid in seen:
+            continue
+        await _emit_wake(w, client=client)
+        seen.add(wid)
     for m in fresh:
         await _emit(m, client=client)
         if claim_state is not None:
             claim_state.record_delivery(m, reader_identity)
-    for w in wakes:
-        await _emit_wake(w, client=client)
     return fresh, wakes, completed_at
 
 
@@ -460,7 +463,11 @@ async def _fetch_cycle(
     wakes, _completed = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen, since=since)
     for w in wakes:
+        wid = w.get("id")
+        if not wid or wid in seen:
+            continue
         await _emit_wake(w, client=client)
+        seen.add(wid)
     return fresh, wakes, None, False, None, False
 
 

@@ -1715,6 +1715,56 @@ async def test_g4_slow_wake_emit_crossing_deadline_still_final_polls(
     assert _emitted_ids(capsys).count("wake/g4-slow-wake") == 1
 
 
+@respx.mock(base_url="http://localhost:8920")
+async def test_fallback_mixed_payload_emits_wake_before_mail(respx_mock, capsys):
+    """Fallback mixed payload is wake then mail (round 8 order)."""
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": [_msg(1)]})
+    respx_mock.post("/memory/wake/poll").respond(
+        200, json={"wakes": [_wake("wake/mixed")]})
+    client = MemoryClient()
+    try:
+        await iw._fallback_poll_and_emit(
+            client, ["engram"], "engram@host", set(), None, claim_state=None)
+    finally:
+        await client.close()
+    assert _emitted_ids(capsys) == ["wake/mixed", "inbox/1"]
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_fallback_mail_epipe_keeps_wake_on_retry(
+        respx_mock, capsys, monkeypatch):
+    """BrokenPipeError on the first mail emit leaves the wake delivered;
+    retry neither drops nor duplicates it."""
+    respx_mock.post("/memory/inbox").respond(
+        200, json={"status": "ok", "messages": [_msg(1)]})
+    respx_mock.post("/memory/wake/poll").respond(
+        200, json={"wakes": [_wake("wake/epipe")]})
+    inner = iw._emit
+    fails = {"n": 0}
+
+    async def fail_first_mail(m, **kw):
+        fails["n"] += 1
+        if fails["n"] == 1:
+            raise BrokenPipeError()
+        await inner(m, **kw)
+
+    monkeypatch.setattr(iw, "_emit", fail_first_mail)
+    client = MemoryClient()
+    seen = set()
+    try:
+        with pytest.raises(BrokenPipeError):
+            await iw._fallback_poll_and_emit(
+                client, ["engram"], "engram@host", seen, None, claim_state=None)
+        assert _emitted_ids(capsys) == ["wake/epipe"]
+        await iw._fallback_poll_and_emit(
+            client, ["engram"], "engram@host", seen, None, claim_state=None)
+    finally:
+        await client.close()
+    assert _emitted_ids(capsys) == []
+    assert "wake/epipe" in seen
+
+
 @respx.mock(base_url="http://localhost:8920", assert_all_called=False)
 async def test_g4_slow_emit_crossing_deadline_still_final_polls(
         respx_mock, monkeypatch):
