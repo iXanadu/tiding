@@ -1369,6 +1369,19 @@ async def _read_chunked_payload(reader):
     return data[:size]
 
 
+async def _assert_held_wait_still_open_before_cut(reader, timeout=0.5):
+    """The TCP cut is only a cut if the held wait was still writing nothing."""
+    try:
+        extra = await asyncio.wait_for(reader.read(1), timeout)
+    except TimeoutError:
+        return
+    raise AssertionError(
+        "held wait was not still open when the socket was cut: "
+        f"got {extra!r} before close (no further bytes, JSON, or "
+        "zero-length end chunk may arrive before the cut)"
+    )
+
+
 @pytest.mark.asyncio
 async def test_v1_cut_held_wait_resumes_both_streams(db_pool, monkeypatch):
     import httpx
@@ -1423,6 +1436,11 @@ async def test_v1_cut_held_wait_resumes_both_streams(db_pool, monkeypatch):
                         keepalive += piece
                 body = first + keepalive
                 assert b"{" not in body
+                # Stretch the next keepalive past the probe so a live hold
+                # stays silent; a server that already flushed JSON/end-chunk
+                # still fails immediately.
+                monkeypatch.setattr(memory, "_WAIT_STREAM_INTERVAL_S", 30.0)
+                await _assert_held_wait_still_open_before_cut(reader)
                 writer.close()
                 await writer.wait_closed()
                 mail_ids, wake_ids = [], []
