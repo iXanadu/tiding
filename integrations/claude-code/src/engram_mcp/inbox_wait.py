@@ -38,11 +38,13 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from contextvars import ContextVar
 from urllib.parse import urlparse
 
 import httpx
 
 from engram_mcp.client import MemoryClient, is_transient_held_wait_failure
+from engram_mcp import client as _client_mod
 from engram_mcp.config import settings
 from engram_mcp.session_token import watcher_token_source
 from engram_mcp.fence import _defang, _fence_body, _owner_badge
@@ -77,6 +79,264 @@ EXIT_IDENTITY_CONFLICT = 3
 # CONFIG error, not a race — retrying as-is can never succeed (F10).
 EXIT_DISPLACED = 4
 EXIT_PARTIAL_CLAIM = 5
+
+
+class WatchAuthFailed(Exception):
+    """Primary watch-call 401/403. Callers exit EXIT_AUTH_FAILED."""
+
+    def __init__(self, code: int):
+        self.code = int(code)
+        super().__init__(f"auth {self.code}")
+
+
+class WatchStop(Exception):
+    """Unwind the watcher through the exit arbiter, never a transient fallback."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+_CURRENT_RUN: ContextVar["WatchRun | None"] = ContextVar(
+    "engram_watch_run", default=None)
+
+
+def _current_run() -> "WatchRun | None":
+    return _CURRENT_RUN.get()
+
+
+class Budget:
+    """One absolute monotonic deadline for a watcher run. ``end is None`` is unlimited."""
+
+    __slots__ = ("end",)
+
+    def __init__(self, timeout: float | None):
+        if timeout is None:
+            self.end = None
+        else:
+            self.end = time.monotonic() + float(timeout)
+
+    def remaining(self, cap: float | None = None) -> float:
+        if self.end is None:
+            return float("inf") if cap is None else max(0.0, float(cap))
+        left = self.end - time.monotonic()
+        if cap is not None:
+            left = min(float(cap), left)
+        return max(0.0, left)
+
+    def expired(self) -> bool:
+        return self.end is not None and time.monotonic() >= self.end
+
+    async def sleep(self, delay: float) -> str:
+        """Sleep until ``now+delay`` or the deadline. Raw ``asyncio.sleep`` lives here.
+
+        Returns ``elapsed``, ``orphan``, or ``expired``. The target is computed once;
+        each slice recomputes the positive remainder (≤ 1 s).
+        """
+        now = time.monotonic()
+        target = now + max(0.0, float(delay))
+        if self.end is not None:
+            target = min(target, self.end)
+        while True:
+            now = time.monotonic()
+            left = target - now
+            if _orphaned():
+                return "orphan"
+            if left <= 0:
+                return "expired" if self.expired() else "elapsed"
+            await asyncio.sleep(min(1.0, left))
+
+    def pause(self, delay: float) -> str:
+        """Synchronous FIFO pause. Raw ``time.sleep`` lives here."""
+        now = time.monotonic()
+        target = now + max(0.0, float(delay))
+        if self.end is not None:
+            target = min(target, self.end)
+        while True:
+            now = time.monotonic()
+            left = target - now
+            if _orphaned():
+                return "orphan"
+            if left <= 0:
+                return "expired" if self.expired() else "elapsed"
+            time.sleep(min(1.0, left))
+
+
+class WatchRun:
+    """Per-_run exit arbiter plus the one Budget. Bound on a ContextVar."""
+
+    __slots__ = (
+        "budget", "timeout", "client", "claim_state", "args",
+        "_causes", "displacement_pending", "explicit_rc",
+        "_finished", "_rc", "_cleanup_done", "_orphan_observed",
+    )
+
+    def __init__(self, timeout: float | None):
+        self.budget = Budget(timeout)
+        self.timeout = timeout
+        self.client = None
+        self.claim_state = None
+        self.args = None
+        self._causes: dict[str, object] = {}
+        self.displacement_pending = False
+        self.explicit_rc: int | None = None
+        self._finished = False
+        self._rc = 0
+        self._cleanup_done = False
+        self._orphan_observed = False
+
+    def record(self, reason: str, detail=None) -> None:
+        """Synchronous and idempotent: the first observation of a reason sticks."""
+        if reason not in self._causes:
+            self._causes[reason] = detail
+
+    def note_displaced(self) -> None:
+        self.displacement_pending = True
+        self.record("DISPLACED")
+
+    def clear_displacement(self) -> None:
+        self.displacement_pending = False
+        self._causes.pop("DISPLACED", None)
+
+    def has_auth(self) -> bool:
+        return "AUTH" in self._causes
+
+    def auth_code(self) -> int:
+        detail = self._causes.get("AUTH")
+        return int(detail) if detail else 401
+
+    def resolve(self) -> str:
+        if self.explicit_rc is not None:
+            return "EXPLICIT"
+        if "AUTH" in self._causes:
+            return "AUTH"
+        if self.displacement_pending:
+            return "DISPLACED"
+        if "ORPHAN" in self._causes:
+            return "ORPHAN"
+        if "DEADLINE" in self._causes:
+            return "DEADLINE"
+        return "NORMAL"
+
+    async def _terminal_orphan(self) -> None:
+        """Run the orphan observer exactly once when ORPHAN is in play."""
+        if self._orphan_observed:
+            return
+        if not (_orphaned() or "ORPHAN" in self._causes):
+            return
+        self.record("ORPHAN")
+        if self.client is None:
+            self._orphan_observed = True
+            return
+        await _orphan_observe(self.client)
+
+    async def finish(self) -> int:
+        """Emit the winning diagnostic/gasp once and return the exit code.
+
+        Causes are observed events only — never infer timeout from cleanup time.
+        When ORPHAN is recorded or the orphan check is true, run the observer
+        exactly once, whatever path led here.
+        """
+        if self._finished:
+            return self._rc
+        await self._terminal_orphan()
+        self._finished = True
+        if self.explicit_rc is not None:
+            self._rc = self.explicit_rc
+            return self._rc
+        cause = self.resolve()
+        if cause == "AUTH":
+            code = self.auth_code()
+            print(_AUTH_FAIL_MSG.format(code=code), file=sys.stderr, flush=True)
+            _dying_gasp(
+                f"server rejected credentials "
+                f"({code}) — fix the token in "
+                f"~/.config/engram/identity, then re-arm"
+            )
+            self._rc = EXIT_AUTH_FAILED
+        elif cause == "DISPLACED":
+            self._rc = EXIT_DISPLACED
+        elif cause == "ORPHAN":
+            self._rc = 0
+        elif cause == "DEADLINE":
+            timeout = self.timeout if self.timeout is not None else 0.0
+            _dying_gasp(
+                f"--timeout {timeout:.0f}s reached with the watched "
+                f"session still alive"
+            )
+            self._rc = 0
+        else:
+            self._rc = 0
+        return self._rc
+
+    async def cleanup(self) -> None:
+        """Release once if still held, close the client. Separate from the run budget."""
+        if self._cleanup_done:
+            return
+        self._cleanup_done = True
+        st = self.claim_state
+        client = self.client
+        try:
+            if st is not None and st.held and client is not None:
+                try:
+                    await asyncio.wait_for(st.release(client), 3.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+        finally:
+            if client is not None:
+                await asyncio.shield(client.close())
+
+
+def _latch_primary_auth(status: int) -> None:
+    """Shared hook: every primary 401/403 latches AUTH before teardown."""
+    run = _current_run()
+    if run is not None:
+        run.record("AUTH", int(status))
+
+
+_client_mod._on_primary_auth = _latch_primary_auth
+
+
+async def primary(op, fn, *args, **kwargs):
+    """One wrapper for the five E1 primary RPC boundaries.
+
+    Classifies 401/403 immediately, records AUTH, then raises WatchAuthFailed.
+    A displaced wait/beat verdict is recorded before the result returns to the
+    consumer. Side calls (presence, survey, farewell, release) stay outside.
+    Tags the in-flight operation so the auth hook latches only for these five.
+    """
+    token = _client_mod._PRIMARY_OP.set(op)
+    try:
+        run = _current_run()
+        if run is not None and run.has_auth():
+            raise WatchAuthFailed(run.auth_code())
+        try:
+            result = await fn(*args, **kwargs)
+        except WatchStop:
+            raise
+        except WatchAuthFailed:
+            raise
+        except WatchDisplaced:
+            raise
+        except Exception as e:
+            code = _auth_error_code(e)
+            if code:
+                if run is not None:
+                    run.record("AUTH", code)
+                raise WatchAuthFailed(code) from e
+            raise
+        if isinstance(result, dict):
+            if op == "inbox_wait" and result.get("watch_status") == "displaced":
+                if run is not None:
+                    run.note_displaced()
+            elif op == "watch_beat" and result.get("verdict") == "displaced":
+                if run is not None:
+                    run.note_displaced()
+        return result
+    finally:
+        _client_mod._PRIMARY_OP.reset(token)
 
 
 def _identity_conflict(reader_identity: str, project: str,
@@ -127,6 +387,8 @@ _AUTH_FAIL_MSG = (
 
 def _auth_error_code(e: Exception) -> int | None:
     """Return 401/403 when the exception is an auth rejection, else None."""
+    if isinstance(e, WatchAuthFailed):
+        return e.code
     if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403):
         return e.response.status_code
     return None
@@ -225,11 +487,12 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
     ``seen``; the caller marks each wake seen after its emit succeeds.
     """
     try:
-        wresp = await client.wake_poll(
+        wresp = await primary(
+            "wake_poll", client.wake_poll,
             listen_set=listen_set, reader_identity=reader_identity, since=since)
-    except Exception as we:
-        if _auth_error_code(we):
-            raise
+    except (WatchStop, WatchAuthFailed, WatchDisplaced, WatchDisplacedOnDetach):
+        raise
+    except Exception:
         return [], False
     wakes = []
     for w in (wresp.get("wakes") or []):
@@ -280,11 +543,88 @@ class WatchDisplacedOnDetach(WatchDisplaced):
     """Another watcher holds the seat while this watcher has no reader."""
 
 
+_WATCH_CONTROL = (
+    WatchStop, WatchAuthFailed, WatchDisplaced, WatchDisplacedOnDetach,
+)
+
+
 async def _check_watch_beat(client, claim_state):
     verdict = await claim_state.beat(client)
     if verdict == "displaced":
         claim_state.log_displacement()
+        claim_state.drop_hold()
+        run = _current_run()
+        if run is not None:
+            run.note_displaced()
         raise WatchDisplaced()
+
+
+def _live_reader_identity() -> str | None:
+    """Identity at farewell time: the last accepted seat, not a raw recompute."""
+    return _WATCHED_READER_IDENTITY
+
+
+async def _orphan_observe(client) -> None:
+    """ORPHAN outranks DEADLINE: observe/farewell, then record the cause."""
+    run = _current_run()
+    if run is not None and run._orphan_observed:
+        return
+    if run is not None:
+        run._orphan_observed = True
+        run.record("ORPHAN")
+    global _WATCHED
+    if _WATCHED is _WATCHED_UNSET:
+        _WATCHED = discover_session_process()
+        _record_probe(_WATCHED)
+    print("inbox-wait: bridge is gone (ppid 1) — observing the "
+          "session before exiting", file=sys.stderr, flush=True)
+    reported = await _observe_exit_then_farewell(
+        client, _WATCHED, _live_reader_identity(), _WATCHED_PROJECT_DIR)
+    print(("inbox-wait: the watched session exited too — farewell "
+           "recorded (the seat reads as exited, not silent)")
+          if reported else
+          ("inbox-wait: session still alive (bridge died alone) — "
+           "releasing the watch and exiting, not orphaning"),
+          file=sys.stderr, flush=True)
+
+
+def _classify_wait_child(outcome, *, held, claim_state, requested_cancel=False):
+    """Inspect a joined hold task. Returns (result, error) with error to raise."""
+    if isinstance(outcome, asyncio.CancelledError):
+        if requested_cancel:
+            return None, None
+        return None, outcome
+    if isinstance(outcome, WatchAuthFailed):
+        run = _current_run()
+        if run is not None:
+            run.record("AUTH", outcome.code)
+        return None, outcome
+    if isinstance(outcome, WatchDisplaced):
+        run = _current_run()
+        if run is not None:
+            run.note_displaced()
+        if held and claim_state is not None:
+            claim_state.drop_hold()
+        return None, outcome
+    if isinstance(outcome, BaseException):
+        code = _auth_error_code(outcome)
+        if code:
+            run = _current_run()
+            if run is not None:
+                run.record("AUTH", code)
+            return None, WatchAuthFailed(code)
+        return None, outcome
+    result = outcome
+    if held and isinstance(result, dict):
+        status = result.get("watch_status")
+        if status == "displaced":
+            claim_state.log_displacement()
+            claim_state.drop_hold()
+            run = _current_run()
+            if run is not None:
+                run.note_displaced()
+            return result, WatchDisplaced()
+    return result, None
 
 
 async def _held_wait_interruptible(
@@ -295,6 +635,8 @@ async def _held_wait_interruptible(
     held = claim_state is not None and claim_state.held
     next_beat = time.monotonic() + (poll_interval if poll_interval else 1e9)
     explicit_beats = False
+    beat_error = None
+    wait_result = None
 
     def renewed():
         nonlocal next_beat
@@ -303,7 +645,8 @@ async def _held_wait_interruptible(
         if not explicit_beats and now < next_beat:
             next_beat = now + WATCH_RENEWAL_TIMEOUT_SECONDS
 
-    wait_task = asyncio.create_task(client.inbox_wait(
+    wait_task = asyncio.create_task(primary(
+        "inbox_wait", client.inbox_wait,
         listen_set=listen_set,
         reader_identity=reader_identity,
         since=since,
@@ -311,11 +654,16 @@ async def _held_wait_interruptible(
         watch_nonce=claim_state.nonce if held else None,
         watch_renewed=renewed,
     ))
+    requested_cancel = False
     next_presence = time.monotonic() + WATCHER_PRESENCE_EVERY_SECONDS
     try:
         while True:
+            run = _current_run()
             if _orphaned():
-                wait_task.cancel()
+                if run is not None:
+                    run.record("ORPHAN")
+                break
+            if run is not None and run.has_auth():
                 break
             if _fifo_mode():
                 _maybe_sweep_fifo_orphans(_FIFO_PATH)
@@ -323,46 +671,101 @@ async def _held_wait_interruptible(
                     # Close the HTTP hold before blocking on the FIFO. Otherwise
                     # the server would keep a readerless claim covered.
                     break
+            now = time.monotonic()
+            beat_due = bool(poll_interval and now >= next_beat)
+            reader_due = bool(held and claim_state.reader_beat_due())
+            presence_due = now >= next_presence
+            expired = run is not None and run.budget.expired()
+            if wait_task.done():
+                break
+            if beat_due or reader_due or presence_due:
+                if beat_due:
+                    if held:
+                        explicit_beats = True
+                        try:
+                            await _check_watch_beat(client, claim_state)
+                        except _WATCH_CONTROL as e:
+                            beat_error = e
+                            break
+                    next_beat = time.monotonic() + (
+                        poll_interval if poll_interval else 1e9)
+                elif reader_due:
+                    try:
+                        await _check_watch_beat(client, claim_state)
+                    except _WATCH_CONTROL as e:
+                        beat_error = e
+                        break
+                if presence_due:
+                    await _beat(client, reader_identity, project_dir)
+                    next_presence = time.monotonic() + WATCHER_PRESENCE_EVERY_SECONDS
+                if watched:
+                    gone = process_is_gone(*watched)
+                    _record_probe(watched)
+                    if gone:
+                        pass
+                if expired:
+                    break
+                continue
+            if expired:
+                break
             slice_s = 1.0
+            if run is not None:
+                slice_s = min(slice_s, run.budget.remaining(1.0))
             if poll_interval:
                 slice_s = min(slice_s, max(0.0, next_beat - time.monotonic()))
             slice_s = min(slice_s, max(0.0, next_presence - time.monotonic()))
-            done, _ = await asyncio.wait({wait_task}, timeout=slice_s or 0.05)
-            if wait_task in done:
-                result = wait_task.result()
-                if held:
-                    status = result.get("watch_status")
-                    if status == "displaced":
-                        claim_state.log_displacement()
-                        raise WatchDisplaced()
-                    if status != "renewed":
-                        await _check_watch_beat(client, claim_state)
-                return result
-            now = time.monotonic()
-            if poll_interval and now >= next_beat:
-                if held:
-                    explicit_beats = True
-                    await _check_watch_beat(client, claim_state)
-                next_beat = now + poll_interval
-            elif held and claim_state.reader_beat_due():
-                await _check_watch_beat(client, claim_state)
-            if now >= next_presence:
-                await _beat(client, reader_identity, project_dir)
-                next_presence = now + WATCHER_PRESENCE_EVERY_SECONDS
+            if slice_s <= 0:
+                continue
+            await asyncio.wait({wait_task}, timeout=slice_s)
             if watched:
                 gone = process_is_gone(*watched)
                 _record_probe(watched)
                 if gone:
-                    # Let the outer loop count consecutive observations; just
-                    # don't block the full hold when the session is already gone.
                     pass
     finally:
         if not wait_task.done():
+            requested_cancel = True
             wait_task.cancel()
-            try:
-                await wait_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        parent_cancelled = False
+        try:
+            gathered = await asyncio.gather(wait_task, return_exceptions=True)
+        except asyncio.CancelledError:
+            parent_cancelled = True
+            gathered = await asyncio.gather(wait_task, return_exceptions=True)
+        child = gathered[0]
+        wait_result, wait_error = _classify_wait_child(
+            child, held=held, claim_state=claim_state,
+            requested_cancel=requested_cancel)
+        if parent_cancelled:
+            raise asyncio.CancelledError()
+    run = _current_run()
+    # Recheck the arbiter AFTER join, before recovery/fallback/emission.
+    if run is not None and run.has_auth():
+        raise WatchAuthFailed(run.auth_code())
+    if isinstance(wait_error, WatchAuthFailed):
+        raise wait_error
+    if isinstance(beat_error, WatchAuthFailed):
+        raise beat_error
+    if run is not None and run.displacement_pending:
+        raise WatchDisplaced()
+    if isinstance(wait_error, WatchDisplaced):
+        raise wait_error
+    if isinstance(beat_error, WatchDisplaced):
+        raise beat_error
+    if isinstance(beat_error, WatchStop):
+        raise beat_error
+    if isinstance(wait_error, WatchStop):
+        raise wait_error
+    if isinstance(wait_error, BaseException):
+        raise wait_error
+    if isinstance(beat_error, BaseException):
+        raise beat_error
+    if wait_result is not None:
+        if held:
+            status = wait_result.get("watch_status")
+            if status != "renewed" and status != "displaced":
+                await _check_watch_beat(client, claim_state)
+        return wait_result
     return {"status": "timeout", "messages": [], "wakes": []}
 
 
@@ -417,24 +820,30 @@ async def _fetch_cycle(
         # Claimed waits keep the 300 s cap (early-ack bytes during the hold).
         # Unclaimed waits stay on the 55 s heuristic. Always clip to deadline.
         streamed = claim_state is not None and claim_state.held
-        hold = HELD_WAIT_TIMEOUT_SECONDS if streamed else min(
+        cap = HELD_WAIT_TIMEOUT_SECONDS if streamed else min(
             HELD_WAIT_TIMEOUT_SECONDS, PLAIN_HELD_WAIT_MAX_SECONDS)
-        if deadline is not None:
-            hold = min(hold, max(0.05, deadline - time.monotonic()))
+        run = _current_run()
+        if run is not None:
+            hold = run.budget.remaining(cap)
+        elif deadline is not None:
+            hold = max(0.0, min(cap, deadline - time.monotonic()))
+        else:
+            hold = cap
         try:
-            result = await _held_wait_interruptible(
-                client, listen_set, reader_identity, since, hold,
-                poll_interval=poll_interval, claim_state=claim_state,
-                project_dir=project_dir, watched=watched,
-            )
-        except WatchDisplaced:
+            if hold <= 0:
+                result = {"status": "timeout", "messages": [], "wakes": []}
+            else:
+                result = await _held_wait_interruptible(
+                    client, listen_set, reader_identity, since, hold,
+                    poll_interval=poll_interval, claim_state=claim_state,
+                    project_dir=project_dir, watched=watched,
+                )
+        except _WATCH_CONTROL:
             raise
         except Exception as e:
-            # Auth and displacement exit; every other non-fatal held-wait
+            # Displacement and auth exit; every other non-fatal held-wait
             # failure (classified cut OR surfaced 500) polls once. Legacy
             # 404/405 keeps base cadence; everything else is degraded.
-            if _auth_error_code(e):
-                raise
             legacy = _legacy_held_wait_error(e)
             if _wait_fallback_error(e):
                 print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
@@ -447,11 +856,9 @@ async def _fetch_cycle(
                     client, listen_set, reader_identity, seen, since,
                     claim_state=claim_state)
                 return fresh, wakes, None, True, completed_at, not legacy
-            except WatchDisplaced:
+            except _WATCH_CONTROL:
                 raise
             except Exception as fe:
-                if _auth_error_code(fe):
-                    raise
                 print(f"inbox-wait: fallback poll failed ({fe}); degraded cycle",
                       file=sys.stderr, flush=True)
                 return [], [], None, True, None, True
@@ -459,6 +866,9 @@ async def _fetch_cycle(
             result or {}, seen, reader_identity, client=client)
         return fresh, wakes, result, False, None, False
 
+    run = _current_run()
+    if run is not None and run.budget.expired():
+        return [], [], None, False, None, False
     fresh = await _poll(client, listen_set, reader_identity, seen, since=since)
     wakes, _completed = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen, since=since)
@@ -1061,6 +1471,11 @@ async def _out(line: str, *, client=None) -> None:
         except BrokenPipeError:
             if not _fifo_mode():
                 raise
+            run = _current_run()
+            if run is not None and (run.budget.expired() or run.has_auth()):
+                if run.budget.expired():
+                    run.record("DEADLINE")
+                raise WatchStop("epipe")
             if client is not None and _ACTIVE_CLAIM is not None:
                 await _ACTIVE_CLAIM.report_reader_detached(client)
             _reattach_fifo()
@@ -1488,7 +1903,8 @@ async def _poll(client, listen_set, reader_identity, seen: set,
     # limit the newest mail is truncated out of the window and never emitted —
     # the watcher goes blind exactly when the inbox is busy. Newest-first keeps
     # new arrivals in the window regardless of backlog size; `seen` dedups.
-    result = await client.inbox_list(
+    result = await primary(
+        "inbox_list", client.inbox_list,
         listen_set=listen_set,
         reader_identity=reader_identity,
         unread_only=True,
@@ -1578,7 +1994,7 @@ async def _observe_exit_then_farewell(
     group kill that motivates it never reaches us any more (the watcher now
     runs in its own session) — the bridge is simply gone and we are ppid 1.
     """
-    if watched is None or not reader_identity:
+    if not isinstance(watched, tuple) or not reader_identity:
         return False
     window = FAREWELL_ON_SIGNAL_WINDOW if window is None else window
     poll = FAREWELL_ON_SIGNAL_POLL if poll is None else poll
@@ -1622,7 +2038,10 @@ _ACTIVE_CLAIM: "_WatchClaimState | None" = None
 # for, and every shut-down seat read `running` for 48h of retention
 # (measured 2026-08-21: owner restarted both sessions, walked the dog an
 # hour, came back to peers still routing around his own dead seats).
-_WATCHED: "tuple[int, str] | None" = None
+# _WATCHED_UNSET: discovery has not been attempted. None: it ran and found
+# no session — that result is sticky; the observer must not rediscover.
+_WATCHED_UNSET = object()
+_WATCHED: "tuple[int, str] | None | object" = _WATCHED_UNSET
 _WATCHED_READER_IDENTITY: str | None = None
 _WATCHED_PROJECT_DIR: str | None = None
 # How long the dying watcher waits for a concurrently-exiting session to be
@@ -2052,24 +2471,55 @@ class _WatchClaimState:
         if _ACTIVE_CLAIM is self:
             _ACTIVE_CLAIM = None
 
-    async def acquire(self, client, project_dir: str, listen_set: list[str]) -> int | None:
+    async def acquire(self, client, project_dir: str, listen_set: list[str],
+                      deadline: float | None = None) -> int | None:
         """Claim, retrying on `held` in-process (K1 / WATCH-RECLAIM-1 F2).
 
         Retry wait is the store's ``retry_after_seconds`` (capped at expiry,
         ~150s) so a dead holder is taken over inside one expiry, without
-        dropping the FIFO or re-sending the estate-survey. Returns an EXIT_
-        code for a refused claim; None once we hold OR run unheld.
+        dropping the FIFO or re-sending the estate-survey. The sleep is
+        clipped at ``deadline``; a claim is never started at or after the
+        deadline (EXIT_DISPLACED instead of retrying forever). A claim that
+        already started before the deadline and returns granted is success
+        even if the response arrives after it; auth (401/403) returns
+        EXIT_AUTH_FAILED — it wins over displacement. Returns an EXIT_ code
+        for a refused claim; None once we hold OR run unheld.
         """
-        import asyncio as _a
+        run = _current_run()
         while True:
+            end = run.budget.end if run is not None else deadline
+            if end is not None and time.monotonic() >= end:
+                if run is not None:
+                    run.note_displaced()
+                return EXIT_DISPLACED
             try:
-                r = await client.watch_claim(
+                r = await primary(
+                    "watch_claim", client.watch_claim,
                     seat=self.seat, nonce=self.nonce, armed_by="bridge",
                     project_dir=project_dir or "", listen_set=listen_set,
                     seat_nonce=self.seat_nonce,
                 )
+            except _WATCH_CONTROL:
+                raise
             except Exception as e:
+                if run is not None and run.displacement_pending:
+                    print(
+                        "inbox-wait: watch-claim transport error "
+                        f"({e.__class__.__name__}); displacement still pending",
+                        file=sys.stderr, flush=True)
+                    if run.budget.expired():
+                        return EXIT_DISPLACED
+                    outcome = await run.budget.sleep(1.0)
+                    if outcome == "orphan":
+                        await _orphan_observe(client)
+                        run.note_displaced()
+                        raise WatchStop("orphan")
+                    if outcome == "expired" or run.budget.expired():
+                        return EXIT_DISPLACED
+                    continue
                 self.unheld_mode = True
+                if run is not None:
+                    run.clear_displacement()
                 print(
                     "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
                     f"({e.__class__.__name__}); running WITHOUT a claim. Mail "
@@ -2083,6 +2533,8 @@ class _WatchClaimState:
                 self.next_reader_beat = 0.0
                 global _ACTIVE_CLAIM
                 _ACTIVE_CLAIM = self
+                if run is not None:
+                    run.clear_displacement()
                 if r.get("stolen"):
                     print(f"inbox-wait: watch claim GRANTED by displacing the "
                           f"incumbent ({r.get('displaced_reason') or 'stale'})",
@@ -2101,12 +2553,29 @@ class _WatchClaimState:
                 print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
                       file=sys.stderr, flush=True)
                 return EXIT_PARTIAL_CLAIM
+            if end is not None and time.monotonic() >= end:
+                if run is not None:
+                    run.note_displaced()
+                return EXIT_DISPLACED
             retry = float(r.get("retry_after_seconds") or 150)
             retry = max(1.0, min(150.0, retry))
             print(f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
                   f"re-claiming in {retry:.0f}s (FIFO stays attached)",
                   file=sys.stderr, flush=True)
-            await _a.sleep(retry)
+            budget = run.budget if run is not None else Budget(
+                None if deadline is None else max(0.0, deadline - time.monotonic()))
+            # Absolute retry target: while live, do not claim again before it.
+            outcome = await budget.sleep(retry)
+            if outcome == "orphan":
+                await _orphan_observe(client)
+                if run is not None:
+                    run.note_displaced()
+                raise WatchStop("orphan")
+            if outcome == "expired" or (
+                    end is not None and time.monotonic() >= end):
+                if run is not None:
+                    run.note_displaced()
+                return EXIT_DISPLACED
 
     def reader_beat_due(self) -> bool:
         return self.held and _fifo_mode() and time.monotonic() >= self.next_reader_beat
@@ -2115,14 +2584,25 @@ class _WatchClaimState:
         """Report a known detach before reattach, within one timeout budget."""
         if not self.held:
             return
+        run = _current_run()
+        bound = WATCH_DETACH_BEAT_TIMEOUT_SECONDS
+        if run is not None:
+            bound = run.budget.remaining(WATCH_DETACH_BEAT_TIMEOUT_SECONDS)
+        if bound <= 0:
+            self.next_reader_beat = 0.0
+            return
         try:
-            async with asyncio.timeout(WATCH_DETACH_BEAT_TIMEOUT_SECONDS):
+            async with asyncio.timeout(bound):
                 if await self.beat(client, reader_attached=False) == "displaced":
                     self.log_displacement()
                     self.drop_hold()
+                    if run is not None:
+                        run.note_displaced()
                     raise WatchDisplacedOnDetach()
         except TimeoutError:
             pass
+        except _WATCH_CONTROL:
+            raise
         finally:
             # Publish a fresh observation immediately after reattachment.
             self.next_reader_beat = 0.0
@@ -2136,11 +2616,14 @@ class _WatchClaimState:
                 readers = count_fifo_readers(_FIFO_PATH)
                 reader_attached = None if readers is None else readers > 0
             observed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
-            r = await client.watch_beat(
+            r = await primary(
+                "watch_beat", client.watch_beat,
                 self.seat, self.nonce, fetched_through=self.fetched_through,
                 reader_attached=reader_attached,
                 reader_observed_at=observed_at,
             )
+        except _WATCH_CONTROL:
+            raise
         except Exception:
             self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_RETRY_SECONDS
             if not self._beat_failed:
@@ -2176,9 +2659,9 @@ class _WatchClaimState:
                   "interrupt it. Whatever supervises the displacing session "
                   "must start its watcher.", file=sys.stderr, flush=True)
             return
-        print("inbox-wait: DISPLACED — another watcher holds this seat; "
-              "exiting for supervisor respawn (our bridge is alive, so a "
-              "respawn is expected)", file=sys.stderr, flush=True)
+        print("inbox-wait: DISPLACED — another watcher holds this seat "
+              "(observed; exit cause pending arbitration)",
+              file=sys.stderr, flush=True)
 
 
 def _orphaned() -> bool:
@@ -2192,17 +2675,11 @@ def _orphaned() -> bool:
     return _fifo_mode() and os.getppid() == 1
 
 
-async def _sleep_unless_orphaned(seconds: float) -> None:
-    """SEAT-KILL-ORPHAN-WATCHER-1: sleep between polls in one-second slices
-    and stop early once the bridge is gone, so the orphan path runs within a
-    second instead of up to a whole poll interval (45 s) later. A launcher
-    that kills a session and checks for leftovers seconds later otherwise
-    finds this watcher still holding the seat's claim."""
-    end = time.monotonic() + seconds
-    while (left := end - time.monotonic()) > 0:
-        if _orphaned():
-            return
-        await asyncio.sleep(min(1.0, left))
+async def _sleep_budget(seconds: float) -> str:
+    """Sleep under the current run's Budget (unlimited if no run is bound)."""
+    run = _current_run()
+    budget = run.budget if run is not None else Budget(None)
+    return await budget.sleep(seconds)
 
 
 def _open_fifo_for_write(path: str):
@@ -2234,18 +2711,42 @@ def _open_fifo_for_write(path: str):
     print(f"inbox-wait: waiting for a wake consumer on {path} "
           "(claim follows attach)", file=sys.stderr, flush=True)
     while True:
+        run = _current_run()
+        if run is not None and run.budget.expired():
+            run.record("DEADLINE")
+            raise WatchStop("deadline")
         try:
             fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
             break
         except OSError as e:
             if e.errno != _errno.ENXIO:   # ENXIO: no reader yet
                 raise
+        run = _current_run()
         if _orphaned():
             print("inbox-wait: bridge is gone (ppid 1) while waiting for a "
                   "consumer — exiting, not orphaning", file=sys.stderr,
                   flush=True)
+            if run is not None:
+                run.record("ORPHAN")
+                raise WatchStop("orphan")
             raise SystemExit(0)
-        time.sleep(1.0)
+        if run is not None and run.budget.expired():
+            run.record("DEADLINE")
+            raise WatchStop("deadline")
+        budget = run.budget if run is not None else Budget(None)
+        outcome = budget.pause(1.0)
+        if outcome == "orphan":
+            print("inbox-wait: bridge is gone (ppid 1) while waiting for a "
+                  "consumer — exiting, not orphaning", file=sys.stderr,
+                  flush=True)
+            if run is not None:
+                run.record("ORPHAN")
+                raise WatchStop("orphan")
+            raise SystemExit(0)
+        if outcome == "expired":
+            if run is not None:
+                run.record("DEADLINE")
+                raise WatchStop("deadline")
     flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
     _fcntl.fcntl(fd, _fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
     f = os.fdopen(fd, "w", buffering=1)
@@ -2260,6 +2761,41 @@ def _watcher_client():
 
 
 async def _run(args) -> int:
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and float(timeout) <= 0:
+        timeout = None
+    run = WatchRun(timeout)
+    run.args = args
+    token = _CURRENT_RUN.set(run)
+    try:
+        try:
+            try:
+                await _run_loop(args)
+            except WatchStop:
+                pass
+            except WatchAuthFailed as e:
+                run.record("AUTH", e.code)
+            except WatchDisplacedOnDetach:
+                run.note_displaced()
+            except WatchDisplaced:
+                run.note_displaced()
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _dying_gasp(f"unexpected watcher crash: {e!r}")
+                raise
+            return await run.finish()
+        finally:
+            await run.cleanup()
+    finally:
+        _CURRENT_RUN.reset(token)
+
+
+async def _run_loop(args) -> None:
+    global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
+    _WATCHED = _WATCHED_UNSET
     # This process's cwd is whatever shell launched it, not the session's
     # project root, so `--project-dir` is the only authoritative anchor the
     # watcher has. Declare it once, before any identity is computed — the
@@ -2283,13 +2819,25 @@ async def _run(args) -> int:
     )
     if conflict:
         print(conflict, file=sys.stderr, flush=True)
-        return EXIT_IDENTITY_CONFLICT
+        run = _current_run()
+        if run is not None:
+            run.explicit_rc = EXIT_IDENTITY_CONFLICT
+        return
+
+    # Validated before FIFO attach: an ENXIO orphan can exit here, and the
+    # observer must already know the accepted identity. Later accepted
+    # updates (claim re-resolve, mid-run reseat) still overwrite these.
+    _WATCHED_READER_IDENTITY = reader_identity
+    _WATCHED_PROJECT_DIR = args.project_dir or None
 
     if args.address:
         listen_set = [a.strip() for a in args.address.split(",") if a.strip()]
 
     _warn_plaintext_url(settings.memory_api_url)
     client = _watcher_client()
+    run = _current_run()
+    if run is not None:
+        run.client = client
 
     # v2 spawn path (watch-claim design). ORDER IS LOAD-BEARING: the FIFO
     # attach comes FIRST, because open-for-write blocks until a reader
@@ -2324,20 +2872,35 @@ async def _run(args) -> int:
         if not args.address:
             reader_identity, listen_set = compute_identity(args.project_dir or None)
         claim_state = _WatchClaimState(reader_identity.split("@", 1)[0])
+        if run is not None:
+            run.claim_state = claim_state
+        _WATCHED_READER_IDENTITY = reader_identity
+        _WATCHED_PROJECT_DIR = args.project_dir or None
         code = await claim_state.acquire(
             client, args.project_dir or "", listen_set)
         if code is not None:
-            return code
+            if run is not None:
+                if code == EXIT_PARTIAL_CLAIM:
+                    run.explicit_rc = code
+                elif code == EXIT_DISPLACED:
+                    run.note_displaced()
+                elif code == EXIT_AUTH_FAILED and not run.has_auth():
+                    run.record("AUTH", 401)
+            return
+        if run is not None and run.budget.expired():
+            run.record("NORMAL")
+            return
 
     # Resolved ONCE, at arm time, while the session is definitely alive — a
     # later lookup could resolve a recycled pid or find nothing and read that
     # as a death. None means "no session identified", which stays permanently
     # distinct from "the session is gone": we simply never report a farewell.
+    # _WATCHED_UNSET means this has not run yet; the observer discovers only
+    # then (a held-claim retry that orphans before we get here).
     _identity.LAST_PROBE = None
     _identity.LAST_PROBE_PID = None
     _identity.LAST_PROBE_AT = None
     watched = discover_session_process()
-    global _WATCHED, _WATCHED_READER_IDENTITY, _WATCHED_PROJECT_DIR
     _WATCHED = watched
     _WATCHED_READER_IDENTITY = reader_identity
     _WATCHED_PROJECT_DIR = args.project_dir or None
@@ -2367,6 +2930,10 @@ async def _run(args) -> int:
             try:
                 if claim_state and args.follow:
                     claim_state.restore_seat_wakes(seen)
+                run = _current_run()
+                if run is not None and run.budget.expired():
+                    run.record("DEADLINE")
+                    return
                 backlog = await _poll(client, listen_set, reader_identity, seen)
                 occupant = reader_to_address(reader_identity or "")
                 anchor_project = derive_project_name(args.project_dir or None)
@@ -2412,40 +2979,99 @@ async def _run(args) -> int:
                     await emit_estate_survey_if_due(
                         reg.get("entries") or [], anchor_project,
                         fifo_path=getattr(args, "fifo", "") or None, client=client)
-                except WatchDisplacedOnDetach:
+                except _WATCH_CONTROL:
                     raise
                 except Exception as se:
                     print(f"inbox-wait: estate survey skipped ({se})",
                           file=sys.stderr, flush=True)
                 if digest_hits and not args.follow:
-                    return 0  # one-shot: the digest IS the wake
-            except WatchDisplacedOnDetach:
+                    run = _current_run()
+                    if run is not None:
+                        run.record("NORMAL")
+                    return
+            except _WATCH_CONTROL:
                 raise
             except Exception as e:  # seeding failure is non-fatal — start clean
-                if _auth_error_code(e):
-                    print(_AUTH_FAIL_MSG.format(code=_auth_error_code(e)), file=sys.stderr, flush=True)
-                    _dying_gasp(
-                        f"server rejected credentials "
-                        f"({_auth_error_code(e)}) — fix the token in "
-                        f"~/.config/engram/identity, then re-arm"
-                    )
-                    return EXIT_AUTH_FAILED
                 print(f"inbox-wait: seed poll failed ({e})", file=sys.stderr, flush=True)
 
-        deadline = (time.monotonic() + args.timeout) if args.timeout else None
+        run = _current_run()
+        deadline = run.budget.end if run is not None else (
+            (time.monotonic() + args.timeout) if args.timeout else None)
         since = None  # first wait: server defaults to its own now (not our clock)
         last_watcher_presence = 0.0
         last_fallback_at = None
         degraded_n = 0
+        last_cycle_fallback = False
+        g4_attempted = False
 
         async def _after_displaced() -> int | None:
+            run = _current_run()
+            if run is not None and run.has_auth():
+                return EXIT_AUTH_FAILED
             if _orphaned():
+                await _orphan_observe(client)
+                if run is not None:
+                    run.note_displaced()
+                return EXIT_DISPLACED
+            if run is not None and run.budget.expired():
+                run.note_displaced()
+                return EXIT_DISPLACED
+            if _fifo_mode() and not _fifo_has_reader(_FIFO_PATH):
+                if run is not None:
+                    run.note_displaced()
                 return EXIT_DISPLACED
             if claim_state is not None:
                 claim_state.drop_hold()
-                return await claim_state.acquire(
-                    client, args.project_dir or "", listen_set)
+                code = await claim_state.acquire(
+                    client, args.project_dir or "", listen_set,
+                    deadline=deadline)
+                run = _current_run()
+                if run is not None:
+                    run.claim_state = claim_state
+                if code is None:
+                    if run is not None and run.budget.expired():
+                        run.record("NORMAL")
+                        raise WatchStop("late-grant")
+                    return None
+                return code
             return EXIT_DISPLACED
+
+        async def _deadline_exit() -> None:
+            """One deadline path: G4 final poll at most once, then DEADLINE."""
+            nonlocal g4_attempted, last_fallback_at
+            run = _current_run()
+            if run is not None and run.displacement_pending:
+                return
+            end = run.budget.end if run is not None else deadline
+            need_g4 = (
+                bool(args.follow) and last_cycle_fallback and not g4_attempted
+                and (last_fallback_at is None
+                     or (end is not None and last_fallback_at < end))
+            )
+            g4_attempted = True
+            if need_g4:
+                try:
+                    await _fallback_poll_and_emit(
+                        client, listen_set, reader_identity, seen,
+                        since, claim_state=claim_state)
+                except WatchDisplacedOnDetach:
+                    raise
+                except WatchAuthFailed:
+                    raise
+                except WatchStop:
+                    raise
+                except WatchDisplaced:
+                    if run is not None:
+                        run.note_displaced()
+                    return
+                except Exception as fe:
+                    print(
+                        f"inbox-wait: fallback poll failed ({fe}); "
+                        f"degraded cycle",
+                        file=sys.stderr, flush=True,
+                    )
+            if run is not None:
+                run.record("DEADLINE")
 
         while True:
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
@@ -2488,6 +3114,7 @@ async def _run(args) -> int:
                             file=sys.stderr, flush=True,
                         )
                         reader_identity, listen_set = new_identity, new_listen
+                        _WATCHED_READER_IDENTITY = reader_identity
                         if claim_state is not None:
                             # the watch follows the seat: release the old
                             # claim (best-effort; expiry covers a lost
@@ -2495,46 +3122,50 @@ async def _run(args) -> int:
                             await claim_state.release(client)
                             claim_state = _WatchClaimState(
                                 reader_identity.split("@", 1)[0])
+                            if run is not None:
+                                run.claim_state = claim_state
                             code = await claim_state.acquire(
-                                client, args.project_dir or "", listen_set)
+                                client, args.project_dir or "", listen_set,
+                                deadline=deadline)
                             if code is not None:
-                                return code
+                                if run is not None:
+                                    if code == EXIT_PARTIAL_CLAIM:
+                                        run.explicit_rc = code
+                                    elif code == EXIT_DISPLACED:
+                                        run.note_displaced()
+                                    elif code == EXIT_AUTH_FAILED and not run.has_auth():
+                                        run.record("AUTH", 401)
+                                return
+                            if run is not None and run.budget.expired():
+                                run.record("NORMAL")
+                                return
             if _orphaned():
                 # WATCH-CLAIM-3: the bridge died under us. No gasp — nobody
                 # is left to re-arm. FAREWELL-2: but DO observe before
-                # leaving. Since the watcher runs in its own session, a
-                # force-quit of the session (group SIGKILL/SIGHUP) no longer
-                # kills us in the same shot — we find ourselves orphaned
-                # instead, and THIS is the moment a hard-killed session can
-                # be reported EXITED rather than left "watcher quiet" for 48h.
-                # Two positive polls inside the window → farewell; session
-                # still alive (bridge died alone) → exit quietly as before.
-                # Then release the claim so a successor is granted at once.
-                print("inbox-wait: bridge is gone (ppid 1) — observing the "
-                      "session before exiting", file=sys.stderr, flush=True)
-                reported = await _observe_exit_then_farewell(
-                    client, watched, reader_identity, args.project_dir or None)
-                print(("inbox-wait: the watched session exited too — farewell "
-                       "recorded (the seat reads as exited, not silent)")
-                      if reported else
-                      ("inbox-wait: session still alive (bridge died alone) — "
-                       "releasing the watch and exiting, not orphaning"),
-                      file=sys.stderr, flush=True)
-                if claim_state is not None and claim_state.held:
-                    try:
-                        await client.watch_release(
-                            claim_state.seat, claim_state.nonce)
-                    except Exception:
-                        pass
-                return 0
+                # leaving. ORPHAN outranks DEADLINE: an orphan at the
+                # deadline still takes this path.
+                await _orphan_observe(client)
+                return
+            run = _current_run()
+            if run is not None and run.budget.expired():
+                await _deadline_exit()
+                return
             now_m = time.monotonic()
             if now_m - last_watcher_presence >= WATCHER_PRESENCE_EVERY_SECONDS:
                 await _beat(client, reader_identity, args.project_dir or None)
                 last_watcher_presence = now_m
+            run = _current_run()
+            if run is not None and run.budget.expired():
+                await _deadline_exit()
+                return
             try:
                 if _fifo_mode():
                     _maybe_sweep_fifo_orphans(_FIFO_PATH)
                     if not _fifo_has_reader(_FIFO_PATH):
+                        run = _current_run()
+                        if run is not None and run.budget.expired():
+                            await _deadline_exit()
+                            return
                         if claim_state is not None:
                             await claim_state.report_reader_detached(client)
                         _reattach_fifo(reason="no reader on the FIFO (probe)")
@@ -2546,6 +3177,10 @@ async def _run(args) -> int:
                     or claim_state.fetched_through != claim_state.reported_through
                 ):
                     await _check_watch_beat(client, claim_state)
+                run = _current_run()
+                if run is not None and run.budget.expired():
+                    await _deadline_exit()
+                    return
                 fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
                     await _fetch_cycle(
                         client, listen_set, reader_identity, seen, since,
@@ -2558,25 +3193,24 @@ async def _run(args) -> int:
                 )
             except WatchDisplacedOnDetach:
                 raise
+            except WatchAuthFailed:
+                raise
+            except WatchStop:
+                raise
             except WatchDisplaced:
                 code = await _after_displaced()
                 if code is not None:
-                    return code
+                    run = _current_run()
+                    if run is not None:
+                        if code == EXIT_PARTIAL_CLAIM:
+                            run.explicit_rc = code
+                        elif code == EXIT_DISPLACED:
+                            run.note_displaced()
+                        elif code == EXIT_AUTH_FAILED and not run.has_auth():
+                            run.record("AUTH", 401)
+                    return
                 continue
             except Exception as e:
-                # AUTH rejection is not transient: retry-forever here means the
-                # server refuses this watcher on every poll while the session
-                # believes it's covered — every wake silently missed (fail-open,
-                # 2026-07-21 audit). Die loudly; the Monitor exit wakes the
-                # session with the reason.
-                if _auth_error_code(e):
-                    print(_AUTH_FAIL_MSG.format(code=_auth_error_code(e)), file=sys.stderr, flush=True)
-                    _dying_gasp(
-                        f"server rejected credentials "
-                        f"({_auth_error_code(e)}) — fix the token in "
-                        f"~/.config/engram/identity, then re-arm"
-                    )
-                    return EXIT_AUTH_FAILED
                 # transient server blip (e.g. hosta restart) must not kill a
                 # long-lived --follow watcher; log and keep polling. This path
                 # did not poll — do not record a completed fallback.
@@ -2584,6 +3218,7 @@ async def _run(args) -> int:
                 fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
                     [], [], None, True, None, True)
 
+            last_cycle_fallback = bool(used_fallback)
             if used_fallback:
                 # Cuts keep the published since frozen. Fallback emits go
                 # through `seen` so a recovered hold cannot double-wake.
@@ -2605,20 +3240,19 @@ async def _run(args) -> int:
                     and not fresh and not wakes):
                 # F2: an ok wait that was all seen/echo/fyi would otherwise
                 # re-issue immediately with the same since forever.
-                await _sleep_unless_orphaned(1.0)
+                if deadline is None or time.monotonic() < deadline:
+                    await _sleep_budget(1.0)
             if (fresh or wakes) and not args.follow:
-                return 0  # one-shot: exit on first new mail OR wake
+                run = _current_run()
+                if run is not None:
+                    run.record("NORMAL")
+                return
             if (deadline is not None and time.monotonic() >= deadline
                     and not (args.follow and used_fallback)):
-                # WATCH-2: an expired deadline ends coverage while the session
-                # lives — that must never be silent (it was: bare `return 0`).
-                # A degraded cycle falls through to the paced-sleep block so a
-                # failed or bypassed fallback poll still gets the final attempt.
-                _dying_gasp(
-                    f"--timeout {args.timeout:.0f}s reached with the watched "
-                    f"session still alive"
-                )
-                return 0
+                # Degraded/legacy fall through to paced-sleep then the
+                # common deadline-exit (G4). Healthy holds exit here.
+                await _deadline_exit()
+                return
 
             # OBSERVE the session, don't announce our own death. We outlive it
             # — measured: the watcher sits in its own process group, so a
@@ -2641,7 +3275,10 @@ async def _run(args) -> int:
                     # No gasp here, deliberately: the SESSION is what died,
                     # so there is nobody to tell to re-arm (WATCH-2).
                     await _farewell(client, reader_identity, args.project_dir or None)
-                    return 0
+                    run = _current_run()
+                    if run is not None:
+                        run.record("NORMAL")
+                    return
             else:
                 gone_seen = 0
             # Legacy 404/405: poll then sleep poll_interval (base cadence).
@@ -2650,82 +3287,19 @@ async def _run(args) -> int:
             if args.follow and used_fallback:
                 if degraded:
                     if degraded_n >= 1:
-                        delay = _degraded_backoff_seconds(
-                            args.poll_interval, degraded_n)
-                        if deadline is not None:
-                            delay = min(
-                                delay, max(0.0, deadline - time.monotonic()))
-                        if delay:
-                            await _sleep_unless_orphaned(delay)
+                        await _sleep_budget(
+                            _degraded_backoff_seconds(
+                                args.poll_interval, degraded_n))
                     degraded_n += 1
                 else:
-                    delay = float(args.poll_interval)
-                    if deadline is not None:
-                        delay = min(
-                            delay, max(0.0, deadline - time.monotonic()))
-                    if delay:
-                        await _sleep_unless_orphaned(delay)
+                    await _sleep_budget(float(args.poll_interval))
                 if deadline is not None and time.monotonic() >= deadline:
-                    # One last fallback poll unless a completed poll's RPC
-                    # return was already at or after the deadline. A
-                    # DISPLACED verdict on this beat is never a deadline
-                    # exit (rc=0).
-                    if last_fallback_at is None or last_fallback_at < deadline:
-                        try:
-                            await _fallback_poll_and_emit(
-                                client, listen_set, reader_identity, seen,
-                                since, claim_state=claim_state)
-                        except WatchDisplacedOnDetach:
-                            raise
-                        except WatchDisplaced:
-                            code = await _after_displaced()
-                            if code is not None:
-                                return code
-                            return EXIT_DISPLACED
-                        except Exception as fe:
-                            if _auth_error_code(fe):
-                                print(_AUTH_FAIL_MSG.format(
-                                    code=_auth_error_code(fe)),
-                                    file=sys.stderr, flush=True)
-                                _dying_gasp(
-                                    f"server rejected credentials "
-                                    f"({_auth_error_code(fe)}) — fix the "
-                                    f"token in ~/.config/engram/identity, "
-                                    f"then re-arm"
-                                )
-                                return EXIT_AUTH_FAILED
-                            print(
-                                f"inbox-wait: fallback poll failed ({fe}); "
-                                f"degraded cycle",
-                                file=sys.stderr, flush=True,
-                            )
-                    _dying_gasp(
-                        f"--timeout {args.timeout:.0f}s reached with the watched "
-                        f"session still alive"
-                    )
-                    return 0
+                    await _deadline_exit()
+                    return
             elif not args.follow:
-                await _sleep_unless_orphaned(args.poll_interval)
-    except WatchDisplacedOnDetach:
-        return EXIT_DISPLACED
-    except (KeyboardInterrupt, SystemExit):
-        raise  # signal paths gasp in main(), where the reason is known
-    except Exception as e:
-        # WATCH-2: an unexpected crash is the least excusable silent death —
-        # say so and hand over the re-arm command before propagating.
-        _dying_gasp(f"unexpected watcher crash: {e!r}")
+                await _sleep_budget(args.poll_interval)
+    except _WATCH_CONTROL:
         raise
-    finally:
-        # WATCH-CLAIM-4(c): never leave the watch held by a dead process.
-        # Covers session-death (the commonest exit: the watcher outlives the
-        # session, farewells, returns), --timeout, orphan, and crash. The
-        # signal paths are handled in main() — see _release_after_signal.
-        if claim_state is not None and claim_state.held:
-            try:
-                await asyncio.wait_for(claim_state.release(client), 3.0)
-            except BaseException:
-                pass
-        await client.close()
 
 
 def _release_after_signal() -> None:
@@ -2770,7 +3344,7 @@ def _farewell_after_signal(
     """
     watched = _WATCHED
     ident = _WATCHED_READER_IDENTITY
-    if watched is None or not ident:
+    if not isinstance(watched, tuple) or not ident:
         return False
     window = FAREWELL_ON_SIGNAL_WINDOW if window is None else window
     poll = FAREWELL_ON_SIGNAL_POLL if poll is None else poll

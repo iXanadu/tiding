@@ -7,6 +7,7 @@ import os
 import re
 import socket
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 import httpx
@@ -156,10 +157,30 @@ def _note_auth_ok() -> None:
         _AUTH_FAILURES = 0
 
 
+# Set by inbox_wait.primary() for the five E1 operations. Side calls
+# (presence, survey, farewell, release) leave this unset.
+PRIMARY_OPS = frozenset({
+    "inbox_wait", "inbox_list", "wake_poll", "watch_claim", "watch_beat",
+})
+_PRIMARY_OP: ContextVar[str | None] = ContextVar("engram_primary_op", default=None)
+
+
+def _on_primary_auth(status: int) -> None:
+    """Hook: latch AUTH at the moment a primary call observes 401/403.
+
+    inbox_wait binds this to the current WatchRun so a streamed 403 is
+    recorded before response teardown can replace the exception. Only
+    fires when primary() has tagged the in-flight operation.
+    """
+    return
+
+
 def _record_primary_response(resp: httpx.Response, path: str) -> None:
     _record_server_time(resp)
     if resp.status_code in (401, 403):
         _note_auth_failure(resp.status_code, path)
+        if _PRIMARY_OP.get() in PRIMARY_OPS:
+            _on_primary_auth(resp.status_code)
     else:
         _note_auth_ok()
 

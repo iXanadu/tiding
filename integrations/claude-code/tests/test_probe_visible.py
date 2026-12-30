@@ -846,7 +846,7 @@ def test_publisher_start_failure_writes_nothing_and_no_stderr(
 
 
 def test_fifo_order_records_not_armed_before_reader_wait():
-    src = inspect.getsource(iw._run)
+    src = inspect.getsource(iw._run_loop)
     rec = src.find("_record_probe(None)")
     pub = src.find("_ensure_probe_publisher()")
     attach = src.find("_open_fifo_for_write(args.fifo)")
