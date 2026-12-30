@@ -265,3 +265,50 @@ excludes per-principal `wip/*` keys. It runs in a read-only transaction. Review
 the differing `decision/*` groups with the owner before archiving older copies.
 The report includes excerpts from those decisions, so handle its output as
 project memory.
+
+## Release smoke check
+
+After deploying, run the smoke check from the release checkout with Engram's
+Python environment. Save stdout with the release record and compare its
+`sha` to the deployed commit.
+
+```bash
+python scripts/release_smoke.py https://engram.example.com \
+  --namespace fleet --credentials ~/.config/engram/release-smoke.json
+```
+
+Substitute the configured primary namespace if it differs from `fleet`.
+For each run, have an administrator create two fresh, active agent principals
+with distinct names of the form `release-smoke-<32 lowercase hex digits>`.
+Create them with `POST /admin/principals`, which issues a default machine
+bearer token for each agent. Set `read_namespaces` to the primary namespace
+for both. Set `write_namespaces` to the primary namespace for the writer
+and an empty list for the sender. Leave admin, key admin, and role assignment
+privileges off. Retire the principals after the run.
+
+Reserve the entire `release-smoke-` prefix for the smoke check. Keep real principals,
+seats, projects, roles, and aliases out of it. **Never bind a
+`release-smoke-*` address through `/admin/signal`.** Signal bindings are
+admin-only to inspect. The check verifies the address information exposed by
+the non-admin API before each send. It stops if it sees another run's smoke
+addresses or a collision involving its own project, seat, or credential addresses.
+
+Provide the tokens in a regular file outside the checkout with permissions
+`0600`, using the JSON
+shape below. Substitute the issued tokens for the two placeholders.
+
+```json
+{"writer_token": "<writer machine bearer token>", "sender_token": "<sender machine bearer token>"}
+```
+
+The check prints one JSON line per path with PASS or FAIL, UTC time, the server's
+SHA, and latency in milliseconds. P3 stores and finds a memory, P4 claims a
+fresh seat, and P1 sends from the second principal to wake a held wait on that
+seat. A cleanup line records the forgotten memory, retired inbox threads, and
+released seat. Waking mail uses the inbox row itself. The final JSON line
+reports the process exit code. A failed path or cleanup returns a nonzero code.
+
+To include P8, add `--across-restart`. Wait for `Restart the service now.`
+on stderr, then restart the service gracefully at the same SHA. The check has
+two minutes for the old hold to return and the new process to become usable.
+It then opens another hold and verifies that a second send wakes it.
