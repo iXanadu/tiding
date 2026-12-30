@@ -666,6 +666,12 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   widened here.
   · Status: OPEN · Root: server/db.py classify / `_copy_pending` · Found: migrate review
 
+- **MIGRATE-EDGE-1** *(pinned 2026-12-30)* DEGRADING. `--migrate` refuses a
+  few safe statements (a plain DEFAULT text containing `$`, a TIMESTAMPTZ
+  literal default read under the session DateStyle/TimeZone), and one usage
+  test matches a command as a substring. Refusal is the safe direction.
+  · Status: OPEN · Root: server/db.py migrate grammar · Found: MIGRATE-STEP-1 r6
+
 - **REEMBED-LONG-1** *(pinned 2026-12-29)* DEGRADING. Once embedding
   truncates at 2048 tokens (SLOW-WRITE-DUMP-1), the roughly 1,000 memories
   longer than about 11k characters keep vectors built with the old full
