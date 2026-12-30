@@ -1,0 +1,1110 @@
+"""install-mcp-wrapper.sh closing summary matches links on disk."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from engram_mcp.stable_links import (
+    NOFOLLOW_BLOCK,
+    PICKUP_LINE,
+    SUDO_MISSING_BLOCK,
+    link_resolves_to,
+)
+
+CMDS = ("engram-mcp", "engram-inbox-wait", "engram-doctor")
+INSTALLER = (
+    Path(__file__).resolve().parents[3] / "scripts" / "install-mcp-wrapper.sh"
+)
+HELPER = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "engram_mcp"
+    / "stable_links.py"
+)
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _harness(tmp_path: Path, *, venv_bin: Path | None = None) -> dict[str, Path]:
+    repo = tmp_path / "repo"
+    scripts = repo / "scripts"
+    mcp = repo / "integrations" / "claude-code"
+    pkg = mcp / "src" / "engram_mcp"
+    scripts.mkdir(parents=True)
+    pkg.mkdir(parents=True)
+    (mcp / "pyproject.toml").write_text('[project]\nname = "engram-mcp"\n')
+    shutil.copy(INSTALLER, scripts / "install-mcp-wrapper.sh")
+    shutil.copy(HELPER, pkg / "stable_links.py")
+
+    if venv_bin is None:
+        venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    for name in (*CMDS, "pip"):
+        _write_exec(venv_bin / name, "#!/bin/sh\nexit 0\n")
+    _write_exec(
+        venv_bin / "python",
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+    )
+
+    pyenv_root = tmp_path / "pyenv"
+    pyenv_bin_dir = pyenv_root / "bin"
+    pyenv_bin_dir.mkdir(parents=True)
+    pyenv = pyenv_bin_dir / "pyenv"
+    _write_exec(
+        pyenv,
+        "#!/bin/sh\n"
+        'if [ "$1" = versions ]; then echo cc-memory-3.12; fi\n'
+        "exit 0\n",
+    )
+
+    _write_exec(
+        scripts / "resolve-venv-python.sh",
+        "#!/bin/bash\n"
+        "set -e\n"
+        f"if [ \"$1\" = \"--root\" ]; then echo {shlex.quote(str(pyenv_root))}; exit 0; fi\n"
+        f"if [ \"$1\" = \"--pyenv-bin\" ]; then echo {shlex.quote(str(pyenv))}; exit 0; fi\n"
+        f"echo {shlex.quote(str(venv_bin))}/\"${{2:-python}}\"\n",
+    )
+
+    sudo_log = tmp_path / "sudo.log"
+    sudo_log.write_text("")
+    path_bin = tmp_path / "path-bin"
+    path_bin.mkdir()
+    _write_failing_sudo(path_bin, sudo_log)
+    _write_exec(
+        path_bin / "python3",
+        "#!/bin/sh\n"
+        "echo 'bare python3 must not be used' >&2\n"
+        "exit 99\n",
+    )
+
+    stable = tmp_path / "stable-bin"
+    stable.mkdir()
+    return {
+        "script": scripts / "install-mcp-wrapper.sh",
+        "venv_bin": venv_bin,
+        "stable": stable,
+        "path_bin": path_bin,
+        "sudo_log": sudo_log,
+    }
+
+
+def _write_failing_sudo(path_bin: Path, sudo_log: Path) -> None:
+    _write_exec(
+        path_bin / "sudo",
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
+        "exit 1\n",
+    )
+
+
+def _write_working_sudo(path_bin: Path, sudo_log: Path) -> None:
+    # Runs the command as the test user: if the dest dir is not writable,
+    # lift write for the duration of ln (the real sudo would be root).
+    _write_exec(
+        path_bin / "sudo",
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
+        'while [ "$1" = "-n" ]; do shift; done\n'
+        'restore=""\n'
+        'restore_mode=""\n'
+        'if [ "$1" = "ln" ]; then echo "bare ln rejected" >&2; exit 1; fi\n'
+        'if [ "$1" = "/bin/ln" ]; then\n'
+        '  dest="${4:-}"\n'
+        '  dir=$(dirname "$dest")\n'
+        '  if [ -d "$dir" ] && [ ! -w "$dir" ]; then\n'
+        '    restore="$dir"\n'
+        '    restore_mode=$(stat -f %OLp "$dir" 2>/dev/null || stat -c %a "$dir")\n'
+        '    chmod u+w "$dir"\n'
+        "  fi\n"
+        "fi\n"
+        '"$@"\n'
+        "st=$?\n"
+        'if [ -n "$restore" ]; then chmod "$restore_mode" "$restore"; fi\n'
+        "exit $st\n",
+    )
+
+
+def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = str(h["path_bin"]) + os.pathsep + env["PATH"]
+    env["STABLE_BIN_DIR"] = str(stable)
+    env["SUDO_ASKPASS"] = "/usr/bin/false"
+    return subprocess.run(
+        ["bash", str(h["script"])],
+        capture_output=True,
+        text=True,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def _is_exec_regular_file(path: Path) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
+
+
+def _blocker_kind(path: Path) -> str | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        return "directory"
+    if stat.S_ISREG(st.st_mode):
+        return "regular file"
+    return "entry"
+
+
+def _assert_no_rm(done: str) -> None:
+    for line in done.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        parts = shlex.split(body)
+        if not parts:
+            continue
+        assert parts[0] != "rm", line
+
+
+def _link_ok(stable: Path, venv_bin: Path, cmd: str) -> bool:
+    return link_resolves_to(str(stable / cmd), str(venv_bin / cmd))
+
+
+def _done_text(result: subprocess.CompletedProcess[str]) -> str:
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "=== Done ===" in result.stdout
+    return result.stdout.split("=== Done ===", 1)[1]
+
+
+def _claimed_line(done: str) -> str:
+    stable_lines = [
+        line
+        for line in done.splitlines()
+        if line.startswith("Stable commands:")
+        or line.startswith("Stable commands linked to this venv:")
+    ]
+    assert len(stable_lines) == 1, done
+    return stable_lines[0]
+
+
+def _ln_lines(done: str) -> list[str]:
+    lines = []
+    for line in done.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if "ln -sfh" in stripped or "ln -sfn" in stripped:
+            lines.append(stripped)
+    return lines
+
+
+def _assert_ln_one_arg_per_path(
+    line: str, src: str, dest: str, *, sudo: bool, mkdir: str | None = None
+) -> None:
+    assert "#" not in line, line
+    work = line
+    if mkdir is not None:
+        left, right = work.split(" && ", 1)
+        mkdir_parts = shlex.split(left)
+        assert mkdir_parts == ["sudo", "mkdir", "-p", mkdir], line
+        work = right
+        sudo = True
+    parts = shlex.split(work.strip())
+    if sudo:
+        assert parts[0] == "sudo", line
+        parts = parts[1:]
+    else:
+        assert parts[0] != "sudo", line
+    assert parts[0] == "/bin/ln", line
+    assert parts[1] in ("-sfh", "-sfn"), line
+    assert parts[2] == src, line
+    assert parts[3] == dest, line
+    assert len(parts) == 4, line
+
+
+def _execute_repair(line: str, path_bin: Path) -> None:
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh is not available")
+    env = os.environ.copy()
+    env["PATH"] = str(path_bin) + os.pathsep + env["PATH"]
+    result = subprocess.run(
+        [zsh, "-f", "-c", line],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def _fs_case_insensitive(path: Path) -> bool:
+    probe = path / "CaseProbeEnGram"
+    probe.mkdir()
+    alias = path / "caseprobeengram"
+    try:
+        return alias.exists() and os.path.samefile(probe, alias)
+    except OSError:
+        return False
+    finally:
+        probe.rmdir()
+
+
+def _case_alias(path: Path) -> Path | None:
+    text = str(path)
+    for i, ch in enumerate(text):
+        if ch.isalpha():
+            alias = Path(text[:i] + ch.swapcase() + text[i + 1 :])
+            try:
+                if os.path.samefile(path, alias):
+                    return alias
+            except OSError:
+                return None
+            return None
+    return None
+
+
+def _assert_summary_matches_disk(
+    result: subprocess.CompletedProcess[str],
+    stable: Path,
+    venv_bin: Path,
+) -> None:
+    done = _done_text(result)
+    claimed = _claimed_line(done)
+    dir_exists = os.path.isdir(stable)
+    writable = dir_exists and os.access(stable, os.W_OK)
+    src_all = all(_is_exec_regular_file(venv_bin / cmd) for cmd in CMDS)
+    all_ok = src_all and all(_link_ok(stable, venv_bin, cmd) for cmd in CMDS)
+    if all_ok:
+        assert PICKUP_LINE in done
+    else:
+        assert PICKUP_LINE not in done
+    for cmd in CMDS:
+        dest = str(stable / cmd)
+        src = str(venv_bin / cmd)
+        on_disk = _link_ok(stable, venv_bin, cmd)
+        src_ok = _is_exec_regular_file(venv_bin / cmd)
+        if on_disk:
+            assert dest in claimed, claimed
+            for line in _ln_lines(done):
+                parts = shlex.split(line)
+                assert dest not in parts, line
+        elif not src_ok:
+            assert dest not in claimed, claimed
+            assert f"{cmd} isn't installed in the venv" in done
+            assert f"Run {cmd} from:" not in done
+            for line in _ln_lines(done):
+                parts = shlex.split(line)
+                assert src not in parts and dest not in parts, line
+        else:
+            assert dest not in claimed, claimed
+            assert f"Run {cmd} from:" in done
+            kind = _blocker_kind(stable / cmd)
+            matching = [
+                line for line in _ln_lines(done) if dest in shlex.split(line)
+            ]
+            if kind:
+                assert f"blocked by existing {kind}: {dest}" in done
+                assert matching == [], done
+                _assert_no_rm(done)
+            else:
+                assert len(matching) == 1, done
+                _assert_ln_one_arg_per_path(
+                    matching[0],
+                    src,
+                    dest,
+                    sudo=not writable,
+                    mkdir=None if dir_exists else str(stable),
+                )
+                if not writable or not dir_exists:
+                    lines = [ln.strip() for ln in done.splitlines()]
+                    idx = lines.index(matching[0])
+                    assert lines[idx - 1] == "# needs an administrator"
+
+
+def _assert_sudo_never_prompts(sudo_log: Path) -> None:
+    for line in sudo_log.read_text().splitlines():
+        if line.strip():
+            assert line.split()[0] == "-n", line
+
+
+def test_summary_lists_every_created_link(tmp_path):
+    h = _harness(tmp_path)
+    result = _run(h, h["stable"])
+    for cmd in CMDS:
+        assert _link_ok(h["stable"], h["venv_bin"], cmd)
+        assert os.path.samefile(h["stable"] / cmd, h["venv_bin"] / cmd)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    _assert_sudo_never_prompts(h["sudo_log"])
+    assert PICKUP_LINE in _done_text(result)
+
+
+def test_summary_when_no_links_possible(tmp_path):
+    h = _harness(tmp_path)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        for cmd in CMDS:
+            assert not (h["stable"] / cmd).exists()
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+        assert PICKUP_LINE not in _done_text(result)
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_printed_sudo_repair_executes(tmp_path):
+    h = _harness(tmp_path)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        lines = _ln_lines(done)
+        assert len(lines) == len(CMDS), done
+        _write_working_sudo(h["path_bin"], h["sudo_log"])
+        for line in lines:
+            _execute_repair(line, h["path_bin"])
+        for cmd in CMDS:
+            assert os.path.samefile(h["stable"] / cmd, h["venv_bin"] / cmd)
+            assert (h["stable"] / cmd).is_symlink()
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_summary_ignores_preexisting_link_pointing_elsewhere(tmp_path):
+    h = _harness(tmp_path)
+    wrong = tmp_path / "other-engram-mcp"
+    wrong.write_text("not-the-venv\n")
+    (h["stable"] / "engram-mcp").symlink_to(wrong)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert os.path.samefile(h["stable"] / "engram-mcp", wrong)
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+        for cmd in CMDS[1:]:
+            assert not (h["stable"] / cmd).exists()
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+        done = _done_text(result)
+        claimed = _claimed_line(done)
+        dest = str(h["stable"] / "engram-mcp")
+        assert dest not in claimed
+        assert PICKUP_LINE not in done
+        assert f"Stable link points elsewhere: {dest}" in done
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_upgrade_previous_venv_summary_names_this_venv_none(tmp_path):
+    """Routine upgrade: links run the previous venv; summary does not say none on disk."""
+    prev_bin = tmp_path / "prev-venv" / "bin"
+    prev_bin.mkdir(parents=True)
+    h = _harness(tmp_path)
+    for cmd in CMDS:
+        marker = tmp_path / f"ran-{cmd}"
+        _write_exec(
+            prev_bin / cmd,
+            "#!/bin/sh\n"
+            f"touch {shlex.quote(str(marker))}\n"
+            "exit 0\n",
+        )
+        (h["stable"] / cmd).symlink_to(prev_bin / cmd)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert "Stable commands: (none on disk)" not in done
+        assert "Stable commands linked to this venv: none" in done
+        for cmd in CMDS:
+            dest = h["stable"] / cmd
+            target = os.path.realpath(dest)
+            assert target == str((prev_bin / cmd).resolve())
+            assert f"Stable link points elsewhere: {dest} -> {target}" in done
+            ran = subprocess.run(
+                [str(dest)],
+                capture_output=True,
+                text=True,
+            )
+            assert ran.returncode == 0, ran.stderr
+            assert (tmp_path / f"ran-{cmd}").exists()
+        _assert_sudo_never_prompts(h["sudo_log"])
+        assert PICKUP_LINE not in done
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_missing_venv_script_previous_install_points_at_realpath(tmp_path):
+    """Link still runs a previous install; do not call that path uninstalled."""
+    prev_bin = tmp_path / "prev-venv" / "bin"
+    prev_bin.mkdir(parents=True)
+    h = _harness(tmp_path)
+    marker = tmp_path / "ran-engram-mcp"
+    _write_exec(
+        prev_bin / "engram-mcp",
+        "#!/bin/sh\n"
+        f"touch {shlex.quote(str(marker))}\n"
+        "exit 0\n",
+    )
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(prev_bin / "engram-mcp")
+    (h["venv_bin"] / "engram-mcp").unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        target = os.path.realpath(dest)
+        assert target == str((prev_bin / "engram-mcp").resolve())
+        assert f"{dest} points at {target} (a different install)" in done
+        assert f"{dest} points at {target}, which isn't installed" not in done
+        assert "engram-mcp isn't installed in the venv" in done
+        ran = subprocess.run([str(dest)], capture_output=True, text=True)
+        assert ran.returncode == 0, ran.stderr
+        assert marker.exists()
+        _assert_sudo_never_prompts(h["sudo_log"])
+        assert PICKUP_LINE not in done
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_wrong_tree_link_withholds_pickup(tmp_path):
+    h = _harness(tmp_path)
+    wrong = tmp_path / "other-tree"
+    wrong.write_text("#!/bin/sh\nexit 0\n")
+    wrong.chmod(wrong.stat().st_mode | stat.S_IXUSR)
+    (h["stable"] / "engram-mcp").symlink_to(wrong)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert PICKUP_LINE not in done
+        assert f"Stable link points elsewhere: {h['stable'] / 'engram-mcp'}" in done
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_dangling_absolute_link_not_claimed(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(src)
+    src.unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert dest.is_symlink()
+        assert not src.exists()
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+        done = _done_text(result)
+        claimed = _claimed_line(done)
+        assert str(dest) not in claimed
+        assert "engram-mcp isn't installed in the venv" in done
+        for line in _ln_lines(done):
+            parts = shlex.split(line)
+            assert str(src) not in parts and str(dest) not in parts
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_relative_link_to_right_script_is_claimed(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(os.path.relpath(src, start=h["stable"]))
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert dest.is_symlink()
+        assert not os.path.isabs(os.readlink(dest))
+        assert os.path.samefile(dest, src)
+        assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+        done = _done_text(result)
+        claimed = _claimed_line(done)
+        assert str(dest) in claimed
+        for line in _ln_lines(done):
+            parts = shlex.split(line)
+            assert str(dest) not in parts
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_path_with_space_quotes_remedy(tmp_path):
+    h = _harness(tmp_path)
+    stable = tmp_path / "stable bin"
+    stable.mkdir()
+    stable.chmod(0o555)
+    try:
+        result = _run(h, stable)
+        done = _done_text(result)
+        writable = os.access(stable, os.W_OK)
+        assert not writable
+        for cmd in CMDS:
+            src = str(h["venv_bin"] / cmd)
+            dest = str(stable / cmd)
+            matching = [
+                line for line in _ln_lines(done) if dest in shlex.split(line)
+            ]
+            assert len(matching) == 1, done
+            _assert_ln_one_arg_per_path(matching[0], src, dest, sudo=True)
+            lines = [ln.strip() for ln in done.splitlines()]
+            idx = lines.index(matching[0])
+            assert lines[idx - 1] == "# needs an administrator"
+        _assert_summary_matches_disk(result, stable, h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        stable.chmod(0o755)
+
+
+def test_missing_source_script_no_link_line(tmp_path):
+    h = _harness(tmp_path)
+    (h["venv_bin"] / "engram-doctor").unlink()
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    src = str(h["venv_bin"] / "engram-doctor")
+    dest = str(h["stable"] / "engram-doctor")
+    assert "engram-doctor isn't installed in the venv" in done
+    assert "Run engram-doctor from:" not in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line)
+        assert src not in parts and dest not in parts
+    assert dest not in _claimed_line(done)
+    assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+    assert PICKUP_LINE not in done
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    _assert_sudo_never_prompts(h["sudo_log"])
+
+
+def test_summary_uses_venv_python_when_bare_python3_fails(tmp_path):
+    h = _harness(tmp_path)
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert "bare python3 must not be used" not in result.stderr
+    assert "Stable commands: (none on disk)" not in done
+    for cmd in CMDS:
+        assert _link_ok(h["stable"], h["venv_bin"], cmd)
+        assert str(h["stable"] / cmd) in _claimed_line(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+
+
+def test_sudo_repair_line_is_zsh_paste_safe(tmp_path):
+    h = _harness(tmp_path)
+    stable = tmp_path / "stable bin; $`* リンク"
+    stable.mkdir()
+    stable.chmod(0o555)
+    try:
+        result = _run(h, stable)
+        done = _done_text(result)
+        lines = _ln_lines(done)
+        assert len(lines) == len(CMDS), done
+        _write_working_sudo(h["path_bin"], h["sudo_log"])
+        for cmd in CMDS:
+            src = str(h["venv_bin"] / cmd)
+            dest = str(stable / cmd)
+            matching = [
+                line for line in _ln_lines(done) if dest in shlex.split(line)
+            ]
+            assert len(matching) == 1, done
+            line = matching[0]
+            assert "#" not in line, line
+            _assert_ln_one_arg_per_path(line, src, dest, sudo=True)
+            lines_txt = [ln.strip() for ln in done.splitlines()]
+            idx = lines_txt.index(line)
+            assert lines_txt[idx - 1] == "# needs an administrator"
+            _execute_repair(line, h["path_bin"])
+        for cmd in CMDS:
+            assert os.path.samefile(stable / cmd, h["venv_bin"] / cmd)
+            assert (stable / cmd).is_symlink()
+    finally:
+        stable.chmod(0o755)
+
+
+def test_existing_directory_blocks_without_ln(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.mkdir()
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    nested = dest / "engram-mcp"
+    assert dest.is_dir()
+    assert not dest.is_symlink()
+    assert not nested.exists()
+    claimed = _claimed_line(done)
+    assert str(dest) not in claimed
+    assert f"blocked by existing directory: {dest}" in done
+    assert "Run engram-mcp from:" in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line)
+        assert str(dest) not in parts
+    _assert_no_rm(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    _assert_sudo_never_prompts(h["sudo_log"])
+    assert PICKUP_LINE not in done
+
+
+def test_existing_regular_file_blocks_without_ln(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("not-a-symlink\n")
+    dest.chmod(0o755)
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert dest.is_file()
+    assert not dest.is_symlink()
+    assert dest.read_text() == "not-a-symlink\n"
+    claimed = _claimed_line(done)
+    assert str(dest) not in claimed
+    assert f"blocked by existing regular file: {dest}" in done
+    assert "Run engram-mcp from:" in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line)
+        assert str(dest) not in parts
+    _assert_no_rm(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    _assert_sudo_never_prompts(h["sudo_log"])
+    assert PICKUP_LINE not in done
+
+
+def test_directory_source_is_missing_not_claimed(tmp_path):
+    h = _harness(tmp_path)
+    src = h["venv_bin"] / "engram-doctor"
+    src.unlink()
+    src.mkdir()
+    src.chmod(0o755)
+    assert os.access(src, os.X_OK)
+    assert src.is_dir()
+    dest = h["stable"] / "engram-doctor"
+    dest.symlink_to(src)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert dest.is_symlink()
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-doctor")
+        claimed = _claimed_line(done)
+        assert str(dest) not in claimed
+        assert "engram-doctor isn't installed in the venv" in done
+        assert "Run engram-doctor from:" not in done
+        for line in _ln_lines(done):
+            parts = shlex.split(line)
+            assert str(src) not in parts and str(dest) not in parts
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_dir_symlink_destination_not_followed(tmp_path):
+    h = _harness(tmp_path)
+    real = tmp_path / "mcp-as-dir"
+    real.mkdir()
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(real)
+    result = _run(h, h["stable"])
+    nested = real / "engram-mcp"
+    assert not nested.exists()
+    assert dest.is_symlink()
+    assert os.path.samefile(dest, h["venv_bin"] / "engram-mcp")
+    done = _done_text(result)
+    assert f"blocked by existing directory: {dest}" not in done
+    assert "blocked by existing directory:" not in done or str(real) not in done
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+
+
+def test_dir_symlink_repair_executes_without_nesting(tmp_path):
+    h = _harness(tmp_path)
+    real = tmp_path / "mcp-as-dir"
+    real.mkdir()
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(real)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        matching = [
+            line for line in _ln_lines(done) if str(dest) in shlex.split(line)
+        ]
+        assert len(matching) == 1, done
+        _write_working_sudo(h["path_bin"], h["sudo_log"])
+        _execute_repair(matching[0], h["path_bin"])
+        nested = real / "engram-mcp"
+        assert not nested.exists()
+        assert dest.is_symlink()
+        assert os.path.samefile(dest, h["venv_bin"] / "engram-mcp")
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_trailing_newline_target_name(tmp_path):
+    venv_bin = tmp_path / "venv_nl\n" / "bin"
+    h = _harness(tmp_path, venv_bin=venv_bin)
+    result = _run(h, h["stable"])
+    src = venv_bin / "engram-mcp"
+    dest = h["stable"] / "engram-mcp"
+    assert "\n" in str(src)
+    assert dest.is_symlink()
+    assert os.path.samefile(dest, src)
+    assert _link_ok(h["stable"], venv_bin, "engram-mcp")
+    _assert_summary_matches_disk(result, h["stable"], venv_bin)
+    assert PICKUP_LINE in _done_text(result)
+
+
+def test_case_alias_on_case_insensitive_fs(tmp_path):
+    h = _harness(tmp_path)
+    if not _fs_case_insensitive(tmp_path):
+        pytest.skip("tmp filesystem is case-sensitive")
+    src = h["venv_bin"] / "engram-mcp"
+    alias = _case_alias(src)
+    if alias is None:
+        pytest.skip("could not form a case alias of the venv script")
+    assert str(alias) != str(src)
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(alias)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        assert os.path.samefile(dest, src)
+        assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+        done = _done_text(result)
+        assert str(dest) in _claimed_line(done)
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_absent_stable_dir_repair_executes(tmp_path):
+    h = _harness(tmp_path)
+    stable = tmp_path / "missing-stable"
+    assert not stable.exists()
+    result = _run(h, stable)
+    done = _done_text(result)
+    assert not stable.exists()
+    assert PICKUP_LINE not in done
+    lines = _ln_lines(done)
+    assert len(lines) == len(CMDS), done
+    _write_working_sudo(h["path_bin"], h["sudo_log"])
+    for line in lines:
+        assert "mkdir -p" in line
+        _execute_repair(line, h["path_bin"])
+    for cmd in CMDS:
+        dest = stable / cmd
+        assert dest.is_symlink()
+        assert os.path.samefile(dest, h["venv_bin"] / cmd)
+
+
+def test_plain_file_blocker_named_and_preserved(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("keep-me\n")
+    dest.chmod(0o644)
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert dest.read_text() == "keep-me\n"
+    assert not dest.is_symlink()
+    assert f"blocked by existing regular file: {dest}" in done
+    assert _ln_lines(done) == [
+        line for line in _ln_lines(done) if str(dest) not in shlex.split(line)
+    ]
+    _assert_no_rm(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+
+
+def test_capability_failures_degrade_never_abort(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    real_run = sl.subprocess.run
+    orig_probe = sl._ln_flag_replaces_dir_symlink
+    orig_which = sl.shutil.which
+
+    def run_sudo_missing(argv, *args, **kwargs):
+        if argv and argv[0] == "sudo":
+            raise FileNotFoundError(2, "No such file or directory", "sudo")
+        return real_run(argv, *args, **kwargs)
+
+    def which_no_sudo(name, *args, **kwargs):
+        if name == "sudo":
+            return None
+        return orig_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(sl.subprocess, "run", run_sudo_missing)
+    monkeypatch.setattr(sl.shutil, "which", which_no_sudo)
+    monkeypatch.setattr(sl, "_ln_flag_replaces_dir_symlink", lambda _flag: False)
+
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+    assert rc == 0
+    for cmd in CMDS:
+        assert (h["stable"] / cmd).is_symlink()
+        assert os.path.samefile(h["stable"] / cmd, h["venv_bin"] / cmd)
+    writable_out = capsys.readouterr().out
+    assert "=== Done ===" in writable_out
+    assert PICKUP_LINE in writable_out
+
+    ro = tmp_path / "ro-bin"
+    ro.mkdir()
+    ro.chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(ro))
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "=== Done ===" in out
+        assert PICKUP_LINE not in out.split("=== Done ===", 1)[1]
+        assert NOFOLLOW_BLOCK in out
+        for cmd in CMDS:
+            assert not (ro / cmd).exists()
+    finally:
+        ro.chmod(0o755)
+
+    monkeypatch.setattr(sl, "_ln_flag_replaces_dir_symlink", orig_probe)
+    ro2 = tmp_path / "ro-bin-sudo-missing"
+    ro2.mkdir()
+    ro2.chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(ro2))
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "=== Done ===" in out
+        assert SUDO_MISSING_BLOCK in out
+        for cmd in CMDS:
+            assert not (ro2 / cmd).exists()
+    finally:
+        ro2.chmod(0o755)
+
+
+def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(src)
+    src.unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert f"{dest} is dangling" in done
+        assert f"{dest} points at {src}, which isn't installed" not in done
+        assert f"Stable link points elsewhere: {dest}" not in done
+        assert "engram-mcp isn't installed in the venv" in done
+        assert str(dest) not in _claimed_line(done)
+    finally:
+        h["stable"].chmod(0o755)
+        dest.unlink()
+        _write_exec(src, "#!/bin/sh\nexit 0\n")
+
+    dest_doctor = h["stable"] / "engram-doctor"
+    src_doctor = h["venv_bin"] / "engram-doctor"
+    src_doctor.unlink()
+    dest_doctor.write_text("blocker\n")
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert "engram-doctor isn't installed in the venv" in done
+    assert f"blocked by existing regular file: {dest_doctor}" in done
+    dest_doctor.unlink()
+    _write_exec(src_doctor, "#!/bin/sh\nexit 0\n")
+
+    file_dir = tmp_path / "stable-as-file"
+    file_dir.write_text("not a directory\n")
+    result = _run(h, file_dir)
+    done = _done_text(result)
+    assert result.returncode == 0
+    assert f"blocked by existing regular file: {file_dir}" in done
+    for cmd in CMDS:
+        child = file_dir / cmd
+        assert f": {child}" not in done
+    assert PICKUP_LINE not in done
+
+
+def test_absent_dir_without_sudo_prints_no_sudo_command(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    orig_which = sl.shutil.which
+
+    def which_no_sudo(name, *args, **kwargs):
+        if name == "sudo":
+            return None
+        return orig_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(sl.shutil, "which", which_no_sudo)
+    missing = tmp_path / "missing-stable"
+    assert not missing.exists()
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(missing))
+    assert rc == 0
+    assert not missing.exists()
+    done = capsys.readouterr().out.split("=== Done ===", 1)[1]
+    assert SUDO_MISSING_BLOCK in done
+    assert done.count(SUDO_MISSING_BLOCK) == len(CMDS)
+    assert "sudo mkdir" not in done
+    assert "sudo /bin/ln" not in done
+    for line in done.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if body:
+            assert shlex.split(body)[:1] != ["sudo"], line
+    assert _ln_lines(done) == []
+
+
+def test_non_executable_sudo_degrades_exit_zero(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    sudo_path = h["path_bin"] / "sudo"
+    sudo_path.chmod(0o644)
+    orig_which = sl.shutil.which
+    real_run = sl.subprocess.run
+
+    def which_nonexec_sudo(name, *args, **kwargs):
+        if name == "sudo":
+            return str(sudo_path)
+        return orig_which(name, *args, **kwargs)
+
+    def run_permission_error(argv, *args, **kwargs):
+        if argv and os.path.basename(str(argv[0])) == "sudo":
+            raise PermissionError(13, "Permission denied", argv[0])
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(sl.shutil, "which", which_nonexec_sudo)
+    monkeypatch.setattr(sl.subprocess, "run", run_permission_error)
+    h["stable"].chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+        assert rc == 0
+        done = capsys.readouterr().out.split("=== Done ===", 1)[1]
+        assert SUDO_MISSING_BLOCK in done
+        assert "sudo /bin/ln" not in done
+        assert "sudo mkdir" not in done
+        for cmd in CMDS:
+            assert not (h["stable"] / cmd).exists()
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_symlink_dotdot_names_realpath_not_dangling(tmp_path):
+    h = _harness(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    jump = h["venv_bin"] / "jump"
+    jump.symlink_to(elsewhere)
+    physical = tmp_path / "engram-mcp"
+    _write_exec(physical, "#!/bin/sh\nexit 0\n")
+    raw = str(jump / os.pardir / "engram-mcp")
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(raw)
+    lexical = os.path.normpath(raw)
+    resolved = os.path.realpath(dest)
+    assert lexical == str(src)
+    assert resolved == str(physical)
+    assert os.path.exists(resolved)
+    src.unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert result.returncode == 0
+        assert f"{dest} points at {resolved}" in done
+        assert f"{dest} points at {src}" not in done
+        assert f"{dest} is dangling" not in done
+        assert "dangling" not in done
+        assert str(dest) not in _claimed_line(done)
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_unsearchable_stable_dir_one_inspect_error(tmp_path):
+    h = _harness(tmp_path)
+    parent = tmp_path / "locked-parent"
+    parent.mkdir()
+    stable = parent / "bin"
+    stable.mkdir()
+    parent.chmod(0)
+    try:
+        result = _run(h, stable)
+        assert result.returncode == 0
+        done = _done_text(result)
+        msg = f"cannot inspect {stable}: permission denied"
+        assert done.count(msg) == 1
+        assert _ln_lines(done) == []
+        assert "blocked by existing" not in done
+        assert PICKUP_LINE not in done
+    finally:
+        parent.chmod(0o755)
+
+
+def test_probe_and_automatic_sudo_pin_bin_ln_once(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    real_run = sl.subprocess.run
+    probes: list[list[str]] = []
+    sudo_ln: list[list[str]] = []
+
+    def wrapped(argv, *args, **kwargs):
+        cmd0 = str(argv[0]) if argv else ""
+        if cmd0 == "/bin/ln":
+            probes.append(list(argv))
+            return real_run(argv, *args, **kwargs)
+        if os.path.basename(cmd0) == "sudo":
+            sudo_ln.append(list(argv))
+            rest = [a for a in argv[1:] if a != "-n"]
+            assert rest[0] != "ln", argv
+            assert rest[0] == "/bin/ln", argv
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(sl.subprocess, "run", wrapped)
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+    assert rc == 0
+    assert len(probes) == 1
+    assert probes[0][0] == "/bin/ln"
+    assert sudo_ln == []
+    capsys.readouterr()
+
+    probes.clear()
+    h["stable"].chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+        assert rc == 0
+        assert len(probes) == 1
+        assert probes[0][0] == "/bin/ln"
+        assert sudo_ln
+        for argv in sudo_ln:
+            rest = [a for a in argv[1:] if a != "-n"]
+            assert rest[0] == "/bin/ln"
+            assert "ln" not in rest[:1]
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_fake_working_sudo_rejects_bare_ln(tmp_path):
+    h = _harness(tmp_path)
+    _write_working_sudo(h["path_bin"], h["sudo_log"])
+    src = h["venv_bin"] / "engram-mcp"
+    dest = h["stable"] / "engram-mcp"
+    result = subprocess.run(
+        [str(h["path_bin"] / "sudo"), "-n", "ln", "-sfh", str(src), str(dest)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert not dest.exists()

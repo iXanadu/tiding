@@ -88,26 +88,12 @@ fi
 # reading a grok session's stream) and the acceptance harness — agents never
 # launch it themselves; the bridge spawns the watcher (watch-claim v2).
 # Best-effort: a failed symlink degrades to the venv path, never the install.
-STABLE_BIN_DIR="/usr/local/bin"
-VENV_BIN_DIR="$(dirname "$VENV_PY")"
-for cmd in engram-mcp engram-inbox-wait engram-doctor; do
-    src="$VENV_BIN_DIR/$cmd"
-    if [ ! -x "$src" ]; then
-        echo "WARNING: $cmd not found in venv — skipping symlink"
-        continue
-    fi
-    if [ -w "$STABLE_BIN_DIR" ]; then
-        ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src"
-    elif sudo -n true 2>/dev/null || [ -t 0 ]; then
-        sudo ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src" || \
-            echo "WARNING: could not symlink $STABLE_BIN_DIR/$cmd (continuing — venv path still works)"
-    else
-        echo "WARNING: $STABLE_BIN_DIR not writable and no sudo — skipping $cmd symlink"
-    fi
-done
-
-echo ""
-echo "=== Done ==="
-echo "Stable commands: /usr/local/bin/engram-{mcp,inbox-wait,doctor}"
-echo "New Claude Code sessions will pick up the updated wrapper automatically"
-echo "(the MCP bridge is spawned per-session; no restart needed)."
+# Create + summarize in one helper so the closing text is decided with
+# os.lstat / samefile, not shell path strings.
+STABLE_BIN_DIR="${STABLE_BIN_DIR:-/usr/local/bin}"
+LINK_HELPER="$MCP_PKG/src/engram_mcp/stable_links.py"
+if [ ! -f "$LINK_HELPER" ]; then
+    echo "ERROR: $LINK_HELPER not found"
+    exit 1
+fi
+"$VENV_PY" "$LINK_HELPER" --venv-python "$VENV_PY" --stable-bin-dir "$STABLE_BIN_DIR"
