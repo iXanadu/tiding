@@ -263,3 +263,110 @@ async def test_role_history_forwards_cursor_and_filters(mock_api, client):
     assert json.loads(route.calls.last.request.content) == {
         "query": "example", "cursor": "next", "limit": 3,
     }
+
+
+class _FlagStream(httpx.AsyncByteStream):
+    def __init__(self, chunks=(), error=None):
+        self.chunks = chunks
+        self.error = error
+        self.iterated = False
+
+    async def __aiter__(self):
+        self.iterated = True
+        for chunk in self.chunks:
+            yield chunk
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("code,cut", [
+    (403, False), (500, False), (502, True), (503, True), (504, True), (524, True),
+    (404, True), (405, True), (401, False), (422, False),
+])
+async def test_inbox_wait_stream_classifies_status_before_body(
+        mock_api, client, claimed, code, cut):
+    from engram_mcp.client import is_transient_held_wait_failure
+
+    body = _FlagStream(chunks=(b'{"detail":"truncated"',),
+                       error=httpx.RemoteProtocolError("incomplete"))
+    mock_api.post("/memory/inbox/wait").mock(
+        return_value=httpx.Response(code, stream=body))
+    kwargs = {"watch_nonce": "n", "watch_renewed": lambda: None} if claimed else {}
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert err.value.response.status_code == code
+    assert body.iterated is False
+    assert is_transient_held_wait_failure(err.value) is cut
+    if claimed:
+        assert mock_api.calls.last.request.headers.get("X-Watch-Ack") == "early"
+    else:
+        assert "X-Watch-Ack" not in mock_api.calls.last.request.headers
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("code,cut", [(403, False), (500, False), (502, True)])
+async def test_inbox_wait_complete_error_status_matches_truncated(
+        mock_api, client, claimed, code, cut):
+    from engram_mcp.client import is_transient_held_wait_failure
+
+    mock_api.post("/memory/inbox/wait").mock(
+        return_value=httpx.Response(code, json={"detail": "complete"}))
+    kwargs = {"watch_nonce": "n", "watch_renewed": lambda: None} if claimed else {}
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert is_transient_held_wait_failure(err.value) is cut
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+async def test_inbox_wait_connect_proxy_timeout_and_decode_failures(
+        mock_api, client, claimed):
+    from engram_mcp.client import is_transient_held_wait_failure
+
+    kwargs = {"watch_nonce": "n", "watch_renewed": lambda: None} if claimed else {}
+    mock_api.post("/memory/inbox/wait").mock(
+        side_effect=httpx.ProxyError("CONNECT failed"))
+    with pytest.raises(httpx.ProxyError) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert is_transient_held_wait_failure(err.value)
+
+    mock_api.post("/memory/inbox/wait").mock(
+        side_effect=httpx.ReadTimeout("timed out"))
+    with pytest.raises(httpx.TimeoutException) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert is_transient_held_wait_failure(err.value)
+
+    mock_api.post("/memory/inbox/wait").mock(return_value=httpx.Response(
+        200, content=b'{"status":"timeout","messages":[]'))
+    with pytest.raises(json.JSONDecodeError) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert is_transient_held_wait_failure(err.value)
+
+    mock_api.post("/memory/inbox/wait").mock(return_value=httpx.Response(
+        200, content=b'{"status":"timeout","x":"\xc3'))
+    with pytest.raises(UnicodeDecodeError) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert is_transient_held_wait_failure(err.value)
+
+    incomplete = _FlagStream(
+        chunks=(b'{"status":"timeout","messages":[]',),
+        error=httpx.RemoteProtocolError("incomplete chunked read"))
+    headers = {"X-Watch-Status": "renewed"} if claimed else {}
+    mock_api.post("/memory/inbox/wait").mock(
+        return_value=httpx.Response(200, headers=headers, stream=incomplete))
+    with pytest.raises(httpx.RemoteProtocolError) as err:
+        await client.inbox_wait(["engram"], **kwargs)
+    assert is_transient_held_wait_failure(err.value)
+
+
+async def test_inbox_wait_late_in_band_auth_is_not_a_cut(mock_api, client):
+    from engram_mcp.client import is_transient_held_wait_failure
+
+    mock_api.post("/memory/inbox/wait").mock(return_value=httpx.Response(
+        200, headers={"X-Watch-Status": "renewed"},
+        json={"status_code": 401, "detail": "revoked"}))
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        await client.inbox_wait(
+            ["engram"], watch_nonce="n", watch_renewed=lambda: None)
+    assert err.value.response.status_code == 401
+    assert not is_transient_held_wait_failure(err.value)

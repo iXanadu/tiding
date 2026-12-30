@@ -29,6 +29,7 @@ import datetime as _dt
 import ipaddress
 import os
 import json
+import random
 import re
 import stat
 import shlex
@@ -133,10 +134,9 @@ def _auth_error_code(e: Exception) -> int | None:
 
 # InboxWaitRequest.timeout_seconds is capped at 300 server-side.
 HELD_WAIT_TIMEOUT_SECONDS = 300.0
-# Shortest verified idle budget at the 2026-12-28 front door: nginx/ALB
-# default read/idle timeout is 60s (HTTP 504). Cloudflare 524 is 100s.
-# A plain (non-streamed) hold sends no bytes until it returns, so stay under
-# that 60s floor. Streamed waits (early-ack keepalives) keep the 300s cap.
+# Heuristic 5 s margin under an ASSUMED 60 s idle budget. No deployed
+# minimum has been measured. Claimed (early-ack) waits keep the 300 s cap.
+# Always clip the hold to the remaining monotonic deadline.
 PLAIN_HELD_WAIT_MAX_SECONDS = 55.0
 # Two 30 s refresh windows leave 90 s before the claim's 150 s expiry.
 WATCH_RENEWAL_TIMEOUT_SECONDS = 60.0
@@ -148,15 +148,19 @@ WATCHER_PRESENCE_EVERY_SECONDS = 100.0
 
 
 def _wait_fallback_error(e: Exception) -> bool:
-    """Held wait failed transiently: short-poll this cycle, then re-hold.
-
-    404/405: pre-slice-1 / standby. Gateway cuts, resets, truncated bodies,
-    and transport timeouts: same in-path fallback (WATCH-GATEWAY-CUT-1).
-    Auth 401/403 and other 4xx stay fatal / current handling.
-    """
-    if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 405):
-        return True
+    """Held wait failed transiently: short-poll this cycle, then re-hold."""
     return is_transient_held_wait_failure(e)
+
+
+def _degraded_backoff_seconds(poll_interval: float, n: int) -> float:
+    """Paced sleep after a failed hold. n is consecutive degraded cycles.
+
+    base = clamp(poll_interval, 5, 45); d = min(60, base * 2**min(n, 4));
+    sleep uniform(0.8d, d). Interval 0 therefore floors at 4 s.
+    """
+    base = min(45.0, max(5.0, float(poll_interval)))
+    span = min(60.0, base * (2 ** min(max(int(n), 0), 4)))
+    return random.uniform(0.8 * span, span)
 
 
 def _parse_ts(value: str | None) -> _dt.datetime | None:
@@ -200,11 +204,12 @@ def _wait_cursor(result: dict | None) -> str | None:
     return best
 
 
-async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set) -> list:
+async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
+                           since: str | None = None) -> list:
     """One-shot wake fetch (fallback / non-follow). Auth errors propagate."""
     try:
         wresp = await client.wake_poll(
-            listen_set=listen_set, reader_identity=reader_identity)
+            listen_set=listen_set, reader_identity=reader_identity, since=since)
     except Exception as we:
         if _auth_error_code(we):
             raise
@@ -352,9 +357,8 @@ async def _fetch_cycle(
 ):
     """Follow: one held wait. Else (or on 404/405/timeout/gateway cut): list + wake_poll."""
     if follow:
-        # Early-ack streamed waits send bytes during the hold. Plain waits do
-        # not, so they take the idle-budget cap even when HTTP_PROXY is set
-        # (the client still prefers the stream transport in that case).
+        # Claimed waits keep the 300 s cap (early-ack bytes during the hold).
+        # Unclaimed waits stay on the 55 s heuristic. Always clip to deadline.
         streamed = claim_state is not None and claim_state.held
         hold = HELD_WAIT_TIMEOUT_SECONDS if streamed else min(
             HELD_WAIT_TIMEOUT_SECONDS, PLAIN_HELD_WAIT_MAX_SECONDS)
@@ -375,16 +379,27 @@ async def _fetch_cycle(
                   file=sys.stderr, flush=True)
             if claim_state is not None and claim_state.held:
                 await _check_watch_beat(client, claim_state)
-            fresh = await _poll(client, listen_set, reader_identity, seen)
-            wakes = await _wake_poll_cycle(
-                client, listen_set, reader_identity, seen)
-            return fresh, wakes, None, True
+            try:
+                fresh = await _poll(
+                    client, listen_set, reader_identity, seen, since=since)
+                wakes = await _wake_poll_cycle(
+                    client, listen_set, reader_identity, seen, since=since)
+                return fresh, wakes, None, True
+            except WatchDisplaced:
+                raise
+            except Exception as fe:
+                if _auth_error_code(fe):
+                    raise
+                print(f"inbox-wait: fallback poll failed ({fe}); degraded cycle",
+                      file=sys.stderr, flush=True)
+                return [], [], None, True
         fresh, wakes = await _ingest_wait_payload(
             result or {}, seen, reader_identity, client=client)
         return fresh, wakes, result, False
 
-    fresh = await _poll(client, listen_set, reader_identity, seen)
-    wakes = await _wake_poll_cycle(client, listen_set, reader_identity, seen)
+    fresh = await _poll(client, listen_set, reader_identity, seen, since=since)
+    wakes = await _wake_poll_cycle(
+        client, listen_set, reader_identity, seen, since=since)
     return fresh, wakes, None, False
 
 
@@ -1388,7 +1403,8 @@ def _own_addresses(reader_identity: str | None) -> set:
     return {a for a in own if a}
 
 
-async def _poll(client, listen_set, reader_identity, seen: set) -> list:
+async def _poll(client, listen_set, reader_identity, seen: set,
+                since: str | None = None) -> list:
     """Return new (unseen) messages, recording their ids in ``seen``.
 
     Self-echo guard: a session listens on the same loose name it SENDS to (e.g.
@@ -1410,6 +1426,7 @@ async def _poll(client, listen_set, reader_identity, seen: set) -> list:
         unread_only=True,
         limit=50,
         newest_first=True,
+        since=since,
     )
     if result.get("status") != "ok":
         raise RuntimeError(f"inbox status={result.get('status')!r}")
@@ -2350,6 +2367,7 @@ async def _run(args) -> int:
         deadline = (time.monotonic() + args.timeout) if args.timeout else None
         since = None  # first wait: server defaults to its own now (not our clock)
         last_watcher_presence = 0.0
+        degraded_n = 0
         while True:
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
             # by our sibling bridge reaches us WITHOUT a restart.
@@ -2487,11 +2505,17 @@ async def _run(args) -> int:
                 # transient server blip (e.g. hosta restart) must not kill a
                 # long-lived --follow watcher; log and keep polling.
                 print(f"inbox-wait: poll error ({e}); retrying", file=sys.stderr, flush=True)
-                fresh, wakes, wait_result, used_fallback = [], [], None, False
+                fresh, wakes, wait_result, used_fallback = [], [], None, True
 
-            nxt = _wait_cursor(wait_result)
-            if nxt:
-                since = nxt
+            if used_fallback:
+                # Cuts keep the published since frozen. Fallback emits go
+                # through `seen` so a recovered hold cannot double-wake.
+                pass
+            else:
+                nxt = _wait_cursor(wait_result)
+                if nxt:
+                    since = nxt
+                degraded_n = 0
             for m in fresh:
                 await _emit(m, client=client)
                 if claim_state is not None:
@@ -2537,9 +2561,23 @@ async def _run(args) -> int:
                     return 0
             else:
                 gone_seen = 0
-            # Held wait already slept. Fallback (instant list) still needs the
-            # poll interval so a pre-slice-1 server is not hammered.
-            if used_fallback or not args.follow:
+            # One sleep after emit: fallback success, fallback failure, or a
+            # non-fatal surfaced error. Healthy holds already waited; do not
+            # add a poll sleep there.
+            if args.follow and used_fallback:
+                delay = _degraded_backoff_seconds(args.poll_interval, degraded_n)
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - time.monotonic()))
+                if delay:
+                    await _sleep_unless_orphaned(delay)
+                degraded_n += 1
+                if deadline is not None and time.monotonic() >= deadline:
+                    _dying_gasp(
+                        f"--timeout {args.timeout:.0f}s reached with the watched "
+                        f"session still alive"
+                    )
+                    return 0
+            elif not args.follow:
                 await _sleep_unless_orphaned(args.poll_interval)
     except WatchDisplacedOnDetach:
         return EXIT_DISPLACED

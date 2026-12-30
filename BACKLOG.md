@@ -692,6 +692,13 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   prod only with admin's go.
   · Status: OPEN · Root: principal rename · Found: affected agent report
 
+- **WATCH-CUT-DELIVERY-1**: after a cut held wait, a fallback poll returns
+  the newest 50. With more than 50 messages across the cut, one can be
+  skipped and gets no wake; unclaimed waits have no early-ack stream, so
+  an idle proxy can keep cutting them. Fix needs a server forward-window
+  inbox mode and a stream opt-in.
+  · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
+
 - **WATCHER-EXIT-NO-DEATH-MARK-1** *(measured 2026-12-28)* DEGRADING, and it
   gates ROLE-SUCCESSOR-MAIL-1. When the bridge and the session die together
   (a tmux kill), the watcher's orphan path (`_observe_exit_then_farewell`,

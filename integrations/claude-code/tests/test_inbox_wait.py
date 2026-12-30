@@ -805,23 +805,75 @@ def _wait_status_error(code: int) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError(f"{code}", request=req, response=resp)
 
 
-@pytest.mark.parametrize("code", [502, 503, 504, 524])
+@pytest.mark.parametrize("code", [502, 503, 504, 524, 404, 405])
 def test_gateway_status_is_transient_held_wait_failure(code):
     assert iw._wait_fallback_error(_wait_status_error(code))
     assert not iw._auth_error_code(_wait_status_error(code))
 
 
-def test_truncated_stream_and_reset_are_transient_held_wait_failures():
+def test_held_wait_cut_errors_are_transient():
     assert iw._wait_fallback_error(httpx.RemoteProtocolError("incomplete chunked read"))
     assert iw._wait_fallback_error(httpx.ReadError("Connection reset by peer"))
+    assert iw._wait_fallback_error(httpx.ReadTimeout("timed out"))
+    assert iw._wait_fallback_error(httpx.ProxyError("CONNECT failed"))
+    assert iw._wait_fallback_error(httpx.DecodingError("gzip"))
+    assert iw._wait_fallback_error(json.JSONDecodeError("expecting", "x", 0))
+    assert iw._wait_fallback_error(UnicodeDecodeError("utf-8", b"\xc3", 0, 1, "bad"))
 
 
-def test_401_is_not_transient_held_wait_failure():
+def test_401_403_500_422_are_not_transient_held_wait_failures():
     err = _wait_status_error(401)
     assert not iw._wait_fallback_error(err)
     assert iw._auth_error_code(err) == 401
+    assert iw._auth_error_code(_wait_status_error(403)) == 403
     assert not iw._wait_fallback_error(_wait_status_error(400))
     assert not iw._wait_fallback_error(_wait_status_error(422))
+    assert not iw._wait_fallback_error(_wait_status_error(500))
+    assert not iw._wait_fallback_error(ValueError("not a cut"))
+    assert not iw._wait_fallback_error(iw.WatchDisplaced())
+
+
+def test_degraded_backoff_bounds_interval_zero_and_default(monkeypatch):
+    monkeypatch.setattr(iw.random, "uniform", lambda lo, hi: (lo, hi))
+    lo, hi = iw._degraded_backoff_seconds(0, 0)
+    assert (lo, hi) == (4.0, 5.0)
+    lo, hi = iw._degraded_backoff_seconds(45, 0)
+    assert (lo, hi) == (36.0, 45.0)
+    lo, hi = iw._degraded_backoff_seconds(45, 1)
+    assert (lo, hi) == (48.0, 60.0)
+    lo, hi = iw._degraded_backoff_seconds(45, 4)
+    assert (lo, hi) == (48.0, 60.0)
+    lo, hi = iw._degraded_backoff_seconds(45, 9)
+    assert (lo, hi) == (48.0, 60.0)
+
+
+class _FakeClock:
+    def __init__(self, start=1_000.0):
+        self.t = start
+
+    def monotonic(self):
+        return self.t
+
+    async def sleep(self, seconds):
+        self.t += seconds
+
+
+def _install_fake_clock(monkeypatch, clock, jitter="low"):
+    monkeypatch.setattr(iw.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(iw.asyncio, "sleep", clock.sleep)
+    if jitter == "low":
+        monkeypatch.setattr(iw.random, "uniform", lambda lo, hi: lo)
+    elif jitter == "high":
+        monkeypatch.setattr(iw.random, "uniform", lambda lo, hi: hi)
+    delays = []
+    inner = iw._sleep_unless_orphaned
+
+    async def capture(seconds):
+        delays.append(seconds)
+        await inner(seconds)
+
+    monkeypatch.setattr(iw, "_sleep_unless_orphaned", capture)
+    return delays
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -837,6 +889,56 @@ async def test_follow_wait_401_dies_loudly(respx_mock, capsys):
     err = capsys.readouterr().err
     assert "FATAL" in err and "~/.config/engram/identity" in err
     assert "falling back to poll" not in err
+
+
+class _UnreadIfIterated(httpx.AsyncByteStream):
+    def __init__(self, error):
+        self.error = error
+        self.iterated = False
+
+    async def __aiter__(self):
+        self.iterated = True
+        raise self.error
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_wait_truncated_403_is_auth_not_fallback(respx_mock, capsys):
+    body = _UnreadIfIterated(httpx.RemoteProtocolError("truncated 403"))
+    respx_mock.post("/memory/inbox/wait").mock(
+        return_value=httpx.Response(403, stream=body))
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=5.0,
+                          poll_interval=0.0))
+    assert rc == iw.EXIT_AUTH_FAILED
+    assert body.iterated is False
+    err = capsys.readouterr().err
+    assert "FATAL" in err
+    assert "falling back to poll" not in err
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_wait_500_surfaces_and_paces_once(respx_mock, monkeypatch):
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="low")
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(500, json={"detail": "boom"})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=4.0,
+                          poll_interval=0.0))
+    assert rc == 0
+    assert delays == [4.0]
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_fallback_inbox_401_still_exits_auth(respx_mock, capsys):
+    respx_mock.post("/session/watch/claim").respond(200, json={"verdict": "granted"})
+    respx_mock.post("/session/watch/release").respond(200, json={"verdict": "released"})
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/session/watch/beat").respond(200, json={"verdict": "holder"})
+    respx_mock.post("/memory/inbox").respond(401, json={"detail": "Invalid API token."})
+    rc = await _run(_Args(include_existing=True, follow=True, claim=True,
+                          timeout=5.0, poll_interval=45))
+    assert rc == iw.EXIT_AUTH_FAILED
+    assert "falling back to poll" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("cut", [502, 503, 504, 524, "truncated", "reset"])
@@ -924,8 +1026,10 @@ async def test_truncated_stream_held_wait_falls_back_same_cursor(respx_mock, cap
 
 
 @respx.mock(base_url="http://localhost:8920")
-async def test_four_consecutive_gateway_cuts_still_deliver_via_fallback(
-        respx_mock, capsys):
+async def test_follow_paces_cuts_and_inbox_503_without_spin(
+        respx_mock, capsys, monkeypatch):
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="low")
     waits = {"n": 0}
 
     def wait_responder(request):
@@ -933,7 +1037,9 @@ async def test_four_consecutive_gateway_cuts_still_deliver_via_fallback(
         return httpx.Response(504, json={"detail": "gateway timeout"})
 
     def inbox_responder(request):
-        if waits["n"] >= 4:
+        if waits["n"] == 4:
+            return httpx.Response(503, json={"detail": "inbox cut"})
+        if waits["n"] == 5:
             return httpx.Response(200, json={"status": "ok", "messages": [_msg(8)]})
         return httpx.Response(200, json={"status": "ok", "messages": []})
 
@@ -941,13 +1047,116 @@ async def test_four_consecutive_gateway_cuts_still_deliver_via_fallback(
     respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
     respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
     respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
-    rc = await _run(_Args(include_existing=True, follow=True, timeout=1.0,
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=108.0,
                           poll_interval=0.0))
     assert rc == 0
-    assert waits["n"] >= 4
+    assert waits["n"] >= 5
     captured = capsys.readouterr()
     assert "inbox/8" in captured.out
     assert "falling back to poll" in captured.err
+    assert "degraded cycle" in captured.err
+    # Five degraded cycles (four cuts + inbox 503), then a healthy hold with
+    # no extra poll sleep. Interval 0 floors at 4, 8, 16, 32, 48.
+    assert delays[:5] == [4.0, 8.0, 16.0, 32.0, 48.0]
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_pace_default_interval_deadline_and_orphan(
+        respx_mock, monkeypatch):
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    monkeypatch.setattr(iw, "_orphaned", lambda: clock.t >= 1_000.0 + 70.0)
+    monkeypatch.setattr(iw, "_fifo_mode", lambda: True)
+    monkeypatch.setattr(iw, "_fifo_has_reader", lambda _: True)
+    monkeypatch.setattr(iw, "_maybe_sweep_fifo_orphans", lambda _: None)
+    monkeypatch.setattr(iw, "_dying_gasp", lambda _: None)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").respond(504, json={"detail": "cut"})
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=90.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    # n=0 high jitter at default interval is 45 s; orphan interrupts the
+    # 1 s slices; deadline caps any later attempt.
+    assert delays[0] == 45.0
+    assert sum(delays) <= 90.0
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_follow_pace_resets_after_healthy_timeout(respx_mock, monkeypatch):
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="low")
+    waits = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        if waits["n"] == 2:
+            return httpx.Response(200, json={
+                "status": "timeout", "messages": [], "wakes": [],
+                "cursor": "2026-12-30T00:00:02Z",
+            })
+        return httpx.Response(504, json={"detail": "cut"})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=9.0,
+                          poll_interval=0.0))
+    assert rc == 0
+    # Cut (4s), healthy timeout (no poll sleep), cut (4s again, not 8s).
+    assert delays[0] == 4.0
+    assert delays[1] == 4.0
+    assert waits["n"] >= 3
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_fallback_sends_held_since_and_dedupes_across_cuts(
+        respx_mock, capsys):
+    cursor = "2026-12-28T12:00:00Z"
+    waits = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        body = json.loads(request.content)
+        if waits["n"] == 1:
+            return httpx.Response(200, json={
+                "status": "timeout", "messages": [], "wakes": [],
+                "cursor": cursor, "waited_seconds": 0.01,
+            })
+        if waits["n"] <= 3:
+            assert body.get("since") == cursor
+            return httpx.Response(504, json={"detail": "cut"})
+        assert body.get("since") == cursor
+        return httpx.Response(200, json={
+            "status": "ok", "messages": [_msg(3)], "wakes": [],
+            "cursor": "2026-12-28T12:00:09Z",
+        })
+
+    def inbox_responder(request):
+        payload = json.loads(request.content)
+        assert payload.get("since") == cursor
+        return httpx.Response(200, json={"status": "ok", "messages": [_msg(3)]})
+
+    def wake_responder(request):
+        payload = json.loads(request.content)
+        assert payload.get("since") == cursor
+        return httpx.Response(200, json={"wakes": []})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=0.6,
+                          poll_interval=0.0))
+    assert rc == 0
+    ids = []
+    for line in capsys.readouterr().out.strip().splitlines():
+        obj = json.loads(line)
+        if obj.get("id"):
+            ids.append(obj["id"])
+    assert ids.count("inbox/3") == 1
 
 
 @respx.mock(base_url="http://localhost:8920")
