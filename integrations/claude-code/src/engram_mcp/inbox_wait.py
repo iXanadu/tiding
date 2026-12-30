@@ -152,13 +152,19 @@ def _wait_fallback_error(e: Exception) -> bool:
     return is_transient_held_wait_failure(e)
 
 
+def _legacy_held_wait_error(e: Exception) -> bool:
+    """404/405: old server without held wait. Base cadence, not a degraded cycle."""
+    return isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 405)
+
+
 def _degraded_backoff_seconds(poll_interval: float, n: int) -> float:
-    """Paced sleep after a failed hold. n is consecutive degraded cycles.
+    """Paced sleep from the second consecutive degraded cycle (n >= 1).
 
     backoff_d = min(60, base * 2**min(n, 4)) with base = clamp(poll_interval, 5, 45).
     d_eff = min(backoff_d, max(poll_interval, 4)): never slower than the base
     cadence; the 4 s floor applies when poll_interval is below that. Sleep
-    uniform(0.8 * d_eff, d_eff), so sleeps can go down to 3.2 s.
+    uniform(0.8 * d_eff, d_eff), so sleeps can go down to 3.2 s. n == 0 does
+    not sleep (isolated failure re-holds immediately).
     """
     interval = float(poll_interval)
     base = min(45.0, max(5.0, interval))
@@ -209,15 +215,20 @@ def _wait_cursor(result: dict | None) -> str | None:
 
 
 async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
-                           since: str | None = None) -> list:
-    """One-shot wake fetch (fallback / non-follow). Auth errors propagate."""
+                           since: str | None = None) -> tuple[list, bool]:
+    """One-shot wake fetch (fallback / non-follow). Auth errors propagate.
+
+    Returns ``(wakes, completed)``. A swallowed transport error is not
+    completed for the final-poll rule: both inbox list and wake/poll must
+    return.
+    """
     try:
         wresp = await client.wake_poll(
             listen_set=listen_set, reader_identity=reader_identity, since=since)
     except Exception as we:
         if _auth_error_code(we):
             raise
-        return []
+        return [], False
     wakes = []
     for w in (wresp.get("wakes") or []):
         wid = w.get("id")
@@ -226,7 +237,7 @@ async def _wake_poll_cycle(client, listen_set, reader_identity, seen: set,
         seen.add(wid)
         await _emit_wake(w, client=client)
         wakes.append(w)
-    return wakes
+    return wakes, True
 
 
 async def _ingest_wait_payload(
@@ -358,7 +369,11 @@ async def _held_wait_interruptible(
 async def _fallback_poll_and_emit(
     client, listen_set, reader_identity, seen, since, *, claim_state,
 ):
-    """One degraded poll: beat if holding, list + wake_poll, emit mail."""
+    """One fallback poll: beat if holding, list + wake_poll, emit mail.
+
+    Returns ``(fresh, wakes, completed)``. ``completed`` is True only when
+    both the inbox list and wake/poll returned.
+    """
     if claim_state is not None and claim_state.held:
         await _check_watch_beat(client, claim_state)
     fresh = await _poll(
@@ -367,13 +382,13 @@ async def _fallback_poll_and_emit(
     # hold that started at server-now would drop still-unexpired wakes
     # stamped just before it. `seen` already dedupes. Inbox list keeps since
     # (base ignores it).
-    wakes = await _wake_poll_cycle(
+    wakes, wake_ok = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen)
     for m in fresh:
         await _emit(m, client=client)
         if claim_state is not None:
             claim_state.record_delivery(m, reader_identity)
-    return fresh, wakes
+    return fresh, wakes, wake_ok
 
 
 async def _fetch_cycle(
@@ -382,9 +397,11 @@ async def _fetch_cycle(
 ):
     """Follow: one held wait. Else (or on any non-fatal held-wait failure): list + wake_poll.
 
-    Returns ``(fresh, wakes, wait_result, used_fallback, fallback_completed)``.
-    ``fallback_completed`` is True only when a fallback poll returned — a
-    failed or bypassed poll is not completed for the final-poll rule.
+    Returns ``(fresh, wakes, wait_result, used_fallback, fallback_completed,
+    degraded)``. ``fallback_completed`` is True only when BOTH the inbox list
+    and wake/poll returned — a failed, bypassed, or swallowed wake/poll is
+    not completed for the final-poll rule. ``degraded`` is True for cuts and
+    surfaced errors; 404/405 legacy fallback is not degraded.
     """
     if follow:
         # Claimed waits keep the 300 s cap (early-ack bytes during the hold).
@@ -404,9 +421,11 @@ async def _fetch_cycle(
             raise
         except Exception as e:
             # Auth and displacement exit; every other non-fatal held-wait
-            # failure (classified cut OR surfaced 500) polls once, then paces.
+            # failure (classified cut OR surfaced 500) polls once. Legacy
+            # 404/405 keeps base cadence; everything else is degraded.
             if _auth_error_code(e):
                 raise
+            legacy = _legacy_held_wait_error(e)
             if _wait_fallback_error(e):
                 print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
                       file=sys.stderr, flush=True)
@@ -414,10 +433,10 @@ async def _fetch_cycle(
                 print(f"inbox-wait: poll error ({e}); retrying",
                       file=sys.stderr, flush=True)
             try:
-                fresh, wakes = await _fallback_poll_and_emit(
+                fresh, wakes, completed = await _fallback_poll_and_emit(
                     client, listen_set, reader_identity, seen, since,
                     claim_state=claim_state)
-                return fresh, wakes, None, True, True
+                return fresh, wakes, None, True, completed, not legacy
             except WatchDisplaced:
                 raise
             except Exception as fe:
@@ -425,15 +444,15 @@ async def _fetch_cycle(
                     raise
                 print(f"inbox-wait: fallback poll failed ({fe}); degraded cycle",
                       file=sys.stderr, flush=True)
-                return [], [], None, True, False
+                return [], [], None, True, False, True
         fresh, wakes = await _ingest_wait_payload(
             result or {}, seen, reader_identity, client=client)
-        return fresh, wakes, result, False, False
+        return fresh, wakes, result, False, False, False
 
     fresh = await _poll(client, listen_set, reader_identity, seen, since=since)
-    wakes = await _wake_poll_cycle(
+    wakes, _completed = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen, since=since)
-    return fresh, wakes, None, False, False
+    return fresh, wakes, None, False, False, False
 
 
 # Tailscale's CGNAT range: the private overlay the warning itself recommends.
@@ -2501,7 +2520,7 @@ async def _run(args) -> int:
                     or claim_state.fetched_through != claim_state.reported_through
                 ):
                     await _check_watch_beat(client, claim_state)
-                fresh, wakes, wait_result, used_fallback, fallback_completed = (
+                fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
                     await _fetch_cycle(
                         client, listen_set, reader_identity, seen, since,
                         follow=bool(args.follow), deadline=deadline,
@@ -2542,8 +2561,8 @@ async def _run(args) -> int:
                 # long-lived --follow watcher; log and keep polling. This path
                 # did not poll — do not record a completed fallback.
                 print(f"inbox-wait: poll error ({e}); retrying", file=sys.stderr, flush=True)
-                fresh, wakes, wait_result, used_fallback, fallback_completed = (
-                    [], [], None, True, False)
+                fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
+                    [], [], None, True, False, True)
 
             if used_fallback:
                 # Cuts keep the published since frozen. Fallback emits go
@@ -2605,16 +2624,27 @@ async def _run(args) -> int:
                     return 0
             else:
                 gone_seen = 0
-            # One sleep after emit: fallback success, fallback failure, or a
-            # non-fatal surfaced error. Healthy holds already waited; do not
-            # add a poll sleep there.
+            # Legacy 404/405: poll then sleep poll_interval (base cadence).
+            # Degraded: first failed cycle (n == 0) re-holds immediately;
+            # from n >= 1, sleep d_eff. Healthy holds already waited.
             if args.follow and used_fallback:
-                delay = _degraded_backoff_seconds(args.poll_interval, degraded_n)
-                if deadline is not None:
-                    delay = min(delay, max(0.0, deadline - time.monotonic()))
-                if delay:
-                    await _sleep_unless_orphaned(delay)
-                degraded_n += 1
+                if degraded:
+                    if degraded_n >= 1:
+                        delay = _degraded_backoff_seconds(
+                            args.poll_interval, degraded_n)
+                        if deadline is not None:
+                            delay = min(
+                                delay, max(0.0, deadline - time.monotonic()))
+                        if delay:
+                            await _sleep_unless_orphaned(delay)
+                    degraded_n += 1
+                else:
+                    delay = float(args.poll_interval)
+                    if deadline is not None:
+                        delay = min(
+                            delay, max(0.0, deadline - time.monotonic()))
+                    if delay:
+                        await _sleep_unless_orphaned(delay)
                 if deadline is not None and time.monotonic() >= deadline:
                     # Always one last fallback poll unless one already
                     # completed at or after the deadline was reached.

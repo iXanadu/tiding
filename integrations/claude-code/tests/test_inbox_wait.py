@@ -1359,9 +1359,12 @@ async def test_persistent_500_one_wait_and_one_poll_per_paced_cycle(
     rc = await _run(_Args(include_existing=True, follow=True, timeout=90.0,
                           poll_interval=45.0))
     assert rc == 0
+    # G1: first failed cycle re-holds with no sleep, so one extra wait+poll
+    # before the paced delays. Final poll after the last sleep (completed
+    # poll is before the deadline).
     assert delays == [45.0, 45.0]
-    assert waits["n"] == len(delays)
-    assert polls["n"] == waits["n"] + 1  # r5 final poll after the last sleep
+    assert waits["n"] == len(delays) + 1
+    assert polls["n"] == waits["n"] + 1
     assert all(d <= 45.0 for d in delays)
 
 
@@ -1406,6 +1409,213 @@ async def test_degraded_interval_zero_sleeps_at_least_floor(
     assert delays
     assert all(d >= 3.2 for d in delays[:-1])
     assert min(delays) > 0
+
+
+def _wake(wid, **kw):
+    d = {
+        "id": wid,
+        "at": "2026-12-30T00:00:01Z",
+        "from": "peer@elsewhere",
+        "note": "ping",
+    }
+    d.update(kw)
+    return d
+
+
+def _max_in_window(times, window=4.0):
+    times = sorted(times)
+    best = 0
+    j = 0
+    for i, t in enumerate(times):
+        while j < len(times) and times[j] < t + window:
+            j += 1
+        best = max(best, j - i)
+    return best
+
+
+@pytest.mark.parametrize("first_status", [500, 504])
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_g1_isolated_held_failure_emits_at_t2(
+        respx_mock, capsys, monkeypatch, first_status):
+    """Held 500/504 at t=1, then a 404 one second after the next hold:
+    re-hold immediately and emit at t=2 (45 s interval, 10 s deadline)."""
+    clock = _FakeClock(start=1.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    waits = {"n": 0}
+    emitted_at = []
+    wake = _wake("wake/g1-isolated")
+
+    def wait_responder(request):
+        waits["n"] += 1
+        if waits["n"] == 1:
+            return httpx.Response(first_status, json={"detail": "isolated"})
+        clock.t += 1
+        return httpx.Response(404, json={"detail": "no wait"})
+
+    def wake_responder(request):
+        if clock.t >= 2:
+            return httpx.Response(200, json={"wakes": [wake]})
+        return httpx.Response(200, json={"wakes": []})
+
+    inner = iw._emit_wake
+
+    async def capture(w, **kw):
+        emitted_at.append(clock.t)
+        await inner(w, **kw)
+
+    monkeypatch.setattr(iw, "_emit_wake", capture)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert emitted_at
+    assert emitted_at[0] == 2
+    assert _emitted_ids(capsys).count("wake/g1-isolated") == 1
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_g1_fallback_readerror_after_404_reholds_at_t1(
+        respx_mock, capsys, monkeypatch):
+    """Fallback inbox ReadError at t=1 after a held 404: re-hold at t=1
+    and deliver a wake live on [1, 6)."""
+    clock = _FakeClock(start=1.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    inboxes = {"n": 0}
+    emitted_at = []
+    wake = _wake("wake/g1-readerror")
+
+    def wait_responder(request):
+        return httpx.Response(404, json={"detail": "no wait"})
+
+    def inbox_responder(request):
+        inboxes["n"] += 1
+        if inboxes["n"] == 1:
+            raise httpx.ReadError("Connection reset by peer")
+        return httpx.Response(200, json={"status": "ok", "messages": []})
+
+    def wake_responder(request):
+        if 1 <= clock.t < 6:
+            return httpx.Response(200, json={"wakes": [wake]})
+        return httpx.Response(200, json={"wakes": []})
+
+    inner = iw._emit_wake
+
+    async def capture(w, **kw):
+        emitted_at.append(clock.t)
+        await inner(w, **kw)
+
+    monkeypatch.setattr(iw, "_emit_wake", capture)
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert emitted_at
+    assert emitted_at[0] == 1
+    assert 1 <= emitted_at[0] < 6
+    assert _emitted_ids(capsys).count("wake/g1-readerror") == 1
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_g3_legacy_404_matches_base_cadence(
+        respx_mock, capsys, monkeypatch):
+    """1 s interval, 404 waits taking 1 s: polls at t=1/3/5/7/9 as the base,
+    and a wake live 2-4.9 is emitted."""
+    clock = _FakeClock(start=0.0)
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    poll_at = []
+    wake = _wake("wake/g3-legacy")
+
+    def wait_responder(request):
+        clock.t += 1
+        return httpx.Response(404, json={"detail": "no wait"})
+
+    def inbox_responder(request):
+        poll_at.append(clock.t)
+        return httpx.Response(200, json={"status": "ok", "messages": []})
+
+    def wake_responder(request):
+        if 2 <= clock.t < 4.9:
+            return httpx.Response(200, json={"wakes": [wake]})
+        return httpx.Response(200, json={"wakes": []})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=1.0))
+    assert rc == 0
+    assert poll_at[:5] == [1, 3, 5, 7, 9]
+    assert all(d == 1.0 for d in delays[:4])
+    assert _emitted_ids(capsys).count("wake/g3-legacy") == 1
+
+
+@pytest.mark.parametrize("status", [500, 504])
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_g2_persistent_failure_paced_window_and_poll(
+        respx_mock, monkeypatch, status):
+    """Persistent 500/504: at most 2 held requests and 2 polls in any 4 s
+    window, and at least one fallback poll per d_eff."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    wait_at = []
+    poll_at = []
+
+    def wait_responder(request):
+        wait_at.append(clock.t)
+        return httpx.Response(status, json={"detail": "persistent"})
+
+    def inbox_responder(request):
+        poll_at.append(clock.t)
+        return httpx.Response(200, json={"status": "ok", "messages": []})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=20.0,
+                          poll_interval=0.0))
+    assert rc == 0
+    d_eff = 4.0
+    assert wait_at and poll_at
+    assert _max_in_window(wait_at, 4.0) <= 2
+    assert _max_in_window(poll_at, 4.0) <= 2
+    gaps = [b - a for a, b in zip(poll_at, poll_at[1:])]
+    assert gaps
+    assert max(gaps) <= d_eff + 1e-9
+
+
+@respx.mock(base_url="http://localhost:8920", assert_all_called=False)
+async def test_g4_swallowed_wake_poll_crossing_deadline_final_polls(
+        respx_mock, monkeypatch):
+    """A swallowed wake/poll transport error that crosses the deadline is
+    not completed, so the deadline exit still attempts the final poll."""
+    clock = _FakeClock(start=0.0)
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    wakes = {"n": 0}
+
+    def wait_responder(request):
+        return httpx.Response(504, json={"detail": "cut"})
+
+    def wake_responder(request):
+        wakes["n"] += 1
+        clock.t += 11
+        raise httpx.ReadError("Connection reset by peer")
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert wakes["n"] == 2
 
 
 @respx.mock(base_url="http://localhost:8920")
@@ -1915,10 +2125,11 @@ async def test_claim_fallback_beats_before_poll(respx_mock, fallback):
     respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": [_msg(1)]})
     respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
     try:
-        fresh, _, _, used_fallback, fallback_completed = await iw._fetch_cycle(
+        fresh, _, _, used_fallback, fallback_completed, degraded = await iw._fetch_cycle(
             client, ["seat"], "seat@host", set(), None, follow=True, deadline=None,
             poll_interval=45, claim_state=state, project_dir=None, watched=None)
         assert fresh == [_msg(1)] and used_fallback and fallback_completed
+        assert degraded is (fallback != 404 and fallback != 405)
         assert [call.request.url.path for call in respx_mock.calls] == [
             "/memory/inbox/wait", "/session/watch/beat", "/memory/inbox", "/memory/wake/poll"]
     finally:

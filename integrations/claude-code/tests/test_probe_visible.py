@@ -772,7 +772,7 @@ async def test_direct_proc_arm_through_fifo_and_claim_is_identified(
     monkeypatch.setattr(iw, "_emit_backlog_digest", AsyncMock(return_value=0))
     monkeypatch.setattr(iw, "emit_estate_survey_if_due", AsyncMock())
     monkeypatch.setattr(
-        iw, "_fetch_cycle", AsyncMock(return_value=([], [], None, True, True)),
+        iw, "_fetch_cycle", AsyncMock(return_value=([], [], None, True, True, True)),
     )
     monkeypatch.setattr(identity, "_proc_file_path", lambda key=None: "/tmp/own.proc")
     monkeypatch.setattr(identity, "_read_proc_at", lambda path: (4242, _TOKEN))
