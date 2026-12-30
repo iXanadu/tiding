@@ -466,7 +466,7 @@ async def test_finding_migration_own_txn_lock_timeout(db_pool, monkeypatch):
     snap = health_snapshot()
     assert "evidence_columns" in snap
     src_init = inspect.getsource(dbmod.init_pool)
-    assert "execute_startup_sql" in src_init
+    assert "apply_classified_startup_sql" in src_init
     assert "request_log_evidence_columns_exist" in src_init
     idx_src = inspect.getsource(dbmod.ensure_request_log_indexes)
     assert "pg_class" in inspect.getsource(dbmod.request_log_index_names)

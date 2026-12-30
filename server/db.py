@@ -1230,6 +1230,27 @@ def _is_dml(stmt: str) -> bool:
     return head in {"INSERT", "UPDATE", "DELETE", "SELECT"}
 
 
+_DDL_HEADS = frozenset({
+    "CREATE", "ALTER", "DROP", "LOCK", "DO", "REVOKE", "GRANT", "COMMENT",
+    "TRUNCATE",
+})
+
+
+def _is_ddl(stmt: str) -> bool:
+    text = _strip_sql_line_comments(stmt)
+    while True:
+        text = text.lstrip()
+        if text.startswith("/*"):
+            end = text.find("*/", 2)
+            if end < 0:
+                return False
+            text = text[end + 2:]
+            continue
+        break
+    parts = text.split(None, 1)
+    return bool(parts) and parts[0].upper() in _DDL_HEADS
+
+
 def _is_do_block(stmt: str) -> bool:
     return stmt.lstrip()[:2].upper() == "DO"
 
@@ -1930,32 +1951,43 @@ async def _execute_bounded_ddl(conn, stmt: str) -> None:
         ) from exc
 
 
+async def _apply_startup_statement(conn, stmt: str) -> None:
+    """Apply one inventory statement. Skip exact catalog no-ops; bound the rest."""
+    try:
+        if await startup_statement_is_noop(conn, stmt):
+            return
+    except asyncpg.LockNotAvailableError:
+        if _is_dml(stmt):
+            logger.warning(
+                "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
+            )
+            return
+        # Cannot prove a no-op; run the statement under lock_timeout.
+    if _is_dml(stmt):
+        try:
+            async with conn.transaction():
+                await conn.execute(
+                    f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+                )
+                await conn.execute(stmt)
+        except asyncpg.LockNotAvailableError:
+            logger.warning(
+                "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
+            )
+        return
+    await _execute_bounded_ddl(conn, stmt)
+
+
 async def execute_startup_sql(conn, sql: str) -> None:
     """Apply schema/migrate SQL. Skip exact catalog no-ops; bound the rest."""
     for stmt in split_sql_statements(sql):
-        try:
-            if await startup_statement_is_noop(conn, stmt):
-                continue
-        except asyncpg.LockNotAvailableError:
-            if _is_dml(stmt):
-                logger.warning(
-                    "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
-                )
-                continue
-            # Cannot prove a no-op; run the statement under lock_timeout.
-        if _is_dml(stmt):
-            try:
-                async with conn.transaction():
-                    await conn.execute(
-                        f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
-                    )
-                    await conn.execute(stmt)
-            except asyncpg.LockNotAvailableError:
-                logger.warning(
-                    "startup backfill deferred (lock timeout): %s", _stmt_preview(stmt)
-                )
-            continue
-        await _execute_bounded_ddl(conn, stmt)
+        await _apply_startup_statement(conn, stmt)
+
+
+async def apply_classified_startup_sql(conn) -> None:
+    """Apply every classified inventory statement. Same list as --preflight."""
+    for stmt in iter_startup_statements():
+        await _apply_startup_statement(conn, stmt)
 
 
 STARTUP_BACKFILL_COUNT_SQL = (
@@ -1988,6 +2020,65 @@ STARTUP_BACKFILL_COUNT_SQL = (
 )
 
 
+# Startup paths that run outside --preflight. Each reason must start with
+# "not classified:". Tests and init_pool share this list with the SQL
+# batches via startup_inventory(); do not add a parallel copy.
+STARTUP_NOT_CLASSIFIED: tuple[tuple[str, str], ...] = (
+    (
+        "reconcile_role_mail_heads",
+        "not classified: occupancy-head UPDATE after schema apply, not catalog DDL",
+    ),
+    (
+        "STARTUP_BACKFILL_COUNT_SQL",
+        "not classified: diagnostic SELECT counts, never applied as startup SQL",
+    ),
+    (
+        "seat_homes.prepare_mode",
+        "not classified: seat-home preparation after init_pool, not catalog DDL",
+    ),
+    (
+        "_bootstrap_admin",
+        "not classified: conditional admin principal insert, not schema",
+    ),
+)
+
+
+def startup_inventory() -> list[tuple[str, str, str | None]]:
+    """Every startup path, in one list. kind is classified or not classified.
+
+    Classified items are the SQL statements init_pool applies and --preflight
+    walks. Not-classified items are named paths with a mandatory reason.
+    """
+    rows: list[tuple[str, str, str | None]] = [
+        ("classified", stmt, None)
+        for stmt in (
+            split_sql_statements(SCHEMA_SQL)
+            + split_sql_statements(_render_migrate_sql())
+        )
+    ]
+    for name, reason in STARTUP_NOT_CLASSIFIED:
+        if not reason.startswith("not classified:"):
+            raise RuntimeError(f"STARTUP_NOT_CLASSIFIED {name!r} reason must start with 'not classified:'")
+        rows.append(("not classified", name, reason))
+    return rows
+
+
+def iter_startup_statements() -> list[str]:
+    """Statements --preflight classifies. Same list init_pool applies."""
+    return [item for kind, item, _ in startup_inventory() if kind == "classified"]
+
+
+async def classify_startup_statement(conn, stmt: str) -> str:
+    """Status for one startup statement. Preflight walks this per statement."""
+    if _is_dml(stmt):
+        return "dml"
+    try:
+        noop = await startup_statement_is_noop(conn, stmt)
+    except asyncpg.LockNotAvailableError:
+        return "needed"
+    return "current" if noop else "needed"
+
+
 async def classify_startup_statements(conn) -> list[tuple[str, str]]:
     """Classify each startup statement. DDL: current or needed. DML is dml.
 
@@ -1995,19 +2086,10 @@ async def classify_startup_statements(conn) -> list[tuple[str, str]]:
     UPDATE and INSERT are `dml`, not `needed`: --migrate skips them and does
     not exit 3; startup still applies those backfills.
     """
-    migrate = _render_migrate_sql()
-    rows = []
-    for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
-        if _is_dml(stmt):
-            rows.append((stmt, "dml"))
-            continue
-        try:
-            noop = await startup_statement_is_noop(conn, stmt)
-        except asyncpg.LockNotAvailableError:
-            rows.append((stmt, "needed"))
-            continue
-        rows.append((stmt, "current" if noop else "needed"))
-    return rows
+    return [
+        (stmt, await classify_startup_statement(conn, stmt))
+        for stmt in iter_startup_statements()
+    ]
 
 
 async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
@@ -2284,10 +2366,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
 
 async def ensure_extensions(conn) -> None:
-    await execute_startup_sql(
-        conn,
-        "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;",
-    )
+    ext = [stmt for stmt in iter_startup_statements() if _CREATE_EXT.match(stmt)]
+    if ext:
+        await execute_startup_sql(conn, ";\n".join(ext))
 
 
 async def bootstrap_extensions(dsn: str | None = None) -> None:
@@ -2523,8 +2604,7 @@ async def init_pool() -> asyncpg.Pool:
     writer_pool = None
     try:
         async with primary_pool.acquire() as conn, conn.transaction():
-            await execute_startup_sql(conn, SCHEMA_SQL)
-            await execute_startup_sql(conn, _render_migrate_sql())
+            await apply_classified_startup_sql(conn)
         async with primary_pool.acquire() as probe:
             _request_log_evidence_columns = await request_log_evidence_columns_exist(probe)
         writer_pool = await asyncpg.create_pool(

@@ -652,19 +652,15 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   read that mapping, never a clone's HEAD.
   · Status: OPEN · Root: scripts/install-mcp-wrapper.sh editable install · Found: release planning, canary prep
 
-- **PREFLIGHT-NEW-STMT-1** *(admin 2026-12-29)* DEGRADING (standing risk).
-  The startup preflight decides by catalog checks whether each startup
-  statement is a no-op. A future migration that the check wrongly calls
-  "current" would be skipped silently. Fix: a test that walks every startup
-  statement and proves preflight reports it "needed" on a database that
-  lacks its object, so a new statement cannot ship without that proof.
-  · Status: OPEN · Root: server/db.py startup classifier · Found: release review
-
 - **PREFLIGHT-TIMEOUT-PLAN-1** *(pinned 2026-12-29)* DEGRADING. Preflight
   can raise TimeoutError with no plan under a held lock, and `_copy_pending`
   aborts when `principal_keys` is absent. Shared classifier path; not
   widened here.
   · Status: OPEN · Root: server/db.py classify / `_copy_pending` · Found: migrate review
+
+- PREFLIGHT-DEFAULT-KEY-1: preflight can report the default-key backfill current while some principals still carry pre-key fields, so startup skips the cleanup for them. · Status: OPEN · Root: server/db.py default-key DO block · Found: PREFLIGHT-NEW-STMT-1 review
+
+- PREFLIGHT-NEW-STMT-2: a DML backfill added to the inventory before test collection is covered only by its 'dml' label, not a seeded behaviour contract. · Status: OPEN · Root: tests/test_preflight_new_stmt.py DML contracts · Found: PREFLIGHT-NEW-STMT-1 review
 
 - **MIGRATE-EDGE-1** *(pinned 2026-12-30)* DEGRADING. `--migrate` refuses a
   few safe statements (a plain DEFAULT text containing `$`, a TIMESTAMPTZ

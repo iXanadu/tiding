@@ -2,6 +2,8 @@ import asyncio
 import os
 import pathlib
 import re
+from contextlib import asynccontextmanager
+from uuid import uuid4
 
 # The embedding model is pinned to a revision and loaded from the local HF
 # cache; the test suite must never reach the network for it. Without this, a
@@ -100,6 +102,27 @@ def resolve_test_db_target() -> dict:
         value = getattr(settings, f"test_db_{field}")
         endpoint[field] = getattr(settings, f"db_{field}") if value is None else value
     return {**endpoint, "database": TEST_DB_NAME}
+
+
+@asynccontextmanager
+async def scratch_database(db_test_target, *, template=None, prefix="engram_test"):
+    """Create a disposable database and always DROP it in a finally."""
+    name = f"{prefix}_{uuid4().hex[:12]}"
+    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+    created = False
+    conn = None
+    try:
+        extra = f" TEMPLATE {template}" if template else ""
+        await admin.execute(f'CREATE DATABASE "{name}"{extra}')
+        created = True
+        conn = await asyncpg.connect(**{**db_test_target, "database": name})
+        yield name, conn
+    finally:
+        if conn is not None and not conn.is_closed():
+            await conn.close()
+        if created:
+            await admin.execute(f'DROP DATABASE "{name}"')
+        await admin.close()
 
 
 @pytest.fixture(scope="session")
