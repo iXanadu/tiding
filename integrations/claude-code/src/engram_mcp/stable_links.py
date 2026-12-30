@@ -9,6 +9,7 @@ os.replace'd onto the dest only when dest is missing or is itself a symlink.
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import secrets
 import shlex
@@ -30,7 +31,8 @@ PICKUP_NOTE = (
 NOFOLLOW_BLOCK = (
     "/bin/ln supports neither -sfh nor -sfn; no pasteable no-follow repair"
 )
-SUDO_MISSING_BLOCK = "sudo is not available"
+SUDO_MISSING_BLOCK = "an administrator must create the link"
+INSPECT_DENIED = "permission denied"
 
 
 def is_exec_regular_file(path: str) -> bool:
@@ -57,13 +59,28 @@ def blocker_kind(path: str) -> str | None:
     return "entry"
 
 
+def dir_inspect_error(path: str) -> str | None:
+    """If lstat cannot inspect path, return a one-line reason; else None."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.EACCES:
+            return INSPECT_DENIED
+        return None
+    return None
+
+
 def bin_dir_blocker(path: str) -> str | None:
     """If path cannot be used as a directory, name that path's kind."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return None
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.EACCES:
+            return None
         return "entry"
     if stat.S_ISDIR(st.st_mode):
         return None
@@ -91,14 +108,14 @@ def link_resolves_to(dest: str, src: str) -> bool:
         return False
 
 
-def _literal_target_is(dest: str, src: str) -> bool:
+def _symlink_realpath(dest: str) -> str | None:
     try:
-        raw = os.readlink(dest)
+        st = os.lstat(dest)
     except OSError:
-        return False
-    if not os.path.isabs(raw):
-        raw = os.path.join(os.path.dirname(dest) or ".", raw)
-    return os.path.normpath(raw) == os.path.normpath(src)
+        return None
+    if not stat.S_ISLNK(st.st_mode):
+        return None
+    return os.path.realpath(dest)
 
 
 def _quote_cmd(parts: list[str]) -> str:
@@ -173,14 +190,22 @@ def atomic_symlink(src: str, dest: str) -> None:
     raise OSError(last_error or "could not allocate a temp symlink name")
 
 
+def _usable_sudo() -> str | None:
+    found = shutil.which("sudo")
+    if not found or not is_exec_regular_file(found):
+        return None
+    return found
+
+
 def _sudo_ln(src: str, dest: str, flag: str) -> bool:
+    sudo = shutil.which("sudo") or "sudo"
     try:
         result = subprocess.run(
-            ["sudo", "-n", LN, flag, src, dest],
+            [sudo, "-n", LN, flag, src, dest],
             capture_output=True,
             text=True,
         )
-    except FileNotFoundError:
+    except OSError:
         return False
     return result.returncode == 0
 
@@ -213,16 +238,15 @@ def _print_repair(
     if flag is None:
         print(f"  {NOFOLLOW_BLOCK}")
         return
-    if not dir_exists:
-        _print_admin_ln(src, dest, flag, mkdir_dir=stable_bin_dir)
-        return
-    if dir_writable:
+    if dir_writable and dir_exists:
         print(f"  {_quote_cmd([LN, flag, src, dest])}")
         return
-    if shutil.which("sudo") is None:
+    if _usable_sudo() is None:
         print(f"  {SUDO_MISSING_BLOCK}")
         return
-    _print_admin_ln(src, dest, flag, mkdir_dir=None)
+    _print_admin_ln(
+        src, dest, flag, mkdir_dir=None if dir_exists else stable_bin_dir
+    )
 
 
 def _dest_state(dest: str) -> os.stat_result | None:
@@ -234,8 +258,13 @@ def _dest_state(dest: str) -> os.stat_result | None:
 
 def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
     flag = detect_ln_nofollow_flag()
-    dir_kind = bin_dir_blocker(stable_bin_dir)
-    dir_exists = dir_kind is None and os.path.isdir(stable_bin_dir)
+    inspect_error = dir_inspect_error(stable_bin_dir)
+    dir_kind = None if inspect_error else bin_dir_blocker(stable_bin_dir)
+    dir_exists = (
+        inspect_error is None
+        and dir_kind is None
+        and os.path.isdir(stable_bin_dir)
+    )
     dir_writable = dir_exists and os.access(stable_bin_dir, os.W_OK)
 
     for cmd in COMMANDS:
@@ -244,7 +273,7 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
         if not is_exec_regular_file(src):
             print(f"WARNING: {cmd} not found in venv — skipping symlink")
             continue
-        if dir_kind is not None:
+        if inspect_error is not None or dir_kind is not None:
             continue
         kind = blocker_kind(dest)
         if kind is not None:
@@ -274,6 +303,7 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
     print("=== Done ===")
     linked: list[str] = []
     elsewhere: list[str] = []
+    printed_inspect = False
     for cmd in COMMANDS:
         src = os.path.join(venv_bin_dir, cmd)
         dest = os.path.join(stable_bin_dir, cmd)
@@ -282,19 +312,23 @@ def install_and_summarize(venv_bin_dir: str, stable_bin_dir: str) -> int:
             continue
         st = _dest_state(dest)
         src_ok = is_exec_regular_file(src)
-        if (
-            st is not None
-            and stat.S_ISLNK(st.st_mode)
-            and _literal_target_is(dest, src)
-            and not src_ok
-        ):
-            print(f"{dest} points at {src}, which isn't installed")
-        elif st is not None and stat.S_ISLNK(st.st_mode) and src_ok:
-            elsewhere.append(dest)
+        target = _symlink_realpath(dest)
+        if st is not None and stat.S_ISLNK(st.st_mode) and target is not None:
+            if not os.path.exists(target):
+                print(f"{dest} is dangling")
+            elif not src_ok:
+                print(f"{dest} points at {target}, which isn't installed")
+            else:
+                elsewhere.append(dest)
         if not src_ok:
             print(f"{cmd} isn't installed in the venv")
         else:
             print(f"Run {cmd} from: {shlex.quote(src)}")
+        if inspect_error is not None:
+            if not printed_inspect:
+                print(f"cannot inspect {stable_bin_dir}: {inspect_error}")
+                printed_inspect = True
+            continue
         if dir_kind is not None:
             _print_blocker(stable_bin_dir, dir_kind)
             continue

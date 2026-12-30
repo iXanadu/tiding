@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from engram_mcp.stable_links import (
-    LN,
     NOFOLLOW_BLOCK,
     PICKUP_LINE,
     SUDO_MISSING_BLOCK,
@@ -122,7 +121,8 @@ def _write_working_sudo(path_bin: Path, sudo_log: Path) -> None:
         'while [ "$1" = "-n" ]; do shift; done\n'
         'restore=""\n'
         'restore_mode=""\n'
-        'if [ "$1" = "ln" ] || [ "$1" = "/bin/ln" ]; then\n'
+        'if [ "$1" = "ln" ]; then echo "bare ln rejected" >&2; exit 1; fi\n'
+        'if [ "$1" = "/bin/ln" ]; then\n'
         '  dest="${4:-}"\n'
         '  dir=$(dirname "$dest")\n'
         '  if [ -d "$dir" ] && [ ! -w "$dir" ]; then\n'
@@ -231,7 +231,7 @@ def _assert_ln_one_arg_per_path(
         parts = parts[1:]
     else:
         assert parts[0] != "sudo", line
-    assert parts[0] == LN, line
+    assert parts[0] == "/bin/ln", line
     assert parts[1] in ("-sfh", "-sfn"), line
     assert parts[2] == src, line
     assert parts[3] == dest, line
@@ -828,7 +828,8 @@ def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
     try:
         result = _run(h, h["stable"])
         done = _done_text(result)
-        assert f"{dest} points at {src}, which isn't installed" in done
+        assert f"{dest} is dangling" in done
+        assert f"{dest} points at {src}, which isn't installed" not in done
         assert f"Stable link points elsewhere: {dest}" not in done
         assert "engram-mcp isn't installed in the venv" in done
         assert str(dest) not in _claimed_line(done)
@@ -858,3 +859,178 @@ def test_summary_truth_dangling_missing_source_and_file_dir(tmp_path):
         child = file_dir / cmd
         assert f": {child}" not in done
     assert PICKUP_LINE not in done
+
+
+def test_absent_dir_without_sudo_prints_no_sudo_command(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    orig_which = sl.shutil.which
+
+    def which_no_sudo(name, *args, **kwargs):
+        if name == "sudo":
+            return None
+        return orig_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(sl.shutil, "which", which_no_sudo)
+    missing = tmp_path / "missing-stable"
+    assert not missing.exists()
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(missing))
+    assert rc == 0
+    assert not missing.exists()
+    done = capsys.readouterr().out.split("=== Done ===", 1)[1]
+    assert SUDO_MISSING_BLOCK in done
+    assert done.count(SUDO_MISSING_BLOCK) == len(CMDS)
+    assert "sudo mkdir" not in done
+    assert "sudo /bin/ln" not in done
+    for line in done.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if body:
+            assert shlex.split(body)[:1] != ["sudo"], line
+    assert _ln_lines(done) == []
+
+
+def test_non_executable_sudo_degrades_exit_zero(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    sudo_path = h["path_bin"] / "sudo"
+    sudo_path.chmod(0o644)
+    orig_which = sl.shutil.which
+    real_run = sl.subprocess.run
+
+    def which_nonexec_sudo(name, *args, **kwargs):
+        if name == "sudo":
+            return str(sudo_path)
+        return orig_which(name, *args, **kwargs)
+
+    def run_permission_error(argv, *args, **kwargs):
+        if argv and os.path.basename(str(argv[0])) == "sudo":
+            raise PermissionError(13, "Permission denied", argv[0])
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(sl.shutil, "which", which_nonexec_sudo)
+    monkeypatch.setattr(sl.subprocess, "run", run_permission_error)
+    h["stable"].chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+        assert rc == 0
+        done = capsys.readouterr().out.split("=== Done ===", 1)[1]
+        assert SUDO_MISSING_BLOCK in done
+        assert "sudo /bin/ln" not in done
+        assert "sudo mkdir" not in done
+        for cmd in CMDS:
+            assert not (h["stable"] / cmd).exists()
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_symlink_dotdot_names_realpath_not_dangling(tmp_path):
+    h = _harness(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    jump = h["venv_bin"] / "jump"
+    jump.symlink_to(elsewhere)
+    physical = tmp_path / "engram-mcp"
+    _write_exec(physical, "#!/bin/sh\nexit 0\n")
+    raw = str(jump / os.pardir / "engram-mcp")
+    dest = h["stable"] / "engram-mcp"
+    src = h["venv_bin"] / "engram-mcp"
+    dest.symlink_to(raw)
+    lexical = os.path.normpath(raw)
+    resolved = os.path.realpath(dest)
+    assert lexical == str(src)
+    assert resolved == str(physical)
+    assert os.path.exists(resolved)
+    src.unlink()
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert result.returncode == 0
+        assert f"{dest} points at {resolved}" in done
+        assert f"{dest} points at {src}" not in done
+        assert f"{dest} is dangling" not in done
+        assert "dangling" not in done
+        assert str(dest) not in _claimed_line(done)
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_unsearchable_stable_dir_one_inspect_error(tmp_path):
+    h = _harness(tmp_path)
+    parent = tmp_path / "locked-parent"
+    parent.mkdir()
+    stable = parent / "bin"
+    stable.mkdir()
+    parent.chmod(0)
+    try:
+        result = _run(h, stable)
+        assert result.returncode == 0
+        done = _done_text(result)
+        msg = f"cannot inspect {stable}: permission denied"
+        assert done.count(msg) == 1
+        assert _ln_lines(done) == []
+        assert "blocked by existing" not in done
+        assert PICKUP_LINE not in done
+    finally:
+        parent.chmod(0o755)
+
+
+def test_probe_and_automatic_sudo_pin_bin_ln_once(tmp_path, monkeypatch, capsys):
+    from engram_mcp import stable_links as sl
+
+    h = _harness(tmp_path)
+    real_run = sl.subprocess.run
+    probes: list[list[str]] = []
+    sudo_ln: list[list[str]] = []
+
+    def wrapped(argv, *args, **kwargs):
+        cmd0 = str(argv[0]) if argv else ""
+        if cmd0 == "/bin/ln":
+            probes.append(list(argv))
+            return real_run(argv, *args, **kwargs)
+        if os.path.basename(cmd0) == "sudo":
+            sudo_ln.append(list(argv))
+            rest = [a for a in argv[1:] if a != "-n"]
+            assert rest[0] != "ln", argv
+            assert rest[0] == "/bin/ln", argv
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(sl.subprocess, "run", wrapped)
+    rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+    assert rc == 0
+    assert len(probes) == 1
+    assert probes[0][0] == "/bin/ln"
+    assert sudo_ln == []
+    capsys.readouterr()
+
+    probes.clear()
+    h["stable"].chmod(0o555)
+    try:
+        rc = sl.install_and_summarize(str(h["venv_bin"]), str(h["stable"]))
+        assert rc == 0
+        assert len(probes) == 1
+        assert probes[0][0] == "/bin/ln"
+        assert sudo_ln
+        for argv in sudo_ln:
+            rest = [a for a in argv[1:] if a != "-n"]
+            assert rest[0] == "/bin/ln"
+            assert "ln" not in rest[:1]
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_fake_working_sudo_rejects_bare_ln(tmp_path):
+    h = _harness(tmp_path)
+    _write_working_sudo(h["path_bin"], h["sudo_log"])
+    src = h["venv_bin"] / "engram-mcp"
+    dest = h["stable"] / "engram-mcp"
+    result = subprocess.run(
+        [str(h["path_bin"] / "sudo"), "-n", "ln", "-sfh", str(src), str(dest)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert not dest.exists()
