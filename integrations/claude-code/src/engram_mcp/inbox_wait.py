@@ -380,7 +380,12 @@ async def _fetch_cycle(
     client, listen_set, reader_identity, seen, since, *,
     follow, deadline, poll_interval, claim_state, project_dir, watched,
 ):
-    """Follow: one held wait. Else (or on 404/405/timeout/gateway cut): list + wake_poll."""
+    """Follow: one held wait. Else (or on any non-fatal held-wait failure): list + wake_poll.
+
+    Returns ``(fresh, wakes, wait_result, used_fallback, fallback_completed)``.
+    ``fallback_completed`` is True only when a fallback poll returned — a
+    failed or bypassed poll is not completed for the final-poll rule.
+    """
     if follow:
         # Claimed waits keep the 300 s cap (early-ack bytes during the hold).
         # Unclaimed waits stay on the 55 s heuristic. Always clip to deadline.
@@ -398,15 +403,21 @@ async def _fetch_cycle(
         except WatchDisplaced:
             raise
         except Exception as e:
-            if _auth_error_code(e) or not _wait_fallback_error(e):
+            # Auth and displacement exit; every other non-fatal held-wait
+            # failure (classified cut OR surfaced 500) polls once, then paces.
+            if _auth_error_code(e):
                 raise
-            print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
-                  file=sys.stderr, flush=True)
+            if _wait_fallback_error(e):
+                print(f"inbox-wait: held wait unavailable ({e}); falling back to poll",
+                      file=sys.stderr, flush=True)
+            else:
+                print(f"inbox-wait: poll error ({e}); retrying",
+                      file=sys.stderr, flush=True)
             try:
                 fresh, wakes = await _fallback_poll_and_emit(
                     client, listen_set, reader_identity, seen, since,
                     claim_state=claim_state)
-                return fresh, wakes, None, True
+                return fresh, wakes, None, True, True
             except WatchDisplaced:
                 raise
             except Exception as fe:
@@ -414,15 +425,15 @@ async def _fetch_cycle(
                     raise
                 print(f"inbox-wait: fallback poll failed ({fe}); degraded cycle",
                       file=sys.stderr, flush=True)
-                return [], [], None, True
+                return [], [], None, True, False
         fresh, wakes = await _ingest_wait_payload(
             result or {}, seen, reader_identity, client=client)
-        return fresh, wakes, result, False
+        return fresh, wakes, result, False, False
 
     fresh = await _poll(client, listen_set, reader_identity, seen, since=since)
     wakes = await _wake_poll_cycle(
         client, listen_set, reader_identity, seen, since=since)
-    return fresh, wakes, None, False
+    return fresh, wakes, None, False, False
 
 
 # Tailscale's CGNAT range: the private overlay the warning itself recommends.
@@ -2490,13 +2501,15 @@ async def _run(args) -> int:
                     or claim_state.fetched_through != claim_state.reported_through
                 ):
                     await _check_watch_beat(client, claim_state)
-                fresh, wakes, wait_result, used_fallback = await _fetch_cycle(
-                    client, listen_set, reader_identity, seen, since,
-                    follow=bool(args.follow), deadline=deadline,
-                    poll_interval=args.poll_interval,
-                    claim_state=claim_state,
-                    project_dir=args.project_dir or None,
-                    watched=watched,
+                fresh, wakes, wait_result, used_fallback, fallback_completed = (
+                    await _fetch_cycle(
+                        client, listen_set, reader_identity, seen, since,
+                        follow=bool(args.follow), deadline=deadline,
+                        poll_interval=args.poll_interval,
+                        claim_state=claim_state,
+                        project_dir=args.project_dir or None,
+                        watched=watched,
+                    )
                 )
             except WatchDisplacedOnDetach:
                 raise
@@ -2526,15 +2539,19 @@ async def _run(args) -> int:
                     )
                     return EXIT_AUTH_FAILED
                 # transient server blip (e.g. hosta restart) must not kill a
-                # long-lived --follow watcher; log and keep polling.
+                # long-lived --follow watcher; log and keep polling. This path
+                # did not poll — do not record a completed fallback.
                 print(f"inbox-wait: poll error ({e}); retrying", file=sys.stderr, flush=True)
-                fresh, wakes, wait_result, used_fallback = [], [], None, True
+                fresh, wakes, wait_result, used_fallback, fallback_completed = (
+                    [], [], None, True, False)
 
             if used_fallback:
                 # Cuts keep the published since frozen. Fallback emits go
                 # through `seen` so a recovered hold cannot double-wake.
-                # `_fallback_poll_and_emit` already emitted this cycle.
-                last_fallback_at = time.monotonic()
+                # Only a poll that returned is completed for the final-poll
+                # rule; a failure that crosses the deadline still gets one.
+                if fallback_completed:
+                    last_fallback_at = time.monotonic()
             else:
                 nxt = _wait_cursor(wait_result)
                 if nxt:
@@ -2552,9 +2569,12 @@ async def _run(args) -> int:
                 await _sleep_unless_orphaned(1.0)
             if (fresh or wakes) and not args.follow:
                 return 0  # one-shot: exit on first new mail OR wake
-            if deadline is not None and time.monotonic() >= deadline:
+            if (deadline is not None and time.monotonic() >= deadline
+                    and not (args.follow and used_fallback)):
                 # WATCH-2: an expired deadline ends coverage while the session
                 # lives — that must never be silent (it was: bare `return 0`).
+                # A degraded cycle falls through to the paced-sleep block so a
+                # failed or bypassed fallback poll still gets the final attempt.
                 _dying_gasp(
                     f"--timeout {args.timeout:.0f}s reached with the watched "
                     f"session still alive"

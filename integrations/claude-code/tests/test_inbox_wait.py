@@ -1292,6 +1292,106 @@ async def test_degraded_timeout_emits_wake_arriving_0_25s_before_deadline(
 
 
 @respx.mock(base_url="http://localhost:8920")
+async def test_surfaced_500_polls_before_sleep_emits_live_wake(
+        respx_mock, capsys, monkeypatch):
+    """45 s interval, 10 s deadline: first wait HTTP 500 then 404s. A wake
+    with 5 s of TTL left must emit at t=0 (immediate fallback poll), not
+    after the paced sleep that would expire it."""
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    start = clock.t
+    poll_at = []
+    waits = {"n": 0}
+    wake = {
+        "id": "wake/500-ttl",
+        "at": "2026-12-30T00:00:00Z",
+        "from": "peer@elsewhere",
+        "note": "5s left",
+    }
+
+    def wait_responder(request):
+        waits["n"] += 1
+        if waits["n"] == 1:
+            return httpx.Response(500, json={"detail": "boom"})
+        return httpx.Response(404, json={"detail": "no wait"})
+
+    def wake_responder(request):
+        elapsed = clock.t - start
+        poll_at.append(elapsed)
+        if elapsed < 5:
+            return httpx.Response(200, json={"wakes": [wake]})
+        return httpx.Response(200, json={"wakes": []})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": []})
+    respx_mock.post("/memory/wake/poll").mock(side_effect=wake_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert poll_at[0] == 0
+    assert all(d <= 45.0 for d in delays)
+    assert _emitted_ids(capsys).count("wake/500-ttl") == 1
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_persistent_500_one_wait_and_one_poll_per_paced_cycle(
+        respx_mock, monkeypatch):
+    """A persistent 500 is one held request plus one poll per d_eff cycle,
+    not a hot loop and not a skipped poll."""
+    clock = _FakeClock()
+    delays = _install_fake_clock(monkeypatch, clock, jitter="high")
+    waits = {"n": 0}
+    polls = {"n": 0}
+
+    def wait_responder(request):
+        waits["n"] += 1
+        return httpx.Response(500, json={"detail": "boom"})
+
+    def inbox_responder(request):
+        polls["n"] += 1
+        return httpx.Response(200, json={"status": "ok", "messages": []})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=90.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert delays == [45.0, 45.0]
+    assert waits["n"] == len(delays)
+    assert polls["n"] == waits["n"] + 1  # r5 final poll after the last sleep
+    assert all(d <= 45.0 for d in delays)
+
+
+@respx.mock(base_url="http://localhost:8920")
+async def test_failed_fallback_poll_crossing_deadline_still_final_polls(
+        respx_mock, monkeypatch):
+    """A fallback poll that fails while crossing the deadline is not
+    'completed', so the deadline exit still attempts the final poll."""
+    clock = _FakeClock()
+    _install_fake_clock(monkeypatch, clock, jitter="high")
+    inboxes = {"n": 0}
+
+    def wait_responder(request):
+        return httpx.Response(404, json={"detail": "no wait"})
+
+    def inbox_responder(request):
+        inboxes["n"] += 1
+        clock.t += 11
+        return httpx.Response(500, json={"detail": "inbox boom"})
+
+    respx_mock.post("/memory/presence").respond(200, json={"status": "ok"})
+    respx_mock.post("/memory/inbox/wait").mock(side_effect=wait_responder)
+    respx_mock.post("/memory/inbox").mock(side_effect=inbox_responder)
+    rc = await _run(_Args(include_existing=True, follow=True, timeout=10.0,
+                          poll_interval=45.0))
+    assert rc == 0
+    assert inboxes["n"] == 2
+
+
+@respx.mock(base_url="http://localhost:8920")
 async def test_degraded_interval_zero_sleeps_at_least_floor(
         respx_mock, monkeypatch):
     clock = _FakeClock()
@@ -1815,10 +1915,10 @@ async def test_claim_fallback_beats_before_poll(respx_mock, fallback):
     respx_mock.post("/memory/inbox").respond(200, json={"status": "ok", "messages": [_msg(1)]})
     respx_mock.post("/memory/wake/poll").respond(200, json={"wakes": []})
     try:
-        fresh, _, _, used_fallback = await iw._fetch_cycle(
+        fresh, _, _, used_fallback, fallback_completed = await iw._fetch_cycle(
             client, ["seat"], "seat@host", set(), None, follow=True, deadline=None,
             poll_interval=45, claim_state=state, project_dir=None, watched=None)
-        assert fresh == [_msg(1)] and used_fallback
+        assert fresh == [_msg(1)] and used_fallback and fallback_completed
         assert [call.request.url.path for call in respx_mock.calls] == [
             "/memory/inbox/wait", "/session/watch/beat", "/memory/inbox", "/memory/wake/poll"]
     finally:
