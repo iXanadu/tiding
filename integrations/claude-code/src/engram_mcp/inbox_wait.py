@@ -2052,15 +2052,18 @@ class _WatchClaimState:
         if _ACTIVE_CLAIM is self:
             _ACTIVE_CLAIM = None
 
-    async def acquire(self, client, project_dir: str, listen_set: list[str]) -> int | None:
+    async def acquire(self, client, project_dir: str, listen_set: list[str],
+                      deadline: float | None = None) -> int | None:
         """Claim, retrying on `held` in-process (K1 / WATCH-RECLAIM-1 F2).
 
         Retry wait is the store's ``retry_after_seconds`` (capped at expiry,
         ~150s) so a dead holder is taken over inside one expiry, without
-        dropping the FIFO or re-sending the estate-survey. Returns an EXIT_
-        code for a refused claim; None once we hold OR run unheld.
+        dropping the FIFO or re-sending the estate-survey. The sleep is
+        clipped at ``deadline``; at the deadline a still-held claim returns
+        EXIT_DISPLACED instead of retrying forever. Auth (401/403) returns
+        EXIT_AUTH_FAILED — it wins over displacement. Returns an EXIT_ code
+        for a refused claim; None once we hold OR run unheld.
         """
-        import asyncio as _a
         while True:
             try:
                 r = await client.watch_claim(
@@ -2069,6 +2072,15 @@ class _WatchClaimState:
                     seat_nonce=self.seat_nonce,
                 )
             except Exception as e:
+                if _auth_error_code(e):
+                    print(_AUTH_FAIL_MSG.format(code=_auth_error_code(e)),
+                          file=sys.stderr, flush=True)
+                    _dying_gasp(
+                        f"server rejected credentials "
+                        f"({_auth_error_code(e)}) — fix the token in "
+                        f"~/.config/engram/identity, then re-arm"
+                    )
+                    return EXIT_AUTH_FAILED
                 self.unheld_mode = True
                 print(
                     "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
@@ -2101,12 +2113,16 @@ class _WatchClaimState:
                 print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
                       file=sys.stderr, flush=True)
                 return EXIT_PARTIAL_CLAIM
+            if deadline is not None and time.monotonic() >= deadline:
+                return EXIT_DISPLACED
             retry = float(r.get("retry_after_seconds") or 150)
             retry = max(1.0, min(150.0, retry))
             print(f"inbox-wait: watch held by {r.get('holder_armed_by')!r} — "
                   f"re-claiming in {retry:.0f}s (FIFO stays attached)",
                   file=sys.stderr, flush=True)
-            await _a.sleep(retry)
+            await _sleep_clipped_at_deadline(retry, deadline)
+            if deadline is not None and time.monotonic() >= deadline:
+                return EXIT_DISPLACED
 
     def reader_beat_due(self) -> bool:
         return self.held and _fifo_mode() and time.monotonic() >= self.next_reader_beat
@@ -2141,7 +2157,9 @@ class _WatchClaimState:
                 reader_attached=reader_attached,
                 reader_observed_at=observed_at,
             )
-        except Exception:
+        except Exception as e:
+            if _auth_error_code(e):
+                raise
             self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_RETRY_SECONDS
             if not self._beat_failed:
                 self._beat_failed = True
@@ -2203,6 +2221,21 @@ async def _sleep_unless_orphaned(seconds: float) -> None:
         if _orphaned():
             return
         await asyncio.sleep(min(1.0, left))
+
+
+async def _sleep_clipped_at_deadline(
+    seconds: float, deadline: float | None,
+) -> None:
+    """Sleep, clipped at the remaining deadline, orphan-aware.
+
+    Zero or negative remaining time is a no-op. Callers decide what the
+    deadline means for their exit code; this helper never sleeps past it.
+    """
+    delay = float(seconds)
+    if deadline is not None:
+        delay = min(delay, max(0.0, deadline - time.monotonic()))
+    if delay > 0:
+        await _sleep_unless_orphaned(delay)
 
 
 def _open_fifo_for_write(path: str):
@@ -2444,7 +2477,8 @@ async def _run(args) -> int:
             if claim_state is not None:
                 claim_state.drop_hold()
                 return await claim_state.acquire(
-                    client, args.project_dir or "", listen_set)
+                    client, args.project_dir or "", listen_set,
+                    deadline=deadline)
             return EXIT_DISPLACED
 
         while True:
@@ -2496,7 +2530,8 @@ async def _run(args) -> int:
                             claim_state = _WatchClaimState(
                                 reader_identity.split("@", 1)[0])
                             code = await claim_state.acquire(
-                                client, args.project_dir or "", listen_set)
+                                client, args.project_dir or "", listen_set,
+                                deadline=deadline)
                             if code is not None:
                                 return code
             if _orphaned():
@@ -2605,7 +2640,8 @@ async def _run(args) -> int:
                     and not fresh and not wakes):
                 # F2: an ok wait that was all seen/echo/fyi would otherwise
                 # re-issue immediately with the same since forever.
-                await _sleep_unless_orphaned(1.0)
+                if deadline is None or time.monotonic() < deadline:
+                    await _sleep_clipped_at_deadline(1.0, deadline)
             if (fresh or wakes) and not args.follow:
                 return 0  # one-shot: exit on first new mail OR wake
             if (deadline is not None and time.monotonic() >= deadline
@@ -2650,21 +2686,14 @@ async def _run(args) -> int:
             if args.follow and used_fallback:
                 if degraded:
                     if degraded_n >= 1:
-                        delay = _degraded_backoff_seconds(
-                            args.poll_interval, degraded_n)
-                        if deadline is not None:
-                            delay = min(
-                                delay, max(0.0, deadline - time.monotonic()))
-                        if delay:
-                            await _sleep_unless_orphaned(delay)
+                        await _sleep_clipped_at_deadline(
+                            _degraded_backoff_seconds(
+                                args.poll_interval, degraded_n),
+                            deadline)
                     degraded_n += 1
                 else:
-                    delay = float(args.poll_interval)
-                    if deadline is not None:
-                        delay = min(
-                            delay, max(0.0, deadline - time.monotonic()))
-                    if delay:
-                        await _sleep_unless_orphaned(delay)
+                    await _sleep_clipped_at_deadline(
+                        float(args.poll_interval), deadline)
                 if deadline is not None and time.monotonic() >= deadline:
                     # One last fallback poll unless a completed poll's RPC
                     # return was already at or after the deadline. A

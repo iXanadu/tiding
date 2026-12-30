@@ -699,8 +699,6 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   inbox mode and a stream opt-in.
   · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
 
-- **WATCH-EXIT-EDGES-1**: watcher exit paths outside the cut fallback: a 403 on the final watch beat is read as unknown and exits 0 instead of the auth code; displacement re-claim retry can sleep past the deadline; a healthy all-filtered hold sleeps 1 s before the deadline check. · Status: OPEN · Root: inbox_wait beat/reclaim/follow loop · Found: WATCH-GATEWAY-CUT-1 review
-
 - **WATCHER-EXIT-NO-DEATH-MARK-1** *(measured 2026-12-28)* DEGRADING, and it
   gates ROLE-SUCCESSOR-MAIL-1. When the bridge and the session die together
   (a tmux kill), the watcher's orphan path (`_observe_exit_then_farewell`,
