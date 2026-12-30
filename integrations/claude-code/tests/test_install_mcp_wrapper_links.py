@@ -324,6 +324,17 @@ def _done_text(result: subprocess.CompletedProcess[str]) -> str:
     return _done_section(result)
 
 
+def _ln_src_dest(line: str) -> tuple[str, str]:
+    work = line.split(" && ", 1)[-1]
+    parts = shlex.split(work.strip())
+    if parts and parts[0] == "sudo":
+        parts = parts[1:]
+    assert parts[0] == "/bin/ln", line
+    assert parts[1] in ("-sfh", "-sfn"), line
+    assert len(parts) == 4, line
+    return parts[2], parts[3]
+
+
 def _repair_then_activate(
     h: dict[str, Path],
     stable: Path,
@@ -335,9 +346,55 @@ def _repair_then_activate(
     _write_working_sudo(h["path_bin"], h["sudo_log"])
     for line in lines:
         _execute_repair(line, h["path_bin"])
+        src, dest = _ln_src_dest(line)
+        dest_path = Path(dest)
+        src_path = Path(src)
+        assert dest_path.is_symlink(), dest
+        assert os.path.samefile(dest_path, src_path), (dest, src)
+    # Working fake sudo must not survive into the --activate retry: a missed
+    # repair would otherwise be corrected before the post-retry assertions.
+    _write_failing_sudo(h["path_bin"], h["sudo_log"])
     rerun = _run(h, stable)
     assert rerun.returncode == 0, rerun.stdout + rerun.stderr
     return rerun
+
+
+def _helper_with_extra_command(h: dict[str, Path], cmd: str) -> None:
+    """Make relink observe a name install_dispatchers never writes."""
+    path = (
+        h["script"].resolve().parents[1]
+        / "integrations"
+        / "claude-code"
+        / "src"
+        / "engram_mcp"
+        / "stable_links.py"
+    )
+    needle = 'COMMANDS = ("engram-mcp", "engram-inbox-wait", "engram-doctor")'
+    text = path.read_text()
+    assert needle in text, text[:400]
+    path.write_text(
+        text.replace(
+            needle,
+            f'COMMANDS = ("engram-mcp", "engram-inbox-wait", "engram-doctor", {cmd!r})',
+            1,
+        )
+    )
+
+
+def _assert_run_from_fallback(
+    done: str, cmd: str, src: Path, h: dict[str, Path]
+) -> None:
+    quoted = shlex.quote(str(src))
+    line = f"Run {cmd} from: {quoted}"
+    assert line in done, done
+    current_dir = h["pyenv_root"] / "engram-bridge"
+    current_dir.mkdir(parents=True, exist_ok=True)
+    current = current_dir / "current"
+    if not current.exists() and not current.is_symlink():
+        release = h["pyenv_root"] / "versions" / f"cc-memory-3.12-{h['sha']}"
+        current.symlink_to(release)
+    ran = subprocess.run([str(src)], capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr + ran.stdout
 
 
 def _claimed_line(done: str) -> str:
@@ -1470,23 +1527,34 @@ def test_installer_denied_relink_withholds_pickup(tmp_path):
 
 
 def test_installer_dangling_link_not_claimed(tmp_path):
-    """r6 :629 via --activate: a dangling stable link is not claimed."""
+    """r6 :629 via --activate: no repair for a link whose source is missing.
+
+    install_dispatchers rewrites the three launchers before relink, so the
+    missing source is a command name the installer never creates. Relink
+    still runs (the three dispatchers are linked).
+    """
     h = _harness(tmp_path)
-    dest = h["stable"] / "engram-mcp"
-    dest.symlink_to(h["venv_bin"] / "engram-mcp.missing")
-    h["stable"].chmod(0o555)
-    try:
-        result = _run(h, h["stable"])
-        assert result.returncode != 0, result.stdout + result.stderr
-        assert dest.is_symlink()
-        assert not dest.exists()
-        done = _done_section(result)
-        assert str(dest) not in _claimed_line(done)
-        assert f"{dest} is dangling" in done
-        assert PICKUP_LINE not in done
-        _assert_sudo_never_prompts(h["sudo_log"])
-    finally:
-        h["stable"].chmod(0o755)
+    cmd = "engram-ghost"
+    _helper_with_extra_command(h, cmd)
+    src = h["venv_bin"] / cmd
+    dest = h["stable"] / cmd
+    dest.symlink_to(src)
+    result = _run(h, h["stable"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert dest.is_symlink()
+    assert not src.exists()
+    assert not dest.exists()
+    done = _done_section(result)
+    assert str(dest) not in _claimed_line(done)
+    assert f"{dest} is dangling" in done
+    assert f"{cmd} isn't installed in the venv" in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line)
+        assert str(src) not in parts and str(dest) not in parts
+    for launcher in CMDS:
+        assert _link_ok(h["stable"], h["venv_bin"], launcher)
+    assert PICKUP_LINE not in done
+    _assert_sudo_never_prompts(h["sudo_log"])
 
 
 def test_installer_keeps_relative_link_without_sudo(tmp_path):
@@ -1583,6 +1651,7 @@ def test_installer_directory_blocker_no_nesting_no_repair(tmp_path):
     assert str(dest) not in _claimed_line(done)
     assert f"blocked by existing directory: {dest}" in done
     _assert_no_repair_for(done, dest)
+    _assert_run_from_fallback(done, "engram-mcp", h["venv_bin"] / "engram-mcp", h)
     assert PICKUP_LINE not in done
     _assert_sudo_never_prompts(h["sudo_log"])
 
@@ -1602,24 +1671,41 @@ def test_installer_executable_file_blocker_preserved_no_repair(tmp_path):
     assert str(dest) not in _claimed_line(done)
     assert f"blocked by existing regular file: {dest}" in done
     _assert_no_repair_for(done, dest)
+    _assert_run_from_fallback(done, "engram-mcp", h["venv_bin"] / "engram-mcp", h)
     assert PICKUP_LINE not in done
 
 
 def test_installer_directory_at_source(tmp_path):
-    """r6 :810 via --activate: a directory at the dispatcher source is kept."""
+    """r6 :810 via --activate: a directory at the source is kept through relink.
+
+    A directory on a dispatcher name is replaced before relink. Use a command
+    install_dispatchers never writes so the directory is still there when
+    relink runs.
+    """
     h = _harness(tmp_path)
-    src = h["venv_bin"] / "engram-mcp"
-    src.unlink()
+    cmd = "engram-ghost"
+    _helper_with_extra_command(h, cmd)
+    src = h["venv_bin"] / cmd
     src.mkdir()
     src.chmod(0o755)
-    dest = h["stable"] / "engram-mcp"
+    dest = h["stable"] / cmd
     dest.symlink_to(src)
     result = _run(h, h["stable"])
-    assert result.returncode != 0, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
     assert src.is_dir()
-    assert not (src / "engram-mcp").exists()
+    assert not (src / cmd).exists()
     assert dest.is_symlink()
     assert os.path.samefile(dest, src)
+    done = _done_section(result)
+    assert str(dest) not in _claimed_line(done)
+    assert f"{cmd} isn't installed in the venv" in done
+    assert f"Run {cmd} from:" not in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line)
+        assert str(src) not in parts and str(dest) not in parts
+    for launcher in CMDS:
+        assert _link_ok(h["stable"], h["venv_bin"], launcher)
+    assert PICKUP_LINE not in done
 
 
 def test_installer_dir_symlink_printed_repair_no_nesting(tmp_path):
@@ -1649,23 +1735,37 @@ def test_installer_dir_symlink_printed_repair_no_nesting(tmp_path):
 
 
 def test_installer_newline_bearing_target(tmp_path):
-    """r6 :880 via --activate: a newline in the stable path is linked.
+    """r6 :880 via --activate: a newline in the link target is preserved.
 
     --activate cannot bake a pyenv root that contains a newline (dispatcher
-    render refuses it). The operator-visible newline case is the stable dest.
+    render refuses it). An existing newline-bearing alias to a valid
+    dispatcher is kept without sudo.
     """
     h = _harness(tmp_path)
-    stable = tmp_path / "stable\nbin"
-    stable.mkdir()
-    result = _run(h, stable)
-    assert result.returncode == 0, result.stdout + result.stderr
     src = h["venv_bin"] / "engram-mcp"
-    dest = stable / "engram-mcp"
-    assert "\n" in str(dest)
+    alias_dir = tmp_path / "target\nbin"
+    alias_dir.mkdir()
+    alias = alias_dir / "engram-mcp"
+    alias.symlink_to(src)
+    dest = h["stable"] / "engram-mcp"
+    dest.symlink_to(alias)
+    assert "\n" in os.readlink(dest)
+    for cmd in CMDS:
+        if cmd == "engram-mcp":
+            continue
+        (h["stable"] / cmd).symlink_to(h["venv_bin"] / cmd)
+    result = _run(h, h["stable"])
+    assert result.returncode == 0, result.stdout + result.stderr
     assert dest.is_symlink()
+    assert os.readlink(dest) == str(alias)
+    assert "\n" in os.readlink(dest)
     assert os.path.samefile(dest, src)
-    assert _link_ok(stable, h["venv_bin"], "engram-mcp")
-    assert PICKUP_LINE in _done_text(result)
+    assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
+    assert h["sudo_log"].read_text().strip() == ""
+    done = _done_text(result)
+    assert str(dest) in _claimed_line(done)
+    assert PICKUP_LINE in done
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
 
 
 def test_installer_keeps_case_alias_without_sudo(tmp_path):
@@ -1739,6 +1839,7 @@ def test_installer_plain_file_blocker_no_repair(tmp_path):
     assert not dest.is_symlink()
     assert f"blocked by existing regular file: {dest}" in done
     _assert_no_repair_for(done, dest)
+    _assert_run_from_fallback(done, "engram-mcp", h["venv_bin"] / "engram-mcp", h)
 
 
 def test_installer_regular_file_in_place_of_stable_dir(tmp_path):
