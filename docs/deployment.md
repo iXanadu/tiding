@@ -108,19 +108,21 @@ serves):
    `MIGRATE_APPROVED` opt-in registry or match a closed additive grammar,
    all in **one** transaction with `search_path = public`: simple
    `CREATE TABLE IF NOT EXISTS` (no serial, function defaults, CHECK, or
-   FK), `CREATE EXTENSION IF NOT EXISTS` for `vector` and `pg_trgm` only,
-   `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with a listed type and optional
-   `DEFAULT` of a non-null literal (`NOT NULL` only together with that
-   default), and indexes listed as named constants in `MIGRATE_APPROVED`.
-   Membership in `SCHEMA_SQL`/`MIGRATE_SQL` never approves a statement.
-   One statement per item: a leftover `;` refuses the run.
-   Anything else that is `needed` (DO blocks, `LOCK`, `DROP`, other
-   `ALTER`, `CREATE OR REPLACE FUNCTION`/`TRIGGER`, `UPDATE`, `INSERT`,
-   `serial`, function-call defaults, unapproved indexes) prints
-   `refused <stmt>: needs startup or a reviewed manual step`, applies
-   nothing, and exits 3. `--dry-run` prints the same plan, including
-   refusals, and applies nothing; it exits 1 when allowed statements are
-   still pending.
+   FK; column `NOT NULL` / `PRIMARY KEY` / `UNIQUE` are allowed because a
+   new table has no rows), `CREATE EXTENSION IF NOT EXISTS` for `vector`
+   and `pg_trgm` only, `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with a
+   listed type and optional `DEFAULT` of a non-null literal (`NOT NULL`
+   only together with that default), and indexes listed as named constants
+   in `MIGRATE_APPROVED`. Membership in `SCHEMA_SQL`/`MIGRATE_SQL` never
+   approves a statement. One statement per item: a leftover `;` refuses
+   the run. `UPDATE` and `INSERT` are reported as `dml` and skipped: they
+   do not trigger exit 3 and are left to startup. Anything else that is
+   `needed` (DO blocks, `LOCK`, `DROP`, other `ALTER`, `CREATE OR REPLACE
+   FUNCTION`/`TRIGGER`, `serial`, function-call defaults, unapproved
+   indexes) prints `refused <stmt>: needs startup or a reviewed manual
+   step`, applies nothing, and exits 3. `--dry-run` prints the same plan,
+   including refusals, and applies nothing; it exits 1 when allowed
+   statements are still pending.
 
    After apply, still inside that transaction, `--migrate` re-runs the
    shared classifier. If any statement is still `needed`, it rolls back

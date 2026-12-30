@@ -1236,33 +1236,50 @@ def _is_do_block(stmt: str) -> bool:
 
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 _MIGRATE_REFUSED = "needs startup or a reviewed manual step"
+# CREATE TABLE vs ADD COLUMN: a new table has no rows, so column NOT NULL
+# and column PRIMARY KEY/UNIQUE backfill nothing and are allowed. ADD COLUMN
+# NOT NULL still requires a literal DEFAULT (existing rows would fail).
 _MIGRATE_COL_TYPE = (
     r"(?:text(?:\s*\[\s*\])?|integer|bigint|boolean|uuid|timestamptz|"
     r"jsonb|double\s+precision|real|vector\s*\(\s*\d+\s*\))"
+)
+_MIGRATE_COL_TYPE_RE = re.compile(
+    _MIGRATE_COL_TYPE + r"(?=\s|$)", re.I,
 )
 _SQL_NONNULL_LITERAL = (
     r"(?:TRUE|FALSE|"
     r"[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|"
     r"'(?:[^']|'')*')"
 )
-_CREATE_EXT_APPROVED = re.compile(
-    rf"^CREATE\s+EXTENSION\s+IF\s+NOT\s+EXISTS\s+(vector|pg_trgm)$", re.I
+_CREATE_COL_CONS = re.compile(
+    rf"^(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL})"
+    rf"(?:\s+(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL}))*$",
+    re.I,
 )
-_ADD_COLUMN_FULL = re.compile(
+_ADD_COL_CONS = re.compile(
     rf"""
-    ^ALTER\s+TABLE\s+{_IDENT}\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s+
-    {_MIGRATE_COL_TYPE}
-    (?:
-        \s+NOT\s+NULL\s+DEFAULT\s+{_SQL_NONNULL_LITERAL}
-      | \s+DEFAULT\s+{_SQL_NONNULL_LITERAL}\s+NOT\s+NULL
-      | \s+DEFAULT\s+{_SQL_NONNULL_LITERAL}
-    )?
-    $
+    ^(?:
+        NOT\s+NULL\s+DEFAULT\s+{_SQL_NONNULL_LITERAL}
+      | DEFAULT\s+{_SQL_NONNULL_LITERAL}\s+NOT\s+NULL
+      | DEFAULT\s+{_SQL_NONNULL_LITERAL}
+    )$
     """,
     re.I | re.X,
 )
+_CREATE_EXT_APPROVED = re.compile(
+    rf"^CREATE\s+EXTENSION\s+IF\s+NOT\s+EXISTS\s+(vector|pg_trgm)$", re.I
+)
+_ADD_COLUMN_HEAD = re.compile(
+    rf"^ALTER\s+TABLE\s+{_IDENT}\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+",
+    re.I,
+)
 _CREATE_TABLE_HEAD = re.compile(
     rf"^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s*\(", re.I
+)
+_TABLE_PK = re.compile(rf"^PRIMARY\s+KEY\s*\(", re.I)
+_TABLE_UQ = re.compile(rf"^UNIQUE(?:\s+NULLS\s+NOT\s+DISTINCT)?\s*\(", re.I)
+_UNQUOTED_IDENT_LIST = re.compile(
+    rf"^\(\s*{_IDENT}(?:\s*,\s*{_IDENT})*\s*\)$"
 )
 
 
@@ -1380,50 +1397,50 @@ def _split_top_level_commas(body: str) -> list[str]:
             i += 1
             continue
         if ch == "," and depth == 0:
-            item = "".join(buf).strip()
-            if item:
-                items.append(item)
+            items.append("".join(buf).strip())
             buf = []
             i += 1
             continue
         buf.append(ch)
         i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        items.append(tail)
+    items.append("".join(buf).strip())
     return items
 
 
-def _trailing_paren_list(text: str) -> bool:
+def _migrate_coldef_allowed(text: str, *, new_table: bool) -> bool:
+    """Name + listed type + form-specific constraints. Shared by both forms.
+
+    CREATE TABLE may use NOT NULL / PRIMARY KEY / UNIQUE without DEFAULT.
+    ADD COLUMN allows NOT NULL only with a literal DEFAULT.
+    """
     work = text.strip()
-    if not work.startswith("("):
-        return False
-    close = _closing_paren(work, 0)
-    return close == len(work) - 1
-
-
-def _create_table_item_allowed(item: str) -> bool:
-    if re.match(rf"^PRIMARY\s+KEY\s*\(", item, re.I):
-        return _trailing_paren_list(item[item.find("("):])
-    um = re.match(rf"^UNIQUE(?:\s+NULLS\s+NOT\s+DISTINCT)?\s*\(", item, re.I)
-    if um:
-        return _trailing_paren_list(item[item.find("("):])
-    m = re.match(rf"^{_IDENT}\s+", item, re.I)
+    m = re.match(rf"^{_IDENT}\s+", work)
     if not m:
         return False
-    rest = item[m.end():]
-    tm = re.match(rf"{_MIGRATE_COL_TYPE}\b", rest, re.I)
+    rest = work[m.end():]
+    tm = _MIGRATE_COL_TYPE_RE.match(rest)
     if not tm:
         return False
-    rest = rest[tm.end():].strip()
-    if not rest:
+    cons = rest[tm.end():].strip()
+    if not cons:
         return True
-    cons = re.compile(
-        rf"^(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL})"
-        rf"(?:\s+(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL}))*$",
-        re.I,
-    )
-    return cons.match(rest) is not None
+    if new_table:
+        return _CREATE_COL_CONS.match(cons) is not None
+    return _ADD_COL_CONS.match(cons) is not None
+
+
+def _unquoted_ident_list(paren: str) -> list[str] | None:
+    """Comma list of unquoted identifiers. Quotes, comments, expressions refuse."""
+    if _UNQUOTED_IDENT_LIST.fullmatch(paren) is None:
+        return None
+    return re.findall(_IDENT, paren)
+
+
+def _add_column_allowed(text: str) -> bool:
+    m = _ADD_COLUMN_HEAD.match(text)
+    if not m:
+        return False
+    return _migrate_coldef_allowed(text[m.end():], new_table=False)
 
 
 def _create_table_allowed(text: str) -> bool:
@@ -1434,11 +1451,35 @@ def _create_table_allowed(text: str) -> bool:
     if close < 0 or text[close + 1:].strip():
         return False
     items = _split_top_level_commas(text[m.end():close])
-    return bool(items) and all(_create_table_item_allowed(item) for item in items)
+    if not items or any(not item for item in items):
+        return False
+    columns: list[str] = []
+    key_lists: list[list[str]] = []
+    for item in items:
+        if _TABLE_PK.match(item) or _TABLE_UQ.match(item):
+            cols = _unquoted_ident_list(item[item.find("("):])
+            if cols is None:
+                return False
+            key_lists.append(cols)
+            continue
+        if not _migrate_coldef_allowed(item, new_table=True):
+            return False
+        name = re.match(_IDENT, item)
+        if name is None:
+            return False
+        columns.append(name.group(0).lower())
+    defined = set(columns)
+    return all(col.lower() in defined for cols in key_lists for col in cols)
 
 
 def migrate_stmt_allowed(stmt: str) -> bool:
-    """True for approved constants or simple additive grammar. Fail closed."""
+    """True for approved constants or simple additive grammar. Fail closed.
+
+    CREATE TABLE IF NOT EXISTS: column NOT NULL / PRIMARY KEY / UNIQUE are
+    additive (new table, no rows). ADD COLUMN: NOT NULL only with a literal
+    DEFAULT. Table PRIMARY KEY/UNIQUE lists are unquoted columns defined in
+    the same statement.
+    """
     text = _strip_sql_line_comments(stmt).strip()
     if not text or ";" in text:
         return False
@@ -1448,7 +1489,7 @@ def migrate_stmt_allowed(stmt: str) -> bool:
         return True
     if _CREATE_TABLE_HEAD.match(text):
         return _create_table_allowed(text)
-    return _ADD_COLUMN_FULL.match(text) is not None
+    return _add_column_allowed(text)
 
 
 def _migrate_refusal_line(stmt: str) -> str:
@@ -1933,6 +1974,8 @@ async def classify_startup_statements(conn) -> list[tuple[str, str]]:
     """Classify each startup statement. DDL: current or needed. DML is dml.
 
     Single classifier for --preflight and --migrate. Returns (statement, status).
+    UPDATE and INSERT are `dml`, not `needed`: --migrate skips them and does
+    not exit 3; startup still applies those backfills.
     """
     migrate = _render_migrate_sql()
     rows = []

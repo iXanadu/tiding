@@ -1265,6 +1265,59 @@ def test_migrate_stmt_allowed_by_shape_not_first_keyword():
     assert not migrate_stmt_allowed(do_block)
 
 
+def test_migrate_create_table_not_null_allowed():
+    assert migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS seat_homes ("
+        "namespace TEXT NOT NULL, seat TEXT NOT NULL, project TEXT, "
+        "PRIMARY KEY (namespace, seat))"
+    )
+    assert migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS seat_claimants ("
+        "namespace TEXT NOT NULL, seat TEXT NOT NULL, project TEXT NOT NULL, "
+        "claimant TEXT, host TEXT, mail_blocked BOOLEAN NOT NULL DEFAULT false, "
+        "PRIMARY KEY (namespace, seat, project))"
+    )
+
+
+def test_migrate_refuses_quoted_primary_key():
+    assert not migrate_stmt_allowed(
+        'CREATE TABLE IF NOT EXISTS t (id integer, PRIMARY KEY ("id"))'
+    )
+
+
+def test_migrate_refuses_unique_with_comment():
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (id integer, UNIQUE (id /* x */))"
+    )
+
+
+def test_migrate_refuses_primary_key_missing_column():
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (id integer, PRIMARY KEY (missing_col))"
+    )
+
+
+def test_migrate_refuses_empty_comma_item():
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (id integer,)"
+    )
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (id integer,, name text)"
+    )
+
+
+def test_migrate_accepts_text_array_and_vector_in_both_forms():
+    assert migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (tags text[], emb vector(3))"
+    )
+    assert migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS tags text[]"
+    )
+    assert migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS emb vector(3)"
+    )
+
+
 async def _memories_uniques(conn) -> set[str]:
     rows = await conn.fetch(
         """
@@ -1539,6 +1592,46 @@ async def test_migrate_refuses_not_null_default_null(
             assert rc == 3
             assert await _fingerprint(conn) == fp
             assert "mig_nnnull" not in await _request_log_cols(conn)
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_applies_create_table_not_null(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            extra = (
+                "\nCREATE TABLE IF NOT EXISTS mig_nn_probe (\n"
+                "    id integer NOT NULL,\n"
+                "    name text NOT NULL,\n"
+                "    PRIMARY KEY (id)\n"
+                ");\n"
+            )
+            monkeypatch.setattr(db_mod, "SCHEMA_SQL", SCHEMA_SQL + extra)
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 0
+            rows = {
+                r["attname"]: r["attnotnull"]
+                for r in await conn.fetch(
+                    """
+                    SELECT a.attname, a.attnotnull
+                    FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'mig_nn_probe'
+                      AND a.attnum > 0 AND NOT a.attisdropped
+                    """
+                )
+            }
+            assert rows["id"] is True
+            assert rows["name"] is True
         finally:
             if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()
