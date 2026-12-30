@@ -90,40 +90,69 @@ fi
 # Best-effort: a failed symlink degrades to the venv path, never the install.
 STABLE_BIN_DIR="${STABLE_BIN_DIR:-/usr/local/bin}"
 VENV_BIN_DIR="$(dirname "$VENV_PY")"
-for cmd in engram-mcp engram-inbox-wait engram-doctor; do
-    src="$VENV_BIN_DIR/$cmd"
-    if [ ! -x "$src" ]; then
-        echo "WARNING: $cmd not found in venv — skipping symlink"
-        continue
-    fi
-    if [ -w "$STABLE_BIN_DIR" ]; then
-        ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src"
-    elif sudo -n true 2>/dev/null || [ -t 0 ]; then
-        sudo -n ln -sf "$src" "$STABLE_BIN_DIR/$cmd" && echo "Symlink: $STABLE_BIN_DIR/$cmd -> $src" || \
-            echo "WARNING: could not symlink $STABLE_BIN_DIR/$cmd (continuing — venv path still works)"
-    else
-        echo "WARNING: $STABLE_BIN_DIR not writable and no sudo — skipping $cmd symlink"
-    fi
-done
 
-# Fully resolve a path (python3 os.path.realpath). macOS readlink has no -f
-# on older systems, so we do not use it here.
+# Console scripts must be executable regular files. Directories are -x, so
+# -x alone would treat a directory as an installed command.
+_is_exec_regular_file() {
+    [ -f "$1" ] && [ -x "$1" ]
+}
+
+# Fully resolve a path (os.path.realpath via the venv interpreter already
+# resolved and verified above). macOS readlink has no -f on older systems,
+# and PATH may have no python3 at all.
 _realpath() {
-    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+    "$VENV_PY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
 }
 
 # A stable-bin entry counts only when it is a symlink whose fully resolved
-# target exists, is executable, and equals the fully resolved venv script.
+# target exists, is an executable regular file, and equals the fully
+# resolved venv script.
 _stable_link_ok() {
     local dest="$1" src="$2"
     local resolved_dest resolved_src
     [ -L "$dest" ] || return 1
-    [ -x "$src" ] || return 1
+    _is_exec_regular_file "$src" || return 1
     resolved_dest="$(_realpath "$dest")" || return 1
     resolved_src="$(_realpath "$src")" || return 1
-    [ -x "$resolved_dest" ] || return 1
+    _is_exec_regular_file "$resolved_dest" || return 1
     [ "$resolved_dest" = "$resolved_src" ]
 }
+
+# Occupied by anything other than a symlink: ln -sf into a directory
+# creates dest/cmd inside it and still exits 0.
+_dest_blocker_kind() {
+    local dest="$1"
+    if [ -L "$dest" ] || [ ! -e "$dest" ]; then
+        return 1
+    fi
+    if [ -d "$dest" ]; then
+        echo "directory"
+    elif [ -f "$dest" ]; then
+        echo "regular file"
+    else
+        echo "entry"
+    fi
+}
+
+for cmd in engram-mcp engram-inbox-wait engram-doctor; do
+    src="$VENV_BIN_DIR/$cmd"
+    dest="$STABLE_BIN_DIR/$cmd"
+    if ! _is_exec_regular_file "$src"; then
+        echo "WARNING: $cmd not found in venv — skipping symlink"
+        continue
+    fi
+    if _dest_blocker_kind "$dest" >/dev/null; then
+        continue
+    fi
+    if [ -w "$STABLE_BIN_DIR" ]; then
+        ln -sf "$src" "$dest" && echo "Symlink: $dest -> $src"
+    elif sudo -n true 2>/dev/null || [ -t 0 ]; then
+        sudo -n ln -sf "$src" "$dest" && echo "Symlink: $dest -> $src" || \
+            echo "WARNING: could not symlink $dest (continuing — venv path still works)"
+    else
+        echo "WARNING: $STABLE_BIN_DIR not writable and no sudo — skipping $cmd symlink"
+    fi
+done
 
 echo ""
 echo "=== Done ==="
@@ -133,14 +162,18 @@ for cmd in engram-mcp engram-inbox-wait engram-doctor; do
     dest="$STABLE_BIN_DIR/$cmd"
     if _stable_link_ok "$dest" "$src"; then
         linked="${linked:+$linked }$dest"
-    elif [ ! -x "$src" ]; then
+    elif ! _is_exec_regular_file "$src"; then
         echo "$cmd isn't installed in the venv"
     else
         echo "Run $cmd from: $(printf %q "$src")"
-        if [ -w "$STABLE_BIN_DIR" ]; then
+        kind="$(_dest_blocker_kind "$dest" || true)"
+        if [ -n "$kind" ]; then
+            echo "  blocked by an existing $kind"
+        elif [ -w "$STABLE_BIN_DIR" ]; then
             echo "  ln -sf $(printf %q "$src") $(printf %q "$dest")"
         else
-            echo "  sudo ln -sf $(printf %q "$src") $(printf %q "$dest")  # needs an administrator"
+            echo "  # needs an administrator"
+            echo "  sudo ln -sf $(printf %q "$src") $(printf %q "$dest")"
         fi
     fi
 done

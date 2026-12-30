@@ -7,7 +7,10 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 CMDS = ("engram-mcp", "engram-inbox-wait", "engram-doctor")
 INSTALLER = (
@@ -31,8 +34,14 @@ def _harness(tmp_path: Path) -> dict[str, Path]:
 
     venv_bin = tmp_path / "venv" / "bin"
     venv_bin.mkdir(parents=True)
-    for name in (*CMDS, "pip", "python"):
+    for name in (*CMDS, "pip"):
         _write_exec(venv_bin / name, "#!/bin/sh\nexit 0\n")
+    # _realpath uses this interpreter; a stub that exits 0 prints nothing.
+    _write_exec(
+        venv_bin / "python",
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+    )
 
     pyenv_root = tmp_path / "pyenv"
     pyenv_bin_dir = pyenv_root / "bin"
@@ -64,6 +73,13 @@ def _harness(tmp_path: Path) -> dict[str, Path]:
         f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
         "exit 1\n",
     )
+    # Bare python3 must not be what the summary uses to resolve links.
+    _write_exec(
+        path_bin / "python3",
+        "#!/bin/sh\n"
+        "echo 'bare python3 must not be used' >&2\n"
+        "exit 99\n",
+    )
 
     stable = tmp_path / "stable-bin"
     stable.mkdir()
@@ -91,16 +107,43 @@ def _run(h: dict[str, Path], stable: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _is_exec_regular_file(path: Path) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
+
+
+def _blocker_kind(path: Path) -> str | None:
+    if path.is_symlink() or not path.exists():
+        return None
+    if path.is_dir():
+        return "directory"
+    if path.is_file():
+        return "regular file"
+    return "entry"
+
+
+def _assert_no_rm(done: str) -> None:
+    for line in done.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        parts = shlex.split(body)
+        assert parts[0] != "rm", line
+
+
 def _link_ok(stable: Path, venv_bin: Path, cmd: str) -> bool:
     dest = stable / cmd
     src = venv_bin / cmd
     if not dest.is_symlink():
         return False
-    if not os.access(src, os.X_OK):
+    if not _is_exec_regular_file(src):
         return False
     resolved_dest = os.path.realpath(dest)
     resolved_src = os.path.realpath(src)
-    return os.access(resolved_dest, os.X_OK) and resolved_dest == resolved_src
+    return _is_exec_regular_file(Path(resolved_dest)) and resolved_dest == resolved_src
 
 
 def _done_text(result: subprocess.CompletedProcess[str]) -> str:
@@ -124,20 +167,37 @@ def _ln_lines(done: str) -> list[str]:
 def _assert_ln_one_arg_per_path(
     line: str, src: str, dest: str, *, sudo: bool
 ) -> None:
-    labelled = "needs an administrator" in line
-    body = line.split("#", 1)[0].strip()
-    parts = shlex.split(body)
+    assert "#" not in line, line
+    parts = shlex.split(line.strip())
     if sudo:
         assert parts[0] == "sudo", line
-        assert labelled, line
         parts = parts[1:]
     else:
         assert parts[0] != "sudo", line
-        assert not labelled, line
     assert parts[:2] == ["ln", "-sf"], line
     assert parts[2] == src, line
     assert parts[3] == dest, line
     assert len(parts) == 4, line
+
+
+def _zsh_words(line: str) -> list[str]:
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh is not available")
+    result = subprocess.run(
+        [
+            zsh,
+            "-f",
+            "-c",
+            'args=(${(z)1}); printf "%s\\n" "${args[@]}"',
+            "--",
+            line.strip(),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return [w for w in result.stdout.splitlines() if w]
 
 
 def _assert_summary_matches_disk(
@@ -152,33 +212,41 @@ def _assert_summary_matches_disk(
         dest = str(stable / cmd)
         src = str(venv_bin / cmd)
         on_disk = _link_ok(stable, venv_bin, cmd)
-        src_ok = os.access(venv_bin / cmd, os.X_OK)
+        src_ok = _is_exec_regular_file(venv_bin / cmd)
         if on_disk:
             assert dest in claimed, claimed
             for line in _ln_lines(done):
-                body = line.split("#", 1)[0]
-                parts = shlex.split(body)
+                parts = shlex.split(line.strip())
                 assert dest not in parts, line
         elif not src_ok:
             assert dest not in claimed, claimed
             assert f"{cmd} isn't installed in the venv" in done
             assert f"Run {cmd} from:" not in done
             for line in _ln_lines(done):
-                body = line.split("#", 1)[0]
-                parts = shlex.split(body)
+                parts = shlex.split(line.strip())
                 assert src not in parts and dest not in parts, line
         else:
             assert dest not in claimed, claimed
             assert f"Run {cmd} from:" in done
+            kind = _blocker_kind(stable / cmd)
             matching = [
                 line
                 for line in _ln_lines(done)
-                if dest in shlex.split(line.split("#", 1)[0])
+                if dest in shlex.split(line.strip())
             ]
-            assert len(matching) == 1, done
-            _assert_ln_one_arg_per_path(
-                matching[0], src, dest, sudo=not writable
-            )
+            if kind:
+                assert f"blocked by an existing {kind}" in done
+                assert matching == [], done
+                _assert_no_rm(done)
+            else:
+                assert len(matching) == 1, done
+                _assert_ln_one_arg_per_path(
+                    matching[0], src, dest, sudo=not writable
+                )
+                if not writable:
+                    lines = done.splitlines()
+                    idx = lines.index(matching[0])
+                    assert lines[idx - 1].strip() == "# needs an administrator"
 
 
 def _assert_sudo_never_prompts(sudo_log: Path) -> None:
@@ -251,7 +319,7 @@ def test_dangling_absolute_link_not_claimed(tmp_path):
         assert str(dest) not in claimed
         assert "engram-mcp isn't installed in the venv" in done
         for line in _ln_lines(done):
-            parts = shlex.split(line.split("#", 1)[0])
+            parts = shlex.split(line.strip())
             assert str(src) not in parts and str(dest) not in parts
         _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
         _assert_sudo_never_prompts(h["sudo_log"])
@@ -275,7 +343,7 @@ def test_relative_link_to_right_script_is_claimed(tmp_path):
         claimed = _claimed_line(done)
         assert str(dest) in claimed
         for line in _ln_lines(done):
-            parts = shlex.split(line.split("#", 1)[0])
+            parts = shlex.split(line.strip())
             assert str(dest) not in parts
         _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
         _assert_sudo_never_prompts(h["sudo_log"])
@@ -299,12 +367,15 @@ def test_path_with_space_quotes_remedy(tmp_path):
             matching = [
                 line
                 for line in _ln_lines(done)
-                if dest in shlex.split(line.split("#", 1)[0])
+                if dest in shlex.split(line.strip())
             ]
             assert len(matching) == 1, done
             _assert_ln_one_arg_per_path(
                 matching[0], src, dest, sudo=True
             )
+            lines = done.splitlines()
+            idx = lines.index(matching[0])
+            assert lines[idx - 1].strip() == "# needs an administrator"
         _assert_summary_matches_disk(result, stable, h["venv_bin"])
         _assert_sudo_never_prompts(h["sudo_log"])
     finally:
@@ -321,9 +392,121 @@ def test_missing_source_script_no_link_line(tmp_path):
     assert "engram-doctor isn't installed in the venv" in done
     assert "Run engram-doctor from:" not in done
     for line in _ln_lines(done):
-        parts = shlex.split(line.split("#", 1)[0])
+        parts = shlex.split(line.strip())
         assert src not in parts and dest not in parts
     assert dest not in _claimed_line(done)
     assert _link_ok(h["stable"], h["venv_bin"], "engram-mcp")
     _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
     _assert_sudo_never_prompts(h["sudo_log"])
+
+
+def test_summary_uses_venv_python_when_bare_python3_fails(tmp_path):
+    h = _harness(tmp_path)
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert "bare python3 must not be used" not in result.stderr
+    assert "Stable commands: (none on disk)" not in done
+    for cmd in CMDS:
+        assert _link_ok(h["stable"], h["venv_bin"], cmd)
+        assert str(h["stable"] / cmd) in _claimed_line(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+
+
+def test_sudo_repair_line_is_zsh_paste_safe(tmp_path):
+    h = _harness(tmp_path)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        for cmd in CMDS:
+            src = str(h["venv_bin"] / cmd)
+            dest = str(h["stable"] / cmd)
+            matching = [
+                line
+                for line in _ln_lines(done)
+                if dest in shlex.split(line.strip())
+            ]
+            assert len(matching) == 1, done
+            line = matching[0]
+            assert "#" not in line, line
+            words = _zsh_words(line)
+            assert words == ["sudo", "ln", "-sf", src, dest], words
+            lines = done.splitlines()
+            idx = lines.index(line)
+            assert lines[idx - 1].strip() == "# needs an administrator"
+            assert words[-4:] != ["#", "needs", "an", "administrator"]
+    finally:
+        h["stable"].chmod(0o755)
+
+
+def test_existing_directory_blocks_without_ln(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.mkdir()
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    nested = dest / "engram-mcp"
+    assert dest.is_dir()
+    assert not dest.is_symlink()
+    assert not nested.exists()
+    claimed = _claimed_line(done)
+    assert str(dest) not in claimed
+    assert "blocked by an existing directory" in done
+    assert "Run engram-mcp from:" in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line.strip())
+        assert str(dest) not in parts
+    _assert_no_rm(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    _assert_sudo_never_prompts(h["sudo_log"])
+
+
+def test_existing_regular_file_blocks_without_ln(tmp_path):
+    h = _harness(tmp_path)
+    dest = h["stable"] / "engram-mcp"
+    dest.write_text("not-a-symlink\n")
+    dest.chmod(0o755)
+    result = _run(h, h["stable"])
+    done = _done_text(result)
+    assert dest.is_file()
+    assert not dest.is_symlink()
+    assert dest.read_text() == "not-a-symlink\n"
+    claimed = _claimed_line(done)
+    assert str(dest) not in claimed
+    assert "blocked by an existing regular file" in done
+    assert "Run engram-mcp from:" in done
+    for line in _ln_lines(done):
+        parts = shlex.split(line.strip())
+        assert str(dest) not in parts
+    _assert_no_rm(done)
+    _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+    _assert_sudo_never_prompts(h["sudo_log"])
+
+
+def test_directory_source_is_missing_not_claimed(tmp_path):
+    h = _harness(tmp_path)
+    src = h["venv_bin"] / "engram-doctor"
+    src.unlink()
+    src.mkdir()
+    src.chmod(0o755)
+    assert os.access(src, os.X_OK)
+    assert src.is_dir()
+    dest = h["stable"] / "engram-doctor"
+    dest.symlink_to(src)
+    h["stable"].chmod(0o555)
+    try:
+        result = _run(h, h["stable"])
+        done = _done_text(result)
+        assert dest.is_symlink()
+        assert not _link_ok(h["stable"], h["venv_bin"], "engram-doctor")
+        claimed = _claimed_line(done)
+        assert str(dest) not in claimed
+        assert "engram-doctor isn't installed in the venv" in done
+        assert "Run engram-doctor from:" not in done
+        for line in _ln_lines(done):
+            parts = shlex.split(line.strip())
+            assert str(src) not in parts and str(dest) not in parts
+        _assert_summary_matches_disk(result, h["stable"], h["venv_bin"])
+        _assert_sudo_never_prompts(h["sudo_log"])
+    finally:
+        h["stable"].chmod(0o755)
