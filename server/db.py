@@ -1088,6 +1088,84 @@ def _is_do_block(stmt: str) -> bool:
     return stmt.lstrip()[:2].upper() == "DO"
 
 
+_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+_ADD_COLUMN_IF = re.compile(
+    rf"^ALTER\s+TABLE\s+({_IDENT})\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+({_IDENT})\s+",
+    re.I,
+)
+_ADD_FORBIDDEN = re.compile(
+    r"\b(CHECK|REFERENCES|UNIQUE|PRIMARY|GENERATED|CONSTRAINT|COLLATE|USING|IDENTITY)\b",
+    re.I,
+)
+_SQL_CONSTANT = re.compile(
+    r"""
+    ^(?:
+        NULL | TRUE | FALSE |
+        [+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)? |
+        '(?:[^']|'')*'
+        (?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\(\s*\d+\s*\))?)?
+    )
+    """,
+    re.I | re.X,
+)
+_SQL_TYPE = re.compile(
+    rf"^{_IDENT}(?:\s+{_IDENT})*(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$",
+    re.I,
+)
+_MIGRATE_REFUSED = "needs startup or a reviewed manual step"
+
+
+def _constant_sql_consumed(text: str) -> bool:
+    m = _SQL_CONSTANT.match(text.strip())
+    return bool(m) and text.strip()[m.end():].strip() == ""
+
+
+def _add_column_rest_allowed(rest: str) -> bool:
+    """True when ADD COLUMN remainder is type, optional NOT NULL + constant DEFAULT.
+
+    PostgreSQL 11+ stores a constant DEFAULT in the catalog and does not rewrite
+    the table. Volatile defaults and extra constraints are not catalog-only.
+    NOT NULL without a constant DEFAULT is refused (rewrite / fail on rows).
+    """
+    work = rest.strip()
+    if not work or _ADD_FORBIDDEN.search(work):
+        return False
+    had_default = False
+    default_m = re.search(r"\bDEFAULT\b", work, re.I)
+    if default_m:
+        after = work[default_m.end():].strip()
+        nm = re.search(r"\bNOT\s+NULL\s*$", after, re.I)
+        if nm:
+            after = after[: nm.start()].strip()
+        if not _constant_sql_consumed(after):
+            return False
+        had_default = True
+        work = work[: default_m.start()].strip()
+    nm = re.search(r"\bNOT\s+NULL\s*$", work, re.I)
+    if nm:
+        if not had_default:
+            return False
+        work = work[: nm.start()].strip()
+    return bool(work) and _SQL_TYPE.match(work) is not None
+
+
+def migrate_stmt_allowed(stmt: str) -> bool:
+    """Plain additive DDL --migrate may apply. Shape, not first keyword."""
+    text = stmt.strip()
+    if re.search(r"\bCONCURRENTLY\b", text, re.I):
+        return False
+    if _CREATE_EXT.match(text) or _CREATE_TABLE.match(text) or _CREATE_INDEX.match(text):
+        return True
+    m = _ADD_COLUMN_IF.match(text)
+    if not m:
+        return False
+    return _add_column_rest_allowed(text[m.end():])
+
+
+def _migrate_refusal_line(stmt: str) -> str:
+    return f"refused {_stmt_preview(stmt)}: {_MIGRATE_REFUSED}"
+
+
 async def _copy_pending(conn) -> bool:
     """True if the default-key copy still has work. Bounded; fail closed."""
     try:
@@ -1650,47 +1728,79 @@ def _lock_timeout_seconds() -> float:
     return float(text)
 
 
-async def _cli_connect_migrate(*, dry_run: bool):
-    """Writable apply connection; dry-run stays read-only.
-
-    No session statement_timeout: each apply is bounded by
-    STARTUP_DDL_LOCK_TIMEOUT via _execute_bounded_ddl. Client
-    command_timeout sits above that bound so lock_timeout wins.
-    """
+async def _cli_connect_apply():
+    """Writable apply connection. command_timeout sits above lock/statement timeout."""
     lock_s = _lock_timeout_seconds()
     conn = await asyncpg.connect(
         dsn=settings.dsn,
         timeout=RESTART_CONNECT_TIMEOUT_S,
         command_timeout=max(15.0, lock_s + 5.0),
     )
-    if dry_run:
-        await conn.execute("SET default_transaction_read_only = on")
     await conn.execute(f"SET lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
+    await conn.execute(f"SET statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
     return conn
 
 
 async def migrate_main(*, dry_run: bool = False) -> int:
-    conn = await _cli_connect_migrate(dry_run=dry_run)
+    conn = await _cli_connect()
     try:
         classified = await classify_startup_statements(conn)
-        needed = [stmt for stmt, status in classified if status == "needed"]
-        for stmt in needed:
+    finally:
+        await conn.close()
+    needed = [stmt for stmt, status in classified if status == "needed"]
+    refused = False
+    for stmt in needed:
+        if migrate_stmt_allowed(stmt):
             print(f"apply {_stmt_preview(stmt)}")
-        if dry_run:
-            print("migrate: dry-run (nothing applied)")
         else:
-            for stmt in needed:
-                try:
-                    await _execute_bounded_ddl(conn, stmt)
-                except StartupDdlTimeout as exc:
-                    print(f"migrate: {exc}")
-                    return 1
+            refused = True
+            print(_migrate_refusal_line(stmt))
+    if refused:
+        print("migrate: refused; applied nothing")
+        return 3
+    if dry_run:
+        print("migrate: dry-run (nothing applied)")
+        if needed:
+            print(f"migrate: {len(needed)} needed statement(s) remain")
+            return 1
+        print("migrate: all startup DDL current")
+        return 0
+    if not needed:
+        print("migrate: all startup DDL current")
+        return 0
+    allowed = [stmt for stmt in needed if migrate_stmt_allowed(stmt)]
+    conn = await _cli_connect_apply()
+    failed = None
+    try:
+        try:
+            async with conn.transaction():
+                await conn.execute(
+                    f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+                )
+                await conn.execute(
+                    f"SET LOCAL statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+                )
+                for stmt in allowed:
+                    failed = stmt
+                    await conn.execute(stmt)
+        except Exception as exc:
+            preview = _stmt_preview(failed or allowed[0])
+            timed_out = isinstance(
+                exc,
+                (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, TimeoutError),
+            )
+            if timed_out:
+                print(
+                    f"migrate: startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} "
+                    f"waiting for a lock: {preview}"
+                )
+            else:
+                print(f"migrate: {preview}: {exc}")
+            return 1
         classified = await classify_startup_statements(conn)
         still = sum(1 for _stmt, status in classified if status == "needed")
         if still:
-            print(
-                f"migrate: {still} needed statement(s) remain"
-            )
+            print(f"migrate: {still} needed statement(s) remain")
             return 1
         print("migrate: all startup DDL current")
         return 0
@@ -1780,7 +1890,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     )
     group.add_argument(
         "--migrate", action="store_true",
-        help="apply statements preflight classifies as needed; never dml",
+        help="atomically apply allowlisted needed DDL; refuse anything else",
     )
     parser.add_argument(
         "--dry-run", action="store_true",

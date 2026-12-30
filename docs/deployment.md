@@ -87,19 +87,40 @@ serves):
    uses, no relation-locking DDL. Each startup statement prints as `current`
    or `needed` (`dml` backfills are restart-safe). Exit 0 only when nothing
    is `needed`. A needed migration is a separate, deliberate step, never a
-   side effect of restart. From the **new** tree, before `restart.sh`:
+   side effect of restart.
+
+   Point the CLI at the live database with `ENGRAM_DB_HOST`,
+   `ENGRAM_DB_PORT`, `ENGRAM_DB_USER`, `ENGRAM_DB_NAME`, and
+   `ENGRAM_DB_PASSWORD` from the **new** tree's environment, or the same
+   keys in the serving clone's `.env`. Do not print the password.
+
+   From the **new** tree, before `restart.sh`, when preflight reports
+   `needed`:
 
    `python -m server.db --migrate`
 
-   That uses the same classifier as `--preflight`, prints each statement it
-   will apply (`apply ...`), runs only `needed` statements (never `dml`
-   backfills; those stay with startup), each under the same lock timeout
-   as startup (`STARTUP_DDL_LOCK_TIMEOUT`), then re-classifies and exits 0
-   only if nothing is still `needed`. `--dry-run` prints the plan and
-   applies nothing. On a lock timeout it stops, applies nothing further,
-   and exits non-zero naming the statement. The principals read that
-   decides whether the default-key copy still has work is **bounded**
-   (`lock_timeout` 2s) and fails closed (`needed`), not lock-free.
+   Classification reuses preflight's connect and timeout path. `--migrate`
+   applies **only** plain additive DDL, all in **one** transaction:
+   `CREATE TABLE IF NOT EXISTS`, `CREATE [UNIQUE] INDEX IF NOT EXISTS`
+   (not `CONCURRENTLY`), `CREATE EXTENSION IF NOT EXISTS`, and
+   `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with no default or a constant
+   default that is catalog-only on PostgreSQL 11+. Anything else that is
+   `needed` (DO blocks, `LOCK`, `DROP`, other `ALTER`,
+   `CREATE OR REPLACE FUNCTION`/`TRIGGER`, `UPDATE`, `INSERT`) prints
+   `refused <stmt>: needs startup or a reviewed manual step`, applies
+   nothing, and exits 3. `--dry-run` prints the same plan, including
+   refusals, and applies nothing; it exits 1 when allowed statements are
+   still pending.
+
+   Exit codes: **0** current (nothing applied); **1** apply error or
+   timeout (the transaction rolled back; catalog unchanged) or dry-run
+   with pending allowed DDL; **3** at least one needed statement is
+   refused (nothing applied). On a non-zero exit: do not restart; fix or
+   get a reviewed manual step; re-run preflight.
+
+   The principals read that decides whether the default-key copy still
+   has work is **bounded** (`lock_timeout` 2s) and fails closed
+   (`needed`), not lock-free.
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
@@ -110,9 +131,11 @@ serves):
    close only. On timeout it prints `pid`, `age_s`, and
    `application_name` — never query text — and refuses to stop.
 
-**If preflight or wait-xact fails:** the old process is still serving. Run
-`python -m server.db --migrate` from the new tree (or wait for the writer),
-then rerun `restart.sh`.
+**If preflight or wait-xact fails:** the old process is still serving. Do
+not restart. For needed DDL, run `python -m server.db --migrate` from the
+new tree (or wait for the writer). On a non-zero migrate or preflight
+exit, fix or get a reviewed manual step, then re-run preflight before
+`restart.sh`.
 
 **If those pass and the new process then fails to start:** `restart.sh`
 succeeds only when the supervisor command exited 0 **and** `/health`
