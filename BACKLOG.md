@@ -660,13 +660,11 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   lacks its object, so a new statement cannot ship without that proof.
   · Status: OPEN · Root: server/db.py startup classifier · Found: release review
 
-- **MIGRATE-STEP-1** *(pinned 2026-12-29)* DEGRADING. The deploy doc says a
-  needed startup statement is applied as a separate, deliberate step before
-  restart, but the tree ships no command for that step, so each release
-  hand-writes SQL. Fix: a `--migrate` mode that applies exactly the
-  statements preflight reports as needed, under the same lock timeout,
-  prints each one, and refuses DML; documented in the deploy doc.
-  · Status: OPEN · Root: server/db.py CLI has preflight but no apply · Found: release prep
+- **PREFLIGHT-TIMEOUT-PLAN-1** *(pinned 2026-12-29)* DEGRADING. Preflight
+  can raise TimeoutError with no plan under a held lock, and `_copy_pending`
+  aborts when `principal_keys` is absent. Shared classifier path; not
+  widened here.
+  · Status: OPEN · Root: server/db.py classify / `_copy_pending` · Found: migrate review
 
 - **REEMBED-LONG-1** *(pinned 2026-12-29)* DEGRADING. Once embedding
   truncates at 2048 tokens (SLOW-WRITE-DUMP-1), the roughly 1,000 memories

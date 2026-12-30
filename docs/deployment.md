@@ -87,9 +87,69 @@ serves):
    uses, no relation-locking DDL. Each startup statement prints as `current`
    or `needed` (`dml` backfills are restart-safe). Exit 0 only when nothing
    is `needed`. A needed migration is a separate, deliberate step, never a
-   side effect of restart. The principals read that decides whether the
-   default-key copy still has work is **bounded** (`lock_timeout` 2s) and
-   fails closed (`needed`), not lock-free.
+   side effect of restart.
+
+   Run `python -m server.db --preflight` or
+   `python -m server.db --migrate --dry-run`
+   or `python -m server.db --migrate` from the serving clone's
+   directory, or export that clone's `ENGRAM_DB_HOST`, `ENGRAM_DB_PORT`,
+   `ENGRAM_DB_USER`, `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. A bare
+   `python -m server.db` exits 2. Process env `TIDING_DB_*` overrides
+   `ENGRAM_DB_*` (`server/config.py`). The CLI reads `.env` from its working
+   directory. Do not print the values.
+
+   From the **new** tree, before `restart.sh`, when preflight reports
+   `needed`:
+
+   `python -m server.db --migrate --dry-run`
+
+   `python -m server.db --migrate`
+
+   Classification reuses preflight's connect and timeout path. Apply uses
+   `lock_timeout` and `statement_timeout` of 2s (`STARTUP_DDL_LOCK_TIMEOUT`).
+   A large index build needs a reviewed maintenance step, not `--migrate`.
+
+   `--migrate` applies **only** needed statements that are either in the
+   `MIGRATE_APPROVED` opt-in registry or match a closed additive grammar,
+   all in **one** transaction with `search_path = public` and
+   `standard_conforming_strings = on`: simple
+   `CREATE TABLE IF NOT EXISTS` (no serial, function defaults, CHECK, or
+   FK; column `NOT NULL` / `PRIMARY KEY` / `UNIQUE` are allowed because a
+   new table has no rows), `CREATE EXTENSION IF NOT EXISTS` for `vector`
+   and `pg_trgm` only, `ALTER TABLE … ADD COLUMN IF NOT EXISTS` with a
+   listed type and optional `DEFAULT` of a non-null literal (`NOT NULL`
+   only together with that default), and indexes listed as named constants
+   in `MIGRATE_APPROVED`. Membership in `SCHEMA_SQL`/`MIGRATE_SQL` never
+   approves a statement. One statement per item: a leftover `;` refuses
+   the run. `UPDATE` and `INSERT` are reported as `dml` and skipped: they
+   do not trigger exit 3 and are left to startup. Anything else that is
+   `needed` (DO blocks, `LOCK`, `DROP`, other `ALTER`, `CREATE OR REPLACE
+   FUNCTION`/`TRIGGER`, `serial`, function-call defaults, unapproved
+   indexes) prints `refused <stmt>: needs startup or a reviewed manual
+   step`, applies nothing, and exits 3. `--dry-run` prints the same plan,
+   including refusals, and applies nothing; it exits 1 when allowed
+   statements are still pending.
+
+   After apply, still inside that transaction, `--migrate` re-runs the
+   shared classifier. If any statement is still `needed`, it rolls back
+   and exits 1, naming the statement. A rollback means nothing from this
+   run is kept. Success is printed only after COMMIT returns. If the
+   COMMIT response is lost, it prints
+   `outcome unknown: re-run --preflight before retrying`.
+
+   Exit codes: **0** means no needed DDL at verification (applied, or
+   nothing needed) — not proof of index validity; **1** apply error,
+   timeout, verify failure, unknown commit, or dry-run with pending
+   allowed DDL (rollback means catalog unchanged unless commit is
+   unknown); **3** at least one needed statement is refused (nothing
+   applied). On a non-zero exit: do not restart; fix or get a reviewed
+   manual step; re-run preflight. Under a held lock, `--preflight` and
+   `--migrate` can both exit 1 with a `TimeoutError` before printing any
+   plan (PREFLIGHT-TIMEOUT-PLAN-1).
+
+   The principals read that decides whether the default-key copy still
+   has work is **bounded** (`lock_timeout` 2s) and fails closed
+   (`needed`), not lock-free.
 2. `python -m server.db --wait-xact` — wait up to
    `ENGRAM_RESTART_XACT_WAIT_S` (default 60) for transactions older than
    `ENGRAM_RESTART_XACT_AGE_S` (default 30) that hold locks on `memories` or
@@ -100,8 +160,11 @@ serves):
    close only. On timeout it prints `pid`, `age_s`, and
    `application_name` — never query text — and refuses to stop.
 
-**If preflight or wait-xact fails:** the old process is still serving. Fix
-the needed DDL or wait for the writer, then rerun `restart.sh`.
+**If preflight or wait-xact fails:** the old process is still serving. Do
+not restart. For needed DDL, run `python -m server.db --migrate` from the
+new tree (or wait for the writer). On a non-zero migrate or preflight
+exit, fix or get a reviewed manual step, then re-run preflight before
+`restart.sh`.
 
 **If those pass and the new process then fails to start:** `restart.sh`
 succeeds only when the supervisor command exited 0 **and** `/health`

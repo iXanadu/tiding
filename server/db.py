@@ -28,18 +28,135 @@ REQUEST_LOG_INDEX_NAMES = (
     "idx_request_log_machine",
     "idx_request_log_public",
 )
+IDX_REQUEST_LOG_CREATED = (
+    "CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at)"
+)
+IDX_REQUEST_LOG_PRINCIPAL = (
+    "CREATE INDEX IF NOT EXISTS idx_request_log_principal "
+    "ON request_log (principal, created_at)"
+)
+IDX_REQUEST_LOG_PATH = (
+    "CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at)"
+)
+IDX_REQUEST_LOG_MACHINE = (
+    "CREATE INDEX IF NOT EXISTS idx_request_log_machine "
+    "ON request_log (machine, created_at)"
+)
+IDX_REQUEST_LOG_PUBLIC = (
+    "CREATE INDEX IF NOT EXISTS idx_request_log_public "
+    "ON request_log (via_public, created_at)"
+)
+IDX_ROLE_MAIL_OCCUPANCIES_TUPLE = (
+    "CREATE INDEX IF NOT EXISTS role_mail_occupancies_tuple\n"
+    "    ON role_mail_occupancies (namespace, person, role, project)"
+)
+IDX_PRINCIPALS_TYPE = (
+    "CREATE INDEX IF NOT EXISTS idx_principals_type ON principals (type)"
+)
+IDX_PRINCIPALS_ACTIVE = (
+    "CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (id)\n"
+    "    WHERE active = TRUE"
+)
+IDX_PRINCIPAL_KEYS_LOOKUP = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_lookup "
+    "ON principal_keys (token_lookup)"
+)
+IDX_PRINCIPAL_KEYS_ACTIVE_NAME = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_active_name\n"
+    "    ON principal_keys (principal_id, name) WHERE active"
+)
+IDX_PRINCIPAL_KEYS_HISTORY = (
+    "CREATE INDEX IF NOT EXISTS idx_principal_keys_history "
+    "ON principal_keys (principal_id, name)"
+)
+IDX_PRINCIPAL_ALIASES_PRINCIPAL = (
+    "CREATE INDEX IF NOT EXISTS idx_principal_aliases_principal "
+    "ON principal_aliases (principal_id)"
+)
+IDX_PRINCIPAL_ALIASES_ALIAS = (
+    "CREATE INDEX IF NOT EXISTS idx_principal_aliases_alias "
+    "ON principal_aliases (alias)"
+)
+IDX_CONSENT_GRANTS_GRANTER = (
+    "CREATE INDEX IF NOT EXISTS idx_consent_grants_granter "
+    "ON consent_grants (granter_id)"
+)
+IDX_CONSENT_GRANTS_GRANTEE = (
+    "CREATE INDEX IF NOT EXISTS idx_consent_grants_grantee "
+    "ON consent_grants (grantee_id)"
+)
+IDX_AUDIT_LOG_PRINCIPAL = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_log_principal ON audit_log (principal_id)"
+)
+IDX_AUDIT_LOG_CREATED = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log (created_at)"
+)
+IDX_LESSON_READS_KEY = (
+    "CREATE INDEX IF NOT EXISTS idx_lesson_reads_key ON lesson_reads (key, created_at)"
+)
+IDX_MAIL_SIGNAL_ADDRESS = (
+    "CREATE INDEX IF NOT EXISTS idx_mail_signal_address ON mail_signal (address)"
+)
+IDX_ADDRESS_ROLE_HISTORY_ROLE = (
+    "CREATE INDEX IF NOT EXISTS idx_address_role_history_role\n"
+    "    ON address_role_history (role, assigned_at)"
+)
+IDX_PRINCIPALS_TOKEN_LOOKUP = (
+    "CREATE INDEX IF NOT EXISTS idx_principals_token_lookup\n"
+    "    ON principals (token_lookup) WHERE token_lookup IS NOT NULL"
+)
+IDX_PRINCIPAL_KEYS_ACTIVE_CHILD = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_active_child\n"
+    "    ON principal_keys (parent_key_id, bound_session_key) "
+    "WHERE kind = 'session' AND active"
+)
+IDX_PRINCIPAL_KEYS_CHILDREN = (
+    "CREATE INDEX IF NOT EXISTS idx_principal_keys_children\n"
+    "    ON principal_keys (principal_id) WHERE kind = 'session' AND active"
+)
+IDX_PRINCIPAL_KEYS_BOUND_SLOT = (
+    "CREATE INDEX IF NOT EXISTS idx_principal_keys_bound_slot\n"
+    "    ON principal_keys (bound_project, bound_session_key)\n"
+    "    WHERE kind = 'session' AND active AND claimed_at IS NOT NULL"
+)
+IDX_PRINCIPAL_KEYS_SESSION_PRUNE = (
+    "CREATE INDEX IF NOT EXISTS idx_principal_keys_session_prune\n"
+    "    ON principal_keys (deactivated_at) WHERE kind = 'session' AND NOT active"
+)
+IDX_AUDIT_LOG_SESSION_MINT = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_log_session_mint\n"
+    "    ON audit_log ((detail::jsonb->>'parent_key_id'), created_at)\n"
+    "    WHERE action = 'session_key.mint'"
+)
 REQUEST_LOG_INDEX_SQL = {
-    "idx_request_log_created":
-        "CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at)",
-    "idx_request_log_principal":
-        "CREATE INDEX IF NOT EXISTS idx_request_log_principal ON request_log (principal, created_at)",
-    "idx_request_log_path":
-        "CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at)",
-    "idx_request_log_machine":
-        "CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at)",
-    "idx_request_log_public":
-        "CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at)",
+    "idx_request_log_created": IDX_REQUEST_LOG_CREATED,
+    "idx_request_log_principal": IDX_REQUEST_LOG_PRINCIPAL,
+    "idx_request_log_path": IDX_REQUEST_LOG_PATH,
+    "idx_request_log_machine": IDX_REQUEST_LOG_MACHINE,
+    "idx_request_log_public": IDX_REQUEST_LOG_PUBLIC,
 }
+MIGRATE_APPROVED = frozenset({
+    IDX_REQUEST_LOG_CREATED,
+    IDX_REQUEST_LOG_PRINCIPAL,
+    IDX_REQUEST_LOG_PATH,
+    IDX_REQUEST_LOG_MACHINE,
+    IDX_REQUEST_LOG_PUBLIC,
+    IDX_ROLE_MAIL_OCCUPANCIES_TUPLE,
+    IDX_PRINCIPALS_TYPE,
+    IDX_PRINCIPALS_ACTIVE,
+    IDX_PRINCIPAL_KEYS_LOOKUP,
+    IDX_PRINCIPAL_KEYS_ACTIVE_NAME,
+    IDX_PRINCIPAL_KEYS_HISTORY,
+    IDX_PRINCIPAL_ALIASES_PRINCIPAL,
+    IDX_PRINCIPAL_ALIASES_ALIAS,
+    IDX_CONSENT_GRANTS_GRANTER,
+    IDX_CONSENT_GRANTS_GRANTEE,
+    IDX_AUDIT_LOG_PRINCIPAL,
+    IDX_AUDIT_LOG_CREATED,
+    IDX_LESSON_READS_KEY,
+    IDX_MAIL_SIGNAL_ADDRESS,
+    IDX_ADDRESS_ROLE_HISTORY_ROLE,
+})
 REQUEST_LOG_WRITER_SERVER_SETTINGS = {
     "statement_timeout": "5s",
     "idle_in_transaction_session_timeout": "5s",
@@ -215,6 +332,10 @@ class StartupWaitXactTimeout(RuntimeError):
 class StartupDdlTimeout(RuntimeError):
     """Startup DDL waited more than lock_timeout for a relation lock."""
 
+
+class MigrateStillNeeded(RuntimeError):
+    """Apply ran, but the classifier still reports needed DDL; rollback."""
+
 # Keep server.standby.SCHEMA_COLUMNS in sync when changing the schema.
 SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -298,8 +419,7 @@ CREATE TABLE IF NOT EXISTS role_mail_legacy_evidence (
     direction TEXT CHECK (direction IN ('to', 'from')),
     PRIMARY KEY (occupancy_id, message_id, direction)
 );
-CREATE INDEX IF NOT EXISTS role_mail_occupancies_tuple
-    ON role_mail_occupancies (namespace, person, role, project);
+<<IDX_ROLE_MAIL_OCCUPANCIES_TUPLE>>;
 CREATE OR REPLACE FUNCTION remember_seat_claimant() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -401,9 +521,8 @@ CREATE TABLE IF NOT EXISTS principals (
     active              BOOLEAN NOT NULL DEFAULT TRUE,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_principals_type ON principals (type);
-CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (id)
-    WHERE active = TRUE;
+<<IDX_PRINCIPALS_TYPE>>;
+<<IDX_PRINCIPALS_ACTIVE>>;
 -- idx_principals_token_lookup lives in MIGRATE_SQL: on an existing DB this
 -- CREATE TABLE no-ops, so an index here would reference the column before
 -- the migration adds it.
@@ -421,10 +540,9 @@ CREATE TABLE IF NOT EXISTS principal_keys (
     last_used_at    TIMESTAMPTZ,
     active          BOOLEAN NOT NULL DEFAULT TRUE
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_lookup ON principal_keys (token_lookup);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_active_name
-    ON principal_keys (principal_id, name) WHERE active;
-CREATE INDEX IF NOT EXISTS idx_principal_keys_history ON principal_keys (principal_id, name);
+<<IDX_PRINCIPAL_KEYS_LOOKUP>>;
+<<IDX_PRINCIPAL_KEYS_ACTIVE_NAME>>;
+<<IDX_PRINCIPAL_KEYS_HISTORY>>;
 
 CREATE TABLE IF NOT EXISTS principal_aliases (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -433,8 +551,8 @@ CREATE TABLE IF NOT EXISTS principal_aliases (
     source              TEXT NOT NULL,
     UNIQUE (alias, source)
 );
-CREATE INDEX IF NOT EXISTS idx_principal_aliases_principal ON principal_aliases (principal_id);
-CREATE INDEX IF NOT EXISTS idx_principal_aliases_alias ON principal_aliases (alias);
+<<IDX_PRINCIPAL_ALIASES_PRINCIPAL>>;
+<<IDX_PRINCIPAL_ALIASES_ALIAS>>;
 
 CREATE TABLE IF NOT EXISTS consent_grants (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -444,8 +562,8 @@ CREATE TABLE IF NOT EXISTS consent_grants (
     expires_at          TIMESTAMPTZ,
     revoked_at          TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS idx_consent_grants_granter ON consent_grants (granter_id);
-CREATE INDEX IF NOT EXISTS idx_consent_grants_grantee ON consent_grants (grantee_id);
+<<IDX_CONSENT_GRANTS_GRANTER>>;
+<<IDX_CONSENT_GRANTS_GRANTEE>>;
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -455,8 +573,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail                  TEXT,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_audit_log_principal ON audit_log (principal_id);
-CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log (created_at);
+<<IDX_AUDIT_LOG_PRINCIPAL>>;
+<<IDX_AUDIT_LOG_CREATED>>;
 
 -- OBS-REQLOG-1: the request trail. Before this, nothing could answer "which
 -- credential called what, and when" for any surface, ever — which is why an
@@ -491,14 +609,14 @@ CREATE TABLE IF NOT EXISTS request_log (
     seat          TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log (created_at);
+<<IDX_REQUEST_LOG_CREATED>>;
 -- idx_request_log_public lives in MIGRATE_SQL: on an existing DB this block
 -- runs BEFORE the via_public column is added, and an index on a column that
 -- does not exist yet aborts the whole SCHEMA_SQL transaction. Same class as
 -- idx_principals_token_lookup above — the upgrade-ordering bug, repeated
 -- once (2026-08-25) and caught by the test DB before it reached prod.
-CREATE INDEX IF NOT EXISTS idx_request_log_principal ON request_log (principal, created_at);
-CREATE INDEX IF NOT EXISTS idx_request_log_path ON request_log (path, created_at);
+<<IDX_REQUEST_LOG_PRINCIPAL>>;
+<<IDX_REQUEST_LOG_PATH>>;
 
 -- LESSON-TREE-1: who read which shared lesson, and how. `memories.last_used_at`
 -- keeps only the latest touch, so one bulk crawl (2026-11-28: 2,376 gets in
@@ -512,7 +630,7 @@ CREATE TABLE IF NOT EXISTS lesson_reads (
     how         TEXT NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_lesson_reads_key ON lesson_reads (key, created_at);
+<<IDX_LESSON_READS_KEY>>;
 
 -- WEBPUSH-1: the mail signal. One row per issued capability URL. Only the
 -- SHA-256 of the key is stored — the raw key is shown once at issue and never
@@ -531,7 +649,7 @@ CREATE TABLE IF NOT EXISTS mail_signal (
     last_polled_at  TIMESTAMPTZ,
     poll_count      BIGINT NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_mail_signal_address ON mail_signal (address);
+<<IDX_MAIL_SIGNAL_ADDRESS>>;
 
 -- PROJECT-RENAME-1: old project name -> current name. One hop as stored;
 -- resolution follows chains, and relabel flattens them as it writes.
@@ -557,8 +675,7 @@ CREATE TABLE IF NOT EXISTS address_role_history (
     assigned_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     ended_at     TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS idx_address_role_history_role
-    ON address_role_history (role, assigned_at);
+<<IDX_ADDRESS_ROLE_HISTORY_ROLE>>;
 """
 
 # Migration: add namespace column to tables created before this column existed.
@@ -573,8 +690,8 @@ ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_source TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS seat_claimant_principal_id UUID;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_principal_id UUID;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN;
-CREATE INDEX IF NOT EXISTS idx_request_log_machine ON request_log (machine, created_at);
-CREATE INDEX IF NOT EXISTS idx_request_log_public ON request_log (via_public, created_at);
+<<IDX_REQUEST_LOG_MACHINE>>;
+<<IDX_REQUEST_LOG_PUBLIC>>;
 
 -- Unwrapped from a single DO block so each relation-locking statement can
 -- skip from the catalog when already current (STARTUP-DDL-LOCK-1). Order
@@ -662,8 +779,7 @@ ALTER TABLE principal_keys ADD COLUMN IF NOT EXISTS issuer JSONB NOT NULL DEFAUL
 
 -- Pre-lookup databases need this column before the default-key copy.
 ALTER TABLE principals ADD COLUMN IF NOT EXISTS token_lookup TEXT;
-CREATE INDEX IF NOT EXISTS idx_principals_token_lookup
-    ON principals (token_lookup) WHERE token_lookup IS NOT NULL;
+<<IDX_PRINCIPALS_TOKEN_LOOKUP>>;
 
 -- AUDIT-2: principals had created_at and nothing else, so "when did this
 -- token die" — the first question asked during the 2026-08-16 rotated-
@@ -710,18 +826,11 @@ ALTER TABLE principal_keys
     ADD COLUMN IF NOT EXISTS pending_expires_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_principal_keys_active_child
-    ON principal_keys (parent_key_id, bound_session_key) WHERE kind = 'session' AND active;
-CREATE INDEX IF NOT EXISTS idx_principal_keys_children
-    ON principal_keys (principal_id) WHERE kind = 'session' AND active;
-CREATE INDEX IF NOT EXISTS idx_principal_keys_bound_slot
-    ON principal_keys (bound_project, bound_session_key)
-    WHERE kind = 'session' AND active AND claimed_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_principal_keys_session_prune
-    ON principal_keys (deactivated_at) WHERE kind = 'session' AND NOT active;
-CREATE INDEX IF NOT EXISTS idx_audit_log_session_mint
-    ON audit_log ((detail::jsonb->>'parent_key_id'), created_at)
-    WHERE action = 'session_key.mint';
+<<IDX_PRINCIPAL_KEYS_ACTIVE_CHILD>>;
+<<IDX_PRINCIPAL_KEYS_CHILDREN>>;
+<<IDX_PRINCIPAL_KEYS_BOUND_SLOT>>;
+<<IDX_PRINCIPAL_KEYS_SESSION_PRUNE>>;
+<<IDX_AUDIT_LOG_SESSION_MINT>>;
 
 CREATE OR REPLACE FUNCTION audit_session_key_deactivation() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -834,6 +943,43 @@ BEGIN
       );
 END $$;
 """
+
+
+def _bind_sql_constants(sql: str) -> str:
+    for name, stmt in (
+        ("IDX_ROLE_MAIL_OCCUPANCIES_TUPLE", IDX_ROLE_MAIL_OCCUPANCIES_TUPLE),
+        ("IDX_PRINCIPALS_TYPE", IDX_PRINCIPALS_TYPE),
+        ("IDX_PRINCIPALS_ACTIVE", IDX_PRINCIPALS_ACTIVE),
+        ("IDX_PRINCIPAL_KEYS_LOOKUP", IDX_PRINCIPAL_KEYS_LOOKUP),
+        ("IDX_PRINCIPAL_KEYS_ACTIVE_NAME", IDX_PRINCIPAL_KEYS_ACTIVE_NAME),
+        ("IDX_PRINCIPAL_KEYS_HISTORY", IDX_PRINCIPAL_KEYS_HISTORY),
+        ("IDX_PRINCIPAL_ALIASES_PRINCIPAL", IDX_PRINCIPAL_ALIASES_PRINCIPAL),
+        ("IDX_PRINCIPAL_ALIASES_ALIAS", IDX_PRINCIPAL_ALIASES_ALIAS),
+        ("IDX_CONSENT_GRANTS_GRANTER", IDX_CONSENT_GRANTS_GRANTER),
+        ("IDX_CONSENT_GRANTS_GRANTEE", IDX_CONSENT_GRANTS_GRANTEE),
+        ("IDX_AUDIT_LOG_PRINCIPAL", IDX_AUDIT_LOG_PRINCIPAL),
+        ("IDX_AUDIT_LOG_CREATED", IDX_AUDIT_LOG_CREATED),
+        ("IDX_REQUEST_LOG_CREATED", IDX_REQUEST_LOG_CREATED),
+        ("IDX_REQUEST_LOG_PRINCIPAL", IDX_REQUEST_LOG_PRINCIPAL),
+        ("IDX_REQUEST_LOG_PATH", IDX_REQUEST_LOG_PATH),
+        ("IDX_REQUEST_LOG_MACHINE", IDX_REQUEST_LOG_MACHINE),
+        ("IDX_REQUEST_LOG_PUBLIC", IDX_REQUEST_LOG_PUBLIC),
+        ("IDX_LESSON_READS_KEY", IDX_LESSON_READS_KEY),
+        ("IDX_MAIL_SIGNAL_ADDRESS", IDX_MAIL_SIGNAL_ADDRESS),
+        ("IDX_ADDRESS_ROLE_HISTORY_ROLE", IDX_ADDRESS_ROLE_HISTORY_ROLE),
+        ("IDX_PRINCIPALS_TOKEN_LOOKUP", IDX_PRINCIPALS_TOKEN_LOOKUP),
+        ("IDX_PRINCIPAL_KEYS_ACTIVE_CHILD", IDX_PRINCIPAL_KEYS_ACTIVE_CHILD),
+        ("IDX_PRINCIPAL_KEYS_CHILDREN", IDX_PRINCIPAL_KEYS_CHILDREN),
+        ("IDX_PRINCIPAL_KEYS_BOUND_SLOT", IDX_PRINCIPAL_KEYS_BOUND_SLOT),
+        ("IDX_PRINCIPAL_KEYS_SESSION_PRUNE", IDX_PRINCIPAL_KEYS_SESSION_PRUNE),
+        ("IDX_AUDIT_LOG_SESSION_MINT", IDX_AUDIT_LOG_SESSION_MINT),
+    ):
+        sql = sql.replace(f"<<{name}>>", stmt)
+    return sql
+
+
+SCHEMA_SQL = _bind_sql_constants(SCHEMA_SQL)
+MIGRATE_SQL = _bind_sql_constants(MIGRATE_SQL)
 
 
 ROLE_MAIL_INDEXES = ("role_mail_inbox_recipient", "role_mail_inbox_sent_occupancy")
@@ -1086,6 +1232,286 @@ def _is_dml(stmt: str) -> bool:
 
 def _is_do_block(stmt: str) -> bool:
     return stmt.lstrip()[:2].upper() == "DO"
+
+
+_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+# Unquoted names that PostgreSQL can treat as table elements, not columns.
+_COL_NAME_RESERVED = frozenset({
+    "like", "constraint", "check", "unique", "primary", "foreign",
+    "exclude", "references", "default", "generated", "inherits",
+    "partition", "table", "as",
+})
+_MIGRATE_REFUSED = "needs startup or a reviewed manual step"
+# CREATE TABLE vs ADD COLUMN: a new table has no rows, so column NOT NULL
+# and column PRIMARY KEY/UNIQUE backfill nothing and are allowed. ADD COLUMN
+# NOT NULL still requires a literal DEFAULT (existing rows would fail).
+_MIGRATE_COL_TYPE = (
+    r"(?:text(?:\s*\[\s*\])?|integer|bigint|boolean|uuid|timestamptz|"
+    r"jsonb|double\s+precision|real|vector\s*\(\s*\d+\s*\))"
+)
+_MIGRATE_COL_TYPE_RE = re.compile(
+    _MIGRATE_COL_TYPE + r"(?=\s|$)", re.I,
+)
+# Standard-conforming '…' only: no backslash, no E'…', no $…$ (schema needs none).
+_SQL_NONNULL_LITERAL = (
+    r"(?:TRUE|FALSE|"
+    r"[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|"
+    r"'(?:[^'\\]|'')*')"
+)
+_SQL_REFUSED_DEFAULT_LITERAL = re.compile(
+    r"(?i)DEFAULT\s+(?:E'|\$)",
+)
+_CREATE_COL_CONS = re.compile(
+    rf"^(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL})"
+    rf"(?:\s+(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL}))*$",
+    re.I,
+)
+_ADD_COL_CONS = re.compile(
+    rf"""
+    ^(?:
+        NOT\s+NULL\s+DEFAULT\s+{_SQL_NONNULL_LITERAL}
+      | DEFAULT\s+{_SQL_NONNULL_LITERAL}\s+NOT\s+NULL
+      | DEFAULT\s+{_SQL_NONNULL_LITERAL}
+    )$
+    """,
+    re.I | re.X,
+)
+_CREATE_EXT_APPROVED = re.compile(
+    rf"^CREATE\s+EXTENSION\s+IF\s+NOT\s+EXISTS\s+(vector|pg_trgm)$", re.I
+)
+_ADD_COLUMN_HEAD = re.compile(
+    rf"^ALTER\s+TABLE\s+{_IDENT}\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+",
+    re.I,
+)
+_CREATE_TABLE_HEAD = re.compile(
+    rf"^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s*\(", re.I
+)
+_TABLE_PK = re.compile(rf"^PRIMARY\s+KEY\s*\(", re.I)
+_TABLE_UQ = re.compile(rf"^UNIQUE(?:\s+NULLS\s+NOT\s+DISTINCT)?\s*\(", re.I)
+_UNQUOTED_IDENT_LIST = re.compile(
+    rf"^\(\s*{_IDENT}(?:\s*,\s*{_IDENT})*\s*\)$"
+)
+
+
+def _strip_sql_line_comments(sql: str) -> str:
+    """Drop -- comments; keep quotes and dollar-quotes, same as the splitter."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    dollar: str | None = None
+    while i < n:
+        if dollar is not None:
+            end = sql.find(dollar, i)
+            if end < 0:
+                out.append(sql[i:])
+                break
+            out.append(sql[i:end + len(dollar)])
+            i = end + len(dollar)
+            dollar = None
+            continue
+        ch = sql[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            out.append("\n")
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            m = _DOLLAR_TAG.match(sql, i)
+            if m:
+                dollar = m.group(0)
+                out.append(dollar)
+                i = m.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _closing_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    in_single = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_top_level_commas(body: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and body[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "," and depth == 0:
+            items.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    items.append("".join(buf).strip())
+    return items
+
+
+def _migrate_coldef_allowed(text: str, *, new_table: bool) -> bool:
+    """Name + listed type + form-specific constraints. Shared by both forms.
+
+    CREATE TABLE may use NOT NULL / PRIMARY KEY / UNIQUE without DEFAULT.
+    ADD COLUMN allows NOT NULL only with a literal DEFAULT.
+    The name must be an unquoted identifier that is not a table-element
+    keyword (LIKE, CONSTRAINT, PRIMARY, …); otherwise `(LIKE text)` would
+    parse as a column named LIKE.
+    """
+    work = text.strip()
+    m = re.match(rf"^({_IDENT})\s+", work)
+    if not m:
+        return False
+    if m.group(1).lower() in _COL_NAME_RESERVED:
+        return False
+    rest = work[m.end():]
+    tm = _MIGRATE_COL_TYPE_RE.match(rest)
+    if not tm:
+        return False
+    cons = rest[tm.end():].strip()
+    if not cons:
+        return True
+    if _SQL_REFUSED_DEFAULT_LITERAL.search(cons):
+        return False
+    if new_table:
+        return _CREATE_COL_CONS.match(cons) is not None
+    return _ADD_COL_CONS.match(cons) is not None
+
+
+def _unquoted_ident_list(paren: str) -> list[str] | None:
+    """Comma list of unquoted identifiers. Quotes, comments, expressions refuse."""
+    if _UNQUOTED_IDENT_LIST.fullmatch(paren) is None:
+        return None
+    return re.findall(_IDENT, paren)
+
+
+def _add_column_allowed(text: str) -> bool:
+    m = _ADD_COLUMN_HEAD.match(text)
+    if not m:
+        return False
+    return _migrate_coldef_allowed(text[m.end():], new_table=False)
+
+
+def _create_table_allowed(text: str) -> bool:
+    m = _CREATE_TABLE_HEAD.match(text)
+    if not m:
+        return False
+    close = _closing_paren(text, m.end() - 1)
+    if close < 0 or text[close + 1:].strip():
+        return False
+    items = _split_top_level_commas(text[m.end():close])
+    if not items or any(not item for item in items):
+        return False
+    columns: list[str] = []
+    key_lists: list[list[str]] = []
+    for item in items:
+        if _TABLE_PK.match(item) or _TABLE_UQ.match(item):
+            cols = _unquoted_ident_list(item[item.find("("):])
+            if cols is None:
+                return False
+            key_lists.append(cols)
+            continue
+        if not _migrate_coldef_allowed(item, new_table=True):
+            return False
+        name = re.match(_IDENT, item)
+        if name is None:
+            return False
+        columns.append(name.group(0).lower())
+    defined = set(columns)
+    return all(col.lower() in defined for cols in key_lists for col in cols)
+
+
+def migrate_stmt_allowed(stmt: str) -> bool:
+    """True for approved constants or simple additive grammar. Fail closed.
+
+    CREATE TABLE IF NOT EXISTS: column NOT NULL / PRIMARY KEY / UNIQUE are
+    additive (new table, no rows). ADD COLUMN: NOT NULL only with a literal
+    DEFAULT. DEFAULT strings are standard-conforming '…' with no backslash;
+    E'…' and $…$ literals are refused. Table PRIMARY KEY/UNIQUE lists are
+    unquoted columns defined in the same statement.
+    """
+    text = _strip_sql_line_comments(stmt).strip()
+    if not text or ";" in text:
+        return False
+    if text in MIGRATE_APPROVED:
+        return True
+    if _CREATE_EXT_APPROVED.match(text):
+        return True
+    if _CREATE_TABLE_HEAD.match(text):
+        return _create_table_allowed(text)
+    return _add_column_allowed(text)
+
+
+def _migrate_refusal_line(stmt: str) -> str:
+    return f"refused {_stmt_preview(stmt)}: {_MIGRATE_REFUSED}"
 
 
 async def _copy_pending(conn) -> bool:
@@ -1562,21 +1988,34 @@ STARTUP_BACKFILL_COUNT_SQL = (
 )
 
 
-async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
-    """Classify each startup statement. DDL: current or needed. DML is dml."""
+async def classify_startup_statements(conn) -> list[tuple[str, str]]:
+    """Classify each startup statement. DDL: current or needed. DML is dml.
+
+    Single classifier for --preflight and --migrate. Returns (statement, status).
+    UPDATE and INSERT are `dml`, not `needed`: --migrate skips them and does
+    not exit 3; startup still applies those backfills.
+    """
     migrate = _render_migrate_sql()
     rows = []
     for stmt in split_sql_statements(SCHEMA_SQL) + split_sql_statements(migrate):
         if _is_dml(stmt):
-            rows.append((_stmt_preview(stmt), "dml"))
+            rows.append((stmt, "dml"))
             continue
         try:
             noop = await startup_statement_is_noop(conn, stmt)
         except asyncpg.LockNotAvailableError:
-            rows.append((_stmt_preview(stmt), "needed"))
+            rows.append((stmt, "needed"))
             continue
-        rows.append((_stmt_preview(stmt), "current" if noop else "needed"))
+        rows.append((stmt, "current" if noop else "needed"))
     return rows
+
+
+async def preflight_startup_ddl(conn) -> list[tuple[str, str]]:
+    """Classify each startup statement. DDL: current or needed. DML is dml."""
+    return [
+        (_stmt_preview(stmt), status)
+        for stmt, status in await classify_startup_statements(conn)
+    ]
 
 
 async def fetch_blocking_xacts(conn, age_s: int):
@@ -1628,6 +2067,114 @@ async def _cli_connect(*, timeout: float | None = None, statement_timeout_s: flo
     ms = max(1, int(float(statement_timeout_s) * 1000))
     await conn.execute(f"SET statement_timeout = '{ms}ms'")
     return conn
+
+
+def _lock_timeout_seconds() -> float:
+    text = STARTUP_DDL_LOCK_TIMEOUT.strip().lower()
+    if text.endswith("ms"):
+        return float(text[:-2]) / 1000.0
+    if text.endswith("s"):
+        return float(text[:-1])
+    return float(text)
+
+
+async def _cli_connect_apply():
+    """Writable apply connection. command_timeout sits above lock/statement timeout."""
+    lock_s = _lock_timeout_seconds()
+    conn = await asyncpg.connect(
+        dsn=settings.dsn,
+        timeout=RESTART_CONNECT_TIMEOUT_S,
+        command_timeout=max(15.0, lock_s + 5.0),
+    )
+    await conn.execute(f"SET lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
+    await conn.execute(f"SET statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
+    return conn
+
+
+async def migrate_main(*, dry_run: bool = False) -> int:
+    conn = await _cli_connect()
+    try:
+        classified = await classify_startup_statements(conn)
+    finally:
+        await conn.close()
+    needed = [stmt for stmt, status in classified if status == "needed"]
+    refused = False
+    for stmt in needed:
+        if migrate_stmt_allowed(stmt):
+            print(f"apply {_stmt_preview(stmt)}")
+        else:
+            refused = True
+            print(_migrate_refusal_line(stmt))
+    if refused:
+        print("migrate: refused; applied nothing")
+        return 3
+    if dry_run:
+        print("migrate: dry-run (nothing applied)")
+        if needed:
+            print(f"migrate: {len(needed)} needed statement(s) remain")
+            return 1
+        print("migrate: all startup DDL current")
+        return 0
+    if not needed:
+        print("migrate: all startup DDL current")
+        return 0
+    allowed = [stmt for stmt in needed if migrate_stmt_allowed(stmt)]
+    conn = await _cli_connect_apply()
+    failed = None
+    tx = None
+    try:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute("SET LOCAL standard_conforming_strings = on")
+            await conn.execute("SET LOCAL search_path = public")
+            await conn.execute(
+                f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+            )
+            await conn.execute(
+                f"SET LOCAL statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+            )
+            for stmt in allowed:
+                failed = stmt
+                await conn.execute(stmt)
+            failed = None
+            classified = await classify_startup_statements(conn)
+            still = [stmt for stmt, status in classified if status == "needed"]
+            if still:
+                print(
+                    "migrate: still needed after apply: "
+                    f"{_stmt_preview(still[0])}"
+                )
+                await tx.rollback()
+                return 1
+        except Exception as exc:
+            with suppress(Exception):
+                if tx is not None:
+                    await tx.rollback()
+            preview = _stmt_preview(failed or allowed[0])
+            timed_out = isinstance(
+                exc,
+                (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, TimeoutError),
+            )
+            if timed_out:
+                print(
+                    f"migrate: startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} "
+                    f"waiting for a lock: {preview}"
+                )
+            else:
+                print(f"migrate: {preview}: {exc}")
+            return 1
+        try:
+            await tx.commit()
+        except Exception:
+            print(
+                "migrate: outcome unknown: re-run --preflight before retrying"
+            )
+            return 1
+        print("migrate: all startup DDL current")
+        return 0
+    finally:
+        await conn.close()
 
 
 async def preflight_main() -> int:
@@ -1700,7 +2247,15 @@ async def wait_xact_main() -> int:
 
 
 def run_cli(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m server.db")
+    parser = argparse.ArgumentParser(
+        prog="python -m server.db",
+        usage=(
+            "%(prog)s --preflight\n"
+            "       %(prog)s --wait-xact\n"
+            "       %(prog)s --migrate --dry-run\n"
+            "       %(prog)s --migrate"
+        ),
+    )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--preflight", action="store_true",
@@ -1710,9 +2265,21 @@ def run_cli(argv: list[str] | None = None) -> int:
         "--wait-xact", action="store_true",
         help="wait, then refuse if old transactions hold locks on memories or request_log",
     )
+    group.add_argument(
+        "--migrate", action="store_true",
+        help="atomically apply allowlisted needed DDL; refuse anything else",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="with --migrate, print the apply plan and apply nothing",
+    )
     args = parser.parse_args(argv)
+    if args.dry_run and not args.migrate:
+        parser.error("--dry-run requires --migrate")
     if args.preflight:
         return asyncio.run(preflight_main())
+    if args.migrate:
+        return asyncio.run(migrate_main(dry_run=args.dry_run))
     return asyncio.run(wait_xact_main())
 
 
