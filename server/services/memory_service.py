@@ -2123,7 +2123,9 @@ async def inbox_list_page(
     # Handled verdicts depend on replies outside this mailbox. Apply the
     # limit to surviving asks only after the batched verdict lookup.
     # Forward/v1 pages limit RAW even for unhandled_only; filter after.
-    if unhandled_only and not forward_window and not delivery:
+    # unhandled_only matches the legacy listing: ASK-class intents only,
+    # never open FYIs.
+    if unhandled_only:
         intent_param = 9 + len(scope_args) + len(after_args)
         match += f" AND lower(trim(metadata->>'intent')) = ANY(${intent_param}::text[])"
         after_args += (list(ASK_INTENTS),)
@@ -2211,7 +2213,12 @@ async def inbox_list_page(
         await _mark_handled(conn, messages)
         hidden_count = 0
         if unhandled_only:
-            messages = [m for m in messages if m.handled is not True and m.status == INBOX_OPEN]
+            asks = {i.lower() for i in ASK_INTENTS}
+            messages = [
+                m for m in messages
+                if m.handled is not True and m.status == INBOX_OPEN
+                and (m.intent or "").strip().lower() in asks
+            ]
             if not forward_window and not delivery:
                 hidden_count = max(0, len(messages) - limit)
                 messages = messages[:limit] if newest_first else messages[hidden_count:]

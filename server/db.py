@@ -128,6 +128,9 @@ IDX_AUDIT_LOG_SESSION_MINT = (
     "    ON audit_log ((detail::jsonb->>'parent_key_id'), created_at)\n"
     "    WHERE action = 'session_key.mint'"
 )
+ADD_DELIVERY_XID_COLUMN = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid xid8 NOT NULL DEFAULT '0'"
+)
 ASSIGN_DELIVERY_XID_FUNCTION = """CREATE OR REPLACE FUNCTION assign_delivery_xid() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -174,6 +177,7 @@ MIGRATE_APPROVED = frozenset({
     IDX_LESSON_READS_KEY,
     IDX_MAIL_SIGNAL_ADDRESS,
     IDX_ADDRESS_ROLE_HISTORY_ROLE,
+    ADD_DELIVERY_XID_COLUMN,
     ASSIGN_DELIVERY_XID_FUNCTION,
     ASSIGN_DELIVERY_XID_TRIGGER,
     REVOKE_ASSIGN_DELIVERY_XID,
@@ -927,7 +931,7 @@ CREATE OR REPLACE TRIGGER preserve_sender_binding
 -- WATCH-CUT-DELIVERY-1: immutable insert XID for inbox/wake snapshot paging.
 -- Literal 0 is pre-trigger history (including upgrade-gap rows); the trigger
 -- does not rewrite existing rows. Metadata UPDATEs leave delivery_xid alone.
-ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid xid8 NOT NULL DEFAULT '0';
+<<ADD_DELIVERY_XID_COLUMN>>;
 <<ASSIGN_DELIVERY_XID_FUNCTION>>;
 <<ASSIGN_DELIVERY_XID_TRIGGER>>;
 <<REVOKE_ASSIGN_DELIVERY_XID>>;
@@ -1004,6 +1008,7 @@ def _bind_sql_constants(sql: str) -> str:
         ("IDX_PRINCIPAL_KEYS_BOUND_SLOT", IDX_PRINCIPAL_KEYS_BOUND_SLOT),
         ("IDX_PRINCIPAL_KEYS_SESSION_PRUNE", IDX_PRINCIPAL_KEYS_SESSION_PRUNE),
         ("IDX_AUDIT_LOG_SESSION_MINT", IDX_AUDIT_LOG_SESSION_MINT),
+        ("ADD_DELIVERY_XID_COLUMN", ADD_DELIVERY_XID_COLUMN),
         ("ASSIGN_DELIVERY_XID_FUNCTION", ASSIGN_DELIVERY_XID_FUNCTION),
         ("ASSIGN_DELIVERY_XID_TRIGGER", ASSIGN_DELIVERY_XID_TRIGGER),
         ("REVOKE_ASSIGN_DELIVERY_XID", REVOKE_ASSIGN_DELIVERY_XID),
@@ -1307,7 +1312,7 @@ _MIGRATE_REFUSED = "needs startup or a reviewed manual step"
 # NOT NULL still requires a literal DEFAULT (existing rows would fail).
 _MIGRATE_COL_TYPE = (
     r"(?:text(?:\s*\[\s*\])?|integer|bigint|boolean|uuid|timestamptz|"
-    r"jsonb|double\s+precision|real|xid8|vector\s*\(\s*\d+\s*\))"
+    r"jsonb|double\s+precision|real|vector\s*\(\s*\d+\s*\))"
 )
 _MIGRATE_COL_TYPE_RE = re.compile(
     _MIGRATE_COL_TYPE + r"(?=\s|$)", re.I,
@@ -1825,18 +1830,17 @@ async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
         )
     m = _CREATE_INDEX.match(stmt)
     if m:
-        return bool(
-            await conn.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM pg_class c
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = 'public' AND c.relkind = 'i' AND c.relname = $1
-                )
-                """,
-                m.group(1).lower(),
-            )
+        valid = await conn.fetchval(
+            """
+            SELECT i.indisvalid
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE n.nspname = 'public' AND c.relkind = 'i' AND c.relname = $1
+            """,
+            m.group(1).lower(),
         )
+        return bool(valid)
     m = _CREATE_FUNC.match(stmt)
     if m:
         return await _function_is_noop(conn, stmt, m.group(1))
@@ -1990,6 +1994,27 @@ def _is_concurrent_index(stmt: str) -> bool:
     return bool(_CREATE_INDEX_CONCURRENT.match(text))
 
 
+async def _drop_invalid_index_if_needed(conn, stmt: str) -> None:
+    """DROP INDEX CONCURRENTLY when the namesake exists with indisvalid=false."""
+    text = _strip_sql_line_comments(stmt).strip()
+    m = _CREATE_INDEX.match(text)
+    if m is None:
+        return
+    name = m.group(1).lower()
+    valid = await conn.fetchval(
+        """
+        SELECT i.indisvalid
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_index i ON i.indexrelid = c.oid
+        WHERE n.nspname = 'public' AND c.relkind = 'i' AND c.relname = $1
+        """,
+        name,
+    )
+    if valid is False:
+        await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS public.{name}")
+
+
 async def _execute_bounded_ddl(conn, stmt: str) -> None:
     if _is_concurrent_index(stmt):
         if conn.is_in_transaction():
@@ -2004,6 +2029,7 @@ async def _execute_bounded_ddl(conn, stmt: str) -> None:
             await conn.execute(
                 f"SET statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
             )
+            await _drop_invalid_index_if_needed(conn, stmt)
             await conn.execute(stmt)
             return
         except asyncpg.LockNotAvailableError as exc:
@@ -2263,6 +2289,8 @@ async def _cli_connect_apply():
         timeout=RESTART_CONNECT_TIMEOUT_S,
         command_timeout=max(15.0, lock_s + 5.0),
     )
+    await conn.execute("SET search_path = public")
+    await conn.execute("SET standard_conforming_strings = on")
     await conn.execute(f"SET lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
     await conn.execute(f"SET statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
     return conn
@@ -2355,8 +2383,12 @@ async def migrate_main(*, dry_run: bool = False) -> int:
                 )
                 return 1
             tx = None
+        if concurrent:
+            await conn.execute("SET search_path = public")
+            await conn.execute("SET standard_conforming_strings = on")
         for stmt in concurrent:
             failed = stmt
+            await _drop_invalid_index_if_needed(conn, stmt)
             await conn.execute(stmt)
         failed = None
         classified = await classify_startup_statements(conn)
