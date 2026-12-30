@@ -1252,10 +1252,14 @@ _MIGRATE_COL_TYPE = (
 _MIGRATE_COL_TYPE_RE = re.compile(
     _MIGRATE_COL_TYPE + r"(?=\s|$)", re.I,
 )
+# Standard-conforming '…' only: no backslash, no E'…', no $…$ (schema needs none).
 _SQL_NONNULL_LITERAL = (
     r"(?:TRUE|FALSE|"
     r"[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|"
-    r"'(?:[^']|'')*')"
+    r"'(?:[^'\\]|'')*')"
+)
+_SQL_REFUSED_DEFAULT_LITERAL = re.compile(
+    r"(?i)DEFAULT\s+(?:E'|\$)",
 )
 _CREATE_COL_CONS = re.compile(
     rf"^(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT\s+{_SQL_NONNULL_LITERAL})"
@@ -1435,6 +1439,8 @@ def _migrate_coldef_allowed(text: str, *, new_table: bool) -> bool:
     cons = rest[tm.end():].strip()
     if not cons:
         return True
+    if _SQL_REFUSED_DEFAULT_LITERAL.search(cons):
+        return False
     if new_table:
         return _CREATE_COL_CONS.match(cons) is not None
     return _ADD_COL_CONS.match(cons) is not None
@@ -1488,8 +1494,9 @@ def migrate_stmt_allowed(stmt: str) -> bool:
 
     CREATE TABLE IF NOT EXISTS: column NOT NULL / PRIMARY KEY / UNIQUE are
     additive (new table, no rows). ADD COLUMN: NOT NULL only with a literal
-    DEFAULT. Table PRIMARY KEY/UNIQUE lists are unquoted columns defined in
-    the same statement.
+    DEFAULT. DEFAULT strings are standard-conforming '…' with no backslash;
+    E'…' and $…$ literals are refused. Table PRIMARY KEY/UNIQUE lists are
+    unquoted columns defined in the same statement.
     """
     text = _strip_sql_line_comments(stmt).strip()
     if not text or ";" in text:
@@ -2119,6 +2126,7 @@ async def migrate_main(*, dry_run: bool = False) -> int:
         tx = conn.transaction()
         await tx.start()
         try:
+            await conn.execute("SET LOCAL standard_conforming_strings = on")
             await conn.execute("SET LOCAL search_path = public")
             await conn.execute(
                 f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
@@ -2239,7 +2247,15 @@ async def wait_xact_main() -> int:
 
 
 def run_cli(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m server.db")
+    parser = argparse.ArgumentParser(
+        prog="python -m server.db",
+        usage=(
+            "%(prog)s --preflight\n"
+            "       %(prog)s --wait-xact\n"
+            "       %(prog)s --migrate --dry-run\n"
+            "       %(prog)s --migrate"
+        ),
+    )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--preflight", action="store_true",

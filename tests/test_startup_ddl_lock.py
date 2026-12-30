@@ -1336,6 +1336,41 @@ def test_migrate_refuses_constraint_as_column_name():
     )
 
 
+def test_migrate_refuses_backslash_and_escape_default_literals():
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT DEFAULT 'a\\b'"
+    )
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT DEFAULT E'x'"
+    )
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT DEFAULT $$x$$"
+    )
+    assert not migrate_stmt_allowed(
+        "CREATE TABLE IF NOT EXISTS t (c TEXT DEFAULT $tag$x$tag$)"
+    )
+    assert migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT DEFAULT 'ok'"
+    )
+
+
+def test_migrate_cli_usage_has_copyable_migrate_lines():
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+
+    buf = io.StringIO()
+    err = io.StringIO()
+    try:
+        with redirect_stdout(buf), redirect_stderr(err):
+            db_mod.run_cli(["--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    text = buf.getvalue() + err.getvalue()
+    assert "[--dry-run]" not in text
+    assert "python -m server.db --migrate --dry-run" in text
+    assert "python -m server.db --migrate" in text
+
+
 async def _memories_uniques(conn) -> set[str]:
     rows = await conn.fetch(
         """
@@ -1830,6 +1865,88 @@ async def test_migrate_namespace_default_legacy_rolls_back(
             )
             assert default is not None
             assert "legacy" in default
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_refuses_backslash_default_when_scs_off(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            await conn.execute("SET standard_conforming_strings = off")
+            fp = await _fingerprint(conn)
+            extra = (
+                "\nALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+                "mig_bs TEXT DEFAULT 'a\\b';\n"
+            )
+            monkeypatch.setattr(db_mod, "MIGRATE_SQL", MIGRATE_SQL + extra)
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            orig = db_mod._cli_connect_apply
+
+            async def connect_scs_off():
+                apply_conn = await orig()
+                await apply_conn.execute("SET standard_conforming_strings = off")
+                return apply_conn
+
+            monkeypatch.setattr(db_mod, "_cli_connect_apply", connect_scs_off)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 3
+            assert await _fingerprint(conn) == fp
+            assert "mig_bs" not in await _request_log_cols(conn)
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
+
+
+@pytest.mark.asyncio
+async def test_migrate_apply_show_standard_conforming_strings_on(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            saved = await _init_scratch(db_test_target, monkeypatch, name)
+            extra = (
+                "\nALTER TABLE request_log ADD COLUMN IF NOT EXISTS "
+                "mig_scs_probe TEXT;\n"
+            )
+            monkeypatch.setattr(db_mod, "SCHEMA_SQL", SCHEMA_SQL + extra)
+            _point_cli_settings(monkeypatch, db_test_target, name)
+            shown = []
+            orig = db_mod._cli_connect_apply
+
+            async def connect_scs_off():
+                apply_conn = await orig()
+                await apply_conn.execute("SET standard_conforming_strings = off")
+                return apply_conn
+
+            monkeypatch.setattr(db_mod, "_cli_connect_apply", connect_scs_off)
+            original = asyncpg.Connection.execute
+
+            async def spy(self, query, *args, **kwargs):
+                result = await original(self, query, *args, **kwargs)
+                if (
+                    isinstance(query, str)
+                    and "SET LOCAL standard_conforming_strings" in query
+                ):
+                    shown.append(
+                        await self.fetchval("SHOW standard_conforming_strings")
+                    )
+                return result
+
+            monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+            rc = await migrate_main(dry_run=False)
+            assert rc == 0, shown
+            assert shown
+            assert shown[0] in ("on", True)
+            assert "mig_scs_probe" in await _request_log_cols(conn)
         finally:
             if db_mod.pool is not None and db_mod.pool is not saved:
                 await db_mod.close_pool()

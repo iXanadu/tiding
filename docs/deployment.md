@@ -90,7 +90,8 @@ serves):
    side effect of restart.
 
    Run `python -m server.db --preflight` or
-   `python -m server.db --migrate [--dry-run]` from the serving clone's
+   `python -m server.db --migrate --dry-run`
+   or `python -m server.db --migrate` from the serving clone's
    directory, or export that clone's `ENGRAM_DB_HOST`, `ENGRAM_DB_PORT`,
    `ENGRAM_DB_USER`, `ENGRAM_DB_NAME`, and `ENGRAM_DB_PASSWORD`. A bare
    `python -m server.db` exits 2. Process env `TIDING_DB_*` overrides
@@ -100,7 +101,9 @@ serves):
    From the **new** tree, before `restart.sh`, when preflight reports
    `needed`:
 
-   `python -m server.db --migrate [--dry-run]`
+   `python -m server.db --migrate --dry-run`
+
+   `python -m server.db --migrate`
 
    Classification reuses preflight's connect and timeout path. Apply uses
    `lock_timeout` and `statement_timeout` of 2s (`STARTUP_DDL_LOCK_TIMEOUT`).
@@ -108,7 +111,8 @@ serves):
 
    `--migrate` applies **only** needed statements that are either in the
    `MIGRATE_APPROVED` opt-in registry or match a closed additive grammar,
-   all in **one** transaction with `search_path = public`: simple
+   all in **one** transaction with `search_path = public` and
+   `standard_conforming_strings = on`: simple
    `CREATE TABLE IF NOT EXISTS` (no serial, function defaults, CHECK, or
    FK; column `NOT NULL` / `PRIMARY KEY` / `UNIQUE` are allowed because a
    new table has no rows), `CREATE EXTENSION IF NOT EXISTS` for `vector`
