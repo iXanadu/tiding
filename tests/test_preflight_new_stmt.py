@@ -1,10 +1,13 @@
 """PREFLIGHT-NEW-STMT-1: every startup statement is proven 'needed' when missing.
 
-Enumeration uses iter_startup_statements() — the same SCHEMA_SQL + rendered
-MIGRATE_SQL walk as --preflight. A later statement is included automatically.
+Classification goes through classify_startup_statements (production). Lack
+setups are per object: one case per missing column on a multi-column ALTER.
+LOCK TABLE stays needed until its copy runs. DML has a per-backfill contract.
+Extensions are classified on a template0 database.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import asyncpg
@@ -12,9 +15,10 @@ import pytest
 import pytest_asyncio
 
 from server import db as db_mod
+from server.config import settings
 from server.db import (
     SCHEMA_SQL,
-    _ADD_CONSTRAINT,
+    STARTUP_NOT_CLASSIFIED,
     _ALTER_TABLE,
     _CREATE_EXT,
     _CREATE_FUNC,
@@ -26,89 +30,70 @@ from server.db import (
     _DROP_NOT_NULL,
     _LOCK_TABLE,
     _REVOKE_FN,
+    _ADD_CONSTRAINT,
     _added_columns,
+    _apply_startup_statement,
     _is_dml,
     _is_do_block,
     _stmt_preview,
+    apply_classified_startup_sql,
+    classify_startup_statement,
+    classify_startup_statements,
+    close_pool,
     execute_startup_sql,
+    init_pool,
     iter_startup_statements,
-    startup_statement_is_noop,
+    startup_inventory,
 )
-
-# Statements the test cannot put into a 'lacks its object' state that
-# preflight reports as needed. Keys are unique substrings of the SQL.
-EXEMPT = {
-    "CREATE EXTENSION IF NOT EXISTS vector": (
-        "test role cannot DROP EXTENSION (not owner); cannot hide the object"
-    ),
-    "CREATE EXTENSION IF NOT EXISTS pg_trgm": (
-        "test role cannot DROP EXTENSION (not owner); cannot hide the object"
-    ),
-    "SELECT DISTINCT namespace, substr(key, 6)": (
-        "DML; inherited-mail INSERT; classifier labels INSERT as dml, never needed"
-    ),
-    "owner = metadata->>'principal'": (
-        "DML; classifier labels UPDATE as dml, never needed"
-    ),
-    "user_id = LOWER(user_id)": (
-        "DML; classifier labels UPDATE as dml, never needed"
-    ),
-    "WHERE scope = 'project' AND project IS NULL": (
-        "DML; classifier labels UPDATE as dml, never needed"
-    ),
-    "AND (owner IS NULL OR owner = 'claude-code')": (
-        "DML; owner backfill; classifier labels UPDATE as dml, never needed"
-    ),
-}
-# Present only when owner_principal_name is configured; omitted SQL must
-# not fail the stale-entry check.
-_OPTIONAL_EXEMPT = frozenset({
-    "AND (owner IS NULL OR owner = 'claude-code')",
-})
-
 
 _UNCOVERED_MSG = (
     "Add a lack setup that makes preflight report this statement 'needed' "
-    "on a database that lacks its object, or list it in EXEMPT with a "
-    "one-line reason."
+    "on a database that lacks its object, or a DML/extension contract."
 )
 
+_OWNER_RENDERS = ("", "pns-owner-a")
+_OWNER_CONFIGURED = ("pns-owner-a", "pns-owner-b")
+_DDL_HEADS = frozenset({
+    "CREATE", "ALTER", "DROP", "LOCK", "DO", "REVOKE", "GRANT", "COMMENT",
+    "TRUNCATE",
+})
 
-def _exempt_key(stmt: str) -> str | None:
-    hits = [key for key in EXEMPT if key in stmt]
-    if not hits:
+
+def _norm(sql: str) -> str:
+    return db_mod._WS.sub(" ", sql.strip()).rstrip(";").strip()
+
+
+def _head(sql: str) -> str:
+    parts = sql.lstrip().split(None, 1)
+    return parts[0].upper() if parts else ""
+
+
+def _is_captured_ddl(sql: str) -> bool:
+    return _head(sql) in _DDL_HEADS
+
+
+def _row_status(rows: list[tuple[str, str]], stmt: str) -> str:
+    matched = [status for s, status in rows if s == stmt]
+    assert len(matched) == 1, (
+        f"production emitted {len(matched)} rows for {_stmt_preview(stmt)}"
+    )
+    return matched[0]
+
+
+def _dml_kind(stmt: str) -> str | None:
+    if not _is_dml(stmt):
         return None
-    if len(hits) > 1:
-        raise AssertionError(
-            f"multiple EXEMPT keys match {_stmt_preview(stmt)}: {hits}"
-        )
-    return hits[0]
-
-
-def _coverage_problems(stmts: list[str]) -> list[str]:
-    problems = []
-    matched: set[str] = set()
-    for stmt in stmts:
-        key = _exempt_key(stmt)
-        if key is not None:
-            matched.add(key)
-            continue
-        if _lack_sql(stmt) is None and not _needs_copy_pending(stmt):
-            problems.append(
-                "uncovered startup statement (not covered, not EXEMPT): "
-                f"{_stmt_preview(stmt)}\n{_UNCOVERED_MSG}"
-            )
-    for key, reason in EXEMPT.items():
-        n = sum(1 for stmt in stmts if key in stmt)
-        if n > 1:
-            problems.append(
-                f"EXEMPT key {key!r} matches {n} statements; it must be unique"
-            )
-        if key not in matched and key not in _OPTIONAL_EXEMPT:
-            problems.append(f"stale EXEMPT entry {key!r}: {reason}")
-        if not str(reason).strip():
-            problems.append(f"EXEMPT {key!r} needs a one-line reason")
-    return problems
+    if "inherited_mail_blocked" in stmt:
+        return "inherited_mail"
+    if "owner = metadata->>'principal'" in stmt:
+        return "owner_from_metadata"
+    if "user_id = LOWER(user_id)" in stmt:
+        return "inbox_lower"
+    if "AND (owner IS NULL OR owner = 'claude-code')" in stmt:
+        return "owner_principal"
+    if "WHERE scope = 'project' AND project IS NULL" in stmt:
+        return "project_column"
+    return None
 
 
 def _needs_copy_pending(stmt: str) -> bool:
@@ -119,7 +104,7 @@ def _needs_copy_pending(stmt: str) -> bool:
 
 def _lack_sql(stmt: str) -> list[str] | None:
     """SQL that removes the object (or creates the precondition) for stmt."""
-    if _is_dml(stmt):
+    if _is_dml(stmt) or _CREATE_EXT.match(stmt):
         return None
     if _is_do_block(stmt):
         if "memories_namespace_key_scope_user_id_project_key" in stmt:
@@ -139,9 +124,6 @@ def _lack_sql(stmt: str) -> list[str] | None:
         if "name = 'default'" in stmt:
             return []
         return None
-    m = _CREATE_EXT.match(stmt)
-    if m:
-        return [f'DROP EXTENSION IF EXISTS {m.group(1)} CASCADE']
     m = _CREATE_TABLE.match(stmt)
     if m:
         return [f'DROP TABLE IF EXISTS {m.group(1)} CASCADE']
@@ -201,6 +183,60 @@ def _lack_sql(stmt: str) -> list[str] | None:
     return None
 
 
+def _ddl_need_cases():
+    cases = []
+    for stmt in iter_startup_statements():
+        if _is_dml(stmt) or _CREATE_EXT.match(stmt):
+            continue
+        cols = _added_columns(stmt) if _ALTER_TABLE.match(stmt) else []
+        if len(cols) > 1:
+            for col in cols:
+                cases.append(pytest.param(
+                    stmt, col, id=f"{_stmt_preview(stmt, 70)}[{col}]",
+                ))
+            continue
+        if _lack_sql(stmt) is None and not _needs_copy_pending(stmt):
+            continue
+        cases.append(pytest.param(
+            stmt, None, id=_stmt_preview(stmt, 90),
+        ))
+    return cases
+
+
+def _coverage_problems(stmts: list[str]) -> list[str]:
+    problems = []
+    case_cols: dict[str, set[str | None]] = {}
+    for param in _ddl_need_cases():
+        stmt, col = param.values
+        case_cols.setdefault(_norm(stmt), set()).add(col)
+    for stmt in stmts:
+        if _is_dml(stmt):
+            if _dml_kind(stmt) is None:
+                problems.append(
+                    "uncovered DML (no per-backfill contract): "
+                    f"{_stmt_preview(stmt)}\n{_UNCOVERED_MSG}"
+                )
+            continue
+        if _CREATE_EXT.match(stmt):
+            continue
+        cols = _added_columns(stmt) if _ALTER_TABLE.match(stmt) else []
+        if len(cols) > 1:
+            have = case_cols.get(_norm(stmt), set())
+            missing = [c for c in cols if c not in have]
+            if missing:
+                problems.append(
+                    f"multi-column ALTER missing per-column cases {missing}: "
+                    f"{_stmt_preview(stmt)}"
+                )
+            continue
+        if _lack_sql(stmt) is None and not _needs_copy_pending(stmt):
+            problems.append(
+                "uncovered startup statement (not covered, not DML/extension): "
+                f"{_stmt_preview(stmt)}\n{_UNCOVERED_MSG}"
+            )
+    return problems
+
+
 async def _make_copy_pending(conn) -> None:
     name = f"pns_{uuid4().hex[:12]}"
     await conn.execute(
@@ -220,7 +256,14 @@ async def _make_copy_pending(conn) -> None:
     )
 
 
-async def _apply_lack(conn, stmt: str) -> None:
+async def _apply_lack(conn, stmt: str, column: str | None) -> None:
+    if column is not None:
+        m = _ALTER_TABLE.match(stmt)
+        assert m, stmt
+        await conn.execute(
+            f'ALTER TABLE {m.group(1)} DROP COLUMN IF EXISTS {column} CASCADE'
+        )
+        return
     if _needs_copy_pending(stmt):
         await _make_copy_pending(conn)
         return
@@ -230,12 +273,40 @@ async def _apply_lack(conn, stmt: str) -> None:
         await conn.execute(cmd)
 
 
-def _case_id(stmt: str) -> str:
-    return _stmt_preview(stmt, 90)
+async def _insert_memory(conn, **fields):
+    key = fields.pop("key", f"pns/{uuid4().hex}")
+    await conn.execute(
+        """
+        INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata, owner)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+        """,
+        fields.get("namespace", "pns"),
+        key,
+        fields.get("value", "v"),
+        fields.get("scope", "user"),
+        fields.get("user_id", "u"),
+        fields.get("project"),
+        fields.get("metadata", "{}"),
+        fields.get("owner"),
+    )
+    return key
 
 
-_STATEMENTS = iter_startup_statements()
-_COVERED = [s for s in _STATEMENTS if _exempt_key(s) is None]
+@asynccontextmanager
+async def _scratch(db_test_target, *, template=None):
+    name = f"engram_test_pnsr2_{uuid4().hex[:10]}"
+    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
+    try:
+        extra = f" TEMPLATE {template}" if template else ""
+        await admin.execute(f'CREATE DATABASE "{name}"{extra}')
+        conn = await asyncpg.connect(**{**db_test_target, "database": name})
+        try:
+            yield name, conn
+        finally:
+            await conn.close()
+        await admin.execute(f'DROP DATABASE "{name}"')
+    finally:
+        await admin.close()
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -267,9 +338,20 @@ async def conn(pns_conn):
         await tr.rollback()
 
 
-def test_exempt_and_coverage_are_complete():
-    problems = _coverage_problems(iter_startup_statements())
-    assert problems == []
+def test_inventory_boundary_is_the_startup_list(monkeypatch):
+    for owner in _OWNER_RENDERS:
+        monkeypatch.setattr(settings, "owner_principal_name", owner)
+        inv = startup_inventory()
+        classified = [item for kind, item, _ in inv if kind == "classified"]
+        assert classified == iter_startup_statements()
+        not_classified = [(item, reason) for kind, item, reason in inv if kind == "not classified"]
+        assert not_classified == list(STARTUP_NOT_CLASSIFIED)
+        for name, reason in STARTUP_NOT_CLASSIFIED:
+            assert reason.startswith("not classified:"), name
+        problems = _coverage_problems(iter_startup_statements())
+        assert problems == []
+        kinds = {kind for kind, _, _ in inv}
+        assert kinds == {"classified", "not classified"}
 
 
 def test_guard_fails_when_catalog_check_is_missing(monkeypatch):
@@ -278,25 +360,233 @@ def test_guard_fails_when_catalog_check_is_missing(monkeypatch):
     problems = _coverage_problems(iter_startup_statements())
     assert problems, "a statement with no catalog check must fail coverage"
     assert any("COMMENT ON TABLE memories" in p for p in problems)
-    assert any("not EXEMPT" in p for p in problems)
 
 
-async def _classify_one(conn, stmt: str) -> str:
-    """Same status mapping classify_startup_statements uses for one statement."""
-    if _is_dml(stmt):
-        return "dml"
-    try:
-        noop = await startup_statement_is_noop(conn, stmt)
-    except asyncpg.LockNotAvailableError:
-        return "needed"
-    return "current" if noop else "needed"
+async def test_preflight_rows_come_from_shared_classifier(conn):
+    rows = await classify_startup_statements(conn)
+    expected = [
+        (stmt, await classify_startup_statement(conn, stmt))
+        for stmt in iter_startup_statements()
+    ]
+    assert rows == expected
 
 
-@pytest.mark.parametrize("stmt", _COVERED, ids=_case_id)
-async def test_preflight_needed_when_object_missing(conn, stmt):
-    await _apply_lack(conn, stmt)
-    status = await _classify_one(conn, stmt)
-    assert status == "needed", (
-        f"preflight reported {status!r} after removing the object for "
-        f"{_stmt_preview(stmt)}"
+@pytest.mark.parametrize("stmt, column", _ddl_need_cases())
+async def test_preflight_needed_when_object_missing(conn, stmt, column):
+    await _apply_lack(conn, stmt, column)
+    # Row production emits for this statement: (stmt, classify_startup_statement).
+    row = (stmt, await classify_startup_statement(conn, stmt))
+    assert row[1] == "needed", (
+        f"preflight reported {row[1]!r} after removing the object for "
+        f"{_stmt_preview(stmt)}" + (f" column={column}" if column else "")
     )
+
+
+async def test_lock_table_stays_needed_until_copy_runs(conn):
+    """LOCK TABLE is needed while the default-key copy is pending, and only
+    becomes current after that copy runs — not after the LOCK itself.
+    """
+    lock = next(s for s in iter_startup_statements() if _LOCK_TABLE.match(s))
+    copy = next(
+        s for s in iter_startup_statements()
+        if _is_do_block(s) and "name = 'default'" in s
+    )
+    await _make_copy_pending(conn)
+    assert _row_status(await classify_startup_statements(conn), lock) == "needed"
+    await _apply_startup_statement(conn, lock)
+    assert _row_status(await classify_startup_statements(conn), lock) == "needed"
+    await _apply_startup_statement(conn, copy)
+    assert _row_status(await classify_startup_statements(conn), lock) == "current"
+
+
+async def _assert_dml_contract(conn, stmt, seed, check):
+    await seed()
+    rows = await classify_startup_statements(conn)
+    assert _row_status(rows, stmt) == "dml"
+    await apply_classified_startup_sql(conn)
+    await check()
+
+
+async def test_dml_inherited_mail_backfill(conn):
+    stmt = next(s for s in iter_startup_statements() if _dml_kind(s) == "inherited_mail")
+    seat = f"s{uuid4().hex[:10]}"
+    ns, project = "pns", "pns-proj"
+
+    async def seed():
+        await _insert_memory(
+            conn, namespace=ns, key=f"seat/{seat}", scope="seat",
+            user_id="global", project=project,
+            metadata='{"inherited_mail_blocked": "true"}',
+        )
+
+    async def check():
+        blocked = await conn.fetchval(
+            """
+            SELECT mail_blocked FROM seat_claimants
+            WHERE namespace = $1 AND seat = $2 AND project = $3
+            """,
+            ns, seat, project,
+        )
+        assert blocked is True
+
+    await _assert_dml_contract(conn, stmt, seed, check)
+
+
+async def test_dml_owner_from_metadata(conn):
+    stmt = next(s for s in iter_startup_statements() if _dml_kind(s) == "owner_from_metadata")
+    key = f"pns/own/{uuid4().hex[:10]}"
+
+    async def seed():
+        await _insert_memory(
+            conn, key=key, owner=None,
+            metadata='{"principal": "from-meta"}',
+        )
+
+    async def check():
+        assert await conn.fetchval(
+            "SELECT owner FROM memories WHERE key = $1", key,
+        ) == "from-meta"
+
+    await _assert_dml_contract(conn, stmt, seed, check)
+
+
+async def test_dml_inbox_lowercase(conn):
+    stmt = next(s for s in iter_startup_statements() if _dml_kind(s) == "inbox_lower")
+    key = f"inbox/{uuid4().hex[:10]}"
+
+    async def seed():
+        await _insert_memory(
+            conn, key=key, scope="inbox", user_id="Mixed.Case",
+        )
+
+    async def check():
+        assert await conn.fetchval(
+            "SELECT user_id FROM memories WHERE key = $1", key,
+        ) == "mixed.case"
+
+    await _assert_dml_contract(conn, stmt, seed, check)
+
+
+async def test_dml_project_column(conn):
+    stmt = next(s for s in iter_startup_statements() if _dml_kind(s) == "project_column")
+    key = f"proj/{uuid4().hex[:10]}"
+
+    async def seed():
+        await _insert_memory(
+            conn, key=key, scope="project", user_id="old-project",
+            project=None, owner="writer",
+        )
+
+    async def check():
+        row = await conn.fetchrow(
+            "SELECT project, user_id FROM memories WHERE key = $1", key,
+        )
+        assert tuple(row) == ("old-project", "writer")
+
+    await _assert_dml_contract(conn, stmt, seed, check)
+
+
+@pytest.mark.parametrize("owner", _OWNER_CONFIGURED)
+async def test_dml_configured_owner_both_renders(conn, monkeypatch, owner):
+    monkeypatch.setattr(settings, "owner_principal_name", owner)
+    stmt = next(s for s in iter_startup_statements() if _dml_kind(s) == "owner_principal")
+    assert f"owner = '{owner}'" in stmt
+    key = f"own/{uuid4().hex[:10]}"
+
+    async def seed():
+        await _insert_memory(
+            conn, namespace="claude-code", key=key, scope="project",
+            user_id="p", project="keep", owner="claude-code",
+        )
+
+    async def check():
+        assert await conn.fetchval(
+            "SELECT owner FROM memories WHERE key = $1", key,
+        ) == owner
+
+    await _assert_dml_contract(conn, stmt, seed, check)
+
+
+@pytest.mark.parametrize("ext", ["vector", "pg_trgm"])
+async def test_extension_needed_on_template0(db_test_target, ext):
+    async with _scratch(db_test_target, template="template0") as (_name, conn):
+        stmt = next(
+            s for s in iter_startup_statements()
+            if (m := _CREATE_EXT.match(s)) and m.group(1).lower() == ext
+        )
+        rows = await classify_startup_statements(conn)
+        assert _row_status(rows, stmt) == "needed"
+
+
+@pytest.mark.parametrize("owner", _OWNER_RENDERS)
+async def test_init_pool_ddl_is_in_inventory(db_test_target, monkeypatch, owner):
+    monkeypatch.setattr(settings, "owner_principal_name", owner)
+    inventory_sql = {_norm(item) for kind, item, _ in startup_inventory() if kind == "classified"}
+    named = {item for kind, item, _ in startup_inventory() if kind == "not classified"}
+    async with _scratch(db_test_target) as (name, _conn):
+        executed: list[str] = []
+        original = asyncpg.Connection.execute
+
+        async def spy(self, query, *args, **kwargs):
+            executed.append(query)
+            return await original(self, query, *args, **kwargs)
+
+        monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+
+        async def noop(*_a, **_k):
+            return None
+
+        monkeypatch.setattr("server.services.inbox_notify.start_listener", noop)
+        monkeypatch.setattr("server.services.inbox_notify.stop_listener", noop)
+        for field in ("host", "port", "user", "password"):
+            monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
+        monkeypatch.setattr(settings, "db_name", name)
+        saved = db_mod.pool
+        saved_writer = db_mod.request_log_writer_pool
+        db_mod.pool = None
+        db_mod.request_log_writer_pool = None
+        try:
+            await init_pool()
+        finally:
+            await close_pool()
+            db_mod.pool = saved
+            db_mod.request_log_writer_pool = saved_writer
+        stray = []
+        for query in executed:
+            if not _is_captured_ddl(query):
+                continue
+            n = _norm(query)
+            if n in inventory_sql or n in named:
+                continue
+            stray.append(_stmt_preview(query))
+        assert stray == [], f"init_pool DDL not in inventory: {stray}"
+
+
+@pytest.mark.xfail(strict=True, reason="PREFLIGHT-DEFAULT-KEY-1")
+async def test_default_key_backfill_needed_when_legacy_fields_remain(conn):
+    name = f"pns_dk_{uuid4().hex[:12]}"
+    await conn.execute(
+        """
+        INSERT INTO principals (name, type, token_hash, token_lookup)
+        VALUES ($1, 'agent', 'pns-hash', $1)
+        """,
+        name,
+    )
+    await conn.execute(
+        """
+        INSERT INTO principal_keys (principal_id, name, token_hash, token_lookup)
+        SELECT id, 'default', token_hash, token_lookup FROM principals WHERE name = $1
+        """,
+        name,
+    )
+    do_stmt = next(
+        s for s in iter_startup_statements()
+        if _is_do_block(s) and "name = 'default'" in s
+    )
+    rows = await classify_startup_statements(conn)
+    assert _row_status(rows, do_stmt) == "needed"
+    await apply_classified_startup_sql(conn)
+    leftover = await conn.fetchrow(
+        "SELECT token_hash, token_lookup FROM principals WHERE name = $1", name,
+    )
+    assert leftover["token_hash"] is None and leftover["token_lookup"] is None

@@ -658,6 +658,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   widened here.
   · Status: OPEN · Root: server/db.py classify / `_copy_pending` · Found: migrate review
 
+- PREFLIGHT-DEFAULT-KEY-1: preflight can report the default-key backfill current while some principals still carry pre-key fields, so startup skips the cleanup for them. · Status: OPEN · Root: server/db.py default-key DO block · Found: PREFLIGHT-NEW-STMT-1 review
+
 - **MIGRATE-EDGE-1** *(pinned 2026-12-30)* DEGRADING. `--migrate` refuses a
   few safe statements (a plain DEFAULT text containing `$`, a TIMESTAMPTZ
   literal default read under the session DateStyle/TimeZone), and one usage
