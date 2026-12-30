@@ -1,6 +1,8 @@
 """WATCH-CUT-DELIVERY-1 server half: forward-window paging never skips a row."""
 import asyncio
+import base64
 import json
+import socket
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -1002,10 +1004,26 @@ async def test_v1_unhandled_only_skips_open_fyi_like_legacy(client, db_pool):
     await _cleanup(db_pool, addr)
 
 
+def _tamper_issued_token(token: str) -> str:
+    assert token.startswith("v1.")
+    body = token[3:]
+    pad = "=" * ((4 - len(body) % 4) % 4)
+    data = json.loads(base64.urlsafe_b64decode(body + pad))
+    data["ctx"] = "tampered-context1"
+    raw = json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
+    return "v1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
 @pytest.mark.asyncio
 async def test_v1_empty_and_tampered_tokens_are_422(client, db_pool):
     addr = _addr("v1tok")
     await _cleanup(db_pool, addr)
+    arm = await _arm_v1(client, [addr], f"{addr}@m")
+    issued = {
+        "mail_after": arm["mail_next"],
+        "wake_after": arm["wake_next"],
+        "delivery_arm": arm["delivery_arm"],
+    }
     for path, field, extra in (
         ("/memory/inbox", "mail_after", {"unread_only": False}),
         ("/memory/inbox/wait", "mail_after", {"timeout_seconds": 0}),
@@ -1017,11 +1035,12 @@ async def test_v1_empty_and_tampered_tokens_are_422(client, db_pool):
             "delivery_version": 1, field: "", **extra,
         })
         assert empty.status_code == 422, (path, field, empty.text)
-        bad = await client.post(path, json={
+        tampered = await client.post(path, json={
             "listen_set": [addr], "reader_identity": f"{addr}@m",
-            "delivery_version": 1, field: "v1.not-a-token", **extra,
+            "delivery_version": 1, field: _tamper_issued_token(issued[field]),
+            **extra,
         })
-        assert bad.status_code == 422, (path, field, bad.text)
+        assert tampered.status_code == 422, (path, field, tampered.text)
     await _cleanup(db_pool, addr)
 
 
@@ -1087,6 +1106,7 @@ async def test_v1_shutdown_during_read_keeps_input_on_list_wait_poll(
         assert listed.status_code == 200, listed.text
         assert listed.json()["messages"] == []
         assert listed.json()["mail_next"] == arm["mail_next"]
+        shutting_down.clear()
 
         waited = await client.post("/memory/inbox/wait", json={
             "listen_set": [addr], "reader_identity": f"{addr}@m",
@@ -1099,6 +1119,7 @@ async def test_v1_shutdown_during_read_keeps_input_on_list_wait_poll(
         assert waited.json()["wakes"] == []
         assert waited.json()["mail_next"] == arm["mail_next"]
         assert waited.json()["wake_next"] == arm["wake_next"]
+        shutting_down.clear()
 
         polled = await client.post("/memory/wake/poll", json={
             "listen_set": [addr], "reader_identity": f"{addr}@m",
@@ -1143,6 +1164,112 @@ async def test_v1_expiry_after_read_past_deadline_keeps_input(
 
 
 @pytest.mark.asyncio
+async def test_v1_shutdown_during_recheck_keeps_input_on_list_wait_poll(
+        client, db_pool, monkeypatch):
+    from server.shutdown import shutting_down
+    addr = _addr("v1sdrc")
+    await _cleanup(db_pool, addr)
+    arm = await _arm_v1(client, [addr], f"{addr}@m")
+    sent = await client.post("/memory/send", json={
+        "to": addr, "body": "recheck", "from_": "peer@elsewhere", "intent": "action"})
+    assert sent.status_code == 200
+    async with db_pool.acquire() as conn:
+        await _insert_wake(conn, addr, "huddle/recheck", datetime.now(timezone.utc))
+    orig = memory._recheck_delivery
+
+    async def trip_in_recheck(cred):
+        shutting_down.set()
+        await asyncio.sleep(0.05)
+        return await orig(cred)
+
+    monkeypatch.setattr(memory, "_recheck_delivery", trip_in_recheck)
+    try:
+        listed = await client.post("/memory/inbox", json={
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "delivery_version": 1, "unread_only": False,
+            "mail_after": arm["mail_next"],
+        })
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["messages"] == []
+        assert listed.json()["mail_next"] == arm["mail_next"]
+        shutting_down.clear()
+
+        waited = await client.post("/memory/inbox/wait", json={
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "timeout_seconds": 30, "delivery_version": 1,
+            "mail_after": arm["mail_next"], "wake_after": arm["wake_next"],
+            "delivery_arm": arm["delivery_arm"],
+        })
+        assert waited.status_code == 200, waited.text
+        assert waited.json()["messages"] == []
+        assert waited.json()["wakes"] == []
+        assert waited.json()["mail_next"] == arm["mail_next"]
+        assert waited.json()["wake_next"] == arm["wake_next"]
+        shutting_down.clear()
+
+        polled = await client.post("/memory/wake/poll", json={
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "timeout_seconds": 30, "delivery_version": 1,
+            "wake_after": arm["wake_next"], "delivery_arm": arm["delivery_arm"],
+        })
+        assert polled.json()["wakes"] == []
+        assert polled.json()["wake_next"] == arm["wake_next"]
+    finally:
+        shutting_down.clear()
+        await _cleanup(db_pool, addr)
+
+
+@pytest.mark.asyncio
+async def test_v1_deadline_during_recheck_keeps_input_on_list_wait_poll(
+        client, db_pool, monkeypatch):
+    addr = _addr("v1dlrc")
+    await _cleanup(db_pool, addr)
+    arm = await _arm_v1(client, [addr], f"{addr}@m")
+    sent = await client.post("/memory/send", json={
+        "to": addr, "body": "late-recheck", "from_": "peer@elsewhere",
+        "intent": "action"})
+    assert sent.status_code == 200
+    async with db_pool.acquire() as conn:
+        await _insert_wake(conn, addr, "huddle/late-recheck", datetime.now(timezone.utc))
+    orig = memory._recheck_delivery
+
+    async def linger_in_recheck(cred):
+        await asyncio.sleep(0.25)
+        return await orig(cred)
+
+    monkeypatch.setattr(memory, "_recheck_delivery", linger_in_recheck)
+    listed = await client.post("/memory/inbox", json={
+        "listen_set": [addr], "reader_identity": f"{addr}@m",
+        "delivery_version": 1, "unread_only": False,
+        "mail_after": arm["mail_next"],
+    })
+    assert listed.status_code == 200, listed.text
+    # list has no hold deadline; the delayed recheck must still return the page.
+    assert [m["id"] for m in listed.json()["messages"]] == [sent.json()["id"]]
+
+    waited = await client.post("/memory/inbox/wait", json={
+        "listen_set": [addr], "reader_identity": f"{addr}@m",
+        "timeout_seconds": 0.05, "delivery_version": 1,
+        "mail_after": arm["mail_next"], "wake_after": arm["wake_next"],
+        "delivery_arm": arm["delivery_arm"],
+    })
+    assert waited.status_code == 200, waited.text
+    assert waited.json()["messages"] == []
+    assert waited.json()["wakes"] == []
+    assert waited.json()["mail_next"] == arm["mail_next"]
+    assert waited.json()["wake_next"] == arm["wake_next"]
+
+    polled = await client.post("/memory/wake/poll", json={
+        "listen_set": [addr], "reader_identity": f"{addr}@m",
+        "timeout_seconds": 0.05, "delivery_version": 1,
+        "wake_after": arm["wake_next"], "delivery_arm": arm["delivery_arm"],
+    })
+    assert polled.json()["wakes"] == []
+    assert polled.json()["wake_next"] == arm["wake_next"]
+    await _cleanup(db_pool, addr)
+
+
+@pytest.mark.asyncio
 async def test_v1_recheck_401_carries_no_position(client, db_pool, monkeypatch):
     from fastapi import HTTPException
     addr = _addr("v1401")
@@ -1172,43 +1299,92 @@ async def test_v1_recheck_401_carries_no_position(client, db_pool, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_v1_cut_held_wait_resumes_both_streams(client, db_pool):
+async def test_v1_cut_held_wait_resumes_both_streams(db_pool, monkeypatch):
+    import httpx
+    import uvicorn
+    from server.main import app
+
     addr = _addr("v1cut")
     await _cleanup(db_pool, addr)
-    arm = await _arm_v1(client, [addr], f"{addr}@m")
-    hold = asyncio.create_task(client.post("/memory/inbox/wait", json={
+    monkeypatch.setattr(memory, "_WAIT_STREAM_INTERVAL_S", 0.05)
+    payload = {
         "listen_set": [addr], "reader_identity": f"{addr}@m",
         "timeout_seconds": 30, "delivery_version": 1,
-        "mail_after": arm["mail_next"], "wake_after": arm["wake_next"],
-        "delivery_arm": arm["delivery_arm"],
-    }))
-    await asyncio.sleep(0.2)
-    mail_ids, wake_ids = [], []
-    async with db_pool.acquire() as conn:
-        for i in range(7):
-            mail_ids.append(await _insert_mail(
-                conn, addr, f"cut-m-{i}", datetime.now(timezone.utc)))
-        for i in range(5):
-            wake_ids.append(await _insert_wake(
-                conn, addr, f"huddle/cut-w-{i}", datetime.now(timezone.utc)))
-    hold.cancel()
-    await asyncio.gather(hold, return_exceptions=True)
-    await assert_v1_exact_ids(
-        client, mail_ids,
-        {
-            "listen_set": [addr], "reader_identity": f"{addr}@m",
-            "delivery_version": 1, "unread_only": False, "limit": FORWARD_WINDOW_LIMIT,
-            "mail_after": arm["mail_next"],
-        },
-    )
-    await assert_v1_exact_ids(
-        client, wake_ids,
-        {
-            "listen_set": [addr], "reader_identity": f"{addr}@m",
-            "timeout_seconds": 0, "delivery_version": 1,
-            "wake_after": arm["wake_next"], "delivery_arm": arm["delivery_arm"],
-        },
-        path="/memory/wake/poll", items_key="wakes", after_key="wake_after",
-        next_key="wake_next", more_key="wake_more",
-    )
-    await _cleanup(db_pool, addr)
+    }
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(
+            app, lifespan="off", access_log=False, log_level="critical",
+        ))
+        serve = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                arm = await _arm_v1(client, [addr], f"{addr}@m")
+                body = json.dumps({
+                    **payload,
+                    "mail_after": arm["mail_next"],
+                    "wake_after": arm["wake_next"],
+                    "delivery_arm": arm["delivery_arm"],
+                }).encode()
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(
+                    b"POST /memory/inbox/wait HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                    b"X-Wait-Stream: 1\r\n"
+                    b"Connection: close\r\n"
+                    b"\r\n" + body
+                )
+                await writer.drain()
+                header = b""
+                while b"\r\n\r\n" not in header:
+                    chunk = await reader.read(1)
+                    assert chunk, "hold closed before response headers"
+                    header += chunk
+                buf = b""
+                async with asyncio.timeout(5):
+                    while b"\n" not in buf:
+                        chunk = await reader.read(1)
+                        assert chunk, "hold closed before streamed keepalive"
+                        buf += chunk
+                assert b"{" not in buf
+                writer.close()
+                await writer.wait_closed()
+                mail_ids, wake_ids = [], []
+                async with db_pool.acquire() as conn:
+                    for i in range(7):
+                        mail_ids.append(await _insert_mail(
+                            conn, addr, f"cut-m-{i}", datetime.now(timezone.utc)))
+                    for i in range(5):
+                        wake_ids.append(await _insert_wake(
+                            conn, addr, f"huddle/cut-w-{i}", datetime.now(timezone.utc)))
+                await assert_v1_exact_ids(
+                    client, mail_ids,
+                    {
+                        "listen_set": [addr], "reader_identity": f"{addr}@m",
+                        "delivery_version": 1, "unread_only": False,
+                        "limit": FORWARD_WINDOW_LIMIT,
+                        "mail_after": arm["mail_next"],
+                    },
+                )
+                await assert_v1_exact_ids(
+                    client, wake_ids,
+                    {
+                        "listen_set": [addr], "reader_identity": f"{addr}@m",
+                        "timeout_seconds": 0, "delivery_version": 1,
+                        "wake_after": arm["wake_next"],
+                        "delivery_arm": arm["delivery_arm"],
+                    },
+                    path="/memory/wake/poll", items_key="wakes",
+                    after_key="wake_after", next_key="wake_next",
+                    more_key="wake_more",
+                )
+        finally:
+            server.should_exit = True
+            await asyncio.gather(serve, return_exceptions=True)
+            await _cleanup(db_pool, addr)

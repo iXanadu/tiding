@@ -1684,11 +1684,6 @@ async def list_inbox(req: InboxListRequest, request: Request):
                     )
                     hidden_count = 0
                     v1_out = _v1_fields(mail_next=nxt, mail_more=more, arm=arm)
-                    if shutting_down.is_set():
-                        v1_out = {"delivery_version": 1, "mail_more": False}
-                        if req.mail_after:
-                            v1_out["mail_next"] = req.mail_after
-                        messages = []
                 else:
                     watermark = await commit_watermark(connection=conn)
                     messages, hidden_count, mail_cursor = await inbox_list_page(
@@ -1730,6 +1725,11 @@ async def list_inbox(req: InboxListRequest, request: Request):
                 )
                 counts = await inbox_counts(allowed, expand_addresses=not enforced, connection=conn)
         await _recheck_delivery(getattr(request.state, "principal_credential", None))
+        if _v1(req) and shutting_down.is_set():
+            v1_out = {"delivery_version": 1, "mail_more": False}
+            if req.mail_after:
+                v1_out["mail_next"] = req.mail_after
+            messages = []
         return InboxListResponse(
             hidden_count=hidden_count,
             status="ok",
@@ -2200,20 +2200,20 @@ async def _wait_hold_loop(
             hook = after_wait_page
             if hook is not None:
                 await hook()
+            await _recheck_delivery(credential)
             now = monotonic()
             waited = now - started
             expired = now >= refresh_at
             deadline = waited >= req.timeout_seconds
             shutdown = shutting_down.is_set()
             positive = req.timeout_seconds > 0
-            await _recheck_delivery(credential)
             if expired:
                 if deadline or shutdown:
                     return unchanged(
                         waited, guidance=stop_guidance(shutdown), refused_out=[],
                     )
                 continue
-            if drop_payload_on_positive_stop and positive and (deadline or shutdown):
+            if drop_payload_on_positive_stop and (shutdown or (positive and deadline)):
                 return unchanged(
                     waited, guidance=stop_guidance(shutdown), refused_out=refused,
                 )
@@ -2406,56 +2406,6 @@ async def _held_wait_v1(req, request, policy, listen_set, *, include_messages: b
                 guidance="No new mail. Re-issue the wait to keep listening.",
             )
         return None
-
-    async def arm_refresh(now):
-        nonlocal refresh_at, allowed, refused
-        refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
-        await _recheck_delivery(credential)
-        async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
-            allowed, refused, _ = scope
-        if not nonce:
-            return None
-        if await _watch_disconnected(request):
-            status = "disconnected"
-        else:
-            seat = req.reader_identity.split("@", 1)[0]
-            beat = await watch_beat(seat, nonce, wait_renewal=True)
-            if beat["verdict"] == "holder":
-                return None
-            status = "displaced"
-        return displaced(status, monotonic() - started)
-
-    if getattr(req, "timeout_seconds", 0) == 0 and mail_pos is None and wake_pos is None:
-        async def arm_only(renewed=None):
-            now = monotonic()
-            if now >= refresh_at:
-                stopped = await arm_refresh(now)
-                if stopped:
-                    await _recheck_delivery(credential)
-                    return stopped
-            page = await page_once(allowed, refused)
-            await _recheck_delivery(credential)
-            iso_cursor = _wait_cursor(page["watermark"])
-            return _wait_response(
-                req, nonce=nonce, refused=page["refused"],
-                status="timeout", messages=[], waited=monotonic() - started,
-                cursor=iso_cursor, arm=iso_arm,
-                v1=_v1_fields(
-                    mail_next=page["mail_next"] if include_messages else None,
-                    wake_next=page["wake_next"],
-                    mail_more=False, wake_more=False, arm=arm_token,
-                ),
-                guidance="No new mail. Re-issue the wait to keep listening.",
-            )
-        if nonce and request.headers.get("X-Watch-Ack") == "early":
-            stopped = await arm_refresh(started)
-            if stopped:
-                await _recheck_delivery(credential)
-                return stopped
-            return _RenewedWait(arm_only)
-        if stream_keepalives:
-            return _RenewedWait(arm_only, watch_status=None)
-        return await arm_only()
 
     return await _wait_hold_loop(
         req, request, policy, listen_set, include_messages=include_messages,

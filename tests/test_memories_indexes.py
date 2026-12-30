@@ -731,10 +731,6 @@ async def test_delivery_xid_page_uses_index_at_100k(db_test_target):
             match, n1="$4", sh="$5", th="$6", tp="$7", holes="$8",
             seek="AND (memories.delivery_xid, memories.id) > ($9::text::xid8, $10::bigint)",
         )
-        args = (
-            INBOX_NAMESPACE, "inbox", ["addr-a", "addr-b"], 51,
-            "1000", "50000", ["1200"], ["1100", "1300"], "2000", 0,
-        )
         wake_match = """
                     FROM memories
                     WHERE namespace = $1 AND scope = $2
@@ -750,12 +746,12 @@ async def test_delivery_xid_page_uses_index_at_100k(db_test_target):
             execute_args = (
                 f"('{ns}', 'inbox', ARRAY['addr-a','addr-b']::text[], 51, "
                 "'1000', '50000', ARRAY['1200']::text[], "
-                "ARRAY['1100','3000']::text[], '2999', 0::bigint)"
+                "ARRAY['60000']::text[], '50000', 0::bigint)"
             )
             wake_execute_args = (
                 f"('{ns}', 'wake', ARRAY['addr-a','addr-b']::text[], 51, "
                 "'1000', '50000', ARRAY['1200']::text[], "
-                "ARRAY['1100','3000']::text[], '2999', 0::bigint)"
+                "ARRAY['60000']::text[], '50000', 0::bigint)"
             )
             for name, query, exec_args in (
                 ("inbox_page", sql, execute_args),
@@ -773,9 +769,8 @@ async def test_delivery_xid_page_uses_index_at_100k(db_test_target):
                 assert "idx_memories_ns_scope_uid_delivery_xid" in plan, plan
                 assert not re.search(r"Seq Scan on memories\b", plan), plan
                 got = await conn.fetch(f"EXECUTE {name}{exec_args}")
-                assert any(int(r["delivery_xid"]) == 3000 for r in got), [
-                    r["delivery_xid"] for r in got
-                ]
+                hole_xids = [int(r["delivery_xid"]) for r in got]
+                assert hole_xids == [60000], hole_xids
         finally:
             await conn.execute("SET plan_cache_mode = auto")
             await conn.execute("DEALLOCATE ALL")
