@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 from server.services.memory_service import INBOX_NAMESPACE
+from tests.v1_delivery_oracle import assert_v1_exact_ids
 
 ADDR = "commitorder-seat"
 
@@ -169,10 +170,11 @@ async def test_v1_long_open_writer_does_not_skip_later_commit(client, db_pool):
     )
     try:
         await slow.execute("BEGIN")
-        await slow.execute(
+        slow_id = await slow.fetchval(
             """INSERT INTO memories (key, value, scope, user_id, namespace, metadata)
                VALUES ('inbox/v1-slow', 'slow', 'inbox', $2, $1,
-                       '{"from":"peer@elsewhere","intent":"action","status":"open"}'::jsonb)""",
+                       '{"from":"peer@elsewhere","intent":"action","status":"open"}'::jsonb)
+               RETURNING key""",
             INBOX_NAMESPACE, addr,
         )
         arm = await client.post("/memory/inbox/wait", json={
@@ -185,32 +187,28 @@ async def test_v1_long_open_writer_does_not_skip_later_commit(client, db_pool):
         fast = await client.post("/memory/send", json={
             "to": addr, "body": "fast", "from_": "peer@elsewhere", "intent": "action"})
         assert fast.status_code == 200, fast.text
+        fast_id = fast.json()["id"]
         first = await client.post("/memory/inbox/wait", json={
             "listen_set": [addr], "reader_identity": "reader@m",
             "timeout_seconds": 0, "delivery_version": 1,
             "mail_after": tokens["mail_next"], "wake_after": tokens["wake_next"],
             "delivery_arm": tokens["delivery_arm"],
         })
-        bodies = [m["body"] for m in first.json()["messages"]]
-        assert bodies == ["fast"]
-        assert "slow" not in bodies
+        first_ids = [m["id"] for m in first.json()["messages"]]
+        assert first_ids == [fast_id]
         await slow.execute("COMMIT")
-        second = await client.post("/memory/inbox/wait", json={
-            "listen_set": [addr], "reader_identity": "reader@m",
-            "timeout_seconds": 0, "delivery_version": 1,
-            "mail_after": first.json()["mail_next"],
-            "wake_after": first.json()["wake_next"],
-            "delivery_arm": tokens["delivery_arm"],
-        })
-        got = bodies + [m["body"] for m in second.json()["messages"]]
-        assert got == ["fast", "slow"]
-        empty = await client.post("/memory/inbox/wait", json={
-            "listen_set": [addr], "reader_identity": "reader@m",
-            "timeout_seconds": 0, "delivery_version": 1,
-            "mail_after": second.json()["mail_next"],
-            "wake_after": second.json()["wake_next"],
-        })
-        assert empty.json()["messages"] == []
+        await assert_v1_exact_ids(
+            client, [fast_id, slow_id],
+            {
+                "listen_set": [addr], "reader_identity": "reader@m",
+                "timeout_seconds": 0, "delivery_version": 1,
+                "mail_after": first.json()["mail_next"],
+                "wake_after": first.json()["wake_next"],
+                "delivery_arm": tokens["delivery_arm"],
+            },
+            path="/memory/inbox/wait",
+            already=first_ids,
+        )
     finally:
         if not slow.is_closed():
             await slow.close()
@@ -240,10 +238,11 @@ async def test_v1_begin_before_arm_insert_after_then_commit(client, db_pool):
             "timeout_seconds": 0, "delivery_version": 1,
         })
         tokens = arm.json()
-        await writer.execute(
+        late_id = await writer.fetchval(
             """INSERT INTO memories (key, value, scope, user_id, namespace, metadata)
                VALUES ('inbox/v1-after', 'late-insert', 'inbox', $2, $1,
-                       '{"from":"peer@elsewhere","intent":"action","status":"open"}'::jsonb)""",
+                       '{"from":"peer@elsewhere","intent":"action","status":"open"}'::jsonb)
+               RETURNING key""",
             INBOX_NAMESPACE, addr,
         )
         before = await client.post("/memory/inbox/wait", json={
@@ -251,15 +250,18 @@ async def test_v1_begin_before_arm_insert_after_then_commit(client, db_pool):
             "timeout_seconds": 0, "delivery_version": 1,
             "mail_after": tokens["mail_next"], "wake_after": tokens["wake_next"],
         })
-        assert [m["body"] for m in before.json()["messages"]] == []
+        assert [m["id"] for m in before.json()["messages"]] == []
         await writer.execute("COMMIT")
-        after = await client.post("/memory/inbox/wait", json={
-            "listen_set": [addr], "reader_identity": "reader@m",
-            "timeout_seconds": 0, "delivery_version": 1,
-            "mail_after": before.json()["mail_next"],
-            "wake_after": before.json()["wake_next"],
-        })
-        assert [m["body"] for m in after.json()["messages"]] == ["late-insert"]
+        await assert_v1_exact_ids(
+            client, [late_id],
+            {
+                "listen_set": [addr], "reader_identity": "reader@m",
+                "timeout_seconds": 0, "delivery_version": 1,
+                "mail_after": before.json()["mail_next"],
+                "wake_after": before.json()["wake_next"],
+            },
+            path="/memory/inbox/wait",
+        )
     finally:
         if not writer.is_closed():
             await writer.close()

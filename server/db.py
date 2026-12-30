@@ -128,6 +128,24 @@ IDX_AUDIT_LOG_SESSION_MINT = (
     "    ON audit_log ((detail::jsonb->>'parent_key_id'), created_at)\n"
     "    WHERE action = 'session_key.mint'"
 )
+ASSIGN_DELIVERY_XID_FUNCTION = """CREATE OR REPLACE FUNCTION assign_delivery_xid() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.delivery_xid := pg_current_xact_id();
+    RETURN NEW;
+END;
+$$"""
+ASSIGN_DELIVERY_XID_TRIGGER = """CREATE OR REPLACE TRIGGER assign_delivery_xid
+BEFORE INSERT ON memories
+FOR EACH ROW WHEN (NEW.scope IN ('inbox', 'wake'))
+EXECUTE FUNCTION assign_delivery_xid()"""
+REVOKE_ASSIGN_DELIVERY_XID = (
+    "REVOKE EXECUTE ON FUNCTION assign_delivery_xid() FROM PUBLIC"
+)
+IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID = (
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memories_ns_scope_uid_delivery_xid "
+    "ON memories (namespace, scope, user_id, delivery_xid, id)"
+)
 REQUEST_LOG_INDEX_SQL = {
     "idx_request_log_created": IDX_REQUEST_LOG_CREATED,
     "idx_request_log_principal": IDX_REQUEST_LOG_PRINCIPAL,
@@ -156,6 +174,10 @@ MIGRATE_APPROVED = frozenset({
     IDX_LESSON_READS_KEY,
     IDX_MAIL_SIGNAL_ADDRESS,
     IDX_ADDRESS_ROLE_HISTORY_ROLE,
+    ASSIGN_DELIVERY_XID_FUNCTION,
+    ASSIGN_DELIVERY_XID_TRIGGER,
+    REVOKE_ASSIGN_DELIVERY_XID,
+    IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID,
 })
 REQUEST_LOG_WRITER_SERVER_SETTINGS = {
     "statement_timeout": "5s",
@@ -906,18 +928,9 @@ CREATE OR REPLACE TRIGGER preserve_sender_binding
 -- Literal 0 is pre-trigger history (including upgrade-gap rows); the trigger
 -- does not rewrite existing rows. Metadata UPDATEs leave delivery_xid alone.
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid xid8 NOT NULL DEFAULT '0';
-CREATE OR REPLACE FUNCTION assign_delivery_xid() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    NEW.delivery_xid := pg_current_xact_id();
-    RETURN NEW;
-END;
-$$;
-CREATE OR REPLACE TRIGGER assign_delivery_xid
-BEFORE INSERT ON memories
-FOR EACH ROW WHEN (NEW.scope IN ('inbox', 'wake'))
-EXECUTE FUNCTION assign_delivery_xid();
-REVOKE EXECUTE ON FUNCTION assign_delivery_xid() FROM PUBLIC;
+<<ASSIGN_DELIVERY_XID_FUNCTION>>;
+<<ASSIGN_DELIVERY_XID_TRIGGER>>;
+<<REVOKE_ASSIGN_DELIVERY_XID>>;
 
 LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE;
 DO $$
@@ -991,6 +1004,9 @@ def _bind_sql_constants(sql: str) -> str:
         ("IDX_PRINCIPAL_KEYS_BOUND_SLOT", IDX_PRINCIPAL_KEYS_BOUND_SLOT),
         ("IDX_PRINCIPAL_KEYS_SESSION_PRUNE", IDX_PRINCIPAL_KEYS_SESSION_PRUNE),
         ("IDX_AUDIT_LOG_SESSION_MINT", IDX_AUDIT_LOG_SESSION_MINT),
+        ("ASSIGN_DELIVERY_XID_FUNCTION", ASSIGN_DELIVERY_XID_FUNCTION),
+        ("ASSIGN_DELIVERY_XID_TRIGGER", ASSIGN_DELIVERY_XID_TRIGGER),
+        ("REVOKE_ASSIGN_DELIVERY_XID", REVOKE_ASSIGN_DELIVERY_XID),
     ):
         sql = sql.replace(f"<<{name}>>", stmt)
     return sql
@@ -1130,7 +1146,12 @@ _CREATE_TABLE = re.compile(
     r"^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)", re.I
 )
 _CREATE_INDEX = re.compile(
-    r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)",
+    r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_CREATE_INDEX_CONCURRENT = re.compile(
+    r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b",
     re.I,
 )
 _CREATE_EXT = re.compile(
@@ -1286,7 +1307,7 @@ _MIGRATE_REFUSED = "needs startup or a reviewed manual step"
 # NOT NULL still requires a literal DEFAULT (existing rows would fail).
 _MIGRATE_COL_TYPE = (
     r"(?:text(?:\s*\[\s*\])?|integer|bigint|boolean|uuid|timestamptz|"
-    r"jsonb|double\s+precision|real|vector\s*\(\s*\d+\s*\))"
+    r"jsonb|double\s+precision|real|xid8|vector\s*\(\s*\d+\s*\))"
 )
 _MIGRATE_COL_TYPE_RE = re.compile(
     _MIGRATE_COL_TYPE + r"(?=\s|$)", re.I,
@@ -1538,10 +1559,12 @@ def migrate_stmt_allowed(stmt: str) -> bool:
     unquoted columns defined in the same statement.
     """
     text = _strip_sql_line_comments(stmt).strip()
-    if not text or ";" in text:
+    if not text:
         return False
     if text in MIGRATE_APPROVED:
         return True
+    if ";" in text:
+        return False
     if _CREATE_EXT_APPROVED.match(text):
         return True
     if _CREATE_TABLE_HEAD.match(text):
@@ -1962,7 +1985,42 @@ def _stmt_preview(stmt: str, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+def _is_concurrent_index(stmt: str) -> bool:
+    text = _strip_sql_line_comments(stmt).strip()
+    return bool(_CREATE_INDEX_CONCURRENT.match(text))
+
+
 async def _execute_bounded_ddl(conn, stmt: str) -> None:
+    if _is_concurrent_index(stmt):
+        if conn.is_in_transaction():
+            raise StartupDdlTimeout(
+                "CREATE INDEX CONCURRENTLY cannot run in a transaction: "
+                f"{_stmt_preview(stmt)}"
+            )
+        prev_lock = await conn.fetchval("SHOW lock_timeout")
+        prev_stmt = await conn.fetchval("SHOW statement_timeout")
+        try:
+            await conn.execute(f"SET lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
+            await conn.execute(
+                f"SET statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+            )
+            await conn.execute(stmt)
+            return
+        except asyncpg.LockNotAvailableError as exc:
+            raise StartupDdlTimeout(
+                f"startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} waiting for a lock: "
+                f"{_stmt_preview(stmt)}"
+            ) from exc
+        except asyncpg.QueryCanceledError as exc:
+            raise StartupDdlTimeout(
+                f"startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} waiting for a lock: "
+                f"{_stmt_preview(stmt)}"
+            ) from exc
+        finally:
+            with suppress(Exception):
+                await conn.execute(f"SET lock_timeout = {prev_lock!r}")
+            with suppress(Exception):
+                await conn.execute(f"SET statement_timeout = {prev_stmt!r}")
     try:
         async with conn.transaction():
             await conn.execute(f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'")
@@ -2008,9 +2066,22 @@ async def execute_startup_sql(conn, sql: str) -> None:
 
 
 async def apply_classified_startup_sql(conn) -> None:
-    """Apply every classified inventory statement. Same list as --preflight."""
+    """Apply every classified inventory statement. Same list as --preflight.
+
+    CREATE INDEX CONCURRENTLY cannot run inside the startup transaction;
+    those statements are applied by apply_classified_concurrent_indexes.
+    """
     for stmt in iter_startup_statements():
+        if _is_concurrent_index(stmt):
+            continue
         await _apply_startup_statement(conn, stmt)
+
+
+async def apply_classified_concurrent_indexes(conn) -> None:
+    """Apply classified concurrent indexes outside a transaction."""
+    for stmt in iter_startup_statements():
+        if _is_concurrent_index(stmt):
+            await _apply_startup_statement(conn, stmt)
 
 
 STARTUP_BACKFILL_COUNT_SQL = (
@@ -2077,6 +2148,7 @@ def startup_inventory() -> list[tuple[str, str, str | None]]:
         for stmt in (
             split_sql_statements(SCHEMA_SQL)
             + split_sql_statements(_render_migrate_sql())
+            + [IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID]
         )
     ]
     for name, reason in STARTUP_NOT_CLASSIFIED:
@@ -2224,60 +2296,93 @@ async def migrate_main(*, dry_run: bool = False) -> int:
         print("migrate: all startup DDL current")
         return 0
     allowed = [stmt for stmt in needed if migrate_stmt_allowed(stmt)]
+    transactional = [stmt for stmt in allowed if not _is_concurrent_index(stmt)]
+    concurrent = [stmt for stmt in allowed if _is_concurrent_index(stmt)]
     conn = await _cli_connect_apply()
     failed = None
     tx = None
     try:
-        tx = conn.transaction()
-        await tx.start()
-        try:
-            await conn.execute("SET LOCAL standard_conforming_strings = on")
-            await conn.execute("SET LOCAL search_path = public")
-            await conn.execute(
-                f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
-            )
-            await conn.execute(
-                f"SET LOCAL statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
-            )
-            for stmt in allowed:
-                failed = stmt
-                await conn.execute(stmt)
-            failed = None
-            classified = await classify_startup_statements(conn)
-            still = [stmt for stmt, status in classified if status == "needed"]
-            if still:
-                print(
-                    "migrate: still needed after apply: "
-                    f"{_stmt_preview(still[0])}"
+        if transactional:
+            tx = conn.transaction()
+            await tx.start()
+            try:
+                await conn.execute("SET LOCAL standard_conforming_strings = on")
+                await conn.execute("SET LOCAL search_path = public")
+                await conn.execute(
+                    f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
                 )
-                await tx.rollback()
-                return 1
-        except Exception as exc:
-            with suppress(Exception):
-                if tx is not None:
+                await conn.execute(
+                    f"SET LOCAL statement_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"
+                )
+                for stmt in transactional:
+                    failed = stmt
+                    await conn.execute(stmt)
+                failed = None
+                classified = await classify_startup_statements(conn)
+                still = [
+                    stmt for stmt, status in classified
+                    if status == "needed" and not _is_concurrent_index(stmt)
+                ]
+                if still:
+                    print(
+                        "migrate: still needed after apply: "
+                        f"{_stmt_preview(still[0])}"
+                    )
                     await tx.rollback()
-            preview = _stmt_preview(failed or allowed[0])
-            timed_out = isinstance(
-                exc,
-                (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, TimeoutError),
-            )
-            if timed_out:
-                print(
-                    f"migrate: startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} "
-                    f"waiting for a lock: {preview}"
+                    return 1
+            except Exception as exc:
+                with suppress(Exception):
+                    if tx is not None:
+                        await tx.rollback()
+                preview = _stmt_preview(failed or transactional[0])
+                timed_out = isinstance(
+                    exc,
+                    (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, TimeoutError),
                 )
-            else:
-                print(f"migrate: {preview}: {exc}")
-            return 1
-        try:
-            await tx.commit()
-        except Exception:
+                if timed_out:
+                    print(
+                        f"migrate: startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} "
+                        f"waiting for a lock: {preview}"
+                    )
+                else:
+                    print(f"migrate: {preview}: {exc}")
+                return 1
+            try:
+                await tx.commit()
+            except Exception:
+                print(
+                    "migrate: outcome unknown: re-run --preflight before retrying"
+                )
+                return 1
+            tx = None
+        for stmt in concurrent:
+            failed = stmt
+            await conn.execute(stmt)
+        failed = None
+        classified = await classify_startup_statements(conn)
+        still = [stmt for stmt, status in classified if status == "needed"]
+        if still:
             print(
-                "migrate: outcome unknown: re-run --preflight before retrying"
+                "migrate: still needed after apply: "
+                f"{_stmt_preview(still[0])}"
             )
             return 1
         print("migrate: all startup DDL current")
         return 0
+    except Exception as exc:
+        preview = _stmt_preview(failed or (concurrent[0] if concurrent else allowed[0]))
+        timed_out = isinstance(
+            exc,
+            (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, TimeoutError),
+        )
+        if timed_out:
+            print(
+                f"migrate: startup DDL timed out after {STARTUP_DDL_LOCK_TIMEOUT} "
+                f"waiting for a lock: {preview}"
+            )
+        else:
+            print(f"migrate: {preview}: {exc}")
+        return 1
     finally:
         await conn.close()
 
@@ -2628,6 +2733,8 @@ async def init_pool() -> asyncpg.Pool:
     try:
         async with primary_pool.acquire() as conn, conn.transaction():
             await apply_classified_startup_sql(conn)
+        async with primary_pool.acquire() as conn:
+            await apply_classified_concurrent_indexes(conn)
         async with primary_pool.acquire() as probe:
             _request_log_evidence_columns = await request_log_evidence_columns_exist(probe)
         writer_pool = await asyncpg.create_pool(

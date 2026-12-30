@@ -12,7 +12,9 @@ from server.services.memory_service import (
     FORWARD_WINDOW_LIMIT,
     INBOX_NAMESPACE,
     WAKE_SCOPE,
+    _delivery_page_sql,
 )
+from tests.v1_delivery_oracle import assert_v1_exact_ids, drain_v1_stream
 
 
 def _addr(prefix="wcd"):
@@ -28,23 +30,27 @@ async def _cleanup(db_pool, *addrs):
 
 
 async def _insert_mail(conn, addr, body, created_at, from_="peer@elsewhere", intent="action"):
+    key = f"inbox/{uuid4()}"
     await conn.execute(
         """INSERT INTO memories (namespace, scope, user_id, key, value, created_at, metadata)
            VALUES ($1, 'inbox', $2, $3, $4, $5, $6::jsonb)""",
-        INBOX_NAMESPACE, addr, f"inbox/{uuid4()}", body, created_at,
+        INBOX_NAMESPACE, addr, key, body, created_at,
         json.dumps({"from": from_, "intent": intent, "status": "open"}),
     )
+    return key
 
 
 async def _insert_wake(conn, addr, ref, created_at, from_="peer@elsewhere"):
+    key = f"wake/{uuid4()}"
     await conn.execute(
         """INSERT INTO memories (namespace, scope, user_id, key, value, created_at,
                                  expires_at, metadata)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)""",
-        INBOX_NAMESPACE, WAKE_SCOPE, addr, f"wake/{uuid4()}", ref, created_at,
+        INBOX_NAMESPACE, WAKE_SCOPE, addr, key, ref, created_at,
         datetime.now(timezone.utc) + timedelta(hours=1),
         json.dumps({"kind": "wake", "ref": ref, "from": from_}),
     )
+    return key
 
 
 async def _drain_inbox(client, listen, reader, since, limit=FORWARD_WINDOW_LIMIT):
@@ -388,30 +394,13 @@ async def _arm_v1(client, listen, reader):
 
 async def _drain_v1_inbox(client, listen, reader, mail_after, limit=FORWARD_WINDOW_LIMIT,
                           extra=None):
-    seen = []
-    token = mail_after
     payload = {
         "listen_set": listen, "reader_identity": reader,
         "delivery_version": 1, "unread_only": False, "limit": limit,
+        "mail_after": mail_after,
         **(extra or {}),
     }
-    ids = []
-    for _ in range(64):
-        r = await client.post("/memory/inbox", json={**payload, "mail_after": token})
-        assert r.status_code == 200, r.text
-        data = r.json()
-        assert data.get("delivery_version") == 1
-        batch = data["messages"]
-        seen.extend(batch)
-        ids.extend(m["id"] for m in batch)
-        token = data["mail_next"]
-        if not data["mail_more"]:
-            empty = await client.post("/memory/inbox", json={**payload, "mail_after": token})
-            assert empty.status_code == 200, empty.text
-            assert empty.json()["messages"] == []
-            assert empty.json()["mail_more"] is False
-            return seen, ids, empty.json()
-    raise AssertionError("v1 inbox did not drain")
+    return await drain_v1_stream(client, payload)
 
 
 async def _direct_connect():
@@ -477,6 +466,105 @@ async def test_v1_arm_only_then_drain_51_and_cross_address(client, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_delivery_xid_numeric_order_not_text_alias(db_pool):
+    """Text-alias ORDER BY would sort 100 before 99 and 10 before 9."""
+
+    async def pages(conn, scope, addr, xids, limit):
+        await conn.execute("ALTER TABLE memories DISABLE TRIGGER assign_delivery_xid")
+        try:
+            for x in xids:
+                if scope == WAKE_SCOPE:
+                    await conn.execute(
+                        """INSERT INTO memories (namespace, scope, user_id, key, value,
+                             search_text, delivery_xid, expires_at)
+                           VALUES ($1, $2, $3, $4, $5, '', $6::text::xid8,
+                                   NOW() + interval '1 hour')""",
+                        INBOX_NAMESPACE, scope, addr, f"{scope}/{x}", str(x), str(x),
+                    )
+                else:
+                    await conn.execute(
+                        """INSERT INTO memories (namespace, scope, user_id, key, value,
+                             search_text, delivery_xid)
+                           VALUES ($1, $2, $3, $4, $5, '', $6::text::xid8)""",
+                        INBOX_NAMESPACE, scope, addr, f"{scope}/{x}", str(x), str(x),
+                    )
+        finally:
+            await conn.execute("ALTER TABLE memories ENABLE TRIGGER assign_delivery_xid")
+        if scope == WAKE_SCOPE:
+            match = """
+                    FROM memories
+                    WHERE namespace = $1 AND scope = $2
+                      AND user_id = addr
+                      AND expires_at > NOW()"""
+        else:
+            match = """
+                    FROM memories
+                    WHERE namespace = $1
+                      AND scope = $2
+                      AND user_id = addr"""
+        got = []
+        last_xid, last_id = None, None
+        n1 = limit + 1
+        for _ in range(8):
+            args = [INBOX_NAMESPACE, scope, [addr], n1, "0", "1000", [], []]
+            seek = ""
+            if last_xid is not None:
+                args.extend([str(last_xid), last_id])
+                seek = (
+                    "AND (memories.delivery_xid, memories.id) > "
+                    "($9::text::xid8, $10::bigint)"
+                )
+            sql = _delivery_page_sql(
+                match, n1="$4", sh="$5", th="$6", tp="$7", holes="$8", seek=seek,
+            )
+            rows = await conn.fetch(sql, *args)
+            consumed = rows[:limit]
+            got.append([int(r["delivery_xid"]) for r in consumed])
+            if consumed:
+                last_xid = int(consumed[-1]["delivery_xid"])
+                last_id = int(consumed[-1]["id"])
+            if len(rows) <= limit:
+                break
+        else:
+            raise AssertionError("injected xid pages did not drain")
+        empty_args = [INBOX_NAMESPACE, scope, [addr], n1, "0", "1000", [], []]
+        empty_seek = ""
+        if last_xid is not None:
+            empty_args.extend([str(last_xid), last_id])
+            empty_seek = (
+                "AND (memories.delivery_xid, memories.id) > "
+                "($9::text::xid8, $10::bigint)"
+            )
+        empty_sql = _delivery_page_sql(
+            match, n1="$4", sh="$5", th="$6", tp="$7", holes="$8", seek=empty_seek,
+        )
+        empty = await conn.fetch(empty_sql, *empty_args)
+        got.append([int(r["delivery_xid"]) for r in empty])
+        return got
+
+    async with db_pool.acquire() as conn:
+        for scope in ("inbox", WAKE_SCOPE):
+            a99 = _addr(f"xid99{scope[:1]}")
+            a9 = _addr(f"xid9{scope[:1]}")
+            await conn.execute(
+                "DELETE FROM memories WHERE scope = $1 AND user_id = ANY($2::text[])",
+                scope, [a99, a9],
+            )
+            try:
+                assert await pages(conn, scope, a99, [99, 100], 1) == [
+                    [99], [100], [],
+                ]
+                assert await pages(conn, scope, a9, [9, 10, 90], 2) == [
+                    [9, 10], [90], [],
+                ]
+            finally:
+                await conn.execute(
+                    "DELETE FROM memories WHERE scope = $1 AND user_id = ANY($2::text[])",
+                    scope, [a99, a9],
+                )
+
+
+@pytest.mark.asyncio
 async def test_v1_from_beginning_drains_mixed_addresses_exactly_once(client, db_pool):
     a, b = _addr("v1beg"), _addr("v1begb")
     await _cleanup(db_pool, a, b)
@@ -513,15 +601,21 @@ async def test_v1_same_xid_51_partitions_by_id(client, db_pool):
     writer = await _direct_connect()
     try:
         await writer.execute("BEGIN")
+        keys = []
         for i in range(51):
-            await _insert_mail(writer, addr, f"same-{i:02d}", datetime.now(timezone.utc))
+            keys.append(await _insert_mail(
+                writer, addr, f"same-{i:02d}", datetime.now(timezone.utc)))
         await writer.execute("COMMIT")
     finally:
         await writer.close()
-    seen, ids, _ = await _drain_v1_inbox(
-        client, [addr], f"{addr}@m", arm["mail_next"], limit=50)
-    assert [m["body"] for m in seen] == [f"same-{i:02d}" for i in range(51)]
-    assert len(ids) == 51 == len(set(ids))
+    await assert_v1_exact_ids(
+        client, keys,
+        {
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "delivery_version": 1, "unread_only": False, "limit": 50,
+            "mail_after": arm["mail_next"],
+        },
+    )
     await _cleanup(db_pool, addr)
 
 
@@ -533,10 +627,12 @@ async def test_v1_late_hole_mid_pagination_then_exactly_once(client, db_pool):
     writer = await _direct_connect()
     try:
         await writer.execute("BEGIN")
-        await _insert_mail(writer, addr, "hole", datetime.now(timezone.utc))
+        hole_id = await _insert_mail(writer, addr, "hole", datetime.now(timezone.utc))
         async with db_pool.acquire() as conn:
+            vis_ids = []
             for i in range(51):
-                await _insert_mail(conn, addr, f"vis-{i:02d}", datetime.now(timezone.utc))
+                vis_ids.append(await _insert_mail(
+                    conn, addr, f"vis-{i:02d}", datetime.now(timezone.utc)))
         first = await client.post("/memory/inbox", json={
             "listen_set": [addr], "reader_identity": f"{addr}@m",
             "delivery_version": 1, "mail_after": arm["mail_next"],
@@ -545,20 +641,18 @@ async def test_v1_late_hole_mid_pagination_then_exactly_once(client, db_pool):
         assert first.status_code == 200, first.text
         data = first.json()
         assert data["mail_more"] is True
-        assert "hole" not in [m["body"] for m in data["messages"]]
+        assert hole_id not in [m["id"] for m in data["messages"]]
+        first_ids = [m["id"] for m in data["messages"]]
         await writer.execute("COMMIT")
-        second = await client.post("/memory/inbox", json={
-            "listen_set": [addr], "reader_identity": f"{addr}@m",
-            "delivery_version": 1, "mail_after": data["mail_next"],
-            "unread_only": False, "limit": 50,
-        })
-        bodies2 = [m["body"] for m in second.json()["messages"]]
-        assert "hole" not in bodies2
-        assert second.json()["mail_more"] is False
-        third, ids, _ = await _drain_v1_inbox(
-            client, [addr], f"{addr}@m", second.json()["mail_next"])
-        assert [m["body"] for m in third] == ["hole"]
-        assert ids.count(third[0]["id"]) == 1
+        await assert_v1_exact_ids(
+            client, vis_ids + [hole_id],
+            {
+                "listen_set": [addr], "reader_identity": f"{addr}@m",
+                "delivery_version": 1, "unread_only": False, "limit": 50,
+                "mail_after": data["mail_next"],
+            },
+            already=first_ids,
+        )
     finally:
         if not writer.is_closed():
             await writer.close()
@@ -591,11 +685,17 @@ async def test_v1_commit_between_snapshot_and_listing_absent_then_once(
     proceed.set()
     first = await asyncio.wait_for(task, timeout=5)
     assert first.status_code == 200, first.text
-    assert "between" not in [m["body"] for m in first.json()["messages"]]
-    rest, ids, _ = await _drain_v1_inbox(
-        client, [addr], f"{addr}@m", first.json()["mail_next"])
-    assert [m["body"] for m in rest] == ["between"]
-    assert len(ids) == 1
+    between_id = sent.json()["id"]
+    assert between_id not in [m["id"] for m in first.json()["messages"]]
+    await assert_v1_exact_ids(
+        client, [between_id],
+        {
+            "listen_set": [addr], "reader_identity": f"{addr}@m",
+            "delivery_version": 1, "unread_only": False, "limit": 50,
+            "mail_after": first.json()["mail_next"],
+        },
+        already=[m["id"] for m in first.json()["messages"]],
+    )
     await _cleanup(db_pool, addr)
 
 
@@ -608,34 +708,18 @@ async def test_v1_all_filtered_still_exposes_more_then_real(client, db_pool):
         for i in range(50):
             await _insert_mail(conn, addr, f"fyi-{i:02d}",
                                datetime.now(timezone.utc), intent="fyi")
-        await _insert_mail(conn, addr, "real", datetime.now(timezone.utc),
-                           intent="action")
-    first = await client.post("/memory/inbox/wait", json={
-        "listen_set": [addr], "reader_identity": f"{addr}@m",
-        "timeout_seconds": 0, "delivery_version": 1,
-        "mail_after": arm["mail_next"], "wake_after": arm["wake_next"],
-        "delivery_arm": arm["delivery_arm"],
-    })
-    assert first.status_code == 200, first.text
-    data = first.json()
-    assert data["messages"] == []
-    assert data["mail_more"] is True
-    nxt = data["mail_next"]
-    seen = []
-    token = nxt
-    for _ in range(8):
-        r = await client.post("/memory/inbox/wait", json={
+        real_id = await _insert_mail(conn, addr, "real", datetime.now(timezone.utc),
+                                     intent="action")
+    await assert_v1_exact_ids(
+        client, [real_id],
+        {
             "listen_set": [addr], "reader_identity": f"{addr}@m",
             "timeout_seconds": 0, "delivery_version": 1,
-            "mail_after": token, "wake_after": data["wake_next"],
+            "mail_after": arm["mail_next"], "wake_after": arm["wake_next"],
             "delivery_arm": arm["delivery_arm"],
-        })
-        body = r.json()
-        seen.extend(body["messages"])
-        token = body["mail_next"]
-        if not body["mail_more"]:
-            break
-    assert [m["body"] for m in seen] == ["real"]
+        },
+        path="/memory/inbox/wait",
+    )
     await _cleanup(db_pool, addr)
 
 
@@ -673,12 +757,17 @@ async def test_v1_case_repeat_listen_set_is_one_subscription(client, db_pool):
     addr = _addr("v1case")
     await _cleanup(db_pool, addr)
     arm = await _arm_v1(client, [addr.upper()], f"{addr}@m")
-    await client.post("/memory/send", json={
+    sent = await client.post("/memory/send", json={
         "to": addr, "body": "cased", "from_": "peer@elsewhere", "intent": "action"})
-    seen, ids, _ = await _drain_v1_inbox(
-        client, [addr.upper(), addr], f"{addr}@m", arm["mail_next"])
-    assert [m["body"] for m in seen] == ["cased"]
-    assert len(ids) == 1
+    assert sent.status_code == 200, sent.text
+    await assert_v1_exact_ids(
+        client, [sent.json()["id"]],
+        {
+            "listen_set": [addr.upper(), addr], "reader_identity": f"{addr}@m",
+            "delivery_version": 1, "unread_only": False, "limit": FORWARD_WINDOW_LIMIT,
+            "mail_after": arm["mail_next"],
+        },
+    )
     await _cleanup(db_pool, addr)
 
 

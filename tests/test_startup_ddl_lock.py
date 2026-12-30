@@ -17,10 +17,14 @@ from server import db as db_mod
 from server import main
 from server.config import settings
 from server.db import (
+    ASSIGN_DELIVERY_XID_FUNCTION,
+    ASSIGN_DELIVERY_XID_TRIGGER,
     EXPECTED_TRIGGERDEF,
     IDX_AUDIT_LOG_SESSION_MINT,
+    IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID,
     IDX_PRINCIPAL_KEYS_ACTIVE_NAME,
     MIGRATE_APPROVED,
+    REVOKE_ASSIGN_DELIVERY_XID,
     MIGRATE_SQL,
     STARTUP_DDL_LOCK_TIMEOUT,
     pin_catalog_render,
@@ -288,6 +292,7 @@ FOR EACH ROW WHEN (NEW.scope IN ('inbox', 'wake'))
 EXECUTE FUNCTION assign_delivery_xid();
 REVOKE EXECUTE ON FUNCTION assign_delivery_xid() FROM PUBLIC;
 """)
+        await legacy.execute(IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID)
         expected = await _fingerprint(legacy)
         async with _scratch(db_test_target) as (name, _conn):
             saved = db_mod.pool
@@ -312,6 +317,76 @@ async def test_c40e4f0_schema_still_applies(db_test_target, monkeypatch):
             await conn.execute(old_migrate)
         finally:
             await _close_init(saved)
+
+
+@pytest.mark.asyncio
+async def test_preflight_delivery_xid_column_trigger_index_and_scope(
+    db_test_target, monkeypatch,
+):
+    async with _scratch(db_test_target) as (name, conn):
+        saved = db_mod.pool
+        try:
+            await _init_on(name, db_test_target, monkeypatch)
+            await _close_init(saved)
+            saved = db_mod.pool
+            non_mail = await conn.fetchval(
+                """
+                INSERT INTO memories (namespace, key, value, scope, user_id, search_text)
+                VALUES ('p', 'user/k', 'v', 'user', 'u', '')
+                RETURNING delivery_xid::text
+                """
+            )
+            assert non_mail == "0"
+            mail = await conn.fetchval(
+                """
+                INSERT INTO memories (namespace, key, value, scope, user_id, search_text)
+                VALUES ('p', 'inbox/k', 'v', 'inbox', 'u', '')
+                RETURNING delivery_xid::text
+                """
+            )
+            assert mail != "0"
+
+            rows = await preflight_startup_ddl(conn)
+            assert {status for _p, status in rows} <= {"current", "dml"}
+            await conn.execute(
+                "DROP INDEX IF EXISTS idx_memories_ns_scope_uid_delivery_xid"
+            )
+            missing = await preflight_startup_ddl(conn)
+            needed = [p for p, s in missing if s == "needed"]
+            assert any("idx_memories_ns_scope_uid_delivery_xid" in p for p in needed)
+
+            await conn.execute(
+                "DROP TRIGGER IF EXISTS assign_delivery_xid ON memories"
+            )
+            missing = await preflight_startup_ddl(conn)
+            needed = [p for p, s in missing if s == "needed"]
+            assert any("assign_delivery_xid" in p for p in needed)
+
+            await conn.execute(
+                "ALTER TABLE memories DROP COLUMN IF EXISTS delivery_xid CASCADE"
+            )
+            missing = await preflight_startup_ddl(conn)
+            needed = [p for p, s in missing if s == "needed"]
+            assert any("delivery_xid" in p for p in needed)
+
+            proc = _run_db_cli(["--migrate"], db_test_target, name)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            applied = [
+                line[len("apply "):]
+                for line in proc.stdout.splitlines()
+                if line.startswith("apply ")
+            ]
+            assert any("delivery_xid" in line for line in applied)
+            assert any("assign_delivery_xid" in line for line in applied)
+            assert any("idx_memories_ns_scope_uid_delivery_xid" in line for line in applied)
+            check = _run_db_cli(["--preflight"], db_test_target, name)
+            assert check.returncode == 0, check.stdout + check.stderr
+            after = await preflight_startup_ddl(conn)
+            assert "needed" not in {status for _p, status in after}
+        finally:
+            if db_mod.pool is not None and db_mod.pool is not saved:
+                await db_mod.close_pool()
+            db_mod.pool = saved
 
 
 @pytest.mark.asyncio
@@ -1256,6 +1331,17 @@ def test_migrate_stmt_allowed_by_shape_not_first_keyword():
         "ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT NOT NULL DEFAULT NULL"
     )
     assert not migrate_stmt_allowed("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_x ON t (a)")
+    assert migrate_stmt_allowed(IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID)
+    assert migrate_stmt_allowed(
+        "ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid "
+        "xid8 NOT NULL DEFAULT '0'"
+    )
+    assert migrate_stmt_allowed(ASSIGN_DELIVERY_XID_FUNCTION)
+    assert migrate_stmt_allowed(ASSIGN_DELIVERY_XID_TRIGGER)
+    assert migrate_stmt_allowed(REVOKE_ASSIGN_DELIVERY_XID)
+    assert not migrate_stmt_allowed(
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c xid8 NOT NULL"
+    )
     assert not migrate_stmt_allowed("LOCK TABLE principals, principal_keys IN SHARE ROW EXCLUSIVE MODE")
     assert not migrate_stmt_allowed(
         "ALTER TABLE memories DROP CONSTRAINT IF EXISTS "

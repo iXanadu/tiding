@@ -1915,23 +1915,25 @@ def _delivery_page_sql(match: str, *, n1: str, sh: str, th: str, tp: str,
     """UNNEST + LATERAL Limit, range UNION ALL per-hole equality, outer top-N.
 
     ``match`` is ``FROM memories WHERE ... AND user_id = addr ...``. Indexed
-    ``delivery_xid`` comparisons stay bare; xid8 bounds arrive as text casts.
+    ``delivery_xid`` comparisons stay on the table column; xid8 bounds arrive
+    as text casts. Outer ORDER BY qualifies ``page.delivery_xid`` so Postgres
+    cannot resolve the sort to the text output alias.
     """
     cols = "id, key, value, user_id, metadata, created_at, delivery_xid"
     return f"""
             SELECT id, key, value, user_id, metadata, created_at,
-                   delivery_xid::text AS delivery_xid FROM (
+                   page.delivery_xid::text AS delivery_xid FROM (
                 SELECT mail.*
                 FROM unnest($3::text[]) AS addresses(addr)
                 CROSS JOIN LATERAL (
                     SELECT * FROM (
                         (
                             SELECT {cols}{match}
-                              AND delivery_xid >= {sh}::text::xid8
-                              AND delivery_xid < {th}::text::xid8
-                              AND NOT (delivery_xid = ANY({tp}::text[]::xid8[]))
+                              AND memories.delivery_xid >= {sh}::text::xid8
+                              AND memories.delivery_xid < {th}::text::xid8
+                              AND NOT (memories.delivery_xid = ANY({tp}::text[]::xid8[]))
                               {seek}
-                            ORDER BY delivery_xid ASC, id ASC
+                            ORDER BY memories.delivery_xid ASC, memories.id ASC
                             LIMIT {n1}
                         )
                         UNION ALL
@@ -1940,18 +1942,18 @@ def _delivery_page_sql(match: str, *, n1: str, sh: str, th: str, tp: str,
                             FROM unnest({holes}::text[]::xid8[]) AS hole(x)
                             CROSS JOIN LATERAL (
                                 SELECT {cols}{match}
-                                  AND delivery_xid = hole.x
+                                  AND memories.delivery_xid = hole.x
                                   {seek}
-                                ORDER BY delivery_xid ASC, id ASC
+                                ORDER BY memories.delivery_xid ASC, memories.id ASC
                                 LIMIT {n1}
                             ) hole_rows
                         )
                     ) branches
-                    ORDER BY delivery_xid ASC, id ASC
+                    ORDER BY branches.delivery_xid ASC, branches.id ASC
                     LIMIT {n1}
                 ) mail
             ) page
-            ORDER BY delivery_xid ASC, id ASC
+            ORDER BY page.delivery_xid ASC, page.id ASC
             LIMIT {n1}
             """
 
@@ -2150,7 +2152,10 @@ async def inbox_list_page(
         if binds["has_last"]:
             lx_ph = _bind(binds["lx"])
             lid_ph = _bind(binds["lid"])
-            seek = f"AND (delivery_xid, id) > ({lx_ph}::text::xid8, {lid_ph}::bigint)"
+            seek = (
+                f"AND (memories.delivery_xid, memories.id) > "
+                f"({lx_ph}::text::xid8, {lid_ph}::bigint)"
+            )
         window_sql = _delivery_page_sql(
             match, n1=n1_ph, sh=sh_ph, th=th_ph, tp=tp_ph,
             holes=holes_ph, seek=seek,
@@ -4407,7 +4412,10 @@ async def wake_list_fresh(
         if binds["has_last"]:
             lx_ph = _bind(binds["lx"])
             lid_ph = _bind(binds["lid"])
-            seek = f"AND (delivery_xid, id) > ({lx_ph}::text::xid8, {lid_ph}::bigint)"
+            seek = (
+                f"AND (memories.delivery_xid, memories.id) > "
+                f"({lx_ph}::text::xid8, {lid_ph}::bigint)"
+            )
         match = f"""
                     FROM memories
                     WHERE namespace = $1 AND scope = $2
