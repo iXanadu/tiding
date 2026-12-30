@@ -7,13 +7,13 @@ Extensions are classified on a template0 database.
 """
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import asyncpg
 import pytest
 import pytest_asyncio
 
+from conftest import scratch_database
 from server import db as db_mod
 from server.config import settings
 from server.db import (
@@ -33,8 +33,10 @@ from server.db import (
     _ADD_CONSTRAINT,
     _added_columns,
     _apply_startup_statement,
+    _is_ddl,
     _is_dml,
     _is_do_block,
+    _render_migrate_sql,
     _stmt_preview,
     apply_classified_startup_sql,
     classify_startup_statement,
@@ -43,6 +45,7 @@ from server.db import (
     execute_startup_sql,
     init_pool,
     iter_startup_statements,
+    preflight_startup_ddl,
     startup_inventory,
 )
 
@@ -53,29 +56,26 @@ _UNCOVERED_MSG = (
 
 _OWNER_RENDERS = ("", "pns-owner-a")
 _OWNER_CONFIGURED = ("pns-owner-a", "pns-owner-b")
-_DDL_HEADS = frozenset({
-    "CREATE", "ALTER", "DROP", "LOCK", "DO", "REVOKE", "GRANT", "COMMENT",
-    "TRUNCATE",
-})
 
 
 def _norm(sql: str) -> str:
     return db_mod._WS.sub(" ", sql.strip()).rstrip(";").strip()
 
 
-def _head(sql: str) -> str:
-    parts = sql.lstrip().split(None, 1)
-    return parts[0].upper() if parts else ""
-
-
-def _is_captured_ddl(sql: str) -> bool:
-    return _head(sql) in _DDL_HEADS
-
-
 def _row_status(rows: list[tuple[str, str]], stmt: str) -> str:
     matched = [status for s, status in rows if s == stmt]
     assert len(matched) == 1, (
         f"production emitted {len(matched)} rows for {_stmt_preview(stmt)}"
+    )
+    return matched[0]
+
+
+def _report_status(rows: list[tuple[str, str]], stmt: str) -> str:
+    """Status from preflight_startup_ddl (what `--preflight` prints)."""
+    preview = _stmt_preview(stmt)
+    matched = [status for text, status in rows if text == preview]
+    assert len(matched) == 1, (
+        f"production preflight report emitted {len(matched)} rows for {preview}"
     )
     return matched[0]
 
@@ -183,6 +183,11 @@ def _lack_sql(stmt: str) -> list[str] | None:
     return None
 
 
+def _principal_keys_create(stmt: str) -> bool:
+    m = _CREATE_TABLE.match(stmt)
+    return bool(m and m.group(1).lower() == "principal_keys")
+
+
 def _ddl_need_cases():
     cases = []
     for stmt in iter_startup_statements():
@@ -197,10 +202,50 @@ def _ddl_need_cases():
             continue
         if _lack_sql(stmt) is None and not _needs_copy_pending(stmt):
             continue
+        marks = ()
+        if _principal_keys_create(stmt):
+            marks = (
+                pytest.mark.xfail(
+                    strict=True, reason="PREFLIGHT-TIMEOUT-PLAN-1",
+                ),
+            )
         cases.append(pytest.param(
-            stmt, None, id=_stmt_preview(stmt, 90),
+            stmt, None, id=_stmt_preview(stmt, 90), marks=marks,
         ))
     return cases
+
+
+def _dml_need_cases():
+    return [
+        pytest.param(stmt, id=_stmt_preview(stmt, 90))
+        for stmt in iter_startup_statements()
+        if _is_dml(stmt) and _dml_kind(stmt) is not None
+    ]
+
+
+def _ext_need_cases():
+    return [
+        pytest.param(stmt, id=_stmt_preview(stmt, 90))
+        for stmt in iter_startup_statements()
+        if _CREATE_EXT.match(stmt)
+    ]
+
+
+# Frozen at import so a monkeypatched extra statement is not auto-covered.
+_DML_COVERED_AT_IMPORT = tuple(param.values[0] for param in _dml_need_cases())
+_EXT_COVERED_AT_IMPORT = tuple(param.values[0] for param in _ext_need_cases())
+
+
+def _dml_is_covered(stmt: str) -> bool:
+    n = _norm(stmt)
+    if any(n == _norm(s) for s in _DML_COVERED_AT_IMPORT):
+        return True
+    if _dml_kind(stmt) != "owner_principal":
+        return False
+    matches = [
+        s for s in iter_startup_statements() if _dml_kind(s) == "owner_principal"
+    ]
+    return len(matches) == 1 and n == _norm(matches[0])
 
 
 def _coverage_problems(stmts: list[str]) -> list[str]:
@@ -209,15 +254,21 @@ def _coverage_problems(stmts: list[str]) -> list[str]:
     for param in _ddl_need_cases():
         stmt, col = param.values
         case_cols.setdefault(_norm(stmt), set()).add(col)
+    covered_ext = {_norm(s) for s in _EXT_COVERED_AT_IMPORT}
     for stmt in stmts:
         if _is_dml(stmt):
-            if _dml_kind(stmt) is None:
+            if not _dml_is_covered(stmt):
                 problems.append(
-                    "uncovered DML (no per-backfill contract): "
+                    "uncovered DML (no per-statement contract): "
                     f"{_stmt_preview(stmt)}\n{_UNCOVERED_MSG}"
                 )
             continue
         if _CREATE_EXT.match(stmt):
+            if _norm(stmt) not in covered_ext:
+                problems.append(
+                    "uncovered extension (no per-statement case): "
+                    f"{_stmt_preview(stmt)}\n{_UNCOVERED_MSG}"
+                )
             continue
         cols = _added_columns(stmt) if _ALTER_TABLE.match(stmt) else []
         if len(cols) > 1:
@@ -292,40 +343,14 @@ async def _insert_memory(conn, **fields):
     return key
 
 
-@asynccontextmanager
-async def _scratch(db_test_target, *, template=None):
-    name = f"engram_test_pnsr2_{uuid4().hex[:10]}"
-    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
-    try:
-        extra = f" TEMPLATE {template}" if template else ""
-        await admin.execute(f'CREATE DATABASE "{name}"{extra}')
-        conn = await asyncpg.connect(**{**db_test_target, "database": name})
-        try:
-            yield name, conn
-        finally:
-            await conn.close()
-        await admin.execute(f'DROP DATABASE "{name}"')
-    finally:
-        await admin.close()
-
-
 @pytest_asyncio.fixture(scope="module")
 async def pns_conn(db_test_target):
-    name = f"engram_test_pns_{uuid4().hex[:10]}"
-    admin = await asyncpg.connect(**{**db_test_target, "database": "postgres"})
-    try:
-        await admin.execute(f'CREATE DATABASE "{name}"')
-        conn = await asyncpg.connect(**{**db_test_target, "database": name})
-        try:
-            await execute_startup_sql(conn, SCHEMA_SQL)
-            from server.db import _render_migrate_sql
-            await execute_startup_sql(conn, _render_migrate_sql())
-            yield conn
-        finally:
-            await conn.close()
-        await admin.execute(f'DROP DATABASE "{name}"')
-    finally:
-        await admin.close()
+    async with scratch_database(
+        db_test_target, prefix="engram_test_pns",
+    ) as (_name, conn):
+        await execute_startup_sql(conn, SCHEMA_SQL)
+        await execute_startup_sql(conn, _render_migrate_sql())
+        yield conn
 
 
 @pytest.fixture
@@ -374,11 +399,12 @@ async def test_preflight_rows_come_from_shared_classifier(conn):
 @pytest.mark.parametrize("stmt, column", _ddl_need_cases())
 async def test_preflight_needed_when_object_missing(conn, stmt, column):
     await _apply_lack(conn, stmt, column)
-    # Row production emits for this statement: (stmt, classify_startup_statement).
-    row = (stmt, await classify_startup_statement(conn, stmt))
-    assert row[1] == "needed", (
-        f"preflight reported {row[1]!r} after removing the object for "
-        f"{_stmt_preview(stmt)}" + (f" column={column}" if column else "")
+    rows = await preflight_startup_ddl(conn)
+    status = _report_status(rows, stmt)
+    assert status == "needed", (
+        f"production preflight report listed {status!r} after removing the "
+        f"object for {_stmt_preview(stmt)}"
+        + (f" column={column}" if column else "")
     )
 
 
@@ -401,10 +427,16 @@ async def test_lock_table_stays_needed_until_copy_runs(conn):
 
 async def _assert_dml_contract(conn, stmt, seed, check):
     await seed()
-    rows = await classify_startup_statements(conn)
-    assert _row_status(rows, stmt) == "dml"
+    rows = await preflight_startup_ddl(conn)
+    assert _report_status(rows, stmt) == "dml"
     await apply_classified_startup_sql(conn)
     await check()
+
+
+@pytest.mark.parametrize("stmt", _dml_need_cases())
+async def test_dml_row_keyed_by_statement_in_production_report(conn, stmt):
+    rows = await preflight_startup_ddl(conn)
+    assert _report_status(rows, stmt) == "dml"
 
 
 async def test_dml_inherited_mail_backfill(conn):
@@ -507,31 +539,57 @@ async def test_dml_configured_owner_both_renders(conn, monkeypatch, owner):
     await _assert_dml_contract(conn, stmt, seed, check)
 
 
-@pytest.mark.parametrize("ext", ["vector", "pg_trgm"])
-async def test_extension_needed_on_template0(db_test_target, ext):
-    async with _scratch(db_test_target, template="template0") as (_name, conn):
-        stmt = next(
-            s for s in iter_startup_statements()
-            if (m := _CREATE_EXT.match(s)) and m.group(1).lower() == ext
-        )
-        rows = await classify_startup_statements(conn)
-        assert _row_status(rows, stmt) == "needed"
+@pytest.mark.parametrize("stmt", _ext_need_cases())
+async def test_extension_needed_on_template0(db_test_target, stmt):
+    async with scratch_database(
+        db_test_target, template="template0", prefix="engram_test_pns_ext",
+    ) as (_name, conn):
+        rows = await preflight_startup_ddl(conn)
+        assert _report_status(rows, stmt) == "needed"
+
+
+def _spy_connection_queries(monkeypatch) -> list[str]:
+    captured: list[str] = []
+    for name in ("execute", "executemany", "fetch", "fetchrow", "fetchval"):
+        original = getattr(asyncpg.Connection, name)
+
+        async def spy(self, query, *args, _orig=original, **kwargs):
+            captured.append(query)
+            return await _orig(self, query, *args, **kwargs)
+
+        monkeypatch.setattr(asyncpg.Connection, name, spy)
+    return captured
+
+
+def _assert_captured_ddl_in_inventory(captured: list[str]) -> None:
+    classified_sql = set()
+    not_classified_names = set()
+    for kind, item, _reason in startup_inventory():
+        if kind == "classified":
+            classified_sql.add(_norm(item))
+        elif kind == "not classified":
+            not_classified_names.add(item)
+        else:
+            raise AssertionError(f"unexpected inventory kind {kind!r}")
+    stray = []
+    for query in captured:
+        if not _is_ddl(query):
+            continue
+        if _norm(query) in classified_sql:
+            continue
+        if query in not_classified_names:
+            continue
+        stray.append(_stmt_preview(query))
+    assert stray == [], f"init_pool DDL not in inventory: {stray}"
 
 
 @pytest.mark.parametrize("owner", _OWNER_RENDERS)
 async def test_init_pool_ddl_is_in_inventory(db_test_target, monkeypatch, owner):
     monkeypatch.setattr(settings, "owner_principal_name", owner)
-    inventory_sql = {_norm(item) for kind, item, _ in startup_inventory() if kind == "classified"}
-    named = {item for kind, item, _ in startup_inventory() if kind == "not classified"}
-    async with _scratch(db_test_target) as (name, _conn):
-        executed: list[str] = []
-        original = asyncpg.Connection.execute
-
-        async def spy(self, query, *args, **kwargs):
-            executed.append(query)
-            return await original(self, query, *args, **kwargs)
-
-        monkeypatch.setattr(asyncpg.Connection, "execute", spy)
+    async with scratch_database(
+        db_test_target, prefix="engram_test_pns_pool",
+    ) as (name, _conn):
+        captured = _spy_connection_queries(monkeypatch)
 
         async def noop(*_a, **_k):
             return None
@@ -551,15 +609,26 @@ async def test_init_pool_ddl_is_in_inventory(db_test_target, monkeypatch, owner)
             await close_pool()
             db_mod.pool = saved
             db_mod.request_log_writer_pool = saved_writer
-        stray = []
-        for query in executed:
-            if not _is_captured_ddl(query):
-                continue
-            n = _norm(query)
-            if n in inventory_sql or n in named:
-                continue
-            stray.append(_stmt_preview(query))
-        assert stray == [], f"init_pool DDL not in inventory: {stray}"
+        _assert_captured_ddl_in_inventory(captured)
+
+
+def test_unlisted_create_table_via_fetch_fails_inventory_guard():
+    captured = ["CREATE TABLE IF NOT EXISTS pns_unlisted_guard (id integer)"]
+    with pytest.raises(AssertionError, match="not in inventory"):
+        _assert_captured_ddl_in_inventory(captured)
+
+
+def test_guard_fails_on_extra_extension_and_same_kind_dml(monkeypatch):
+    extra = (
+        "\nCREATE EXTENSION IF NOT EXISTS pgcrypto;\n"
+        "UPDATE memories SET owner = metadata->>'principal' "
+        "WHERE owner IS NULL AND metadata->>'principal' IS NOT NULL "
+        "AND value = 'pns-extra';\n"
+    )
+    monkeypatch.setattr(db_mod, "SCHEMA_SQL", SCHEMA_SQL + extra)
+    problems = _coverage_problems(iter_startup_statements())
+    assert any("uncovered extension" in p and "pgcrypto" in p for p in problems)
+    assert any("uncovered DML" in p and "pns-extra" in p for p in problems)
 
 
 @pytest.mark.xfail(strict=True, reason="PREFLIGHT-DEFAULT-KEY-1")

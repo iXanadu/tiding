@@ -1230,6 +1230,17 @@ def _is_dml(stmt: str) -> bool:
     return head in {"INSERT", "UPDATE", "DELETE", "SELECT"}
 
 
+_DDL_HEADS = frozenset({
+    "CREATE", "ALTER", "DROP", "LOCK", "DO", "REVOKE", "GRANT", "COMMENT",
+    "TRUNCATE",
+})
+
+
+def _is_ddl(stmt: str) -> bool:
+    parts = stmt.lstrip().split(None, 1)
+    return bool(parts) and parts[0].upper() in _DDL_HEADS
+
+
 def _is_do_block(stmt: str) -> bool:
     return stmt.lstrip()[:2].upper() == "DO"
 
@@ -2345,10 +2356,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
 
 async def ensure_extensions(conn) -> None:
-    await execute_startup_sql(
-        conn,
-        "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;",
-    )
+    ext = [stmt for stmt in iter_startup_statements() if _CREATE_EXT.match(stmt)]
+    if ext:
+        await execute_startup_sql(conn, ";\n".join(ext))
 
 
 async def bootstrap_extensions(dsn: str | None = None) -> None:
