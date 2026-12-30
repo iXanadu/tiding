@@ -615,7 +615,9 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   Rarer stable-link cases left unfixed: GNU `ln` tries two flags while a
   test counts one probe; an unsearchable stable-bin directory is reported
   as three child blockers; non-strict realpath can collapse a
-  missing-directory `../file` path. `stable_links.py`.
+  missing-directory `../file` path; a stale link to a plain data file is
+  called "a different install" when the current script is missing.
+  `stable_links.py`.
   · Status: OPEN · Root: installer closing summary edges · Found: WRAPPER-LINKS-CLAIM-1 r7
 
 - **SEAT-AUTHZ-MODES-1** Seat-route authorization is only safe in
