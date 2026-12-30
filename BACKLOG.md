@@ -691,7 +691,7 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
   an idle proxy can keep cutting them. Fix needs a server forward-window
   inbox mode and a stream opt-in.
   · Status: OPEN · Root: inbox wait/fallback cursor · Found: WATCH-GATEWAY-CUT-1 review
-- LAPTOP-SWEEP-196137A: the owner's laptop missed the 12-30 bridge sweep (unreachable) and still runs an older bridge; sweep it when it is next up from a tooling checkout (`scripts/install-mcp-wrapper.sh --stage <40-char-sha> && scripts/install-mcp-wrapper.sh --activate <40-char-sha>`, then a one-shot watcher check). Do not `git pull` the mapped tree. · Status: OPEN · Root: box offline at sweep · Found: 12-30 sweep
+- LAPTOP-SWEEP-196137A: the owner's laptop missed the 12-30 bridge sweep (unreachable) and still runs an older bridge; sweep it when it is next up from a tooling checkout (`scripts/install-mcp-wrapper.sh --stage <40-char-sha> && scripts/install-mcp-wrapper.sh --activate <40-char-sha>`, or `--migrate` on a still-legacy box, then a one-shot watcher check). Do not `git pull` the mapped tree. · Status: OPEN · Root: box offline at sweep · Found: 12-30 sweep
 - WATCH-SLEEP-EDGES-1: two watcher waits can exceed a short deadline: the orphan observation window (about 8 s) and the client's 0.5 s retry sleep; also an in-flight beat or presence RPC can carry a held wait past the deadline by its own duration, and a FIFO write to a full, undrained pipe blocks. · Status: OPEN · Root: inbox_wait orphan watch / client retry · Found: WATCH-EXIT-EDGES-1 review
 - WATCH-CADENCE-EDGES-1: at a deadline boundary G1's pair plus the G4 final poll can make four fallback polls in one 4 s window, and a legacy 404/405 whose list fails is paced as degraded; both predate the watcher restructure; and an identity change at the deadline takes the claim branch and skips the G4 final poll. · Status: OPEN · Root: inbox_wait fallback pacing · Found: WATCH-EXIT-EDGES-1 review
 
@@ -1244,7 +1244,8 @@ project memory (`fix/immortal-addresses-COMPLETE-2026-08-15`,
 - **CTX-1-SWEEP** The once-per-session banner/guidance bridge (afcc010,
   2026-08-21) is live on hosta only; spokes run the ec39872 bridge until
   the sweep (`scripts/install-mcp-wrapper.sh --stage SHA &&
-  scripts/install-mcp-wrapper.sh --activate SHA` per box from a tooling
+  scripts/install-mcp-wrapper.sh --activate SHA`, or `--migrate SHA` on a
+  still-legacy box, per box from a tooling
   checkout, never `git pull` on the mapped tree; lands per session at next
   bridge start). Residual on the same
   theme, server-side: the inbox guidance WORDING itself (polling-cadence

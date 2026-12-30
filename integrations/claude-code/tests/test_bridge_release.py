@@ -43,23 +43,127 @@ where = ["src"]
 STUB_INIT = '"""stub engram_mcp"""\n'
 STUB_SERVER = textwrap.dedent(
     """\
-    import sys
+    import os, sys, threading, subprocess, time
+
     def main():
         from engram_mcp._build import SHA
-        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
-            print(SHA)
+        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V", "--help"):
+            if sys.argv[1] in ("--version", "-V"):
+                print(SHA)
+            else:
+                print("help")
             return
         print("server", SHA)
+
+    def _managed_bridge_sha():
+        try:
+            from engram_mcp._build import SHA as _sha
+        except Exception:
+            return None
+        return _sha if isinstance(_sha, str) and _sha else None
+
+    def _managed_bridge_build():
+        return _managed_bridge_sha() is not None
+
+    _WATCHER_SUP = {"started": False, "proc": None, "fifo": None, "log": None}
+    _WATCHER_GATE = threading.Condition()
+
+    def _watcher_allowed():
+        return True
+
+    def _wake_state_dir():
+        override = os.environ.get("ENGRAM_WAKE_DIR")
+        d = override or os.path.join(os.path.expanduser("~"), ".local", "state", "engram", "wake")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _watcher_command(project_dir, fifo):
+        args = [
+            "-m", "engram_mcp.inbox_wait",
+            "--follow", "--claim",
+            "--project-dir", (project_dir or os.getcwd()),
+            "--fifo", fifo,
+        ]
+        if _managed_bridge_build():
+            return [sys.executable, "-I", *args]
+        return [sys.executable, *args]
+
+    def next_watcher_respawn(rc, lived, *, displaced_failures=0, crash_backoff=5.0):
+        delay = crash_backoff
+        crash_backoff = min(crash_backoff * 2, 300.0)
+        return delay, 0, crash_backoff
+
+    def _watcher_supervisor_thread(project_dir):
+        key = os.environ.get("ENGRAM_WATCH_SESSION_KEY") or "test"
+        safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in key)
+        fifo = os.path.join(_wake_state_dir(), f"{safe}.fifo")
+        log_path = os.path.join(_wake_state_dir(), f"{safe}.log")
+        _WATCHER_SUP["fifo"] = fifo
+        _WATCHER_SUP["log"] = log_path
+        if not os.path.exists(fifo):
+            os.mkfifo(fifo, 0o600)
+        backoff = float(os.environ.get("ENGRAM_WATCHER_CRASH_BACKOFF", "5.0"))
+        while True:
+            started = time.monotonic()
+            try:
+                with open(log_path, "a") as logf:
+                    cmd = _watcher_command(project_dir, fifo)
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=logf,
+                        start_new_session=True,
+                        env={**os.environ},
+                    )
+                    _WATCHER_SUP["proc"] = proc
+                while proc.poll() is None:
+                    time.sleep(0.05)
+                rc = proc.returncode
+            except Exception:
+                rc = None
+            lived = time.monotonic() - started
+            delay, _, backoff = next_watcher_respawn(
+                rc, lived, crash_backoff=backoff
+            )
+            time.sleep(delay)
+
+    def _ensure_watcher_supervisor(project_dir):
+        if _WATCHER_SUP["started"] or not _watcher_allowed():
+            return
+        if os.environ.get("ENGRAM_BRIDGE_WATCHER", "on").lower() in ("off", "0", "false"):
+            return
+        _WATCHER_SUP["started"] = True
+        t = threading.Thread(
+            target=_watcher_supervisor_thread,
+            args=(project_dir,),
+            daemon=True,
+            name="engram-watcher-supervisor",
+        )
+        t.start()
+
+    def _kill_watcher_child():
+        proc = _WATCHER_SUP.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
     """
 )
 STUB_WAIT = textwrap.dedent(
     """\
-    import json, os, sys
+    import json, os, sys, time
     def main():
         from engram_mcp._build import SHA
-        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
-            print(SHA)
+        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V", "--help"):
+            if sys.argv[1] in ("--version", "-V"):
+                print(SHA)
+            else:
+                print("help")
             return
+        if "--follow" in sys.argv:
+            while True:
+                time.sleep(30)
         print(json.dumps({"sha": SHA, "exe": sys.executable, "path": __file__}))
     if __name__ == "__main__":
         main()
@@ -70,12 +174,37 @@ STUB_DOCTOR = textwrap.dedent(
     import sys
     def main():
         from engram_mcp._build import SHA
-        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
-            print(SHA)
+        if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V", "--help"):
+            if sys.argv[1] in ("--version", "-V"):
+                print(SHA)
+            else:
+                print("help")
             return
         print("doctor", SHA)
     """
 )
+HISTORICAL_SERVER = textwrap.dedent(
+    """\
+    def main():
+        print("server")
+    """
+)
+HISTORICAL_WAIT = textwrap.dedent(
+    """\
+    def main():
+        print("wait")
+    if __name__ == "__main__":
+        main()
+    """
+)
+HISTORICAL_DOCTOR = textwrap.dedent(
+    """\
+    def main():
+        print("doctor")
+    """
+)
+C15FDDA = "c15fdda7ea088a4e7e691e8481ffe954143d64f7"
+F026793 = "f0267931b8d1a1863f5910dd74ef6e139049c8c1"
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -87,15 +216,20 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _write_stub_package(root: Path, marker: str = "A") -> None:
+def _write_stub_package(root: Path, marker: str = "A", *, historical: bool = False) -> None:
     pkg = root / "integrations" / "claude-code"
     src = pkg / "src" / "engram_mcp"
     src.mkdir(parents=True, exist_ok=True)
     (pkg / "pyproject.toml").write_text(STUB_PYPROJECT)
     (src / "__init__.py").write_text(STUB_INIT + f"MARKER = {marker!r}\n")
-    (src / "server.py").write_text(STUB_SERVER)
-    (src / "inbox_wait.py").write_text(STUB_WAIT)
-    (src / "doctor.py").write_text(STUB_DOCTOR)
+    if historical:
+        (src / "server.py").write_text(HISTORICAL_SERVER)
+        (src / "inbox_wait.py").write_text(HISTORICAL_WAIT)
+        (src / "doctor.py").write_text(HISTORICAL_DOCTOR)
+    else:
+        (src / "server.py").write_text(STUB_SERVER)
+        (src / "inbox_wait.py").write_text(STUB_WAIT)
+        (src / "doctor.py").write_text(STUB_DOCTOR)
     (src / "scoping.py").write_text("def resolve_project_name():\n    return None\n")
 
 
@@ -867,12 +1001,18 @@ def test_stage_retries_pyenv_alias_symlink(env):
 
 
 def test_bare_wrapper_from_clone_via_installer(env):
-    """Finding 4: bare installer from another clone with an active selector."""
+    """Finding 4: bare installer (no --stage) from another clone with an active selector."""
     repo = env["repo"]
     sha_a = _sha(repo)
     assert br.cmd_stage(sha_a, repo=str(repo)) == 0
     assert br.cmd_activate(sha_a) == 0
     current_before = os.path.realpath(br.current_path(str(env["root"])))
+    versions_before = sorted(p.name for p in (env["root"] / "versions").iterdir())
+    links_before = {
+        cmd: (env["stable"] / cmd).read_text()
+        for cmd in br.COMMANDS
+        if (env["stable"] / cmd).is_file()
+    }
     clone = env["tmp"] / "clone"
     subprocess.run(["git", "clone", str(repo), str(clone)], check=True, capture_output=True)
     shutil.copy(SCRIPTS / "bridge_release.py", clone / "scripts" / "bridge_release.py")
@@ -881,7 +1021,7 @@ def test_bare_wrapper_from_clone_via_installer(env):
         "def main():\n    raise SystemExit('working tree')\n"
     )
     proc = subprocess.run(
-        ["bash", str(clone / "scripts" / "install-mcp-wrapper.sh"), "--stage", sha_a],
+        ["bash", str(clone / "scripts" / "install-mcp-wrapper.sh")],
         capture_output=True, text=True,
         env={**os.environ, "PYENV_ROOT": str(env["root"]),
              "ENGRAM_BRIDGE_APP_DIR": str(clone),
@@ -890,9 +1030,13 @@ def test_bare_wrapper_from_clone_via_installer(env):
              "ENGRAM_BRIDGE_BASE_PYTHON": sys.executable,
              "STABLE_BIN_DIR": str(env["stable"])},
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 0, proc.stderr + proc.stdout
     assert os.path.realpath(br.current_path(str(env["root"]))) == current_before
     assert br.selected_sha(str(env["root"])) == sha_a
+    versions_after = sorted(p.name for p in (env["root"] / "versions").iterdir())
+    assert versions_after == versions_before
+    for cmd, text in links_before.items():
+        assert (env["stable"] / cmd).read_text() == text
     venv = br.venv_dir(str(env["root"]), br.release_name(sha_a))
     out = subprocess.run(
         [str(Path(venv) / "bin" / "python"), "-I", "-c",
@@ -917,46 +1061,87 @@ def test_corrupt_staged_venv_refuses_activate(env):
     assert br.selected_sha(str(env["root"])) == sha_a
 
 
-def test_live_parent_respawn_keeps_build(env, monkeypatch):
-    """Finding 4: production _watcher_command pins the parent's interpreter."""
-    import engram_mcp.server as srv
-
+def test_live_parent_respawn_keeps_build(env):
+    """Finding 4: real supervisor from a staged release respawns on the release python."""
     repo = env["repo"]
     sha_a = _sha(repo)
     sha_b = _commit_b(repo)
     assert br.cmd_stage(sha_a, repo=str(repo)) == 0
     assert br.cmd_stage(sha_b, repo=str(repo)) == 0
+    _make_legacy_venv(env["root"])
+    br.install_dispatchers(str(env["root"]))
     assert br.cmd_activate(sha_a) == 0
     py_a = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_a))) / "bin" / "python")
     py_b = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_b))) / "bin" / "python")
-    monkeypatch.setattr(srv, "_managed_bridge_build", lambda: True)
-    monkeypatch.setattr(srv.sys, "executable", py_a)
-    fifo = str(env["tmp"] / "wake.fifo")
-    cmd = srv._watcher_command(str(env["tmp"]), fifo)
-    assert cmd[0] == py_a
-    assert cmd[1] == "-I"
-    child = subprocess.run(
-        [cmd[0], cmd[1], "-m", "engram_mcp.inbox_wait", "--version"],
-        capture_output=True, text=True, check=True,
+    home = env["tmp"] / "home-respawn"
+    home.mkdir()
+    wake_dir = env["tmp"] / "wake-dir"
+    wake_dir.mkdir()
+    driver = env["tmp"] / "respawn_driver.py"
+    driver.write_text(
+        textwrap.dedent(
+            """\
+            import os, sys, time
+            os.environ["ENGRAM_BRIDGE_WATCHER"] = "on"
+            os.environ["ENGRAM_WATCH_SESSION_KEY"] = "respawn-test"
+            os.environ["ENGRAM_WATCHER_CRASH_BACKOFF"] = "0.2"
+            from engram_mcp.server import (
+                _ensure_watcher_supervisor, _WATCHER_SUP, _kill_watcher_child,
+            )
+            _ensure_watcher_supervisor(os.getcwd())
+            child = None
+            for _ in range(80):
+                proc = _WATCHER_SUP.get("proc")
+                if proc is not None and proc.poll() is None:
+                    child = proc
+                    break
+                time.sleep(0.05)
+            if child is None:
+                sys.stderr.write("no watcher child\\n")
+                raise SystemExit(2)
+            first_exe = child.args[0]
+            first_pid = child.pid
+            print("FIRST", first_exe, flush=True)
+            _kill_watcher_child()
+            try:
+                child.wait(timeout=2)
+            except Exception:
+                pass
+            nxt = None
+            for _ in range(80):
+                proc = _WATCHER_SUP.get("proc")
+                if proc is not None and proc.pid != first_pid and proc.poll() is None:
+                    nxt = proc
+                    break
+                time.sleep(0.05)
+            if nxt is None:
+                sys.stderr.write("no respawned child\\n")
+                raise SystemExit(3)
+            print("RESPAWN", nxt.args[0], flush=True)
+            """
+        )
     )
-    assert child.stdout.strip().splitlines()[-1] == sha_a
-    assert br.cmd_activate(sha_b) == 0
-    cmd_still = srv._watcher_command(str(env["tmp"]), fifo)
-    assert cmd_still[0] == py_a
-    assert cmd_still[0] != py_b
-    still = subprocess.run(
-        [cmd_still[0], cmd_still[1], "-m", "engram_mcp.inbox_wait", "--version"],
-        capture_output=True, text=True, check=True,
+    proc = subprocess.run(
+        [py_a, "-I", str(driver)],
+        capture_output=True, text=True, timeout=20,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "PYENV_ROOT": str(env["root"]),
+            "ENGRAM_BRIDGE_WATCHER": "on",
+            "ENGRAM_WAKE_DIR": str(wake_dir),
+            "PYTHONPATH": "",
+        },
     )
-    assert still.stdout.strip().splitlines()[-1] == sha_a
-    monkeypatch.setattr(srv.sys, "executable", py_b)
-    cmd_b = srv._watcher_command(str(env["tmp"]), fifo)
-    assert cmd_b[0] == py_b
-    fresh = subprocess.run(
-        [cmd_b[0], cmd_b[1], "-m", "engram_mcp.inbox_wait", "--version"],
-        capture_output=True, text=True, check=True,
-    )
-    assert fresh.stdout.strip().splitlines()[-1] == sha_b
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    assert any(ln.startswith("FIRST ") for ln in lines), proc.stdout
+    assert any(ln.startswith("RESPAWN ") for ln in lines), proc.stdout
+    first_exe = [ln.split(" ", 1)[1] for ln in lines if ln.startswith("FIRST ")][0]
+    respawn_exe = [ln.split(" ", 1)[1] for ln in lines if ln.startswith("RESPAWN ")][0]
+    assert os.path.normpath(first_exe) == os.path.normpath(py_a)
+    assert os.path.normpath(respawn_exe) == os.path.normpath(py_a)
+    assert os.path.normpath(respawn_exe) != os.path.normpath(py_b)
 
 
 def test_cursor_recipe_uses_dispatcher():
@@ -1301,3 +1486,151 @@ def test_versions_ssh_timeout_is_unreachable(env, tmp_path, monkeypatch):
     )
     assert proc.returncode != 0
     assert "UNREACHABLE" in proc.stdout or "timeout" in (proc.stdout + proc.stderr).lower()
+
+
+def test_stage_real_c15fdda_commit(env):
+    """Finding 1: r4 tooling stages the real pre-r3 c15fdda commit."""
+    assert br.cmd_stage(C15FDDA, repo=str(REPO)) == 0
+    venv = Path(br.venv_dir(str(env["root"]), br.release_name(C15FDDA)))
+    ready = br.read_ready(str(venv))
+    assert ready and ready.get("sha") == C15FDDA
+    python = venv / "bin" / "python"
+    out = subprocess.run(
+        [str(python), "-I", "-c", "from engram_mcp._build import SHA; print(SHA)"],
+        capture_output=True, text=True, check=True,
+    )
+    assert out.stdout.strip() == C15FDDA
+
+
+def test_offline_rollback_to_f026793_tooling_release(env, monkeypatch):
+    """Finding 1: activate a release staged by f026793 tooling, then roll back to it."""
+    repo = env["tmp"] / "hist-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "bridge-test@example.com")
+    _git(repo, "config", "user.name", "Bridge Test")
+    (repo / "scripts").mkdir()
+    shutil.copy(SCRIPTS / "bridge_release.py", repo / "scripts" / "bridge_release.py")
+    shutil.copy(SCRIPTS / "install-mcp-wrapper.sh", repo / "scripts" / "install-mcp-wrapper.sh")
+    shutil.copy(SCRIPTS / "resolve-venv-python.sh", repo / "scripts" / "resolve-venv-python.sh")
+    _write_stub_package(repo, "H", historical=True)
+    shutil.copy(
+        REPO / "integrations" / "claude-code" / "src" / "engram_mcp" / "stable_links.py",
+        repo / "integrations" / "claude-code" / "src" / "engram_mcp" / "stable_links.py",
+    )
+    (repo / ".gitignore").write_text("*.egg-info/\n__pycache__/\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "historical")
+    sha_hist = _sha(repo)
+
+    r2_path = env["tmp"] / "r2_bridge_release.py"
+    r2_path.write_bytes(
+        subprocess.check_output(["git", "-C", str(REPO), "show", f"{F026793}:scripts/bridge_release.py"])
+    )
+    r2_env = {
+        **os.environ,
+        "PYENV_ROOT": str(env["root"]),
+        "ENGRAM_BRIDGE_APP_DIR": str(repo),
+        "ENGRAM_BRIDGE_PYENV_BIN": str(env["pyenv"]),
+        "ENGRAM_BRIDGE_BASE_PYTHON": sys.executable,
+        "ENGRAM_BRIDGE_PYTHON": sys.executable,
+        "STABLE_BIN_DIR": str(env["stable"]),
+    }
+    proc = subprocess.run(
+        [sys.executable, str(r2_path), "--stage", sha_hist, "--repo", str(repo)],
+        capture_output=True, text=True, env=r2_env,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    proc = subprocess.run(
+        [sys.executable, str(r2_path), "--activate", sha_hist],
+        capture_output=True, text=True, env=r2_env,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert br.selected_sha(str(env["root"])) == sha_hist
+
+    _write_stub_package(repo, "N", historical=False)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "new")
+    sha_new = _sha(repo)
+    monkeypatch.setenv("ENGRAM_BRIDGE_APP_DIR", str(repo))
+    assert br.cmd_stage(sha_new, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_new) == 0
+    assert br.selected_sha(str(env["root"])) == sha_new
+    assert br.cmd_activate(sha_hist) == 0
+    assert br.selected_sha(str(env["root"])) == sha_hist
+
+
+def test_migrate_repoint_engram_doctor_retry_nonzero(env):
+    """Finding 2: retry after links checkpoint still fails a wrong stable launcher."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    legacy = _make_legacy_venv(env["root"])
+    subprocess.run(
+        [str(legacy / "bin" / "pip"), "install", "-e",
+         str(repo / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    assert br.cmd_migrate(sha_a) == 0
+    state = br.load_migrate_state(str(env["root"]))
+    assert "links" in (state.get("done") or [])
+    assert "done" in (state.get("done") or [])
+    previous = env["tmp"] / "previous-launcher"
+    previous.write_text("#!/bin/sh\necho previous\n")
+    previous.chmod(0o755)
+    dest = env["stable"] / "engram-doctor"
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    dest.symlink_to(previous)
+    env["stable"].chmod(0o555)
+    try:
+        with pytest.raises(br.BridgeError):
+            br.cmd_migrate(sha_a)
+        still = subprocess.run(
+            [str(dest)], capture_output=True, text=True,
+        )
+        assert "previous" in still.stdout
+    finally:
+        env["stable"].chmod(0o755)
+
+
+def test_migrate_retry_uninstall_started_refuses_replacement(env):
+    """Finding 3: interrupt-then-reinstall-from-second-clone must not uninstall."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    legacy = _make_legacy_venv(env["root"])
+    pip = str(legacy / "bin" / "pip")
+    python = str(legacy / "bin" / "python")
+    subprocess.run(
+        [pip, "install", "-e", str(repo / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    info = br.inspect_legacy(python, sha_a)
+    br.save_migrate_state(
+        str(env["root"]),
+        {
+            "sha": sha_a,
+            "python": python,
+            "mapping": br._mapping_checkpoint(info),
+            "done": ["inspect", "activate", "uninstall-started"],
+            "root": str(env["root"]),
+        },
+    )
+    current = br.current_path(str(env["root"]))
+    os.makedirs(os.path.dirname(current), exist_ok=True)
+    os.symlink(br.venv_dir(str(env["root"]), br.release_name(sha_a)), current)
+    clone = env["tmp"] / "second-clone"
+    subprocess.run(["git", "clone", str(repo), str(clone)], check=True, capture_output=True)
+    subprocess.run(
+        [pip, "install", "-e", str(clone / "integrations" / "claude-code")],
+        check=True, capture_output=True,
+    )
+    with pytest.raises(br.BridgeError, match="mapping"):
+        br.cmd_migrate(sha_a)
+    still = subprocess.run(
+        [python, "-I", "-c", "import engram_mcp; print(engram_mcp.__file__)"],
+        capture_output=True, text=True,
+    )
+    assert still.returncode == 0
+    assert str(clone) in os.path.realpath(still.stdout.strip())
