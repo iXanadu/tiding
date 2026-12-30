@@ -6,15 +6,19 @@ and is deleted with it. Nothing is installed into the shared interpreter.
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
+import select
 import shutil
 import signal
+import socketserver
 import stat
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1061,11 +1065,81 @@ def test_corrupt_staged_venv_refuses_activate(env):
     assert br.selected_sha(str(env["root"])) == sha_a
 
 
-def test_live_parent_respawn_keeps_build(env):
-    """Finding 4: real supervisor from a staged release respawns on the release python."""
-    repo = env["repo"]
+def _init_production_repo(path: Path) -> Path:
+    """Git tree whose staged wheel contains the production supervisor."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.email", "bridge-test@example.com")
+    _git(path, "config", "user.name", "Bridge Test")
+    (path / "scripts").mkdir(exist_ok=True)
+    shutil.copy(SCRIPTS / "bridge_release.py", path / "scripts" / "bridge_release.py")
+    shutil.copy(SCRIPTS / "install-mcp-wrapper.sh", path / "scripts" / "install-mcp-wrapper.sh")
+    shutil.copy(SCRIPTS / "resolve-venv-python.sh", path / "scripts" / "resolve-venv-python.sh")
+    pkg = path / "integrations" / "claude-code"
+    shutil.copytree(
+        REPO / "integrations" / "claude-code" / "src",
+        pkg / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+    shutil.copy(
+        REPO / "integrations" / "claude-code" / "pyproject.toml",
+        pkg / "pyproject.toml",
+    )
+    init = pkg / "src" / "engram_mcp" / "__init__.py"
+    init.write_text(init.read_text() + "\nMARKER = 'A'\n")
+    (path / ".gitignore").write_text("*.egg-info/\n__pycache__/\n")
+    _git(path, "add", ".")
+    _git(path, "commit", "-m", "A")
+    return path
+
+
+def _start_local_endpoint():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _ok(self, body: bytes = b'{"status":"ok"}') -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._ok(b'{"status":"ok","postgres":true,"embeddings":true}')
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path.rstrip("/").endswith("wait"):
+                time.sleep(3600)
+            self._ok(b'{"status":"ok","messages":[],"wakes":[]}')
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    httpd.allow_reuse_address = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host, port = httpd.server_address[:2]
+    return httpd, f"http://{host}:{port}"
+
+
+def _kill_pid(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def test_live_parent_respawn_keeps_build(env, monkeypatch):
+    """Production supervisor from the staged wheel respawns on the parent python."""
+    repo = _init_production_repo(env["tmp"] / "prod-repo")
     sha_a = _sha(repo)
-    sha_b = _commit_b(repo)
+    src = repo / "integrations" / "claude-code" / "src" / "engram_mcp" / "__init__.py"
+    src.write_text(src.read_text() + "B_MARK = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "B")
+    sha_b = _sha(repo)
+    monkeypatch.setenv("ENGRAM_BRIDGE_APP_DIR", str(repo))
     assert br.cmd_stage(sha_a, repo=str(repo)) == 0
     assert br.cmd_stage(sha_b, repo=str(repo)) == 0
     _make_legacy_venv(env["root"])
@@ -1073,6 +1147,7 @@ def test_live_parent_respawn_keeps_build(env):
     assert br.cmd_activate(sha_a) == 0
     py_a = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_a))) / "bin" / "python")
     py_b = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_b))) / "bin" / "python")
+    httpd, endpoint = _start_local_endpoint()
     home = env["tmp"] / "home-respawn"
     home.mkdir()
     wake_dir = env["tmp"] / "wake-dir"
@@ -1081,67 +1156,185 @@ def test_live_parent_respawn_keeps_build(env):
     driver.write_text(
         textwrap.dedent(
             """\
-            import os, sys, time
+            import os, signal, sys, time
             os.environ["ENGRAM_BRIDGE_WATCHER"] = "on"
-            os.environ["ENGRAM_WATCH_SESSION_KEY"] = "respawn-test"
-            os.environ["ENGRAM_WATCHER_CRASH_BACKOFF"] = "0.2"
+            os.environ.setdefault("ENGRAM_WATCH_SESSION_KEY", "respawn-test")
             from engram_mcp.server import (
                 _ensure_watcher_supervisor, _WATCHER_SUP, _kill_watcher_child,
             )
+            import engram_mcp.server as _srv
+            print("MODULE", _srv.__file__, flush=True)
+            wake = os.environ["ENGRAM_WAKE_DIR"]
+            os.makedirs(wake, exist_ok=True)
+            _srv._wake_state_dir = lambda: wake
+
+            def wait_child(exclude_pid=None):
+                for _ in range(400):
+                    proc = _WATCHER_SUP.get("proc")
+                    if proc is not None and proc.poll() is None:
+                        if exclude_pid is None or proc.pid != exclude_pid:
+                            return proc
+                    time.sleep(0.05)
+                return None
+
             _ensure_watcher_supervisor(os.getcwd())
-            child = None
-            for _ in range(80):
-                proc = _WATCHER_SUP.get("proc")
-                if proc is not None and proc.poll() is None:
-                    child = proc
-                    break
-                time.sleep(0.05)
+            child = wait_child()
             if child is None:
-                sys.stderr.write("no watcher child\\n")
+                log = _WATCHER_SUP.get("log")
+                sys.stderr.write("no watcher child sup=%r\\n" % (_WATCHER_SUP,))
+                if log and os.path.isfile(log):
+                    sys.stderr.write(open(log).read()[-4000:])
                 raise SystemExit(2)
-            first_exe = child.args[0]
+            print("FIRST", child.args[0], child.pid, flush=True)
+            kill_flag = os.environ["ENGRAM_RESPAWN_KILL_FLAG"]
+            while not os.path.exists(kill_flag):
+                time.sleep(0.05)
             first_pid = child.pid
-            print("FIRST", first_exe, flush=True)
-            _kill_watcher_child()
+            os.kill(child.pid, signal.SIGKILL)
             try:
-                child.wait(timeout=2)
+                child.wait(timeout=5)
             except Exception:
                 pass
-            nxt = None
-            for _ in range(80):
-                proc = _WATCHER_SUP.get("proc")
-                if proc is not None and proc.pid != first_pid and proc.poll() is None:
-                    nxt = proc
-                    break
-                time.sleep(0.05)
+            nxt = wait_child(exclude_pid=first_pid)
             if nxt is None:
                 sys.stderr.write("no respawned child\\n")
                 raise SystemExit(3)
-            print("RESPAWN", nxt.args[0], flush=True)
+            print("RESPAWN", nxt.args[0], nxt.pid, flush=True)
+            exit_flag = os.environ["ENGRAM_RESPAWN_EXIT_FLAG"]
+            while not os.path.exists(exit_flag):
+                time.sleep(0.05)
+            _kill_watcher_child()
+            leftover = _WATCHER_SUP.get("proc")
+            if leftover is not None and leftover.poll() is None:
+                try:
+                    os.kill(leftover.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             """
         )
     )
-    proc = subprocess.run(
-        [py_a, "-I", str(driver)],
-        capture_output=True, text=True, timeout=20,
-        env={
+
+    def run_parent(python: str, *, flip_to: str | None, tag: str):
+        kill_flag = env["tmp"] / f"kill-{tag}"
+        exit_flag = env["tmp"] / f"exit-{tag}"
+        for p in (kill_flag, exit_flag):
+            if p.exists():
+                p.unlink()
+        child_env = {
             **os.environ,
             "HOME": str(home),
             "PYENV_ROOT": str(env["root"]),
             "ENGRAM_BRIDGE_WATCHER": "on",
+            "ENGRAM_WATCH_SESSION_KEY": f"respawn-test-{tag}",
+            "ENGRAM_SESSION_KEY": f"respawn-test-{tag}",
+            "ENGRAM_ASSIGNMENT_REFUSAL": "",
+            "ENGRAM_RESPAWN_KILL_FLAG": str(kill_flag),
+            "ENGRAM_RESPAWN_EXIT_FLAG": str(exit_flag),
+            "MEMORY_API_URL": endpoint,
             "ENGRAM_WAKE_DIR": str(wake_dir),
+            "ENGRAM_SEATS_DIR": str(env["tmp"] / "seats"),
+            "PYTHONUNBUFFERED": "1",
             "PYTHONPATH": "",
-        },
-    )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    assert any(ln.startswith("FIRST ") for ln in lines), proc.stdout
-    assert any(ln.startswith("RESPAWN ") for ln in lines), proc.stdout
-    first_exe = [ln.split(" ", 1)[1] for ln in lines if ln.startswith("FIRST ")][0]
-    respawn_exe = [ln.split(" ", 1)[1] for ln in lines if ln.startswith("RESPAWN ")][0]
-    assert os.path.normpath(first_exe) == os.path.normpath(py_a)
-    assert os.path.normpath(respawn_exe) == os.path.normpath(py_a)
-    assert os.path.normpath(respawn_exe) != os.path.normpath(py_b)
+        }
+        proc = subprocess.Popen(
+            [python, "-I", str(driver)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env,
+        )
+        pids: list[int] = []
+        lines: list[str] = []
+        try:
+            assert proc.stdout is not None
+            deadline = time.monotonic() + 25
+            got_first = False
+            got_respawn = False
+            while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                ready, _, _ = select.select([proc.stdout], [], [], min(1.0, remaining))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                line = proc.stdout.readline()
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                line = line.strip()
+                if not line:
+                    continue
+                lines.append(line)
+                if line.startswith("FIRST "):
+                    parts = line.split()
+                    pids.append(int(parts[-1]))
+                    got_first = True
+                    if flip_to is not None:
+                        assert br.cmd_activate(flip_to) == 0
+                    kill_flag.write_text("1")
+                elif line.startswith("RESPAWN "):
+                    parts = line.split()
+                    pids.append(int(parts[-1]))
+                    got_respawn = True
+                    break
+            dumped = " out=" + "\n".join(lines)
+            err = ""
+            if proc.poll() is not None and proc.stderr is not None:
+                err = proc.stderr.read()[-4000:]
+            assert got_first, "no FIRST from production supervisor" + dumped + " err=" + err
+            assert got_respawn, "no RESPAWN from production supervisor" + dumped + " err=" + err
+            first_exe = [ln.split()[1] for ln in lines if ln.startswith("FIRST ")][0]
+            respawn_exe = [ln.split()[1] for ln in lines if ln.startswith("RESPAWN ")][0]
+            module = [ln.split(" ", 1)[1] for ln in lines if ln.startswith("MODULE ")][0]
+            return first_exe, respawn_exe, module, pids, proc, exit_flag
+        except Exception:
+            proc.kill()
+            for pid in pids:
+                _kill_pid(pid)
+            raise
+
+    procs = []
+    all_pids: list[int] = []
+    try:
+        first_a, respawn_a, mod_a, pids_a, proc_a, exit_a = run_parent(
+            py_a, flip_to=sha_b, tag="a"
+        )
+        procs.append((proc_a, exit_a))
+        all_pids.extend(pids_a)
+        assert "site-packages" in mod_a.replace("\\", "/")
+        assert os.path.normpath(first_a) == os.path.normpath(py_a)
+        assert os.path.normpath(respawn_a) == os.path.normpath(py_a)
+        assert os.path.normpath(respawn_a) != os.path.normpath(py_b)
+        exit_a.write_text("1")
+        proc_a.wait(timeout=8)
+
+        first_b, respawn_b, mod_b, pids_b, proc_b, exit_b = run_parent(
+            py_b, flip_to=None, tag="b"
+        )
+        procs.append((proc_b, exit_b))
+        all_pids.extend(pids_b)
+        assert "site-packages" in mod_b.replace("\\", "/")
+        assert os.path.normpath(first_b) == os.path.normpath(py_b)
+        assert os.path.normpath(respawn_b) == os.path.normpath(py_b)
+        exit_b.write_text("1")
+        proc_b.wait(timeout=8)
+    finally:
+        for proc, flag in procs:
+            try:
+                flag.write_text("1")
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        for pid in all_pids:
+            _kill_pid(pid)
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_cursor_recipe_uses_dispatcher():
@@ -1558,6 +1751,56 @@ def test_offline_rollback_to_f026793_tooling_release(env, monkeypatch):
     assert br.selected_sha(str(env["root"])) == sha_new
     assert br.cmd_activate(sha_hist) == 0
     assert br.selected_sha(str(env["root"])) == sha_hist
+    ready_hist = br.read_ready(
+        br.venv_dir(str(env["root"]), br.release_name(sha_hist))
+    )
+    assert ready_hist is not None
+    assert not br.ready_is_stamped(ready_hist)
+    data = br.collect_probe(str(env["root"]))
+    assert data["state"] == "READY", data
+    assert data["failures"]["import"] == 0, data
+    assert data["sha"] == sha_hist
+    assert data["stamp"] == sha_hist
+
+
+def test_stamped_doctor_startup_error_refuses_activate(env):
+    """A stamped build whose doctor raises at import is refused; selector stays."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    sha_b = _commit_b(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_stage(sha_b, repo=str(repo)) == 0
+    _make_legacy_venv(env["root"])
+    br.install_dispatchers(str(env["root"]))
+    assert br.cmd_activate(sha_a) == 0
+    venv_b = Path(br.venv_dir(str(env["root"]), br.release_name(sha_b)))
+    doctor = next(venv_b.glob("lib/python*/site-packages/engram_mcp/doctor.py"))
+    doctor.write_text("raise RuntimeError('doctor boom at startup')\n")
+    with pytest.raises(br.BridgeError):
+        br.cmd_activate(sha_b)
+    assert br.selected_sha(str(env["root"])) == sha_a
+    assert os.path.realpath(br.current_path(str(env["root"]))) == os.path.realpath(
+        br.venv_dir(str(env["root"]), br.release_name(sha_a))
+    )
+
+
+def test_stable_launcher_nonzero_is_always_failure(env, monkeypatch):
+    """A marked stable launcher exiting 42 fails even for a good stamped release."""
+    repo = env["repo"]
+    sha_a = _sha(repo)
+    sha_b = _commit_b(repo)
+    assert br.cmd_stage(sha_a, repo=str(repo)) == 0
+    assert br.cmd_stage(sha_b, repo=str(repo)) == 0
+    assert br.cmd_activate(sha_a) == 0
+    dest = env["stable"] / "engram-doctor"
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    dest.write_text("#!/bin/sh\n# engram-bridge/current\nexit 42\n")
+    dest.chmod(0o755)
+    monkeypatch.setattr(br, "relink_stable", lambda _root: 0)
+    with pytest.raises(br.BridgeError):
+        br.cmd_activate(sha_b)
+    assert br.selected_sha(str(env["root"])) == sha_a
 
 
 def test_migrate_repoint_engram_doctor_retry_nonzero(env):

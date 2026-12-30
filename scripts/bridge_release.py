@@ -221,6 +221,19 @@ def read_ready(venv: str) -> dict[str, Any] | None:
     return data
 
 
+def ready_is_stamped(ready: dict[str, Any] | None) -> bool:
+    """True when READY records a current-tooling _build stamp.
+
+    Pre-r3 tooling (f026793 and earlier) wrote sha/version/wheel_digest
+    only. Current tooling writes build_stamp when console scripts print
+    the SHA on --version. Absence of that field is the pre-r3 signal.
+    """
+    if not isinstance(ready, dict):
+        return False
+    stamp = ready.get("build_stamp")
+    return bool(isinstance(stamp, str) and stamp) or stamp is True
+
+
 def write_ready(venv: str, payload: dict[str, Any]) -> None:
     path = ready_path(venv)
     python = os.path.join(venv, "bin", "python")
@@ -510,35 +523,91 @@ def verify_isolated(python: str, sha: str, *, require_stamp: bool = True) -> Non
         raise BridgeError(f"import is not from site-packages: {imported}")
 
 
-def _console_script_ran(argv: list[str], *, what: str, env: dict[str, str] | None = None) -> None:
-    """Each console script must run. --version or --help exiting 0 is enough.
+def _run_console_flag(
+    argv: list[str],
+    flag: str,
+    *,
+    what: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return run([*argv, flag], env=env, timeout=probe_timeout())
+    except subprocess.TimeoutExpired as exc:
+        raise BridgeError(f"{what} {flag} timed out") from exc
 
-    SHA is not read from stdout: it comes from the READY manifest and from
-    _build when that stamp is present. Pre-r3 scripts often print nothing
-    (or ignore both flags and block on stdio).
+
+def _console_script_ran(
+    argv: list[str],
+    *,
+    what: str,
+    env: dict[str, str] | None = None,
+    sha: str | None = None,
+    stamped: bool = True,
+) -> None:
+    """Probe a console script.
+
+    Stamped (current tooling, READY.build_stamp set): --version must exit 0
+    and print the SHA, exactly as in r3.
+    Pre-r3 (no build_stamp in READY): --help must exit 0.
+    Non-zero is always a failure. Timeout is always a failure.
     """
-    last_tail = ""
-    saw = False
-    for flag in ("--version", "--help"):
-        try:
-            proc = run([*argv, flag], env=env, timeout=probe_timeout())
-        except subprocess.TimeoutExpired:
-            return
-        saw = True
-        text = (proc.stderr or "") + (proc.stdout or "")
-        last_tail = text.strip()[-500:]
-        if "ModuleNotFoundError" in text or "SyntaxError" in text:
+    if stamped:
+        proc = _run_console_flag(argv, "--version", what=what, env=env)
+        require_ok(proc, f"{what} --version")
+        got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+        if sha and got != sha:
             raise BridgeError(
-                f"{what} {flag} failed (exit {proc.returncode}): {last_tail}"
+                f"{what} --version stamp {got!r} != {sha}"
             )
-        if proc.returncode == 0:
-            return
-    if not saw:
-        raise BridgeError(f"{what} did not run")
-    # Historical doctor/server: the wrapper ran and exited non-zero.
+        return
+    proc = _run_console_flag(argv, "--help", what=what, env=env)
+    require_ok(proc, f"{what} --help")
 
 
-def verify_entry_points(venv: str, sha: str | None = None) -> None:
+def _console_scripts_compat(venv: str) -> None:
+    """Stage-only fallback for source trees that neither print a SHA nor
+    exit 0 on --help (c15fdda doctor runs the live probe). Fail on missing
+    modules or syntax errors; a timeout or non-zero is "the wrapper ran".
+    """
+    python = venv_python(venv)
+    for cmd in COMMANDS:
+        path = os.path.join(venv, "bin", cmd)
+        if not is_python_script(path):
+            raise BridgeError(f"{cmd} is missing or not a Python script at {path}")
+        launched = False
+        last_tail = ""
+        for flag in ("--version", "--help"):
+            try:
+                proc = run(
+                    [python, "-I", path, flag], timeout=probe_timeout()
+                )
+            except subprocess.TimeoutExpired:
+                launched = True
+                break
+            launched = True
+            text = (proc.stderr or "") + (proc.stdout or "")
+            last_tail = text.strip()[-500:]
+            if "ModuleNotFoundError" in text or "SyntaxError" in text:
+                raise BridgeError(
+                    f"{cmd} {flag} failed (exit {proc.returncode}): {last_tail}"
+                )
+            if proc.returncode == 0:
+                break
+        if not launched:
+            raise BridgeError(f"{cmd} did not run")
+
+
+def _package_prints_version_stamp(python: str) -> bool:
+    proc = run(
+        [python, "-I", "-c", "from engram_mcp import maybe_print_build_stamp"],
+        timeout=probe_timeout(),
+    )
+    return proc.returncode == 0
+
+
+def verify_entry_points(
+    venv: str, sha: str | None = None, *, stamped: bool = True
+) -> None:
     """Run every console script of the staged release (not just syntax)."""
     python = venv_python(venv)
     for cmd in COMMANDS:
@@ -546,8 +615,27 @@ def verify_entry_points(venv: str, sha: str | None = None) -> None:
         if not is_python_script(path):
             raise BridgeError(f"{cmd} is missing or not a Python script at {path}")
         _console_script_ran(
-            [python, "-I", path], what=f"{cmd} via {path}"
+            [python, "-I", path],
+            what=f"{cmd} via {path}",
+            sha=sha,
+            stamped=stamped,
         )
+
+
+def _stage_entry_points(venv: str, sha: str) -> bool:
+    """Verify scripts at stage time. Return True when they print the stamp."""
+    try:
+        verify_entry_points(venv, sha, stamped=True)
+        return True
+    except BridgeError:
+        if _package_prints_version_stamp(venv_python(venv)):
+            raise
+    try:
+        verify_entry_points(venv, sha, stamped=False)
+        return False
+    except BridgeError:
+        _console_scripts_compat(venv)
+        return False
 
 
 def cmd_stage(sha: str, repo: str | None = None) -> int:
@@ -580,16 +668,17 @@ def cmd_stage(sha: str, repo: str | None = None) -> int:
             python = venv_python(venv)
             origin_is_noneditable(venv, python)
             verify_isolated(python, sha)
-            verify_entry_points(venv, sha)
+            stamped = _stage_entry_points(venv, sha)
             version = _dist_version(python)
-            write_ready(
-                venv,
-                {
-                    "sha": sha,
-                    "version": version,
-                    "wheel_digest": digest,
-                },
-            )
+            payload: dict[str, Any] = {
+                "sha": sha,
+                "version": version,
+                "wheel_digest": digest,
+                "pre_r3_tooling": False,
+            }
+            if stamped:
+                payload["build_stamp"] = sha
+            write_ready(venv, payload)
         print(f"staged {sha} -> {venv_dir(root, release_name(sha))}")
         return 0
 
@@ -625,26 +714,39 @@ def dispatcher_path(root: str, cmd: str = "engram-mcp") -> str:
 def preflight_release(root: str, sha: str) -> str:
     """Validate a staged venv before the selector moves.
 
-    SHA comes from the READY manifest. The _build stamp is checked when
-    present so a release staged by earlier tooling (no --version SHA print)
-    is still activatable.
+    SHA comes from the READY manifest. Relaxed --help checks apply only
+    when READY shows pre-r3 tooling (no build_stamp field).
     """
     venv = venv_dir(root, release_name(sha))
     ready = read_ready(venv)
     if not ready or ready.get("sha") != sha:
         raise BridgeError(f"no READY manifest for {sha} at {venv}")
     python = venv_python(venv)
-    verify_isolated(python, sha, require_stamp=False)
-    verify_entry_points(venv)
+    stamped = ready_is_stamped(ready)
+    verify_isolated(python, sha, require_stamp=stamped)
+    verify_entry_points(venv, sha, stamped=stamped)
     return venv
 
 
-def _probe_launcher(path: str, sha: str, env: dict[str, str]) -> None:
-    _console_script_ran([path], what=path, env=env)
+def _probe_launcher(
+    path: str,
+    sha: str,
+    env: dict[str, str],
+    *,
+    stamped: bool = True,
+) -> None:
+    _console_script_ran(
+        [path], what=path, env=env, sha=sha, stamped=stamped
+    )
 
 
 def verify_through_dispatcher(root: str, sha: str) -> None:
     env = {**os.environ, "PYENV_ROOT": root}
+    phys = physical_current(root)
+    if not phys:
+        raise BridgeError("selector current does not resolve")
+    ready = read_ready(phys)
+    stamped = ready_is_stamped(ready)
     for cmd in COMMANDS:
         dispatcher = dispatcher_path(root, cmd)
         if not is_our_dispatcher(dispatcher):
@@ -652,16 +754,15 @@ def verify_through_dispatcher(root: str, sha: str) -> None:
                 f"no permanent dispatcher at {dispatcher}; "
                 "activate/migrate must write dispatchers before selecting a release"
             )
-        _probe_launcher(dispatcher, sha, env)
-    phys = physical_current(root)
-    if not phys:
-        raise BridgeError("selector current does not resolve")
+        _probe_launcher(dispatcher, sha, env, stamped=stamped)
     python = os.path.join(phys, "bin", "python")
     if not os.path.isfile(python):
         raise BridgeError(f"selected python missing at {python}")
-    verify_isolated(python, sha, require_stamp=False)
-    verify_entry_points(phys)
-    _probe_stable_launchers(root, sha, env, require_dispatcher=False)
+    verify_isolated(python, sha, require_stamp=stamped)
+    verify_entry_points(phys, sha, stamped=stamped)
+    _probe_stable_launchers(
+        root, sha, env, require_dispatcher=False, stamped=stamped
+    )
 
 
 def _probe_stable_launchers(
@@ -670,7 +771,11 @@ def _probe_stable_launchers(
     env: dict[str, str],
     *,
     require_dispatcher: bool,
+    stamped: bool | None = None,
 ) -> None:
+    if stamped is None:
+        phys = physical_current(root)
+        stamped = ready_is_stamped(read_ready(phys) if phys else None)
     stable = os.environ.get("STABLE_BIN_DIR", DEFAULT_STABLE_BIN_DIR)
     for cmd in COMMANDS:
         link = os.path.join(stable, cmd)
@@ -684,7 +789,7 @@ def _probe_stable_launchers(
                     f"stable launcher {link} is not the bridge dispatcher"
                 )
             continue
-        _probe_launcher(link, sha, env)
+        _probe_launcher(link, sha, env, stamped=stamped)
 
 
 def cmd_activate(sha: str) -> int:
@@ -757,8 +862,9 @@ def _activate_locked(
         if through_dispatcher:
             verify_through_dispatcher(root, sha)
         else:
-            verify_isolated(venv_python(venv), sha, require_stamp=False)
-            verify_entry_points(venv)
+            stamped = ready_is_stamped(read_ready(venv))
+            verify_isolated(venv_python(venv), sha, require_stamp=stamped)
+            verify_entry_points(venv, sha, stamped=stamped)
     except (Exception, KeyboardInterrupt):
         rollback()
         raise
@@ -1311,12 +1417,19 @@ def dispatchers_run(root: str, sha: str) -> bool:
     if not sha:
         return False
     env = {**os.environ, "PYENV_ROOT": root}
+    phys = physical_current(root)
+    stamped = ready_is_stamped(read_ready(phys) if phys else None)
+    flag = "--version" if stamped else "--help"
     try:
-        proc = run([dispatcher, "--version"], env=env, timeout=probe_timeout())
+        proc = run([dispatcher, flag], env=env, timeout=probe_timeout())
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if proc.returncode != 0:
+        return False
+    if not stamped:
+        return True
     got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-    return proc.returncode == 0 and got == sha
+    return got == sha
 
 
 def collect_probe(root: str | None = None) -> dict[str, Any]:
@@ -1393,13 +1506,19 @@ def collect_probe(root: str | None = None) -> dict[str, Any]:
         )
         dispatcher = dispatcher_path(root)
         env = {**os.environ, "PYENV_ROOT": root}
+        ready_now = read_ready(phys) if phys else None
+        stamped = ready_is_stamped(ready_now)
         if is_our_dispatcher(dispatcher):
             proc = timed_run([dispatcher, "--version"], env=env)
             got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-            if proc.returncode == 0 and got:
+            if proc.returncode == 0 and sha and got == sha:
                 stamp = got
-            else:
+            elif proc.returncode == 0 and got and stamped:
+                stamp = got
+            elif stamped:
                 failures["import"] += 1
+            # Pre-r3: blank (or non-SHA) --version is expected. Stamp
+            # comes from the installed _build module below.
         else:
             failures["link"] += 1
 
