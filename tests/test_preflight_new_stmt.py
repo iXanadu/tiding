@@ -550,7 +550,7 @@ async def test_extension_needed_on_template0(db_test_target, stmt):
 
 def _spy_connection_queries(monkeypatch) -> list[str]:
     captured: list[str] = []
-    for name in ("execute", "executemany", "fetch", "fetchrow", "fetchval"):
+    for name in ("execute", "executemany", "fetch", "fetchrow", "fetchval", "prepare"):
         original = getattr(asyncpg.Connection, name)
 
         async def spy(self, query, *args, _orig=original, **kwargs):
@@ -616,6 +616,87 @@ def test_unlisted_create_table_via_fetch_fails_inventory_guard():
     captured = ["CREATE TABLE IF NOT EXISTS pns_unlisted_guard (id integer)"]
     with pytest.raises(AssertionError, match="not in inventory"):
         _assert_captured_ddl_in_inventory(captured)
+
+
+def test_leading_comment_create_table_fails_inventory_guard():
+    captured = [
+        "-- migration\nCREATE TABLE IF NOT EXISTS pns_unlisted_comment (id integer)",
+    ]
+    with pytest.raises(AssertionError, match="not in inventory"):
+        _assert_captured_ddl_in_inventory(captured)
+
+
+def test_leading_block_comment_create_table_fails_inventory_guard():
+    captured = [
+        "/* migration */ CREATE TABLE IF NOT EXISTS pns_unlisted_block (id integer)",
+    ]
+    with pytest.raises(AssertionError, match="not in inventory"):
+        _assert_captured_ddl_in_inventory(captured)
+
+
+async def _init_pool_captured(db_test_target, monkeypatch, name) -> list[str]:
+    captured = _spy_connection_queries(monkeypatch)
+
+    async def noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr("server.services.inbox_notify.start_listener", noop)
+    monkeypatch.setattr("server.services.inbox_notify.stop_listener", noop)
+    for field in ("host", "port", "user", "password"):
+        monkeypatch.setattr(settings, f"db_{field}", db_test_target[field])
+    monkeypatch.setattr(settings, "db_name", name)
+    saved = db_mod.pool
+    saved_writer = db_mod.request_log_writer_pool
+    db_mod.pool = None
+    db_mod.request_log_writer_pool = None
+    try:
+        await init_pool()
+    finally:
+        await close_pool()
+        db_mod.pool = saved
+        db_mod.request_log_writer_pool = saved_writer
+    return captured
+
+
+async def test_commented_ddl_via_fetch_in_reconcile_fails_inventory_guard(
+    db_test_target, monkeypatch,
+):
+    original = db_mod.reconcile_role_mail_heads
+    injected = (
+        "-- migration\nCREATE TABLE IF NOT EXISTS pns_unlisted_comment (id integer)"
+    )
+
+    async def fetch_commented_ddl(conn):
+        await conn.fetch(injected)
+        return await original(conn)
+
+    monkeypatch.setattr(db_mod, "reconcile_role_mail_heads", fetch_commented_ddl)
+    async with scratch_database(
+        db_test_target, prefix="engram_test_pns_cmt",
+    ) as (name, _conn):
+        captured = await _init_pool_captured(db_test_target, monkeypatch, name)
+        with pytest.raises(AssertionError, match="not in inventory"):
+            _assert_captured_ddl_in_inventory(captured)
+
+
+async def test_prepare_then_fetch_unlisted_ddl_fails_inventory_guard(
+    db_test_target, monkeypatch,
+):
+    original = db_mod.reconcile_role_mail_heads
+    injected = "CREATE TABLE IF NOT EXISTS pns_unlisted_prepare (id integer)"
+
+    async def prepare_then_fetch(conn):
+        prepared = await conn.prepare(injected)
+        await prepared.fetch()
+        return await original(conn)
+
+    monkeypatch.setattr(db_mod, "reconcile_role_mail_heads", prepare_then_fetch)
+    async with scratch_database(
+        db_test_target, prefix="engram_test_pns_prep",
+    ) as (name, _conn):
+        captured = await _init_pool_captured(db_test_target, monkeypatch, name)
+        with pytest.raises(AssertionError, match="not in inventory"):
+            _assert_captured_ddl_in_inventory(captured)
 
 
 def test_guard_fails_on_extra_extension_and_same_kind_dml(monkeypatch):

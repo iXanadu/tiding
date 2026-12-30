@@ -1237,7 +1237,17 @@ _DDL_HEADS = frozenset({
 
 
 def _is_ddl(stmt: str) -> bool:
-    parts = stmt.lstrip().split(None, 1)
+    text = _strip_sql_line_comments(stmt)
+    while True:
+        text = text.lstrip()
+        if text.startswith("/*"):
+            end = text.find("*/", 2)
+            if end < 0:
+                return False
+            text = text[end + 2:]
+            continue
+        break
+    parts = text.split(None, 1)
     return bool(parts) and parts[0].upper() in _DDL_HEADS
 
 
