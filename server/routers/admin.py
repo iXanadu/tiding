@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from server.config import settings
 from server.dependencies import admin_or_open, require_admin
 from server.routers.principals import require_owner_for_protected_name
+from server.services.smoke_gate import deny_smoke_mutation
 from server.services.audit_service import audit
 from server.models import (
     BulkDeleteRequest,
@@ -56,7 +57,10 @@ from server.write_validation import TokenCheckedRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin", tags=["admin"], route_class=TokenCheckedRoute)
+router = APIRouter(
+    prefix="/admin", tags=["admin"], route_class=TokenCheckedRoute,
+    dependencies=[Depends(deny_smoke_mutation)],
+)
 
 
 @router.get("/inbox-authz/report")

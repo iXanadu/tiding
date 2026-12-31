@@ -445,6 +445,7 @@ async def test_standby_pool_executes_only_reads_across_startup_and_all_routes(
         ("sequence-usage", "UPDATE or USAGE on a public sequence"),
         ("volatile-function", "EXECUTE on a non-extension volatile public function"),
         ("old-schema", "schema mismatch in public.principals"),
+        ("no-smoke-expiry", "schema mismatch in public.principals"),
         ("wrong-type", "schema mismatch in public.request_log"),
         ("missing-index", "missing required indexes"),
         ("missing-key-index", "missing required indexes"),
@@ -499,6 +500,7 @@ async def test_standby_refuses_unsafe_startup(
             REVOKE CREATE ON SCHEMA public FROM CURRENT_USER
         """,
         "old-schema": "ALTER TABLE principals DROP COLUMN updated_at",
+        "no-smoke-expiry": "ALTER TABLE principals DROP COLUMN smoke_expires_at",
         "wrong-type": "ALTER TABLE request_log ALTER COLUMN duration_ms TYPE text",
         "missing-index": "DROP INDEX idx_principals_token_lookup",
         "missing-key-index": "DROP INDEX idx_principal_keys_lookup",

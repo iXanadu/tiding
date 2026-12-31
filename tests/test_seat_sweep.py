@@ -74,6 +74,7 @@ async def test_seat_sweep_runs_hourly_and_recovers(monkeypatch, caplog):
             finished.set()
             await asyncio.Event().wait()
 
+    monkeypatch.setattr(main, "smoke_expiry_sweep_loop", AsyncMock())
     monkeypatch.setattr(cleanup_task, "asyncio", SimpleNamespace(sleep=sleep))
     with caplog.at_level(logging.INFO, logger=cleanup_task.__name__):
         async with main.lifespan(main.app):

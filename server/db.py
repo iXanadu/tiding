@@ -555,6 +555,9 @@ CREATE TABLE IF NOT EXISTS principals (
 -- the migration adds it.
 
 ALTER TABLE principals ADD COLUMN IF NOT EXISTS assign_roles BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS provision_smoke BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS smoke_created_by UUID;
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS smoke_expires_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS principal_keys (
     issuer          JSONB NOT NULL DEFAULT '{"is_admin": true}',
@@ -1269,6 +1272,65 @@ def _added_columns(stmt: str) -> list[str]:
     return [m.group(1).lower() for m in _ADD_COLUMN.finditer(stmt)]
 
 
+def _norm_catalog_type(value: str) -> str:
+    text = _WS.sub(" ", (value or "").strip().lower())
+    text = text.replace("timestamp with time zone", "timestamptz")
+    if text == "bool":
+        return "boolean"
+    return text
+
+
+def _norm_catalog_default(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    text = re.sub(r"::[A-Za-z_][A-Za-z0-9_\[\]\s]*$", "", text).strip()
+    if text.lower() in {"true", "false"}:
+        return text.lower()
+    return text
+
+
+SMOKE_COLUMN_SPECS = {
+    "provision_smoke": ("boolean", True, "false"),
+    "smoke_created_by": ("uuid", False, None),
+    "smoke_expires_at": ("timestamptz", False, None),
+}
+
+
+async def _principal_column_catalog(conn, column: str):
+    return await conn.fetchrow(
+        """
+        SELECT replace(format_type(a.atttypid, a.atttypmod),
+                       'timestamp with time zone', 'timestamptz') AS data_type,
+               a.attnotnull,
+               a.atthasdef AND a.attgenerated = '' AS has_default,
+               pg_get_expr(ad.adbin, ad.adrelid) AS column_default
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+        WHERE n.nspname = 'public' AND c.relname = 'principals' AND a.attname = $1
+          AND a.attnum > 0 AND NOT a.attisdropped
+        """,
+        column,
+    )
+
+
+async def smoke_columns_match(conn) -> bool:
+    for column, (col_type, not_null, default) in SMOKE_COLUMN_SPECS.items():
+        att = await _principal_column_catalog(conn, column)
+        if att is None:
+            return False
+        if _norm_catalog_type(att["data_type"]) != col_type:
+            return False
+        if bool(att["attnotnull"]) != not_null:
+            return False
+        live_default = _norm_catalog_default(att["column_default"]) if att["has_default"] else None
+        if live_default != default:
+            return False
+    return True
+
+
 def _is_dml(stmt: str) -> bool:
     head = stmt.lstrip().split(None, 1)[0].upper()
     return head in {"INSERT", "UPDATE", "DELETE", "SELECT"}
@@ -1964,21 +2026,36 @@ async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
     m = _ALTER_TABLE.match(stmt)
     if m and _added_columns(stmt):
         table = m.group(1).lower()
-        for col in _added_columns(stmt):
-            exists = await conn.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM pg_attribute a
-                    JOIN pg_class c ON c.oid = a.attrelid
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
-                      AND a.attnum > 0 AND NOT a.attisdropped
+        cols = _added_columns(stmt)
+        for col in cols:
+            spec = SMOKE_COLUMN_SPECS.get(col) if table == "principals" else None
+            if spec is None:
+                exists = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
+                          AND a.attnum > 0 AND NOT a.attisdropped
+                    )
+                    """,
+                    table,
+                    col,
                 )
-                """,
-                table,
-                col,
-            )
-            if not exists:
+                if not exists:
+                    return False
+                continue
+            att = await _principal_column_catalog(conn, col)
+            if att is None:
+                return False
+            col_type, not_null, default = spec
+            if _norm_catalog_type(att["data_type"]) != col_type:
+                return False
+            if bool(att["attnotnull"]) != not_null:
+                return False
+            live_default = _norm_catalog_default(att["column_default"]) if att["has_default"] else None
+            if live_default != default:
                 return False
         return True
     return False

@@ -13,9 +13,10 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from server.config import settings
+from server.services.smoke_gate import deny_smoke_mutation
 from server.services.inbox_authz import decision, session_report
 from server.services import project_alias, role_mail, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal
@@ -157,7 +158,11 @@ class SessionRoute(TokenCheckedRoute):
         return handle_session_request
 
 
-router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
+router = APIRouter(
+    prefix="/session", tags=["session"], route_class=SessionRoute,
+    dependencies=[Depends(deny_smoke_mutation)],
+)
+read_router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
 
 
 @router.get("/role-capabilities")
@@ -410,7 +415,7 @@ async def list_projects(request: Request):
     )
 
 
-@router.post("/seats", response_model=SeatListResponse)
+@read_router.post("/seats", response_model=SeatListResponse)
 async def list_seats(req: SeatListRequest, request: Request):
     """Who holds which address. The registry's read side.
 

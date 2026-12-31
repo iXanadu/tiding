@@ -185,11 +185,14 @@ def canonical_address(addr: str | None) -> str | None:
     return a
 
 
-async def expand_listen_set(listen_set: list[str]) -> list[str]:
+async def expand_listen_set(listen_set: list[str], principal=None) -> list[str]:
     """Extra addresses to ADD to a reader's listen set (never a
     replacement): every other name in the family of each listened project
     name, keeping any ``@host`` qualifier, plus every role (ROLE-1) that a
     listened address currently holds."""
+    from server.services.smoke_gate import blocks_alias_expansion
+    if blocks_alias_expansion(principal):
+        return []
     from server.services import address_roles
     await refresh()
     await address_roles.refresh()

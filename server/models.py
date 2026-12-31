@@ -628,6 +628,25 @@ def _normalize_principal_name(value):
     return name
 
 
+_SMOKE_MARKER_FIELDS = frozenset({"provision_smoke", "smoke_created_by", "smoke_expires_at"})
+_SMOKE_NAME_RE = re.compile(r"release-smoke-[0-9a-f]{32}")
+
+
+def _reject_smoke_marker_fields(value, extra=()):
+    if isinstance(value, dict):
+        blocked = _SMOKE_MARKER_FIELDS | set(extra)
+        for field in blocked:
+            if field in value:
+                raise ValueError(f"{field} cannot be set on this request.")
+    return value
+
+
+def _strict_bool(value):
+    if value is True or value is False:
+        return value
+    raise ValueError("must be a boolean")
+
+
 class PrincipalCreate(BaseModel):
     name: str
     type: str
@@ -639,12 +658,54 @@ class PrincipalCreate(BaseModel):
 
     _normalize_name = field_validator("name", mode="before")(_normalize_principal_name)
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_smoke_markers(cls, value):
+        return _reject_smoke_marker_fields(value)
+
     @field_validator("type", mode="before")
     @classmethod
     def validate_type(cls, v):
         if v not in ("human", "agent"):
             raise ValueError("type must be 'human' or 'agent'")
         return v
+
+
+class SmokePrincipalCreate(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+
+    name: str
+    type: Literal["agent"]
+    read_namespaces: list[str] = Field(default_factory=list)
+    write_namespaces: list[str] = Field(default_factory=list)
+    is_admin: Literal[False] = False
+    is_key_admin: Literal[False] = False
+    assign_roles: Literal[False] = False
+
+    @field_validator("is_admin", "is_key_admin", "assign_roles", mode="before")
+    @classmethod
+    def flags_are_false(cls, value):
+        if value is not False:
+            raise ValueError("must be false")
+        return value
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def raw_smoke_name(cls, value):
+        if not isinstance(value, str) or not _SMOKE_NAME_RE.fullmatch(value):
+            raise ValueError("name must match release-smoke-[32 lowercase hex digits]")
+        return value
+
+    @model_validator(mode="after")
+    def primary_namespace_only(self):
+        primary = settings.primary_namespace
+        if not isinstance(primary, str) or not primary or primary == "*":
+            raise ValueError("primary namespace is not a concrete namespace")
+        for field in ("read_namespaces", "write_namespaces"):
+            value = getattr(self, field)
+            if value not in ([], [primary]):
+                raise ValueError("namespaces must be empty or the primary namespace only")
+        return self
 
 
 class PrincipalUpdate(BaseModel):
@@ -655,6 +716,7 @@ class PrincipalUpdate(BaseModel):
     read_namespaces: list[str] | None = None
     write_namespaces: list[str] | None = None
     active: bool | None = None
+    provision_smoke: bool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -664,7 +726,19 @@ class PrincipalUpdate(BaseModel):
                 raise ValueError("Use the token rotation endpoint.")
             if "name" in value:
                 raise ValueError("Principal names cannot be changed.")
+            for field in ("smoke_created_by", "smoke_expires_at"):
+                if field in value:
+                    raise ValueError(f"{field} cannot be set on this request.")
+            if "provision_smoke" in value and value["provision_smoke"] is None:
+                raise ValueError("provision_smoke must be a boolean")
         return value
+
+    @field_validator("provision_smoke", mode="before")
+    @classmethod
+    def strict_provision_smoke(cls, value):
+        if value is None:
+            return value
+        return _strict_bool(value)
 
 
 class PrincipalPersonUpdate(BaseModel):
@@ -679,6 +753,7 @@ class PrincipalResponse(BaseModel):
     type: str
     is_admin: bool
     is_key_admin: bool
+    provision_smoke: bool = False
     has_token: bool
     has_password: bool
     read_namespaces: list[str]
@@ -688,6 +763,8 @@ class PrincipalResponse(BaseModel):
     # AUDIT-2: when this principal was last mutated (token rotation, namespace
     # change, deactivation). Nullable only for rows predating the column.
     updated_at: datetime | None = None
+    smoke_expires_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    smoke_created_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WhoamiResponse(PrincipalResponse):
@@ -703,6 +780,15 @@ class WhoamiResponse(PrincipalResponse):
     bound_project: str | None = None
     bound_seat: str | None = None
     bound_session_key: str | None = None
+
+
+WHOAMI_FIELDS = (
+    "assign_roles", "person", "id", "name", "type", "is_admin", "is_key_admin",
+    "provision_smoke", "has_token", "has_password", "read_namespaces",
+    "write_namespaces", "active", "created_at", "updated_at",
+    "key_name", "key_kind", "parent_key_name", "bound_project", "bound_seat",
+    "bound_session_key",
+)
 
 
 class PrincipalListResponse(BaseModel):

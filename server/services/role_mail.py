@@ -13,6 +13,7 @@ from server.services import project_alias, session_credentials
 from server.services.audit_service import write_audit
 from server.services.principal_service import PrincipalCredential, credential_active_on
 from server.services.project_partition import EFFECTIVE_PERSON_SQL
+from server.services.smoke_gate import refuse_mutation
 
 ROLES = frozenset({"senior_staff", "product", "pm", "worker"})
 
@@ -39,6 +40,7 @@ async def holder_for_grant(actor, credential, role, holder_key_name, nonce, runt
         holder = await conn.fetchrow(
             """
             SELECT p.id, p.name, p.active, p.is_admin, p.write_namespaces,
+                   p.smoke_created_by, p.smoke_expires_at,
                    k.id AS child_id, k.token_hash, k.kind AS key_kind,
                    parent.name AS parent_key_name, k.bound_session_key, k.bound_project,
                    k.bound_seat, k.bound_nonce, k.id AS key_id, k.parent_key_id
@@ -50,6 +52,9 @@ async def holder_for_grant(actor, credential, role, holder_key_name, nonce, runt
         )
     if not holder or not settings.session_keys_enabled_for(dict(holder)):
         raise session_credentials.refusal("role_holder_invalid")
+    from server.services.principal_service import is_smoke_marked
+    if is_smoke_marked(holder):
+        raise session_credentials.refusal("smoke_session_restricted")
     principal = dict(holder)
     principal["id"] = str(holder["id"])
     holder_credential = PrincipalCredential(holder["child_id"], principal.pop("token_hash"), "session")
@@ -103,6 +108,8 @@ async def verify_grant(conn, grant, holder, key, namespace, project, slot, nonce
 
 
 async def record_grant(conn, grant, person, holder, key, namespace, project, seat, nonce):
+    refuse_mutation(grant.actor)
+    refuse_mutation(holder)
     occupancy = uuid4()
     inserted = await conn.fetchval(
         """

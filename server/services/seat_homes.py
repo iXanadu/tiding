@@ -353,7 +353,9 @@ async def report() -> dict:
 async def change_home(seat: str, project: str | None, actor: dict) -> None:
     from server.services.audit_service import write_audit
     from server.services.inbox_authz import lock_names, principal_addresses
+    from server.services.smoke_gate import refuse_mutation
 
+    refuse_mutation(actor)
     if settings.inbox_authz_mode == "off":
         raise HTTPException(409, detail={"code": "seat_homes_disabled"})
     pool = await get_pool()

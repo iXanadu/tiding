@@ -1,5 +1,6 @@
 """Principal CRUD and delegated key management."""
 
+import json
 import logging
 from typing import Annotated
 
@@ -24,8 +25,10 @@ from server.models import (
     PrincipalPersonUpdate,
     PrincipalResponse,
     PrincipalUpdate,
+    SmokePrincipalCreate,
     TokenResponse,
 )
+from server.services.smoke_gate import deny_smoke_mutation
 from server.services import principal_service as ps
 from server.services import principal_rename
 from server.services.audit_service import audit
@@ -47,17 +50,79 @@ class PrincipalRoute(TokenCheckedRoute):
                         {"msg": error["msg"], "type": error["type"]} for error in exc.errors()
                     ],
                 ) from None
-            except (ps.KeyConflictError, ps.TokenConflictError) as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except (ps.KeyConflictError, ps.TokenConflictError, ps.SmokeConflictError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc) or "Principal already exists.") from None
             except ps.KeyTargetForbidden:
                 raise HTTPException(status_code=403, detail="Admin access required.") from None
+            except ps.OwnerRequired:
+                raise HTTPException(status_code=403, detail=OWNER_REQUIRED) from None
+            except ps.SmokeFrozenError:
+                raise HTTPException(status_code=403, detail="Smoke principals cannot be mutated.") from None
             except ps.KeyNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
 
         return handle_principal_request
 
 
-router = APIRouter(prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute)
+def _unique_json_object(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"Duplicate JSON field: {key}")
+        seen[key] = value
+    return seen
+
+
+def _smoke_holder_or_raise(request: Request) -> dict:
+    if not settings.require_auth:
+        raise HTTPException(status_code=403, detail="Smoke provisioning requires enforced authentication.")
+    principal = get_current_principal(request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if (
+        getattr(request.state, "auth_source", None) != "principal"
+        or principal.get("key_kind") != "machine"
+        or getattr(request.state, "principal_credential", None) is None
+        or request.state.principal_credential.kind != "machine"
+    ):
+        raise HTTPException(status_code=403, detail="Smoke provisioning requires a machine credential.")
+    if not principal.get("provision_smoke"):
+        raise HTTPException(status_code=403, detail="Smoke provisioning is not granted.")
+    return principal
+
+
+class SmokeRoute(PrincipalRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_smoke_request(request):
+            _smoke_holder_or_raise(request)
+            if request.query_params:
+                raise HTTPException(status_code=422, detail="Query parameters are not allowed.")
+            raw = await request.body()
+            if request.method == "DELETE" and raw:
+                raise HTTPException(status_code=422, detail="Request body is not allowed.")
+            if request.method == "POST":
+                try:
+                    payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+                except json.JSONDecodeError:
+                    raise HTTPException(status_code=422, detail="Malformed JSON.") from None
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from None
+                if not isinstance(payload, dict):
+                    raise HTTPException(status_code=422, detail="JSON object required.")
+            return await handle(request)
+
+        return handle_smoke_request
+
+
+router = APIRouter(
+    prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute,
+    dependencies=[Depends(deny_smoke_mutation)],
+)
+smoke_router = APIRouter(
+    prefix="/admin/principals/smoke", tags=["principals"], route_class=SmokeRoute,
+)
 KeyPath = Annotated[str, Path(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
 OWNER_REQUIRED = "This operation requires the configured owner."
 
@@ -106,6 +171,42 @@ async def _key_target(name):
     if principal is None:
         raise HTTPException(status_code=404, detail="Principal not found.")
     return principal
+
+
+async def require_smoke_holder(request: Request) -> dict:
+    return _smoke_holder_or_raise(request)
+
+
+@smoke_router.post("", response_model=PrincipalCreateResponse, status_code=201)
+async def create_smoke_principal(
+    req: SmokePrincipalCreate,
+    request: Request,
+    response: Response,
+    caller=Depends(require_smoke_holder),
+):
+    principal, raw_token = await ps.create_smoke_principal(
+        req, caller, request.state.principal_credential,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return PrincipalCreateResponse(
+        status="ok",
+        principal=PrincipalResponse(**principal),
+        raw_token=raw_token,
+    )
+
+
+@smoke_router.delete("/{name}")
+async def retire_smoke_principal(
+    name: str,
+    request: Request,
+    caller=Depends(require_smoke_holder),
+):
+    if not ps.SMOKE_NAME_RE.fullmatch(name):
+        raise HTTPException(status_code=422, detail="Invalid smoke principal name.")
+    result = await ps.retire_smoke_principal(name, caller, request.state.principal_credential)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Principal not found.")
+    return {"status": "ok", "name": name, "active": False}
 
 
 @router.post("", response_model=PrincipalCreateResponse)
@@ -181,6 +282,7 @@ async def update_principal(
         read_namespaces=req.read_namespaces,
         write_namespaces=req.write_namespaces,
         active=req.active,
+        provision_smoke=req.provision_smoke,
         actor=_caller,
     )
     if not updated:
@@ -198,6 +300,7 @@ async def update_principal(
                     ("password", req.password),
                     ("read_namespaces", req.read_namespaces),
                     ("write_namespaces", req.write_namespaces), ("active", req.active),
+                    ("provision_smoke", req.provision_smoke),
                 ) if v is not None
             ),
         },

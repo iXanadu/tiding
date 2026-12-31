@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 
+from server.services.smoke_gate import blocks_alias_expansion, refuse_mutation
 from server.services.project_partition import (
     LIVE_PROJECT_ROW,
     ProjectPartition,
@@ -1963,7 +1964,7 @@ async def prepare_delivery_addresses(
 ) -> list[str]:
     """Normalize, expand, then lower/strip/dict.fromkeys before UNNEST."""
     addresses = normalize_delivery_addresses(listen_set)
-    if expand_addresses:
+    if expand_addresses and not blocks_alias_expansion():
         addresses += admin_listen_expansion(addresses)
         addresses += await expand_listen_set(addresses)
     return list(dict.fromkeys(
@@ -2065,10 +2066,10 @@ async def inbox_list_page(
     # new form is deliverable to every already-running admin session without
     # waiting on a bridge sweep (a bridge change lands only at the next
     # session start, and admin sessions on quiet boxes live for weeks).
-    if expand_addresses:
+    if expand_addresses and not blocks_alias_expansion():
         listen_set += admin_listen_expansion(listen_set)
-    # PROJECT-RENAME-1: a renamed project's old and new names are one
-    # mailbox — same read-time reasoning as the admin expansion above.
+        # PROJECT-RENAME-1: a renamed project's old and new names are one
+        # mailbox — same read-time reasoning as the admin expansion above.
         listen_set += await expand_listen_set(listen_set)
     # A row outside its address's newest N cannot be in the global newest N.
     # Each address must contribute only once, even when both routes match.
@@ -2820,6 +2821,7 @@ async def presence_farewell(identity: str, project: str,
     code that reads absence as a signal has rebuilt the 600-second window under
     a better name.
     """
+    refuse_mutation(authz.principal if authz else None)
     identity = identity.lower()
     project = project.lower()
     reported = (session_nonce or "").strip() or None

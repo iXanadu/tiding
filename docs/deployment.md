@@ -272,26 +272,65 @@ After deploying, run the smoke check from the release checkout with Engram's
 Python environment. Save stdout with the release record and compare its
 `sha` to the deployed commit.
 
-```bash
-python scripts/release_smoke.py https://engram.example.com \
-  --namespace fleet --credentials ~/.config/engram/release-smoke.json
+Reserve the entire `release-smoke-` prefix for disposable principals and
+release smoke checks. Keep real principals, seats, projects, roles, and aliases
+out of it. **Never bind a `release-smoke-*` address through `/admin/signal`.**
+
+### Provisioned credentials
+
+Enable provisioning after every serving instance has the guarded schema
+migration and enforces smoke credential expiry. With enforced authentication
+enabled, the configured owner uses their admin machine credential to set
+`{"provision_smoke": true}` on the designated operator principal via
+`PATCH /admin/principals/<operator>`. Review that principal's machine keys
+before granting the flag.
+
+For each run, choose two distinct names of the form
+`release-smoke-<32 lowercase hex digits>`. Record both names before issuing
+requests. Use the flagged operator's machine credential to send two
+`POST /admin/principals/smoke` requests. The writer body is:
+
+```json
+{
+  "name": "release-smoke-<writer hex>",
+  "type": "agent",
+  "read_namespaces": ["fleet"],
+  "write_namespaces": ["fleet"]
+}
 ```
 
-Substitute the configured primary namespace if it differs from `fleet`.
-For each run, have an administrator create two fresh, active agent principals
-with distinct names of the form `release-smoke-<32 lowercase hex digits>`.
-Create them with `POST /admin/principals`, which issues a default machine
-bearer token for each agent. Set `read_namespaces` to the primary namespace
-for both. Set `write_namespaces` to the primary namespace for the writer
-and an empty list for the sender. Leave admin, key admin, and role assignment
-privileges off. Retire the principals after the run.
+For the sender, use its own name and set `write_namespaces` to `[]`.
+Substitute the configured primary namespace for `fleet` in both requests and
+on the command line. Each 201 response contains the one-time `raw_token`.
+Copy the two tokens to the credentials file below. Each token expires two
+hours after its principal was created.
 
-Reserve the entire `release-smoke-` prefix for the smoke check. Keep real principals,
-seats, projects, roles, and aliases out of it. **Never bind a
-`release-smoke-*` address through `/admin/signal`.** Signal bindings are
-admin-only to inspect. The check verifies the address information exposed by
-the non-admin API before each send. It stops if it sees another run's smoke
-addresses or a collision involving its own project, seat, or credential addresses.
+```bash
+python scripts/release_smoke.py https://engram.example.com \
+  --namespace fleet --credentials ~/.config/engram/release-smoke.json --provisioned
+```
+
+P3 verifies storage and search. P5 sends a message from the sender to the
+writer and verifies it through the writer's inbox. The script checks health,
+cleans up the memory and message thread, and emits `NOT RUN (phase B)` for
+P4, P1, and P8. If the checks and cleanup pass, the process exits 3 and
+the final JSON line reports `{"exit_code": 3, "result": "PARTIAL"}`. The
+release record uses the server SHA in this line.
+
+```text
+release smoke PARTIAL at <sha>: P3 PASS, P5 PASS, P1/P4/P8 NOT RUN (phase B, decision/smoke-provision-scope-r3-split-2026-12-30)
+```
+
+After the command, use the flagged machine credential to send
+`DELETE /admin/principals/smoke/<name>` for each principal. Do this even if
+setup or the run failed. If a create response was lost, try retiring the
+recorded name as well. A 200 confirms retirement, and a 404 means there is
+no active marked principal under that exact name. Investigate other
+responses before closing the release check. Remove the local credentials
+file after cleanup. Retire outstanding marked principals before rolling
+back to a version without smoke expiry enforcement.
+
+### Credential file
 
 Provide the tokens in a regular file outside the checkout with permissions
 `0600`, using the JSON
@@ -301,12 +340,27 @@ shape below. Substitute the issued tokens for the two placeholders.
 {"writer_token": "<writer machine bearer token>", "sender_token": "<sender machine bearer token>"}
 ```
 
-The check prints one JSON line per path with PASS or FAIL, UTC time, the server's
+### Ordinary credentials
+
+For the seat checks, have an administrator create two disposable agents with
+`POST /admin/principals`, using the same names and namespace grants described
+above. Leave admin, key admin, and role assignment privileges off. Run the
+same command without `--provisioned`, then retire both principals through
+`DELETE /admin/principals/<name>`.
+
+The ordinary run verifies the address information exposed by the non-admin
+API before each send. It stops if it sees another run's smoke addresses or a
+collision involving its own project, seat, or credential addresses.
+
+The check prints one JSON line per path with its status, UTC time, the server's
 SHA, and latency in milliseconds. P3 stores and finds a memory, P4 claims a
 fresh seat, and P1 sends from the second principal to wake a held wait on that
-seat. A cleanup line records the forgotten memory, retired inbox threads, and
-released seat. Waking mail uses the inbox row itself. The final JSON line
-reports the process exit code. A failed path or cleanup returns a nonzero code.
+seat. P5 sends a message and reads it through the inbox. A cleanup line
+records the forgotten memory, retired inbox threads, and released seat.
+Waking mail uses the inbox row itself. The final JSON line reports the exit
+code and result. Exit 0 (`PASS`) requires every owner path, including P8,
+to run and pass. Exit 3 (`PARTIAL`) means the checks and cleanup passed with
+paths skipped. Any check or cleanup failure exits 1 (`FAIL`).
 
 To include P8, add `--across-restart`. Wait for `Restart the service now.`
 on stderr, then restart the service gracefully at the same SHA. The check has

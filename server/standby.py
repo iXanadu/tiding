@@ -43,9 +43,10 @@ SCHEMA_COLUMNS = {
                 "embedding:vector(768) search_text created_at:timestamptz written_at:timestamptz "
                 "last_used_at:timestamptz expires_at:timestamptz metadata:jsonb owner custodian "
                 "delivery_xid:xid8",
-    "principals": "id:uuid name type is_admin:boolean is_key_admin:boolean assign_roles:boolean token_hash token_lookup password_hash "
+    "principals": "id:uuid name type is_admin:boolean is_key_admin:boolean assign_roles:boolean provision_smoke:boolean "
+                  "token_hash token_lookup password_hash "
                   "read_namespaces:text[] write_namespaces:text[] active:boolean "
-                  "created_at:timestamptz updated_at:timestamptz",
+                  "created_at:timestamptz updated_at:timestamptz smoke_created_by:uuid smoke_expires_at:timestamptz",
     "principal_keys": "issuer:jsonb id:uuid principal_id:uuid name token_hash token_lookup "
                       "created_at:timestamptz last_used_at:timestamptz active:boolean kind "
                       "parent_key_id:uuid bound_project bound_session_key bound_seat bound_nonce "

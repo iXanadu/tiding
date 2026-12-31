@@ -6,9 +6,21 @@ from server.services import session_credentials, session_registry
 from server.services.admin_service import cleanup_expired
 from server.services.audit_service import audit
 from server.services.memory_service import inbox_autoresolve_stale
+from server.services.principal_service import sweep_expired_smoke_principals
 from server.services.request_log import prune_request_log
 
 logger = logging.getLogger(__name__)
+
+
+async def smoke_expiry_sweep_loop() -> None:
+    while True:
+        try:
+            retired = await sweep_expired_smoke_principals()
+            if retired:
+                logger.info("Smoke expiry sweep retired %d principals", retired)
+        except Exception:
+            logger.exception("Error during smoke expiry sweep")
+        await asyncio.sleep(60)
 
 
 async def seat_sweep_loop() -> None:

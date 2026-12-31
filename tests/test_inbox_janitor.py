@@ -28,7 +28,7 @@ def test_inbox_janitor_settings(monkeypatch):
 async def test_inbox_janitor_lifespan(monkeypatch, caplog, enabled):
     for name in (
         "init_pool", "init_client", "_bootstrap_admin", "close_client",
-        "close_pool", "seat_sweep_loop",
+        "close_pool", "seat_sweep_loop", "smoke_expiry_sweep_loop",
     ):
         monkeypatch.setattr(main, name, AsyncMock())
     monkeypatch.setattr(main, "install_signal_hook", lambda: None)

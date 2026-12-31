@@ -11,7 +11,7 @@ import logging
 from fastapi import APIRouter, Depends
 
 from server.dependencies import require_principal
-from server.models import NamespacesResponse, WhoamiResponse
+from server.models import WHOAMI_FIELDS, NamespacesResponse, WhoamiResponse
 from server.services.admin_service import list_namespaces
 from server.services.display_names import display_address
 from server.services.inbox_authz import expand_principal_listen_set
@@ -32,11 +32,15 @@ async def whoami(principal: dict = Depends(require_principal)):
             identity.pop("bound_seat", None)
     else:
         address = identity["name"].strip().lower()
-    listen_set = [address] + await expand_listen_set([address]) if address else []
+    from server.services.principal_service import is_smoke_marked
+    listen_set = [address] if address else []
+    if address and not is_smoke_marked(identity):
+        listen_set = [address] + await expand_listen_set([address])
     listen_set = expand_principal_listen_set(principal, listen_set)
     shown_name = display_address(identity["name"])
+    payload = {key: identity[key] for key in WHOAMI_FIELDS if key in identity}
     return WhoamiResponse(
-        **identity, inbox_address=display_address(address), listen_set=listen_set,
+        **payload, inbox_address=display_address(address), listen_set=listen_set,
         display_name=shown_name if shown_name != identity["name"] else None,
     )
 

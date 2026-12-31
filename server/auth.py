@@ -68,6 +68,19 @@ def invalid_token_detail() -> str:
     return "Invalid or inactive token." if settings.require_auth else "Invalid API token."
 
 
+def _skip_token_usage(request: Request) -> bool:
+    path = request.url.path.rstrip("/")
+    if request.method == "POST" and path == "/admin/principals/smoke":
+        return True
+    prefix = "/admin/principals/smoke/"
+    return (
+        request.method == "DELETE"
+        and path.startswith(prefix)
+        and path[len(prefix):] not in ("", "aliases")
+        and "/" not in path[len(prefix):]
+    )
+
+
 class PrincipalAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Always allow exempt paths without auth (/static: the dashboard's
@@ -118,7 +131,9 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return self._reject(request, "Authentication required. Provide a Bearer token.")
 
         # Try principal lookup
-        principal = await get_principal_by_token(token)
+        principal = await get_principal_by_token(
+            token, record_usage=not _skip_token_usage(request),
+        )
         if principal:
             return await self._accept_principal(request, call_next, principal)
 
@@ -141,7 +156,9 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Try principal lookup first
-        principal = await get_principal_by_token(token)
+        principal = await get_principal_by_token(
+            token, record_usage=not _skip_token_usage(request),
+        )
         if principal:
             return await self._accept_principal(request, call_next, principal)
 
@@ -166,7 +183,12 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
                    or self._fence_service_sender(request, principal))
         if refused is not None:
             return refused
-        return await call_next(request)
+        from server.services.smoke_gate import bind_request_principal, reset_request_principal
+        token = bind_request_principal(principal)
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_principal(token)
 
     def _refuse_admin_on_public(self, request: Request, principal: dict | None):
         """PUBLIC-SURFACE-2: an admin credential must not work from the open
