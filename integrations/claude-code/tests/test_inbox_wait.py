@@ -2600,7 +2600,7 @@ async def test_epipe_displacement_stops_watcher(respx_mock, monkeypatch, payload
         json={"watch_status": "renewed", **payload},
     )
 
-    assert await _run(_Args(include_existing=True, follow=True, claim=True)) == iw.EXIT_DISPLACED
+    assert await _run(_Args(include_existing=True, follow=True, claim=True)) == iw.EXIT_PARTIAL_CLAIM
     assert writes == [next(iter(payload.values()))[0]["id"]]
     assert [json.loads(call.request.content)["reader_attached"] for call in beats.calls] == [
         True, False,
