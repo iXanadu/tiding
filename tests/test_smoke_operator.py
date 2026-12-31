@@ -32,9 +32,11 @@ pytestmark = pytest.mark.asyncio
 async def operator_cli(harness, monkeypatch, tmp_path):
     from server.main import app
 
-    owner_token = tmp_path / "owner"
-    owner_token.touch(mode=0o600)
-    owner_token.write_text(harness.owner_token + "\n")
+    keys = tmp_path / "fixture.keys"
+    keys.touch(mode=0o600)
+    label = "release.owner"
+    keys.write_text(f"\n  # {label}=ignored\nreleaseXowner=wrong\n"
+                    f"{label}.backup=unused\n{label} = {harness.owner_token}\n")
     tmp_path.chmod(0o700)
     name = f"{harness.prefix}-operator"
     harness.names.append(name)
@@ -134,7 +136,7 @@ runpy.run_path(script, run_name="__main__")
             return process.returncode, stdout.decode(), stderr.decode()
 
         async def setup(self):
-            return await self.command("setup", "--owner-token-file", str(owner_token),
+            return await self.command("setup", "--owner-keys-file", str(keys), "--owner-entry", label,
                                       "--operator", name, "--out", str(self.credential))
 
         async def run(self):
@@ -143,7 +145,8 @@ runpy.run_path(script, run_name="__main__")
 
     cli = OperatorCLI()
     cli.name = name
-    cli.owner_token = owner_token
+    cli.keys = keys
+    cli.label = label
 
     async def application(scope, receive, send):
         await cli.dispatch(scope, receive, send)
@@ -155,12 +158,18 @@ runpy.run_path(script, run_name="__main__")
             yield cli
 
 
-@pytest.mark.parametrize("fault", ["unsafe-input", "unsafe-parent", "existing", "create", "write", "grant", "verify"])
+@pytest.mark.parametrize("fault", ["unsafe-input", "missing-entry", "duplicate-entry", "unsafe-parent", "existing",
+    "create", "write", "grant", "verify"])
 async def test_setup_rolls_back(operator_cli, db_pool, fault):
     cli = operator_cli
     cli.fault = fault
     if fault == "unsafe-input":
-        cli.owner_token.chmod(0o640)
+        cli.keys.chmod(0o640)
+    if fault == "missing-entry":
+        cli.keys.write_text(f"{cli.label}.backup=unused\n")
+    if fault == "duplicate-entry":
+        with cli.keys.open("a") as keys:
+            keys.write(f"{cli.label}=duplicate\n")
     if fault in ("unsafe-parent", "existing"):
         cli.credential.parent.mkdir(mode=0o755 if fault == "unsafe-parent" else 0o700)
     if fault == "existing":
@@ -169,6 +178,8 @@ async def test_setup_rolls_back(operator_cli, db_pool, fault):
 
     code, _, err = await cli.setup()
     assert code == 1 and "Setup failed:" in err
+    if fault in ("missing-entry", "duplicate-entry"):
+        assert fault.replace("-entry", "_owner_entry") in err
     if fault == "existing":
         assert cli.credential.read_text() == "existing file\n"
     else:
@@ -188,7 +199,8 @@ async def test_setup_accepts_existing_admin_machine_token(operator_cli, harness,
     harness.names.append(name)
     monkeypatch.setattr(settings, "owner_principal_name", name)
     cli.tokens.append(token)
-    cli.owner_token.write_text(token + "\n")
+    cli.keys.write_text(f"unrelated=unused\n{cli.label}={token}\n")
+    cli.keys.chmod(0o400)
     code, _, stderr = await cli.setup()
     assert code == 0 and not stderr
 

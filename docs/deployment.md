@@ -282,12 +282,12 @@ Enable provisioning after every serving instance has the guarded schema
 migration, enforces smoke credential expiry, and runs with
 `ENGRAM_REQUIRE_AUTH=true` and `ENGRAM_INBOX_AUTHZ_MODE=enforce`.
 
-The configured owner runs setup once using their admin machine credential.
+The configured owner runs setup once using the named entry for their admin machine credential.
 Use a private directory outside the checkout for the operator credential.
 
 ```bash
 python scripts/smoke_operator.py setup --url https://engram.example.com \
-  --owner-token-file ~/.config/engram/owner.token \
+  --owner-keys-file ~/.config/engram.keys --owner-entry owner \
   --operator release-operator --out ~/.config/engram/release-check/operator.token
 ```
 
@@ -320,8 +320,11 @@ enforcement.
 
 ### Credential file
 
-The owner and operator files each contain one machine bearer token. The
-command requires a caller-owned regular file with mode `0600`. The operator
+The owner keys file contains one `label=value` or `label = value` entry per
+line. Setup skips blank lines and comments beginning with `#` and requires
+exactly one matching label. The keys file must be a caller-owned regular
+file with mode `0600` or stricter. The operator file contains one machine
+bearer token and must be a caller-owned regular file with mode `0600`. The operator
 file is created exclusively in a caller-owned directory with mode `0700`.
 When transferring the operator file to a runner, preserve mode `0600` and set
 ownership to the runner's OS account. Supply credentials only by file path.

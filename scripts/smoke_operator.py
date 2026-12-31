@@ -2,6 +2,7 @@
 """Set up a release-check operator or run the provisioned release smoke check."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -30,15 +31,45 @@ def token_value(value):
     return value
 
 
-def read_token(path, *, dir_fd=None):
+@contextmanager
+def credential_source(path, *, dir_fd=None, owner_keys=False):
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
-    with os.fdopen(fd, encoding="ascii") as source:
+    with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
-        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
-                and info.st_uid == os.getuid(), "token_file_requires_owned_regular_mode_0600")
-        token = source.read(8192).strip()
-        require(re.fullmatch(r"[!-~]+", token), "invalid_machine_token")
-        return token
+        mode = stat.S_IMODE(info.st_mode)
+        private = mode & ~0o600 == 0 if owner_keys else mode == 0o600
+        require(stat.S_ISREG(info.st_mode) and private and info.st_uid == os.getuid(),
+                "keys_file_requires_owned_regular_mode_0600_or_stricter" if owner_keys
+                else "token_file_requires_owned_regular_mode_0600")
+        yield source
+
+
+def bearer_value(raw):
+    token = raw.strip().decode("ascii")
+    require(re.fullmatch(r"[!-~]+", token), "invalid_machine_token")
+    return token
+
+
+def read_owner_entry(path, label):
+    require(label and label == label.strip() and not any(c in label for c in "=\r\n")
+            and not label.startswith("#"), "invalid_owner_entry")
+    entry = label.encode()
+    token = None
+    with credential_source(path, owner_keys=True) as source:
+        for line in source:
+            if not line.strip() or line.lstrip().startswith(b"#"):
+                continue
+            name, separator, value = line.partition(b"=")
+            if separator and name.strip() == entry:
+                require(token is None, "duplicate_owner_entry")
+                token = bearer_value(value)
+    require(token is not None, "missing_owner_entry")
+    return token
+
+
+def read_token(path, *, dir_fd=None):
+    with credential_source(path, dir_fd=dir_fd) as source:
+        return bearer_value(source.read(8192))
 
 
 def open_private(path, *, dir_fd=None):
@@ -73,7 +104,7 @@ def setup_operator(args, url):
     require(re.fullmatch(r"[a-z0-9._-]+", name) and name not in (".", "..")
             and not name.startswith(PREFIX),
             "invalid_operator_name")
-    with client_for(url, read_token(args.owner_token_file)) as owner:
+    with client_for(url, read_owner_entry(args.owner_keys_file, args.owner_entry)) as owner:
         identity = owner.get("/whoami").raise_for_status().json()
         require(identity.get("is_admin") is True and identity.get("key_kind") == "machine",
                 "owner_requires_admin_machine_credential")
@@ -182,7 +213,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("setup", help="Create an operator as the configured owner")
     setup.add_argument("--url", required=True)
-    setup.add_argument("--owner-token-file", required=True, type=Path)
+    setup.add_argument("--owner-keys-file", required=True, type=Path)
+    setup.add_argument("--owner-entry", required=True)
     setup.add_argument("--operator", required=True)
     setup.add_argument("--out", required=True, type=Path)
     run = commands.add_parser("run", help="Provision a pair, check the release and retire the pair")
