@@ -1061,8 +1061,8 @@ def _resolve_lsof() -> str | None:
 
     for candidate in ("lsof", *_LSOF_SYSTEM_PATHS):
         path = shutil.which(candidate)
-        if path:
-            return os.path.abspath(path)
+        if path and os.path.isabs(path):
+            return path
     return None
 
 

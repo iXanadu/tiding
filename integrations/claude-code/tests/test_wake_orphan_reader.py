@@ -154,7 +154,23 @@ async def test_status_reports_missing_lsof(monkeypatch, tmp_path):
 
     assert iw.count_fifo_readers(str(tmp_path / "seat.fifo")) is None
     status = await srv.memory_status()
-    assert "reader check unavailable: lsof not found on PATH or in /usr/sbin or /usr/bin" in status
+    wake_line = next(line.strip() for line in status.splitlines() if "wake stream:" in line)
+    assert "reader check unavailable: lsof not found on PATH or in /usr/sbin or /usr/bin" in wake_line
+    assert not wake_line.startswith("wake stream: COVERED")
+
+
+@pytest.mark.parametrize("path", [".", ".:/usr/bin:/bin", ":/usr/bin"])
+def test_resolve_lsof_ignores_relative_path_hit(tmp_path, monkeypatch, path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", path)
+    fake_lsof = tmp_path / "lsof"
+    fake_lsof.write_text("#!/bin/sh\nexit 0\n")
+    try:
+        fake_lsof.chmod(0o700)
+        fallback = shutil.which("/usr/sbin/lsof") or shutil.which("/usr/bin/lsof")
+        assert iw._resolve_lsof() == fallback
+    finally:
+        fake_lsof.unlink()
 
 
 async def test_old_store_last_beat_on_fresh_watch_row(monkeypatch):
