@@ -48,6 +48,7 @@ import secrets
 from datetime import datetime, timezone
 
 from server.db import get_pool
+from server.services import watch_progress
 from server.services.memory_service import (
     INBOX_NAMESPACE,
     SEAT_EXEMPT_IDENTITIES,
@@ -88,7 +89,7 @@ MUTE_GRACE_SECONDS = 600
 MUTE_LOOKBACK_SECONDS = 6 * 3600
 
 
-async def _coalesce_shared_claim_key(conn, seat: str, key: str) -> str:
+async def _coalesce_shared_claim_key(conn, seat: str, key: str, *, reuse_progress=False) -> str:
     """Reuse a pre-normalization FQDN-suffixed watch key so a short-host
     claim does not INSERT a second row for the same box."""
     if seat not in SEAT_EXEMPT_IDENTITIES or "@" not in key:
@@ -98,13 +99,22 @@ async def _coalesce_shared_claim_key(conn, seat: str, key: str) -> str:
         return key
     rows = await conn.fetch(
         "SELECT key FROM memories WHERE namespace=$1 AND scope=$2 AND user_id=$3 "
-        "AND (key=$4 OR key LIKE $5)",
+        "AND (key=$4 OR key LIKE $5) ORDER BY key",
         WATCH_NAMESPACE, WATCH_SCOPE, WATCH_USER_ID,
         f"watch/{seat}@{short}",
         f"watch/{seat}@{short}.%",
     )
     if not rows:
-        return key
+        if not reuse_progress:
+            return key
+        return await conn.fetchval(
+            """
+            SELECT binding->>'key' FROM watch_progress
+            WHERE binding @> jsonb_build_object('namespace', $1::text, 'seat', $2::text, 'host', $3::text)
+            ORDER BY updated_at DESC, subscription LIMIT 1
+            """,
+            WATCH_NAMESPACE, seat, short,
+        ) or key
     keys = [r["key"] for r in rows]
     if key in keys:
         return key
@@ -168,6 +178,7 @@ async def watch_claim(
     listen_set: list[str],
     host: str | None = None,
     seat_nonce: str | None = None,
+    *, progress=None, progress_caller=None,
 ) -> dict:
     """Claim the watch for ``seat``. Returns a verdict dict, never raises
     for protocol outcomes.
@@ -221,9 +232,23 @@ async def watch_claim(
     result = None
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        key = await _coalesce_shared_claim_key(conn, seat, key)
+        key = await _coalesce_shared_claim_key(
+            conn, seat, key, reuse_progress=progress is not None)
         grant = {}
-        if seat not in SEAT_EXEMPT_IDENTITIES:
+        if progress is not None:
+            binding, current_grant = await watch_progress.claim_binding(
+                conn, progress, progress_caller, seat, key, normalized, seat_nonce,
+            )
+            if binding is None:
+                return {
+                    "verdict": "unseated-refused",
+                    "code": "watch_claim_unseated",
+                    "reason": "Take or be granted a seat before claiming its watch.",
+                }
+            if current_grant is not None:
+                grant["seat_granted_at"] = current_grant.isoformat()
+                occupant_claimant_id = binding["principal"]
+        elif seat not in SEAT_EXEMPT_IDENTITIES:
             # The bridge supplies the occupant's nonce, even when the
             # request has no session credential. Lock the occupancy until
             # the claim is decided so release/reseat cannot race the grant.
@@ -268,6 +293,13 @@ async def watch_claim(
                 result = {"verdict": "granted", "seat": seat, "key": key,
                           "expiry_seconds": WATCH_EXPIRY_SECONDS, **grant}
             else:
+                if progress is not None:
+                    watch = await watch_progress.lock_watch(conn, key)
+                    resumed = await watch_progress.retry_grant(
+                        conn, watch, binding, current_grant, nonce, seat_nonce, progress.attempt,
+                    )
+                    if resumed is not None:
+                        return {"verdict": "granted", "seat": seat, "key": key, **grant, **resumed}
                 # Occupied. Steal iff expired OR delivery-dead — ONE CAS statement,
                 # so a concurrent steal and a stalled holder's late beat cannot both
                 # win (P1).
@@ -381,6 +413,11 @@ async def watch_claim(
                         "holder_last_beat": held.get("last_beat"),
                         "retry_after_seconds": round(retry_after, 1),
                     }
+        if progress is not None and result["verdict"] == "granted":
+            result.update(await watch_progress.open_grant(
+                conn, binding, current_grant, progress.attempt, progress.filters.include_existing,
+                result,
+            ))
     if staged:
         _stamp_granted(*staged)
     return result
@@ -428,6 +465,7 @@ async def watch_beat(seat: str, nonce: str,
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
               AND """ + watch_key_clause("$2", 7) + """
               AND metadata->>'nonce' = $5
+              AND metadata->>'epoch' IS NULL
               AND (NOT $8 OR (metadata->>'last_beat')::timestamptz
                              >= NOW() - make_interval(secs => $9))
             RETURNING COALESCE(memories.metadata->>'seat', $2) AS canonical_seat,
@@ -462,6 +500,7 @@ async def watch_release(seat: str, nonce: str) -> dict:
             WHERE namespace = $1 AND scope = $3 AND user_id = $4
               AND """ + watch_key_clause("$2", 6) + """
               AND metadata->>'nonce' = $5
+              AND metadata->>'epoch' IS NULL
             RETURNING COALESCE(memories.metadata->>'seat', $2) AS canonical_seat,
               (SELECT s.metadata->>'claimant_principal_id'
                FROM memories s

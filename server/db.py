@@ -367,6 +367,24 @@ SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
+CREATE TABLE IF NOT EXISTS watch_progress (
+    subscription text PRIMARY KEY,
+    binding jsonb NOT NULL,
+    current_grant timestamptz,
+    arm text NOT NULL,
+    mail_next text NOT NULL,
+    wake_next text NOT NULL,
+    mail_more boolean NOT NULL,
+    wake_more boolean NOT NULL,
+    bootstrap jsonb NOT NULL,
+    revision bigint NOT NULL,
+    epoch uuid NOT NULL,
+    attempt uuid NOT NULL,
+    offers jsonb NOT NULL,
+    last_commit jsonb,
+    updated_at timestamptz NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS memories (
     id              BIGSERIAL PRIMARY KEY,
     namespace       TEXT NOT NULL,

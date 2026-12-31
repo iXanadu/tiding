@@ -13,7 +13,7 @@ import sys
 import pytest
 
 import engram_mcp.server as server
-from engram_mcp.inbox_wait import _WatchClaimState, _open_fifo_for_write
+from engram_mcp.inbox_wait import EXIT_DISPLACED, _WatchClaimState, _open_fifo_for_write
 
 
 def test_supervisor_references_resolve():
@@ -91,7 +91,7 @@ async def test_claim_state_retries_on_held_and_stops_on_partial():
 
 @pytest.mark.asyncio
 async def test_unseated_claim_exits_quietly_on_first_response(capsys):
-    from engram_mcp.inbox_wait import EXIT_PARTIAL_CLAIM
+    from engram_mcp.inbox_wait import EXIT_UNSEATED
     from engram_mcp.server import next_watcher_respawn
 
     class UnseatedClient:
@@ -105,28 +105,22 @@ async def test_unseated_claim_exits_quietly_on_first_response(capsys):
     client = UnseatedClient()
     state = _WatchClaimState("proj-claude-2")
     code = await state.acquire(client, "/tmp", ["proj-claude-2"])
-    assert code == EXIT_PARTIAL_CLAIM
+    assert code == EXIT_UNSEATED
     assert client.calls == 1
-    assert not state.held and not state.unheld_mode
+    assert not state.held
     assert capsys.readouterr().err == ""
     assert next_watcher_respawn(code, 0)[0] == 300
 
 
 @pytest.mark.asyncio
-async def test_claim_api_unreachable_runs_unheld_not_dead():
-    """K3: the repair crew's case. Claim API down → run UNHELD, and beats
-    report holder (emission is legitimate) without ever touching the API."""
+async def test_claim_api_unreachable_exits_displaced():
     class DeadClient:
         async def watch_claim(self, **kw):
             raise ConnectionError("store is sick")
 
-        async def watch_beat(self, *a):
-            raise AssertionError("unheld mode must not beat a dead API")
-
     st = _WatchClaimState("proj-claude-2")
     rc = await st.acquire(DeadClient(), "/tmp", ["proj-claude-2"])
-    assert rc is None and st.unheld_mode and not st.held
-    assert await st.beat(DeadClient()) == "holder"
+    assert rc == EXIT_DISPLACED and not st.held
 
 
 @pytest.mark.asyncio
@@ -427,6 +421,24 @@ def test_displaced_supervisor_delay_is_one_expiry_not_minutes():
     d2, _, _ = next_watcher_respawn(rc=4, lived=3.0, displaced_failures=4, crash_backoff=5.0)
     d3, _, _ = next_watcher_respawn(rc=4, lived=180.0, displaced_failures=4, crash_backoff=5.0)
     assert d1 == d2 == d3 == 150.0
+
+
+def test_partial_after_hold_is_handover_not_crash_backoff():
+    from engram_mcp.server import next_watcher_respawn
+
+    delay, failures, backoff = next_watcher_respawn(
+        rc=5, lived=3.0, displaced_failures=0, crash_backoff=5.0)
+    assert delay is None and failures == 0 and backoff == 5.0
+    first, _, first_backoff = next_watcher_respawn(rc=6, lived=0.2, crash_backoff=5.0)
+    assert first == 300.0 and first_backoff == 5.0
+
+
+def test_supervisor_fast_confirmed_handover_has_no_retry():
+    from engram_mcp.server import next_watcher_respawn
+
+    delay, failures, backoff = next_watcher_respawn(
+        rc=5, lived=1.0, displaced_failures=0, crash_backoff=5.0)
+    assert delay is None and failures == 0 and backoff == 5.0
 
 
 def test_fifo_reader_probe_sees_absence_and_presence(tmp_path):

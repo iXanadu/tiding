@@ -43,7 +43,7 @@ from server.services.memory_service import (
 )
 from server.services.principal_service import get_principal
 from server.services.project_partition import reject_working_scope
-from server.services import inbox_authz, mail_signal, seat_homes
+from server.services import inbox_authz, mail_signal, seat_homes, watch_progress
 from server.services import address_roles, project_alias
 from server.services.admin_service import (
     bulk_delete,
@@ -69,6 +69,7 @@ async def inbox_authz_report(_caller=Depends(require_admin)):
         **inbox_authz.report_snapshot(),
         **await seat_homes.report(),
         "mail_blocked_seats": await inbox_authz.report_mail_blocked_seats(),
+        "watch_progress": await watch_progress.outage_report(),
     }
 
 

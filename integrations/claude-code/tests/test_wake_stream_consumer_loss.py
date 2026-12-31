@@ -55,7 +55,7 @@ def _read_line(fd: int, timeout: float = 5.0) -> str:
     raise AssertionError(f"no line within {timeout}s; got {buf!r}")
 
 
-def test_open_for_write_waits_for_a_reader_then_goes_blocking(fifo):
+def test_open_for_write_waits_for_a_reader_then_stays_nonblocking(fifo):
     got = {}
     def writer():
         got["f"] = iw._open_fifo_for_write(fifo)
@@ -65,8 +65,8 @@ def test_open_for_write_waits_for_a_reader_then_goes_blocking(fifo):
     r = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
     th.join(timeout=5); assert not th.is_alive()
     import fcntl
-    assert not (fcntl.fcntl(got["f"].fileno(), fcntl.F_GETFL) & os.O_NONBLOCK), \
-        "once attached the write end is blocking (a full pipe stalls, never drops)"
+    assert fcntl.fcntl(got["f"].fileno(), fcntl.F_GETFL) & os.O_NONBLOCK, \
+        "write end stays non-blocking so a full pipe cannot hide displacement"
     got["f"].close(); os.close(r)
 
 

@@ -25,6 +25,14 @@ from engram_mcp.inbox_wait import (
 )
 
 
+@pytest.fixture(autouse=True)
+def legacy_watch_capabilities(monkeypatch):
+    async def negotiate(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr("engram_mcp.inbox_wait._negotiate_watch", negotiate)
+
+
 def _msg(i, **kw):
     d = {
         "id": f"inbox/{i}",
@@ -2592,7 +2600,7 @@ async def test_epipe_displacement_stops_watcher(respx_mock, monkeypatch, payload
         json={"watch_status": "renewed", **payload},
     )
 
-    assert await _run(_Args(include_existing=True, follow=True, claim=True)) == iw.EXIT_DISPLACED
+    assert await _run(_Args(include_existing=True, follow=True, claim=True)) == iw.EXIT_PARTIAL_CLAIM
     assert writes == [next(iter(payload.values()))[0]["id"]]
     assert [json.loads(call.request.content)["reader_attached"] for call in beats.calls] == [
         True, False,

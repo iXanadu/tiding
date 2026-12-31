@@ -1,9 +1,14 @@
 import re
 from datetime import datetime, timezone
 from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_serializer, model_validator
+from pydantic import (
+    AwareDatetime, BaseModel, Field, StrictBool, StringConstraints,
+    field_validator, model_serializer, model_validator,
+)
 
+from server.watch_protocol import Revision, Subscription, WatchFetch, WatchFilters
 from server.config import settings
 from server.services.display_names import display_address
 
@@ -1061,7 +1066,7 @@ class InboxSendResponse(BaseModel):
     cost_warnings: list[str] | None = None
 
 
-class InboxListRequest(BaseModel):
+class InboxListRequest(WatchFetch):
     listen_set: list[str] = Field(max_length=MAX_LIST)
     reader_identity: str | None = Field(default=None, max_length=MAX_ADDR)
     unread_only: bool = True
@@ -1084,6 +1089,8 @@ class InboxListRequest(BaseModel):
     watch_since: datetime | None = None
     delivery_version: int | None = Field(default=None, ge=1, le=1)
     mail_after: str | None = Field(default=None, max_length=4096)
+    bootstrap: bool = False
+    include_fyi: bool | None = None
 
     @field_validator("watch_since")
     @classmethod
@@ -1092,6 +1099,10 @@ class InboxListRequest(BaseModel):
 
 
 class InboxListResponse(BaseModel):
+    fetch_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    offered: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    bootstrap_digest: dict | None = Field(default=None, exclude_if=lambda value: value is None)
+    bootstrap_directive: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     status: str
     hidden_count: int = 0
     messages: list[InboxMessage]
@@ -1139,13 +1150,58 @@ class InboxUnreadSummaryResponse(BaseModel):
 
 # --- Inbox long-poll wait (any-harness wake primitive) --------------------
 
-class _WaitRequest(BaseModel):
+class WatchClaimRequest(BaseModel):
+    seat: str = Field(max_length=200)
+    nonce: str = Field(min_length=8, max_length=64)
+    armed_by: str = Field(default="agent", max_length=20)
+    project_dir: str = Field(default="", max_length=4096)
+    listen_set: list[str] = Field(default_factory=list, max_length=32)
+    host: str | None = Field(default=None, max_length=200)
+    # WATCH-CLAIM-4(b): the seat register's per-process session_nonce of
+    # the session this watcher serves (bridge-spawned watchers get it from
+    # their bridge). Lets the claim follow the seat; optional.
+    seat_nonce: str | None = Field(default=None, max_length=64)
+
+    progress_version: Literal[1] | None = None
+    attempt: UUID | None = None
+    reader_identity: str | None = Field(default=None, max_length=200)
+    project: str | None = Field(default=None, min_length=1, max_length=200)
+    filters: WatchFilters | None = None
+
+    @model_validator(mode="after")
+    def complete_progress_claim(self):
+        if self.progress_version is not None and (
+            self.attempt is None or not self.reader_identity or not self.project or self.filters is None
+        ):
+            raise ValueError("progress claims require attempt, reader_identity, project and filters")
+        return self
+
+
+class WatchBeatRequest(BaseModel):
+    seat: str = Field(max_length=200)
+    nonce: str = Field(min_length=8, max_length=64)
+    # K2 delivery-liveness: the newest mail created_at this watcher has
+    # actually EMITTED. A holder that beats but never advances this while
+    # mail waits becomes displaceable — beating proves existence, this
+    # proves delivery.
+    fetched_through: str | None = Field(default=None, max_length=64)
+    reader_attached: StrictBool | None = None
+    reader_observed_at: AwareDatetime | None = None
+
+    subscription: Subscription | None = None
+    epoch: UUID | None = None
+    expected_revision: Revision | None = None
+
+class _WaitRequest(WatchFetch):
     """Block until new mail arrives (or timeout). Lets ANY harness — anything
     that can POST — implement wake-on-message without engram's watcher binary."""
     listen_set: list[str]
     reader_identity: str | None = None
     timeout_seconds: float = 30.0   # capped server-side
     since: datetime | None = None   # only mail newer than this; default = request arrival
+    unread_only: bool | None = None
+    include_resolved: bool | None = None
+    unhandled_only: bool | None = None
     include_fyi: bool = False       # fyi is informational: excluded from wakes by default
     delivery_version: int | None = Field(default=None, ge=1, le=1)
     mail_after: str | None = Field(default=None, max_length=4096)
@@ -1188,6 +1244,8 @@ class WakePollRequest(_WaitRequest):
 
 
 class InboxWaitResponse(BaseModel):
+    fetch_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    offered: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
     status: str                 # "ok" (messages) | "timeout" (none arrived)
     watch_status: Literal["renewed", "displaced", "disconnected"] | None = Field(
         default=None, exclude_if=lambda status: status is None)

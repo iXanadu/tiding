@@ -1233,23 +1233,27 @@ _WATCHER_SUP: dict = {"started": False, "proc": None, "fifo": None, "log": None}
 # is only if the child still exits DISPLACED (orphan / partial paths).
 _CLAIM_SUCCESS_LIVED_SECONDS = 120.0
 _DISPLACED_RETRY_SECONDS = 150.0
+_UNSEATED_RETRY_SECONDS = 300.0
+_UNSEATED_EXIT = 6
 
 
 def next_watcher_respawn(rc, lived, *, displaced_failures=0, crash_backoff=5.0):
     """Return (delay_seconds, displaced_failures, crash_backoff) for one death.
 
-    rc 4 = DISPLACED: wait one expiry (150s), not a multi-minute ladder —
-    coverage gaps are the failure. rc 5 = PARTIAL: crawl. Other exits keep
-    the crash backoff.
+    rc 4 = DISPLACED: wait one expiry (150s), not a multi-minute ladder.
+    rc 5 is a confirmed handover or unretryable partial — stand down, never
+    from child runtime. rc 6 is an unseated first claim and retries at 300s.
+    Other exits keep the crash backoff.
     """
     if rc == 4:
         return _DISPLACED_RETRY_SECONDS, 0, crash_backoff
+    if rc == 5:
+        return None, 0, crash_backoff
+    if rc == _UNSEATED_EXIT:
+        return _UNSEATED_RETRY_SECONDS, 0, crash_backoff
     if lived > _CLAIM_SUCCESS_LIVED_SECONDS:
         crash_backoff = 5.0
-    if rc == 5:
-        delay = 300.0
-    else:
-        delay = crash_backoff
+    delay = crash_backoff
     crash_backoff = min(crash_backoff * 2, 300.0)
     return delay, 0, crash_backoff
 
@@ -1502,6 +1506,13 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
         delay, displaced_failures, backoff = next_watcher_respawn(
             rc, lived, displaced_failures=displaced_failures,
             crash_backoff=backoff)
+        if delay is None:
+            try:
+                with open(log_path, "a") as logf:
+                    logf.write("supervisor: watcher handed over; standing down\n")
+            except OSError:
+                pass
+            return
         _t.sleep(delay)
 
 

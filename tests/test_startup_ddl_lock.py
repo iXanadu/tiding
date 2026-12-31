@@ -305,6 +305,25 @@ EXECUTE FUNCTION assign_delivery_xid();
 REVOKE EXECUTE ON FUNCTION assign_delivery_xid() FROM PUBLIC;
 """)
         await legacy.execute(IDX_MEMORIES_NS_SCOPE_UID_DELIVERY_XID)
+        await legacy.execute("""
+            CREATE TABLE watch_progress (
+                subscription text PRIMARY KEY,
+                binding jsonb NOT NULL,
+                current_grant timestamptz,
+                arm text NOT NULL,
+                mail_next text NOT NULL,
+                wake_next text NOT NULL,
+                mail_more boolean NOT NULL,
+                wake_more boolean NOT NULL,
+                bootstrap jsonb NOT NULL,
+                revision bigint NOT NULL,
+                epoch uuid NOT NULL,
+                attempt uuid NOT NULL,
+                offers jsonb NOT NULL,
+                last_commit jsonb,
+                updated_at timestamptz NOT NULL
+            )
+        """)
         expected = await _fingerprint(legacy)
         async with _scratch(db_test_target) as (name, _conn):
             saved = db_mod.pool

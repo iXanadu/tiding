@@ -30,6 +30,11 @@ _TOKEN = "Wed Dec 29 13:00:00 2026"
 _STABLE = "  1 Wed Dec 29 13:00:00 2026\n"
 
 
+@pytest.fixture(autouse=True)
+def legacy_watch_capabilities(monkeypatch):
+    monkeypatch.setattr(iw, "_negotiate_watch", AsyncMock(return_value=False))
+
+
 def _write_sidecar(path, result, at="2026-12-29T13:40:00Z", probed_pid=4242, writer_pid=7):
     if result == "not armed":
         probed_pid = None
@@ -866,7 +871,7 @@ def test_short_write_is_failure_and_retries(tmp_path, monkeypatch):
     assert not (tmp_path / "seat.fifo.probe").exists()
     monkeypatch.setattr(iw, "_write_fully", real_write)
     iw._publish_probe_if_changed()
-    assert iw._PROBE_WRITTEN == iw._PROBE_MEASUREMENT
+    assert iw._PROBE_WRITTEN == (iw._PROBE_MEASUREMENT, False)
     assert (tmp_path / "seat.fifo.probe").exists()
 
 
