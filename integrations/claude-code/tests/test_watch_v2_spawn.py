@@ -418,6 +418,16 @@ def test_displaced_supervisor_delay_is_one_expiry_not_minutes():
     assert d1 == d2 == d3 == 150.0
 
 
+def test_partial_after_hold_is_handover_not_crash_backoff():
+    from engram_mcp.server import next_watcher_respawn
+
+    delay, failures, backoff = next_watcher_respawn(
+        rc=5, lived=3.0, displaced_failures=0, crash_backoff=5.0)
+    assert delay is None and failures == 0 and backoff == 5.0
+    first, _, first_backoff = next_watcher_respawn(rc=5, lived=0.2, crash_backoff=5.0)
+    assert first == 300.0 and first_backoff == 5.0
+
+
 def test_fifo_reader_probe_sees_absence_and_presence(tmp_path):
     """FALSE-COVERED-1: the watcher must learn a reader is gone WITHOUT
     waiting for an emit to EPIPE — a quiet seat otherwise beats `covered`

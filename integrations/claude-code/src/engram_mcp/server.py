@@ -1233,23 +1233,28 @@ _WATCHER_SUP: dict = {"started": False, "proc": None, "fifo": None, "log": None}
 # is only if the child still exits DISPLACED (orphan / partial paths).
 _CLAIM_SUCCESS_LIVED_SECONDS = 120.0
 _DISPLACED_RETRY_SECONDS = 150.0
+# First-claim unseated returns in one RPC. A child that lasted longer already
+# held, so exit 5 is a handover — standing down avoids fighting the new holder.
+_HANDOVER_LIVED_SECONDS = 2.0
 
 
 def next_watcher_respawn(rc, lived, *, displaced_failures=0, crash_backoff=5.0):
     """Return (delay_seconds, displaced_failures, crash_backoff) for one death.
 
     rc 4 = DISPLACED: wait one expiry (150s), not a multi-minute ladder —
-    coverage gaps are the failure. rc 5 = PARTIAL: crawl. Other exits keep
-    the crash backoff.
+    coverage gaps are the failure. rc 5 after a hold is an expected handover
+    (delay None: supervisor stands down). rc 5 on a brand-new child still
+    crawls 300s for an unseated first claim. Other exits keep the crash backoff.
     """
     if rc == 4:
         return _DISPLACED_RETRY_SECONDS, 0, crash_backoff
+    if rc == 5:
+        if lived > _HANDOVER_LIVED_SECONDS:
+            return None, 0, crash_backoff
+        return 300.0, 0, crash_backoff
     if lived > _CLAIM_SUCCESS_LIVED_SECONDS:
         crash_backoff = 5.0
-    if rc == 5:
-        delay = 300.0
-    else:
-        delay = crash_backoff
+    delay = crash_backoff
     crash_backoff = min(crash_backoff * 2, 300.0)
     return delay, 0, crash_backoff
 
@@ -1502,6 +1507,13 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
         delay, displaced_failures, backoff = next_watcher_respawn(
             rc, lived, displaced_failures=displaced_failures,
             crash_backoff=backoff)
+        if delay is None:
+            try:
+                with open(log_path, "a") as logf:
+                    logf.write("supervisor: watcher handed over; standing down\n")
+            except OSError:
+                pass
+            return
         _t.sleep(delay)
 
 

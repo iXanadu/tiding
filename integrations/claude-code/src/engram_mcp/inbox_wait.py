@@ -305,12 +305,12 @@ _client_mod._on_primary_auth = _latch_primary_auth
 
 
 async def primary(op, fn, *args, **kwargs):
-    """One wrapper for the five E1 primary RPC boundaries.
+    """One wrapper for the primary RPC boundaries.
 
     Classifies 401/403 immediately, records AUTH, then raises WatchAuthFailed.
     A displaced wait/beat verdict is recorded before the result returns to the
     consumer. Side calls (presence, survey, farewell, release) stay outside.
-    Tags the in-flight operation so the auth hook latches only for these five.
+    Tags the in-flight operation so the auth hook latches only for PRIMARY_OPS.
     """
     token = _client_mod._PRIMARY_OP.set(op)
     try:
@@ -1452,6 +1452,10 @@ def _fifo_has_reader(path: str | None) -> bool:
         return e.errno != _errno.ENXIO
     os.close(fd)
     return True
+
+
+def _seat_wake_opener(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 
 
 def _write_line(line: str) -> None:
@@ -2869,10 +2873,38 @@ class _WatchClaimState:
         self.catch_up_after: str | None = None   # P4, set on a stolen grant
         self.seat_granted_at: _dt.datetime | None = None
 
+    def restore_seat_wakes(self, seen: set) -> None:
+        if not _FIFO_PATH or not self.seat_granted_at:
+            return
+        try:
+            with open(_FIFO_PATH + ".seat-wakes", encoding="utf-8",
+                      errors="replace", opener=_seat_wake_opener) as f:
+                for line in f:
+                    try:
+                        grant, mid = json.loads(line)
+                        if grant == self.seat_granted_at.isoformat():
+                            seen.add(mid)
+                    except (ValueError, TypeError):
+                        continue
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"inbox-wait: cannot restore seat wakes ({exc})", file=sys.stderr)
+
     def record_delivery(self, msg: dict) -> None:
         created = msg.get("created_at")
         if created and (not self.fetched_through or created > self.fetched_through):
             self.fetched_through = created
+        if self.delivery is not None or not _FIFO_PATH or not self.seat_granted_at:
+            return
+        if (msg.get("to") or "").lower() not in _own_addresses(_WATCHED_READER_IDENTITY):
+            return
+        try:
+            with open(_FIFO_PATH + ".seat-wakes", "a", encoding="utf-8",
+                      opener=_seat_wake_opener) as f:
+                print(json.dumps([self.seat_granted_at.isoformat(), msg["id"]]), file=f)
+        except OSError as exc:
+            print(f"inbox-wait: cannot save seat wake ({exc})", file=sys.stderr)
 
     async def release(self, client) -> bool:
         """Give the watch back on the way out (best-effort, nonce-guarded —
@@ -3368,6 +3400,8 @@ async def _run_loop(args) -> None:
         seen: set = set()
         if not args.include_existing and not progress:
             try:
+                if claim_state and args.follow:
+                    claim_state.restore_seat_wakes(seen)
                 run = _current_run()
                 if run is not None and run.budget.expired():
                     run.record("DEADLINE")
@@ -3471,9 +3505,9 @@ async def _run_loop(args) -> None:
                 return EXIT_DISPLACED
             if claim_state is not None:
                 if progress:
-                    await claim_state.release(client)
-                else:
                     claim_state.drop_hold()
+                    return EXIT_PARTIAL_CLAIM
+                claim_state.drop_hold()
                 code = await claim_state.acquire(
                     client, args.project_dir or "", listen_set,
                     deadline=deadline)

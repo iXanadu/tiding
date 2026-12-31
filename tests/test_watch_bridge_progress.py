@@ -1,10 +1,14 @@
 """Process and FIFO gates for the server-held watcher, on the disposable DB."""
 
 import asyncio
+import io
 import json
 import os
 import signal
 import socket
+import subprocess
+import sys
+import tarfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -583,3 +587,143 @@ async def test_one_shot_history_isolation(fleet, watcher, db_pool):
         "SELECT revision FROM watch_progress WHERE subscription=$1", live["subscription"],
     ) == live["revision"]
     await _assert_unread(db_pool, mail)
+
+
+@pytest.mark.asyncio
+async def test_displaced_progress_watcher_hands_over_without_reclaim(fleet, watcher, db_pool):
+    client, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    first = await fleet.start(fifo)
+    live = await wire.bootstrapped()
+    incumbent = next(body["nonce"] for path, body, _ in wire.calls if path == CLAIM)
+    await fleet.rotate_parent(client)
+    successor_fifo = fleet.fifo()
+    second = await fleet.start(successor_fifo)
+    assert await asyncio.wait_for(first.wait(), 8) == 5
+    assert sum(1 for path, body, _ in wire.calls
+               if path == CLAIM and body.get("nonce") == incumbent) == 1
+    await _until(lambda: wire.replied(
+        CLAIM, lambda body, reply: reply.get("epoch") not in (None, live["epoch"]),
+    ))
+    await _stop(second)
+    assert successor_fifo.ids() == []
+
+
+_OLD_SERVER = "7a4a5f465aa91b9ac041b90b57db5642deff7142"
+
+
+@pytest.mark.asyncio
+async def test_old_server_7a4a5f4_restores_seat_dms(
+        db_test_target, tmp_path, monkeypatch, capsys):
+    import httpx
+    from tests.conftest import scratch_database
+
+    archive = subprocess.check_output(
+        ["git", "archive", _OLD_SERVER, "server"],
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    tree = tmp_path / "old-server"
+    tarfile.open(fileobj=io.BytesIO(archive)).extractall(tree)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    async with scratch_database(db_test_target, prefix="engram_test_wcdold") as (name, conn):
+        await conn.close()
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(tree),
+            "PORT": str(port),
+            "ENGRAM_DB_HOST": str(db_test_target["host"]),
+            "ENGRAM_DB_PORT": str(db_test_target["port"]),
+            "ENGRAM_DB_USER": str(db_test_target["user"]),
+            "ENGRAM_DB_NAME": name,
+            "ENGRAM_REQUIRE_AUTH": "false",
+            "ENGRAM_HOST": "127.0.0.1",
+            "ENGRAM_API_TOKEN": "",
+            "ENGRAM_INBOX_AUTHZ_MODE": "off",
+            "HF_HUB_OFFLINE": "1",
+        }
+        if db_test_target.get("password"):
+            env["ENGRAM_DB_PASSWORD"] = db_test_target["password"]
+        server = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os, uvicorn; from server.main import app; "
+             "uvicorn.run(app, host='127.0.0.1', port=int(os.environ['PORT']), "
+             "log_level='critical')"],
+            env=env, cwd=str(tree),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        try:
+            async with httpx.AsyncClient(base_url=url, timeout=30) as client:
+                async with asyncio.timeout(90):
+                    while True:
+                        try:
+                            if (await client.get("/health")).status_code == 200:
+                                break
+                        except httpx.HTTPError:
+                            if server.poll() is not None:
+                                raise RuntimeError(server.stderr.read().decode())
+                            await asyncio.sleep(0.2)
+                created = await client.post("/admin/principals", json={
+                    "name": f"wcdold-{_uid()[:12]}", "type": "agent",
+                    "is_admin": True,
+                })
+                assert created.status_code == 200, created.text
+                token = created.json()["raw_token"]
+                client.headers["Authorization"] = f"Bearer {token}"
+                project = f"old-{_uid()[:12]}"
+                parent = {
+                    "project": project, "session_key": _uid(), "session_nonce": _uid(),
+                    "provider": "claude", "host": "sample-host",
+                }
+                claimed = await client.post("/session/claim", json=parent)
+                assert claimed.status_code == 200, claimed.text
+                seat = claimed.json()["seat"]
+                status = (await client.get(
+                    "/session/watch/status",
+                    params={"seat": seat, "capabilities": "true"},
+                )).json()
+                assert "watch_progress_version" not in status
+                assert (await client.post("/session/watch/commit", json={})).status_code in (404, 405, 422)
+                reader = f"{seat}@sample-host"
+                sent = await client.post("/memory/send", json={
+                    "to": seat, "body": "seat dm 1", "from_": "peer@elsewhere",
+                    "intent": "action",
+                })
+                assert sent.status_code == 200, sent.text
+                first = sent.json()["id"]
+                monkeypatch.syspath_prepend(str(_BRIDGE_SRC))
+                from engram_mcp import inbox_wait as iw
+                from engram_mcp.config import settings as bridge_settings
+                monkeypatch.setattr(bridge_settings, "memory_api_url", url)
+                monkeypatch.setattr(bridge_settings, "memory_api_token", token)
+                monkeypatch.setattr(iw, "compute_identity", lambda _: (reader, [seat, reader, project]))
+                monkeypatch.setattr(iw, "derive_project_name", lambda _: project)
+                monkeypatch.setattr(iw, "_FIFO_PATH", str(tmp_path / "session.fifo"))
+                monkeypatch.setattr(iw, "_fifo_mode", lambda: False)
+                monkeypatch.setattr(iw, "discover_session_process", lambda: None)
+                monkeypatch.setenv("ENGRAM_SEAT_NONCE", parent["session_nonce"])
+                args = type("Args", (), {
+                    "project_dir": str(tmp_path), "address": "", "poll_interval": 0.2,
+                    "follow": True, "timeout": 3.0, "include_existing": False,
+                    "claim": True, "fifo": "", "identity": "",
+                })()
+                capsys.readouterr()
+                assert await iw._run(args) == 0
+                first_ids = [json.loads(line)["id"] for line in capsys.readouterr().out.splitlines()
+                             if line.startswith("{") and "id" in json.loads(line)]
+                assert first_ids == [first]
+                sent2 = await client.post("/memory/send", json={
+                    "to": seat, "body": "seat dm 2", "from_": "peer@elsewhere",
+                    "intent": "action",
+                })
+                assert sent2.status_code == 200, sent2.text
+                second = sent2.json()["id"]
+                assert await iw._run(args) == 0
+                restart_ids = [json.loads(line)["id"] for line in capsys.readouterr().out.splitlines()
+                               if line.startswith("{") and "id" in json.loads(line)]
+                assert restart_ids == [second]
+        finally:
+            server.kill()
+            server.wait(timeout=10)

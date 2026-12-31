@@ -2771,9 +2771,7 @@ async def test_seat_mail_between_grant_and_attach(respx_mock, monkeypatch, tmp_p
             200, json={"verdict": "granted", "seat_granted_at": grant["seat_granted_at"]})
         assert await _run(args) == iw.EXIT_AUTH_FAILED
         restart = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        assert [e["id"] for e in restart if "id" in e] == [
-            "inbox/3", "inbox/4", "inbox/5", "inbox/7",
-        ]
+        assert [e["id"] for e in restart if "id" in e] == ["inbox/7"]
 
 
 async def test_mail_and_room_wake_render_display_names(capsys):
