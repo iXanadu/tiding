@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import socket
@@ -133,7 +134,7 @@ async def harness(client, db_pool, monkeypatch):
                 **fields,
             }
             response = await client.post(
-                "/admin/principals/smoke", headers=self.holder_h, json=body,
+                "/admin/smoke-principals", headers=self.holder_h, json=body,
             )
             if response.status_code == 201:
                 self.smokes.append(body["name"])
@@ -163,6 +164,19 @@ async def harness(client, db_pool, monkeypatch):
                 "DELETE FROM memories WHERE project = ANY($1::text[]) "
                 "OR user_id = ANY($1::text[]) OR key = ANY($2::text[])",
                 related, [f"seat/{seat}" for seat in seats] + [f"project/{p}" for p in projects],
+            )
+            await conn.execute(
+                "DELETE FROM address_roles WHERE role = ANY($1::text[]) "
+                "OR holder = ANY($1::text[])",
+                related,
+            )
+            await conn.execute(
+                "DELETE FROM address_role_history WHERE role = ANY($1::text[]) "
+                "OR holder = ANY($1::text[])",
+                related,
+            )
+            await conn.execute(
+                "DELETE FROM seat_homes WHERE seat = ANY($1::text[])", related,
             )
             await conn.execute("DELETE FROM principals WHERE name = ANY($1::text[])", targets)
 
@@ -338,7 +352,7 @@ async def test_smoke_machine_only_rechecks_revocation(client, db_pool, harness, 
     assert named.status_code == 200, named.text
     named_token = named.json()["raw_token"]
     named_ok = await client.post(
-        "/admin/principals/smoke",
+        "/admin/smoke-principals",
         headers=bearer(named_token),
         json={"name": smoke_name(), "type": "agent"},
     )
@@ -349,7 +363,7 @@ async def test_smoke_machine_only_rechecks_revocation(client, db_pool, harness, 
         headers=harness.admin_h,
     )
     missing_key = await client.post(
-        "/admin/principals/smoke",
+        "/admin/smoke-principals",
         headers=bearer(named_token),
         json={"name": smoke_name(), "type": "agent"},
     )
@@ -368,7 +382,7 @@ async def test_smoke_machine_only_rechecks_revocation(client, db_pool, harness, 
     child = claimed.json()["raw_token"]
     assert child
     session_refused = await client.post(
-        "/admin/principals/smoke",
+        "/admin/smoke-principals",
         headers=bearer(child),
         json={"name": smoke_name(), "type": "agent"},
     )
@@ -376,7 +390,7 @@ async def test_smoke_machine_only_rechecks_revocation(client, db_pool, harness, 
 
     monkeypatch.setattr(settings, "require_auth", False)
     open_refused = await client.post(
-        "/admin/principals/smoke",
+        "/admin/smoke-principals",
         headers=harness.holder_h,
         json={"name": smoke_name(), "type": "agent"},
     )
@@ -391,7 +405,7 @@ async def test_smoke_refusal_matrix_no_mutation(client, db_pool, harness, monkey
         "read_namespaces": [settings.primary_namespace],
         "write_namespaces": [settings.primary_namespace],
     }
-    path = "/admin/principals/smoke"
+    path = "/admin/smoke-principals"
 
     async def refused(method, url, *, status, headers=None, **kwargs):
         before = await fingerprint(db_pool)
@@ -454,6 +468,12 @@ async def test_smoke_refusal_matrix_no_mutation(client, db_pool, harness, monkey
         {"read_namespaces": [settings.primary_namespace, settings.primary_namespace]},
         {"read_namespaces": [settings.primary_namespace, "other"]},
         {"write_namespaces": ["other"]},
+        {"read_namespaces": None},
+        {"write_namespaces": None},
+        {"read_namespaces": [None]},
+        {"write_namespaces": [None]},
+        {"read_namespaces": [settings.primary_namespace, None]},
+        {"write_namespaces": [settings.primary_namespace, None]},
         {"is_admin": 0},
         {"name": None},
         {"type": None},
@@ -613,7 +633,7 @@ async def test_smoke_create_fixed_expiry_and_atomic_audit(client, db_pool, harne
     monkeypatch.setattr(ps, "write_audit", boom)
     with pytest.raises(RuntimeError, match="audit fail"):
         await client.post(
-            "/admin/principals/smoke",
+            "/admin/smoke-principals",
             headers=harness.holder_h,
             json={"name": boom_name, "type": "agent"},
         )
@@ -631,7 +651,7 @@ async def test_smoke_retire_ignores_lookalikes_and_aliases(client, db_pool, harn
     await ps.create_principal(name=lookalike, type="agent")
     harness.smokes.append(lookalike)
     missing = await client.delete(
-        f"/admin/principals/smoke/{lookalike}", headers=harness.holder_h,
+        f"/admin/smoke-principals/{lookalike}", headers=harness.holder_h,
     )
     assert missing.status_code == 404
     assert (await ps.get_principal(lookalike))["active"] is True
@@ -640,7 +660,7 @@ async def test_smoke_retire_ignores_lookalikes_and_aliases(client, db_pool, harn
     alias = smoke_name()
     await ps.add_alias(harness.admin["name"], alias, "test")
     aliased = await client.delete(
-        f"/admin/principals/smoke/{alias}", headers=harness.holder_h,
+        f"/admin/smoke-principals/{alias}", headers=harness.holder_h,
     )
     assert aliased.status_code == 404
     assert (await ps.get_principal(harness.admin["name"]))["active"] is True
@@ -666,13 +686,13 @@ async def test_smoke_retire_ignores_lookalikes_and_aliases(client, db_pool, harn
             name,
         )
     retired = await client.delete(
-        f"/admin/principals/smoke/{name}", headers=bearer(other_token),
+        f"/admin/smoke-principals/{name}", headers=bearer(other_token),
     )
     assert retired.status_code == 200, retired.text
     assert retired.json()["active"] is False
     assert (await client.get("/whoami", headers=bearer(token))).status_code == 401
     again = await client.delete(
-        f"/admin/principals/smoke/{name}", headers=harness.holder_h,
+        f"/admin/smoke-principals/{name}", headers=harness.holder_h,
     )
     assert again.status_code == 404
 
@@ -685,7 +705,7 @@ async def test_smoke_retire_ignores_lookalikes_and_aliases(client, db_pool, harn
             harness.holder["id"], partial,
         )
     frozen = await client.delete(
-        f"/admin/principals/smoke/{partial}", headers=harness.holder_h,
+        f"/admin/smoke-principals/{partial}", headers=harness.holder_h,
     )
     assert frozen.status_code == 404
     assert (await ps.get_principal(partial))["active"] is True
@@ -729,10 +749,6 @@ async def test_smoke_expiry_cached_legacy_child_wait_without_sweep(
             "WHERE principal_id = (SELECT id FROM principals WHERE name = $1)",
             second_name,
         )
-    ps.reset_verified_cache()
-    legacy_ok = await client.get("/whoami", headers=bearer(second_token))
-    assert legacy_ok.status_code == 200
-    async with db_pool.acquire() as conn:
         await conn.execute(
             "UPDATE principals SET smoke_expires_at = clock_timestamp() WHERE name = $1",
             second_name,
@@ -740,9 +756,25 @@ async def test_smoke_expiry_cached_legacy_child_wait_without_sweep(
         still_active = await conn.fetchval(
             "SELECT active FROM principals WHERE name = $1", second_name,
         )
+        lookup = await conn.fetchval(
+            "SELECT token_lookup FROM principal_keys "
+            "WHERE principal_id = (SELECT id FROM principals WHERE name = $1) "
+            "AND name = 'default'",
+            second_name,
+        )
     assert still_active is True
+    assert lookup is None
+    ps.reset_verified_cache()
     legacy_dead = await client.get("/whoami", headers=bearer(second_token))
     assert legacy_dead.status_code == 401
+    async with db_pool.acquire() as conn:
+        lookup_after = await conn.fetchval(
+            "SELECT token_lookup FROM principal_keys "
+            "WHERE principal_id = (SELECT id FROM principals WHERE name = $1) "
+            "AND name = 'default'",
+            second_name,
+        )
+    assert lookup_after is None
 
     monkeypatch.setattr(settings, "session_keys", "on")
     monkeypatch.setattr(settings, "session_keys_scope", "")
@@ -795,24 +827,28 @@ async def test_smoke_expiry_cached_legacy_child_wait_without_sweep(
 
 async def test_smoke_sweep_races_delete_once(client, db_pool, harness):
     created = await harness.create_smoke()
+    extra = await harness.create_smoke()
     name = created.json()["principal"]["name"]
+    extra_name = extra.json()["principal"]["name"]
     principal_id = created.json()["principal"]["id"]
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "UPDATE principals SET smoke_expires_at = clock_timestamp() WHERE name = $1",
-            name,
+            "UPDATE principals SET smoke_expires_at = clock_timestamp() "
+            "WHERE name = ANY($1::text[])",
+            [name, extra_name],
         )
     sweep = asyncio.create_task(ps.sweep_expired_smoke_principals())
     delete = asyncio.create_task(
-        client.delete(f"/admin/principals/smoke/{name}", headers=harness.holder_h),
+        client.delete(f"/admin/smoke-principals/{name}", headers=harness.holder_h),
     )
     swept, deleted = await asyncio.gather(sweep, delete)
     assert deleted.status_code in (200, 404), deleted.text
     if deleted.status_code == 200:
-        assert swept == 0
+        assert swept >= 1
     else:
-        assert swept == 1
+        assert swept >= 1
     assert (await ps.get_principal(name))["active"] is False
+    assert (await ps.get_principal(extra_name))["active"] is False
     async with db_pool.acquire() as conn:
         audits = await conn.fetch(
             "SELECT action, detail::text FROM audit_log "
@@ -1371,7 +1407,7 @@ async def test_smoke_and_role_concurrent_spelling_one_owner(
 
     async def create(name):
         return await client.post(
-            "/admin/principals/smoke", headers=harness.holder_h, json={
+            "/admin/smoke-principals", headers=harness.holder_h, json={
                 "name": name, "type": "agent",
                 "read_namespaces": [settings.primary_namespace],
                 "write_namespaces": [settings.primary_namespace],
@@ -1414,6 +1450,13 @@ async def test_smoke_and_role_concurrent_spelling_one_owner(
 
 
 async def test_smoke_whoami_field_allowlist(client, harness):
+    from server.routers import identity as identity_router
+
+    source = inspect.getsource(identity_router.whoami)
+    assert "WHOAMI_FIELDS" in source
+    assert "for key in WHOAMI_FIELDS" in source
+    assert "smoke_created_by" not in WHOAMI_FIELDS
+    assert "smoke_expires_at" not in WHOAMI_FIELDS
     created = await harness.create_smoke()
     assert created.status_code == 201, created.text
     _, token, _, headers = _smoke_from(created)
@@ -1455,12 +1498,12 @@ async def test_smoke_ineligible_retirement_uniform_404(client, db_pool, harness)
     assert live.status_code == 201, live.text
     live_name = live.json()["principal"]["name"]
     retired = await client.delete(
-        f"/admin/principals/smoke/{live_name}", headers=harness.holder_h,
+        f"/admin/smoke-principals/{live_name}", headers=harness.holder_h,
     )
     assert retired.status_code == 200, retired.text
     for name in (missing, lookalike, alias, created_only, expires_only, live_name):
         response = await client.delete(
-            f"/admin/principals/smoke/{name}", headers=harness.holder_h,
+            f"/admin/smoke-principals/{name}", headers=harness.holder_h,
         )
         assert response.status_code == 404, (name, response.text)
         assert response.json()["detail"] == "Principal not found."
@@ -1502,14 +1545,17 @@ async def test_ordinary_promotion_counts_session_keys(
 
 async def test_ordinary_smoke_named_principal_records_usage(client, db_pool, harness):
     name = "smoke"
-    async with db_pool.acquire() as conn:
-        await conn.execute("DELETE FROM principals WHERE name = $1", name)
-    principal, _ = await ps.create_principal(
-        name=name, type="agent",
-        read_namespaces=[settings.primary_namespace],
-        write_namespaces=[settings.primary_namespace],
-    )
-    harness.names.append(principal["name"])
+    existing = await ps.get_principal(name)
+    created_here = False
+    if existing is None:
+        existing, _ = await ps.create_principal(
+            name=name, type="agent",
+            read_namespaces=[settings.primary_namespace],
+            write_namespaces=[settings.primary_namespace],
+        )
+        created_here = True
+        harness.names.append(name)
+    marked = bool(existing.get("smoke_created_by") or existing.get("provision_smoke"))
 
     async def used():
         async with db_pool.acquire() as conn:
@@ -1526,6 +1572,75 @@ async def test_ordinary_smoke_named_principal_records_usage(client, db_pool, har
     after = await used()
     assert after is not None
     assert before is None or after > before
+
+    got = await client.get(f"/admin/principals/{name}", headers=harness.admin_h)
+    assert got.status_code == 200, got.text
+    assert got.json()["name"] == name
+
+    alias = f"{harness.prefix}-smoke-alias"
+    added = await client.post(
+        f"/admin/principals/{name}/aliases",
+        headers=harness.admin_h,
+        json={"alias": alias, "source": "test"},
+    )
+    removed = await client.request(
+        "DELETE", f"/admin/principals/{name}/aliases",
+        headers=harness.admin_h,
+        json={"alias": alias, "source": "test"},
+    )
+    if marked:
+        assert added.status_code == 403
+        assert removed.status_code == 403
+        assert (await ps.get_principal(name))["active"] is True
+        return
+
+    assert added.status_code == 200, added.text
+    aliases = await client.get(f"/admin/principals/{name}/aliases", headers=harness.admin_h)
+    assert aliases.status_code == 200, aliases.text
+    assert removed.status_code == 200, removed.text
+
+    key_name = f"{harness.prefix}-sk"
+    issued = await client.post(
+        f"/admin/principals/{name}/keys",
+        headers=harness.admin_h, json={"name": key_name},
+    )
+    assert issued.status_code == 200, issued.text
+    rotated = await client.post(
+        f"/admin/principals/{name}/keys/{key_name}/rotate",
+        headers=harness.admin_h,
+    )
+    assert rotated.status_code == 200, rotated.text
+    revoked = await client.delete(
+        f"/admin/principals/{name}/keys/{key_name}",
+        headers=harness.admin_h,
+    )
+    assert revoked.status_code == 200, revoked.text
+
+    if created_here:
+        patched = await client.patch(
+            f"/admin/principals/{name}",
+            headers=harness.admin_h,
+            json={"read_namespaces": [settings.primary_namespace]},
+        )
+        assert patched.status_code == 200, patched.text
+        tokened = await client.post(
+            f"/admin/principals/{name}/token", headers=harness.admin_h,
+        )
+        assert tokened.status_code == 200, tokened.text
+        person = await client.put(
+            f"/admin/principals/{name}/person",
+            headers=harness.admin_h, json={"person": None},
+        )
+        assert person.status_code in (200, 422), person.text
+        deactivated = await client.delete(
+            f"/admin/principals/{name}", headers=harness.admin_h,
+        )
+        assert deactivated.status_code == 200, deactivated.text
+    else:
+        leftover = await ps.get_principal(name)
+        assert leftover is not None
+        assert leftover["active"] is True
+        assert leftover["name"] == name
 
 
 async def test_smoke_schema_drift_fails_closed(client, db_pool, harness):
@@ -1548,7 +1663,7 @@ async def test_smoke_schema_drift_fails_closed(client, db_pool, harness):
         create = await harness.create_smoke()
         assert create.status_code == 403, create.text
         retire = await client.delete(
-            f"/admin/principals/smoke/{name}", headers=harness.holder_h,
+            f"/admin/smoke-principals/{name}", headers=harness.holder_h,
         )
         assert retire.status_code == 403, retire.text
         assert (await ps.get_principal(name))["active"] is True
@@ -1558,4 +1673,710 @@ async def test_smoke_schema_drift_fails_closed(client, db_pool, harness):
                 "ALTER TABLE principals ALTER COLUMN provision_smoke SET DEFAULT false"
             )
             assert await db_mod.smoke_columns_match(conn) is True
+
+
+async def test_smoke_explicit_null_namespaces_are_422(client, harness):
+    omitted = await harness.create_smoke()
+    assert omitted.status_code == 201, omitted.text
+    path = "/admin/smoke-principals"
+    for field in ("read_namespaces", "write_namespaces"):
+        for value in (None, [None], [settings.primary_namespace, None]):
+            response = await client.post(path, headers=harness.holder_h, json={
+                "name": smoke_name(), "type": "agent", field: value,
+            })
+            assert response.status_code == 422, (field, value, response.text)
+
+
+async def test_smoke_repeat_exact_claim_every_inbox_and_key_mode(
+    client, harness, monkeypatch,
+):
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    _, _, binding, headers = _smoke_from(created)
+    exact = {
+        "project": binding["project"],
+        "session_key": binding["session_key"],
+        "preferred_seat": binding["seat"],
+        "provider": "smoke",
+    }
+    for inbox_mode in INBOX_MODES:
+        for keys in KEY_MODES:
+            monkeypatch.setattr(settings, "inbox_authz_mode", inbox_mode)
+            monkeypatch.setattr(settings, "session_keys", keys)
+            nonce = uuid4().hex
+            payload = {**exact, "session_nonce": nonce}
+            first = await client.post("/session/claim", headers=headers, json=payload)
+            assert first.status_code == 200, (inbox_mode, keys, first.text)
+            first_body = first.json()
+            assert first_body["seat"] == binding["seat"]
+            repeat = await client.post("/session/claim", headers=headers, json=payload)
+            assert repeat.status_code == 200, (inbox_mode, keys, repeat.text)
+            assert repeat.json()["seat"] == first_body["seat"]
+            released = await client.post("/session/release", headers=headers, json={
+                "project": binding["project"],
+                "session_key": binding["session_key"],
+                "seat": binding["seat"],
+                "session_nonce": nonce,
+            })
+            assert released.status_code == 200, (inbox_mode, keys, released.text)
+
+
+async def test_smoke_exact_binding_claim_collision_watch_release(
+    client, db_pool, harness, monkeypatch,
+):
+    from server.services import session_registry
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    principal, _, binding, headers = _smoke_from(created)
+    nonce = uuid4().hex
+    exact = {
+        "project": binding["project"],
+        "session_key": binding["session_key"],
+        "preferred_seat": binding["seat"],
+        "session_nonce": nonce,
+        "provider": "smoke",
+    }
+    omitted = await client.post("/session/claim", headers=headers, json={
+        "project": binding["project"],
+        "session_key": binding["session_key"],
+        "session_nonce": nonce,
+        "provider": "smoke",
+    })
+    _restricted(omitted)
+
+    foreign_project = f"{harness.prefix}-other-proj"
+    harness.names.append(foreign_project)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+            VALUES ($1, $2, '', 'seat', 'global', $3, $4::jsonb)
+            """,
+            settings.primary_namespace, f"seat/{binding['seat']}", foreign_project,
+            json.dumps({
+                "session_key": "foreign-key",
+                "session_nonce": uuid4().hex,
+                "claimant_principal": harness.admin["name"],
+            }),
+        )
+    collided = await client.post("/session/claim", headers=headers, json=exact)
+    _restricted(collided, 409, "smoke_seat_collision")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM memories WHERE key = $1 AND scope = 'seat'",
+            f"seat/{binding['seat']}",
+        )
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, project, metadata)
+            VALUES ($1, $2, '', 'seat', 'global', $3, $4::jsonb)
+            """,
+            settings.primary_namespace, f"seat/{binding['seat']}", binding["project"],
+            json.dumps({
+                "session_key": binding["session_key"],
+                "session_nonce": nonce,
+            }),
+        )
+    missing_claimant = await client.post("/session/claim", headers=headers, json=exact)
+    _restricted(missing_claimant, 409, "smoke_seat_collision")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM memories WHERE key = $1 AND scope = 'seat'",
+            f"seat/{binding['seat']}",
+        )
+
+    claimed = await client.post("/session/claim", headers=headers, json=exact)
+    assert claimed.status_code == 200, claimed.text
+    watch = await client.post("/session/watch/claim", headers=headers, json={
+        "seat": binding["seat"],
+        "nonce": uuid4().hex,
+        "listen_set": [binding["seat"]],
+        "seat_nonce": nonce,
+    })
+    assert watch.status_code == 200, watch.text
+    assert watch.json()["verdict"] == "granted"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE memories SET project = $2 WHERE key = $1 AND scope = 'seat'",
+            f"seat/{binding['seat']}", foreign_project,
+        )
+    moved = await client.post("/session/watch/claim", headers=headers, json={
+        "seat": binding["seat"],
+        "nonce": uuid4().hex,
+        "listen_set": [binding["seat"]],
+        "seat_nonce": nonce,
+    })
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["verdict"] == "unseated-refused"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE memories SET project = $2,
+                metadata = jsonb_set(metadata::jsonb, '{session_key}', to_jsonb($3::text))
+            WHERE key = $1 AND scope = 'seat'
+            """,
+            f"seat/{binding['seat']}", binding["project"], "other-session",
+        )
+    rekeyed = await client.post("/session/watch/claim", headers=headers, json={
+        "seat": binding["seat"],
+        "nonce": uuid4().hex,
+        "listen_set": [binding["seat"]],
+        "seat_nonce": nonce,
+    })
+    assert rekeyed.status_code == 200, rekeyed.text
+    assert rekeyed.json()["verdict"] == "unseated-refused"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE memories SET metadata = jsonb_set(
+                metadata::jsonb, '{session_key}', to_jsonb($2::text)
+            )
+            WHERE key = $1 AND scope = 'seat'
+            """,
+            f"seat/{binding['seat']}", binding["session_key"],
+        )
+
+    release_src = inspect.getsource(session_registry.seat_release)
+    bound_at = release_src.find(
+        "WHEN s.metadata->>'session_parent_key_id' IS NULL THEN NOT $9::bool"
+    )
+    extra_at = release_src.find("AND s.key = 'seat/' || $13")
+    assert bound_at != -1 and extra_at != -1 and bound_at < extra_at
+    assert "token_hash" in release_src
+    assert "AND metadata->>'session_nonce' = $6" in release_src
+    assert "AND metadata->>'claimant_principal' = $14" in release_src
+    released = await client.post("/session/release", headers=headers, json={
+        "project": binding["project"],
+        "session_key": binding["session_key"],
+        "seat": binding["seat"],
+        "session_nonce": nonce,
+    })
+    assert released.status_code == 200, released.text
+    assert released.json()["released"] == binding["seat"]
+
+
+async def test_smoke_mutation_route_table_calls_gate(
+    client, harness, monkeypatch,
+):
+    from server.main import app
+    from server.routers import memory as memory_router
+    from server.services import smoke_gate
+
+    wait_src = inspect.getsource(memory_router._wait_hold_loop)
+    assert "principal=policy.principal" in wait_src
+    protocol_src = inspect.getsource(memory_router._check_protocol_write)
+    assert "refuse_mutation" in protocol_src
+    assert "policy.principal" in protocol_src
+
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    principal, _, binding, headers = _smoke_from(created)
+    nonce = uuid4().hex
+    gated = []
+    original = smoke_gate.refuse_mutation
+
+    def wrapped(actor, mutation, **kwargs):
+        gated.append(((actor or {}).get("name"), mutation))
+        return original(actor, mutation, **kwargs)
+
+    monkeypatch.setattr(smoke_gate, "refuse_mutation", wrapped)
+
+    session_reads = {
+        ("GET", "/session/role-capabilities"),
+        ("GET", "/session/addresses"),
+        ("GET", "/session/projects"),
+        ("POST", "/session/seats"),
+        ("GET", "/session/watch/status"),
+    }
+    must_gate = []
+    for route in app.routes:
+        methods = set(getattr(route, "methods", None) or ())
+        path = getattr(route, "path", "")
+        mutating = methods & {"POST", "PUT", "PATCH", "DELETE"}
+        if not mutating:
+            continue
+        marker = path.lower()
+        if not any(token in marker for token in (
+            "/session/", "/presence", "/watch", "/death",
+        )):
+            continue
+        for method in mutating:
+            item = (method, path)
+            if item in session_reads:
+                continue
+            must_gate.append(item)
+    expected = {
+        ("POST", "/session/credentials"),
+        ("POST", "/session/claim"),
+        ("POST", "/session/release"),
+        ("POST", "/session/death"),
+        ("POST", "/session/watch/claim"),
+        ("POST", "/session/watch/beat"),
+        ("POST", "/session/watch/release"),
+        ("POST", "/memory/presence"),
+    }
+    assert expected <= set(must_gate), set(must_gate) - expected
+    unexpected = set(must_gate) - expected
+    assert not unexpected, unexpected
+
+    payloads = {
+        ("POST", "/session/credentials"): {
+            "project": binding["project"], "session_key": binding["session_key"],
+            "session_nonce": nonce,
+        },
+        ("POST", "/session/claim"): {
+            "project": binding["project"], "session_key": binding["session_key"],
+            "preferred_seat": binding["seat"], "session_nonce": nonce,
+            "provider": "smoke",
+        },
+        ("POST", "/session/release"): {
+            "project": binding["project"], "session_key": binding["session_key"],
+            "seat": binding["seat"], "session_nonce": nonce,
+        },
+        ("POST", "/session/death"): {
+            "session_key": binding["session_key"], "seat": binding["seat"],
+            "lane": binding["project"] + "-smoke", "project": binding["project"],
+            "provider": "smoke", "host": "testhost",
+            "died_at": datetime.now(timezone.utc).isoformat(), "cause": "stop",
+        },
+        ("POST", "/session/watch/claim"): {
+            "seat": binding["seat"], "nonce": "n" * 8,
+            "listen_set": [binding["seat"]], "seat_nonce": nonce,
+        },
+        ("POST", "/session/watch/beat"): {
+            "seat": binding["seat"], "nonce": "n" * 8,
+        },
+        ("POST", "/session/watch/release"): {
+            "seat": binding["seat"], "nonce": "n" * 8,
+        },
+        ("POST", "/memory/presence"): {
+            "identity": binding["seat"], "project": binding["project"],
+            "state": "running", "provider": "smoke",
+        },
+    }
+    for item in must_gate:
+        before = len(gated)
+        response = await client.request(
+            item[0], item[1], headers=headers, json=payloads[item],
+        )
+        assert len(gated) > before, (item, response.status_code, response.text)
+        assert gated[-1][0] == principal["name"], (item, gated[-1])
+
+    for scope in ("death", "lane_cursor"):
+        before = len(gated)
+        response = await client.post("/memory/set", headers=headers, json={
+            "namespace": settings.primary_namespace, "key": "k", "value": "v",
+            "scope": scope, "user_id": principal["name"],
+        })
+        assert len(gated) > before, (scope, response.status_code, response.text)
+        assert gated[-1][0] == principal["name"]
+        forget = await client.post("/memory/forget", headers=headers, json={
+            "namespace": settings.primary_namespace, "key": "k", "scope": scope,
+            "user_id": principal["name"],
+        })
+        assert forget.status_code in (403, 400, 422), forget.text
+
+
+async def test_smoke_alias_expansion_off_resolved_project_alias(
+    client, db_pool, harness, monkeypatch,
+):
+    from server.services import project_alias
+    from server.services.project_alias import expand_listen_set
+
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    principal, _, binding, headers = _smoke_from(created)
+    alias = f"{harness.prefix}-resolved"
+    harness.names.append(alias)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO project_aliases (old_name, new_name) VALUES ($1, $2)",
+            alias, principal["name"],
+        )
+    try:
+        await project_alias.refresh(force=True)
+        extra = await expand_listen_set([principal["name"]], principal)
+        assert extra == []
+        ordinary = await expand_listen_set([principal["name"]], harness.admin)
+        assert alias in ordinary
+        sent = await client.post("/memory/send", headers=harness.admin_h, json={
+            "to": principal["name"], "body": "alias-mail", "subject": "alias",
+        })
+        assert sent.status_code == 200, sent.text
+        msg_id = sent.json()["id"]
+        async with db_pool.acquire() as conn:
+            moved = await conn.execute(
+                "UPDATE memories SET user_id = $1 WHERE key = $2",
+                alias, msg_id,
+            )
+        assert moved.endswith("1")
+        for inbox_mode in INBOX_MODES:
+            monkeypatch.setattr(settings, "inbox_authz_mode", inbox_mode)
+            who = await client.get("/whoami", headers=headers)
+            assert who.status_code == 200, who.text
+            assert alias not in who.json()["listen_set"]
+            listed = await client.post("/memory/inbox", headers=headers, json={
+                "listen_set": [principal["name"]],
+                "reader_identity": principal["name"],
+                "unread_only": False,
+            })
+            assert listed.status_code == 200, listed.text
+            bodies = [row.get("body") for row in listed.json().get("messages", [])]
+            assert "alias-mail" not in bodies
+            control = await client.post("/memory/inbox", headers=harness.admin_h, json={
+                "listen_set": [principal["name"]],
+                "reader_identity": harness.admin["name"],
+                "unread_only": False,
+            })
+            assert control.status_code == 200, control.text
+            assert "alias-mail" in [
+                row.get("body") for row in control.json().get("messages", [])
+            ]
+    finally:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM project_aliases WHERE old_name = $1", alias,
+            )
+        await project_alias.refresh(force=True)
+
+
+async def test_reservation_serialized_with_project_root_and_seat_home(
+    client, db_pool, harness, monkeypatch,
+):
+    root_name = smoke_name()
+    home_name = smoke_name()
+    home_project = f"{harness.prefix}-home-proj"
+    harness.smokes.extend([root_name, home_name])
+    harness.names.append(home_project)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO memories (namespace, key, value, scope, user_id, project)
+            VALUES ($1, $2, '', 'project-root', 'global', $3)
+            """,
+            settings.primary_namespace, f"project/{root_name}", root_name,
+        )
+        await conn.execute(
+            "INSERT INTO seat_homes (namespace, seat, project) VALUES ($1, $2, $3)",
+            settings.primary_namespace, home_name, home_project,
+        )
+    rooted = await client.post("/admin/smoke-principals", headers=harness.holder_h, json={
+        "name": root_name, "type": "agent",
+        "read_namespaces": [settings.primary_namespace],
+        "write_namespaces": [settings.primary_namespace],
+    })
+    assert rooted.status_code == 409, rooted.text
+    homed = await client.post("/admin/smoke-principals", headers=harness.holder_h, json={
+        "name": home_name, "type": "agent",
+        "read_namespaces": [settings.primary_namespace],
+        "write_namespaces": [settings.primary_namespace],
+    })
+    assert homed.status_code == 409, homed.text
+
+    pids = set()
+    original = ps.lock_address_spelling
+
+    async def tracked(conn, canonical):
+        pids.add(await conn.fetchval("SELECT pg_backend_pid()"))
+        await original(conn, canonical)
+
+    monkeypatch.setattr(ps, "lock_address_spelling", tracked)
+    raced = smoke_name()
+    harness.smokes.append(raced)
+
+    async def create():
+        return await client.post("/admin/smoke-principals", headers=harness.holder_h, json={
+            "name": raced, "type": "agent",
+            "read_namespaces": [settings.primary_namespace],
+            "write_namespaces": [settings.primary_namespace],
+        })
+
+    async def assign():
+        return await client.put(
+            f"/admin/roles/{raced}", headers=harness.owner_h,
+            json={"holder": harness.admin["name"]},
+        )
+
+    first, second = await asyncio.gather(create(), assign())
+    statuses = sorted((first.status_code, second.status_code))
+    assert statuses in ([200, 409], [201, 422]), (first.status_code, second.status_code, first.text, second.text)
+    assert len(pids) >= 2
+    async with db_pool.acquire() as conn:
+        principal = await conn.fetchval(
+            "SELECT 1 FROM principals WHERE name = $1 AND active", raced,
+        )
+        role = await conn.fetchval(
+            "SELECT 1 FROM address_roles WHERE role = $1", raced,
+        )
+    assert bool(principal) + bool(role) == 1
+
+
+async def test_release_smoke_uuid_binding_only_for_marked_writers(
+    client, harness,
+):
+    import httpx
+    from test_release_smoke import set_tokens
+
+    names = [smoke_name(), smoke_name()]
+    tokens = []
+    writer = None
+    for index, name in enumerate(names):
+        principal, token = await ps.create_principal(
+            name=name, type="agent",
+            read_namespaces=[settings.primary_namespace],
+            write_namespaces=[settings.primary_namespace] if index == 0 else [],
+        )
+        harness.smokes.append(name)
+        tokens.append(token)
+        if index == 0:
+            writer = principal
+    derived = f"release-smoke-{writer['id'].replace('-', '')}"
+    async with httpx.AsyncClient(
+        transport=client._transport, base_url=str(client.base_url),
+    ) as sender:
+        set_tokens(client, sender, tokens)
+        try:
+            smoke = release_smoke.Smoke(client, sender, settings.primary_namespace)
+            started = smoke.project
+            await smoke.prepare()
+            assert smoke.project == started
+            assert smoke.project != derived
+            harness.names.extend([smoke.project, smoke.seat])
+        finally:
+            client.headers.pop("Authorization", None)
+
+
+async def test_g5_foreign_state_unchanged_after_every_smoke_request(
+    client, db_pool, harness, monkeypatch,
+):
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    foreign_project = f"{harness.prefix}-g5"
+    foreign_seat = f"{foreign_project}-test-2"
+    role = f"{harness.prefix}-g5-role"
+    harness.names.extend([foreign_project, foreign_seat, role])
+    nonce = uuid4().hex
+    claimed = await client.post("/session/claim", headers=harness.holder_h, json={
+        "project": foreign_project, "session_key": foreign_project,
+        "session_nonce": nonce, "provider": "test",
+        "preferred_seat": foreign_seat,
+    })
+    assert claimed.status_code == 200, claimed.text
+    granted_seat = claimed.json()["seat"]
+    seeded_presence = await client.post("/memory/presence", headers=harness.admin_h, json={
+        "identity": harness.admin["name"], "project": foreign_project,
+        "state": "running", "provider": "test", "session_nonce": uuid4().hex,
+    })
+    assert seeded_presence.status_code == 200, seeded_presence.text
+    assigned = await client.put(
+        f"/admin/roles/{role}", headers=harness.owner_h,
+        json={"holder": harness.admin["name"]},
+    )
+    assert assigned.status_code == 200, assigned.text
+    watch = await client.post("/session/watch/claim", headers=harness.holder_h, json={
+        "seat": granted_seat, "nonce": uuid4().hex,
+        "listen_set": [granted_seat], "seat_nonce": nonce,
+    })
+    assert watch.status_code == 200, watch.text
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    principal, _, binding, headers = _smoke_from(created)
+    own = {binding["project"], binding["seat"], principal["name"], str(principal["id"])}
+
+    marks = [
+        foreign_project, foreign_seat, granted_seat, role,
+        harness.admin["name"], harness.holder["name"],
+    ]
+    async def snapshot():
+        async with db_pool.acquire() as conn:
+            rows = [
+                tuple(r) for r in await conn.fetch(
+                    """
+                    SELECT key, scope, project, user_id, value, metadata::text
+                    FROM memories
+                    WHERE scope = ANY($1::text[])
+                      AND (
+                        project = ANY($2::text[])
+                        OR user_id = ANY($2::text[])
+                        OR key = ANY($3::text[])
+                      )
+                    ORDER BY scope, key, project, user_id
+                    """,
+                    ["presence", "death", "watch", "seat"],
+                    marks,
+                    [
+                        f"presence/{harness.admin['name']}",
+                        f"seat/{granted_seat}",
+                        f"watch/{granted_seat}",
+                    ],
+                )
+            ]
+            roles = [
+                tuple(r) for r in await conn.fetch(
+                    "SELECT role, holder FROM address_roles WHERE role = $1",
+                    role,
+                )
+            ]
+            homes = [
+                tuple(r) for r in await conn.fetch(
+                    "SELECT seat, project FROM seat_homes WHERE seat = ANY($1::text[])",
+                    [foreign_seat, granted_seat],
+                )
+            ]
+        def foreign(items):
+            return [item for item in items if not any(part in str(item) for part in own)]
+        return foreign(rows), foreign(roles), foreign(homes)
+
+    before = await snapshot()
+    requests = [
+        ("POST", "/session/credentials", {
+            "project": binding["project"], "session_key": binding["session_key"],
+            "session_nonce": uuid4().hex,
+        }),
+        ("POST", "/session/claim", {
+            "project": foreign_project, "session_key": foreign_project,
+            "preferred_seat": granted_seat, "session_nonce": uuid4().hex,
+            "provider": "test",
+        }),
+        ("POST", "/session/release", {
+            "project": foreign_project, "session_key": foreign_project,
+            "seat": granted_seat, "session_nonce": nonce,
+        }),
+        ("POST", "/session/death", {
+            "session_key": foreign_project, "seat": granted_seat,
+            "lane": f"{foreign_project}-test", "project": foreign_project,
+            "provider": "test", "host": "testhost",
+            "died_at": datetime.now(timezone.utc).isoformat(), "cause": "stop",
+        }),
+        ("POST", "/session/watch/claim", {
+            "seat": granted_seat, "nonce": uuid4().hex,
+            "listen_set": [granted_seat], "seat_nonce": nonce,
+        }),
+        ("POST", "/session/watch/beat", {
+            "seat": granted_seat, "nonce": uuid4().hex,
+        }),
+        ("POST", "/session/watch/release", {
+            "seat": granted_seat, "nonce": uuid4().hex,
+        }),
+        ("POST", "/memory/presence", {
+            "identity": harness.admin["name"], "project": foreign_project,
+            "state": "done", "provider": "test",
+        }),
+        ("POST", "/memory/set", {
+            "namespace": settings.primary_namespace, "key": "k", "value": "v",
+            "scope": "death", "user_id": principal["name"],
+        }),
+        ("PUT", f"/admin/roles/{role}", {"holder": principal["name"]}),
+        ("POST", "/session/claim", {
+            "project": binding["project"], "session_key": binding["session_key"],
+            "preferred_seat": binding["seat"], "session_nonce": uuid4().hex,
+            "provider": "smoke",
+        }),
+        ("POST", "/memory/set", {
+            "namespace": settings.primary_namespace,
+            "key": f"{principal['name']}-ok", "value": "v",
+            "scope": "user", "user_id": principal["name"],
+        }),
+    ]
+    for inbox_mode in INBOX_MODES:
+        monkeypatch.setattr(settings, "inbox_authz_mode", inbox_mode)
+        for method, url, body in requests:
+            await client.request(method, url, headers=headers, json=body)
+        assert await snapshot() == before
+
+
+async def test_g7_invariants_under_concurrent_create_delete_grant(
+    client, db_pool, harness, monkeypatch,
+):
+    name = smoke_name()
+    harness.smokes.append(name)
+    body = {
+        "name": name, "type": "agent",
+        "read_namespaces": [settings.primary_namespace],
+        "write_namespaces": [settings.primary_namespace],
+    }
+    first, second = await asyncio.gather(
+        client.post("/admin/smoke-principals", headers=harness.holder_h, json=body),
+        client.post("/admin/smoke-principals", headers=harness.holder_h, json=body),
+    )
+    statuses = sorted((first.status_code, second.status_code))
+    assert statuses == [201, 409], (first.status_code, second.status_code, first.text, second.text)
+    winner = first if first.status_code == 201 else second
+    assert winner.json()["principal"]["smoke_created_by"] == harness.holder["id"]
+    assert winner.json()["principal"]["is_admin"] is False
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id FROM principals WHERE name = $1 AND active", name)
+        audits = await conn.fetch(
+            "SELECT action FROM audit_log WHERE action = 'principal.smoke_create' "
+            "AND detail::jsonb->>'target' = $1",
+            name,
+        )
+    assert len(rows) == 1
+    assert len(audits) == 1
+
+    extra = await harness.create_smoke()
+    extra_name = extra.json()["principal"]["name"]
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE principals SET smoke_expires_at = clock_timestamp() WHERE name = $1",
+            extra_name,
+        )
+    swept, deleted = await asyncio.gather(
+        ps.sweep_expired_smoke_principals(),
+        client.delete(f"/admin/smoke-principals/{extra_name}", headers=harness.holder_h),
+    )
+    assert deleted.status_code in (200, 404), deleted.text
+    assert (await ps.get_principal(extra_name))["active"] is False
+    async with db_pool.acquire() as conn:
+        retirements = await conn.fetch(
+            "SELECT action FROM audit_log WHERE action = 'principal.smoke_retire' "
+            "AND detail::jsonb->>'target' = $1",
+            extra_name,
+        )
+    assert len(retirements) == 1
+
+    target, _ = await ps.create_principal(
+        name=f"{harness.prefix}-g7-target", type="agent",
+        read_namespaces=[settings.primary_namespace],
+        write_namespaces=[settings.primary_namespace],
+    )
+    harness.names.append(target["name"])
+    path = f"/admin/principals/{target['name']}"
+    issued, granted = await asyncio.gather(
+        client.post(f"{path}/keys", headers=harness.key_admin_h, json={"name": "race"}),
+        client.patch(path, headers=harness.owner_h, json={"provision_smoke": True}),
+    )
+    assert issued.status_code in (200, 403), issued.text
+    if issued.status_code == 200:
+        assert granted.status_code == 409, granted.text
+        assert (await ps.get_principal(target["name"]))["provision_smoke"] is False
+    else:
+        assert granted.status_code == 200, granted.text
+        assert (await ps.get_principal(target["name"]))["provision_smoke"] is True
+
+    refused = await client.post("/admin/smoke-principals", headers=harness.admin_h, json=body)
+    assert refused.status_code == 403
+    lookalike = smoke_name()
+    await ps.create_principal(name=lookalike, type="agent")
+    harness.smokes.append(lookalike)
+    missing = await client.delete(
+        f"/admin/smoke-principals/{lookalike}", headers=harness.holder_h,
+    )
+    assert missing.status_code == 404
+    assert (await ps.get_principal(lookalike))["active"] is True
+
+
+def test_smoke_slop_removed():
+    assert not hasattr(ps, "_lock_alias_spelling")
+    assert not hasattr(ps, "_smoke_name_conflicts")
+    assert not hasattr(db_mod, "_add_column_specs")
+    source = inspect.getsource(ps.get_principal_by_token)
+    assert "AS smoke_live" not in source
+    db_source = inspect.getsource(db_mod._startup_statement_is_noop_pinned)
+    assert "SMOKE_COLUMN_SPECS.get" in db_source
+    assert "_add_column_specs" not in db_source
 

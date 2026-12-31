@@ -696,6 +696,20 @@ class SmokePrincipalCreate(BaseModel):
             raise ValueError("name must match release-smoke-[32 lowercase hex digits]")
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null_namespaces(cls, value):
+        if isinstance(value, dict):
+            for field in ("read_namespaces", "write_namespaces"):
+                if field not in value:
+                    continue
+                item = value[field]
+                if item is None:
+                    raise ValueError(f"{field} must be a list")
+                if isinstance(item, list) and any(entry is None for entry in item):
+                    raise ValueError(f"{field} must not contain null")
+        return value
+
     @model_validator(mode="after")
     def primary_namespace_only(self):
         primary = settings.primary_namespace
@@ -783,8 +797,6 @@ class WhoamiResponse(PrincipalResponse):
     bound_project: str | None = None
     bound_seat: str | None = None
     bound_session_key: str | None = None
-    smoke_expires_at: datetime | None = Field(default=None, exclude=True)
-    smoke_created_by: str | None = Field(default=None, exclude=True)
 
 
 WHOAMI_FIELDS = (

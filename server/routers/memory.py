@@ -207,10 +207,12 @@ def _reject_reserved_scope(scope: str | None) -> None:
 
 
 def _check_protocol_write(scope: str, key: str, policy: Decision) -> None:
-    if policy.checking and (scope or "").lower() in (
-        _RESERVED_SCOPES | {"death", "lane_cursor"}
-    ):
-        policy.refuse("protocol_scope_requires_endpoint", key, site="protocol.write")
+    scope_l = (scope or "").lower()
+    if scope_l in (_RESERVED_SCOPES | {"death", "lane_cursor"}):
+        from server.services.smoke_gate import refuse_mutation
+        refuse_mutation(policy.principal, "protocol_write")
+        if policy.checking:
+            policy.refuse("protocol_scope_requires_endpoint", key, site="protocol.write")
 
 router = APIRouter(prefix="/memory", tags=["memory"], route_class=TokenCheckedRoute)
 
@@ -2161,7 +2163,9 @@ async def _wait_hold_loop(
                 status = "disconnected"
             else:
                 seat = req.reader_identity.split("@", 1)[0]
-                beat = await watch_beat(seat, nonce, wait_renewal=True)
+                beat = await watch_beat(
+                    seat, nonce, wait_renewal=True, principal=policy.principal,
+                )
                 if beat["verdict"] == "holder":
                     return
                 status = "displaced"

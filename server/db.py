@@ -1272,13 +1272,6 @@ def _added_columns(stmt: str) -> list[str]:
     return [m.group(1).lower() for m in _ADD_COLUMN.finditer(stmt)]
 
 
-_ADD_COL_TYPE = re.compile(
-    r"(?:double\s+precision|timestamp(?:tz|\s+with\s+time\s+zone)|"
-    r"text\s*\[\s*\]|vector\s*\(\s*\d+\s*\)|[A-Za-z_][A-Za-z0-9_]*)",
-    re.I,
-)
-
-
 def _norm_catalog_type(value: str) -> str:
     text = _WS.sub(" ", (value or "").strip().lower())
     text = text.replace("timestamp with time zone", "timestamptz")
@@ -1295,24 +1288,6 @@ def _norm_catalog_default(value: str | None) -> str | None:
     if text.lower() in {"true", "false"}:
         return text.lower()
     return text
-
-
-def _parse_sql_default(text: str) -> str | None:
-    raw = text.strip()
-    if not raw:
-        return None
-    if raw[0] in {"'", '"'}:
-        quote = raw[0]
-        i = 1
-        while i < len(raw):
-            if raw[i] == quote:
-                if i + 1 < len(raw) and raw[i + 1] == quote:
-                    i += 2
-                    continue
-                return raw[: i + 1]
-            i += 1
-        return None
-    return re.split(r"\s", raw, 1)[0].rstrip(",")
 
 
 SMOKE_COLUMN_SPECS = {
@@ -1354,37 +1329,6 @@ async def smoke_columns_match(conn) -> bool:
         if live_default != default:
             return False
     return True
-
-
-def _add_column_specs(stmt: str) -> list[tuple[str, str, str, bool, str | None]] | None:
-    """Return (table, column, type, not_null, default) for each ADD COLUMN, or None if unparseable."""
-    m = _ALTER_TABLE.match(stmt)
-    if not m:
-        return None
-    table = m.group(1).lower()
-    matches = list(_ADD_COLUMN.finditer(stmt))
-    if not matches:
-        return None
-    specs: list[tuple[str, str, str, bool, str | None]] = []
-    for index, col_m in enumerate(matches):
-        column = col_m.group(1).lower()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(stmt)
-        rest = stmt[col_m.end():end].strip().rstrip(",").strip()
-        type_m = _ADD_COL_TYPE.match(rest)
-        if not type_m:
-            return None
-        col_type = _norm_catalog_type(type_m.group(0))
-        after = rest[type_m.end():]
-        not_null = bool(re.search(r"\bNOT\s+NULL\b", after, re.I))
-        default = None
-        default_m = re.search(r"\bDEFAULT\s+", after, re.I)
-        if default_m:
-            parsed = _parse_sql_default(after[default_m.end():])
-            if parsed is None:
-                return None
-            default = _norm_catalog_default(parsed)
-        specs.append((table, column, col_type, not_null, default))
-    return specs
 
 
 def _is_dml(stmt: str) -> bool:
@@ -2083,13 +2027,9 @@ async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
     if m and _added_columns(stmt):
         table = m.group(1).lower()
         cols = _added_columns(stmt)
-        smoke_cols = {"provision_smoke", "smoke_created_by", "smoke_expires_at"}
-        specs = _add_column_specs(stmt)
-        if any(col in smoke_cols for col in cols) and specs is None:
-            return False
-        spec_by_col = {spec[1]: spec for spec in (specs or [])}
         for col in cols:
-            if col not in smoke_cols:
+            spec = SMOKE_COLUMN_SPECS.get(col) if table == "principals" else None
+            if spec is None:
                 exists = await conn.fetchval(
                     """
                     SELECT EXISTS (
@@ -2106,29 +2046,10 @@ async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
                 if not exists:
                     return False
                 continue
-            att = await _principal_column_catalog(conn, col) if table == "principals" else await conn.fetchrow(
-                """
-                SELECT replace(format_type(a.atttypid, a.atttypmod),
-                               'timestamp with time zone', 'timestamptz') AS data_type,
-                       a.attnotnull,
-                       a.atthasdef AND a.attgenerated = '' AS has_default,
-                       pg_get_expr(ad.adbin, ad.adrelid) AS column_default
-                FROM pg_attribute a
-                JOIN pg_class c ON c.oid = a.attrelid
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-                WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = $2
-                  AND a.attnum > 0 AND NOT a.attisdropped
-                """,
-                table,
-                col,
-            )
+            att = await _principal_column_catalog(conn, col)
             if att is None:
                 return False
-            spec = spec_by_col.get(col)
-            if spec is None:
-                return False
-            _table, _col, col_type, not_null, default = spec
+            col_type, not_null, default = spec
             if _norm_catalog_type(att["data_type"]) != col_type:
                 return False
             if bool(att["attnotnull"]) != not_null:

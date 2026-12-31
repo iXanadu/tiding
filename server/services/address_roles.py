@@ -141,6 +141,7 @@ async def assign(role: str, new_holder: str, actor: str | None = None) -> dict:
     async with pool.acquire() as conn:
         async with conn.transaction():
             await lock_address_spelling(conn, role)
+            await lock_address_spelling(conn, new_holder)
             holder_row = await conn.fetchrow(
                 "SELECT smoke_created_by, smoke_expires_at FROM principals "
                 "WHERE lower(name) = $1",

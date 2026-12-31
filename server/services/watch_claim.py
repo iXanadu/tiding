@@ -197,12 +197,14 @@ async def watch_claim(
     beats. Shared roles in SEAT_EXEMPT_IDENTITIES do not have seat rows
     and keep their existing per-host watch behavior.
     """
+    from server.services.principal_service import smoke_binding
     from server.services.smoke_gate import refuse_mutation
     seat = (seat or "").strip().lower()
     if not seat:
         return {"verdict": "partial-refused", "reason": "empty seat"}
     normalized = [a.strip().lower() for a in (listen_set or []) if a and a.strip()]
-    refuse_mutation(principal, "watch_claim", seat=seat, listen_set=normalized, nonce=nonce)
+    smoke = refuse_mutation(principal, "watch_claim", seat=seat, listen_set=normalized, nonce=nonce)
+    binding = smoke or smoke_binding(principal)
     bare = [a.split("@", 1)[0] for a in normalized]
     if seat not in normalized and seat not in bare:
         return {
@@ -230,7 +232,6 @@ async def watch_claim(
             # The bridge supplies the occupant's nonce, even when the
             # request has no session credential. Lock the occupancy until
             # the claim is decided so release/reseat cannot race the grant.
-            from server.services.principal_service import is_smoke_marked
             occupancy = await conn.fetchrow(
                 """
                 SELECT COALESCE(metadata->>'granted_at', metadata->>'claimed_at')
@@ -241,10 +242,14 @@ async def watch_claim(
                   AND key=$3 AND metadata->>'session_nonce'=$4
                   AND NULLIF(metadata->>'session_key', '') IS NOT NULL
                   AND ($5::text IS NULL OR metadata->>'claimant_principal' = $5)
+                  AND ($6::text IS NULL OR project = $6)
+                  AND ($7::text IS NULL OR metadata->>'session_key' = $7)
                 FOR SHARE
                 """,
                 WATCH_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", seat_nonce,
-                (principal or {}).get("name") if is_smoke_marked(principal) else None,
+                (principal or {}).get("name") if binding else None,
+                binding["project"] if binding else None,
+                binding["session_key"] if binding else None,
             )
             if occupancy is None:
                 result = {

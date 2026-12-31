@@ -122,7 +122,9 @@ class SmokeRoute(PrincipalRoute):
 
 
 router = APIRouter(prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute)
-smoke_router = APIRouter(route_class=SmokeRoute)
+smoke_router = APIRouter(
+    prefix="/admin/smoke-principals", tags=["principals"], route_class=SmokeRoute,
+)
 KeyPath = Annotated[str, Path(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
 OWNER_REQUIRED = "This operation requires the configured owner."
 
@@ -177,7 +179,7 @@ async def require_smoke_holder(request: Request) -> dict:
     return _smoke_holder_or_raise(request)
 
 
-@smoke_router.post("/smoke", response_model=PrincipalCreateResponse, status_code=201)
+@smoke_router.post("", response_model=PrincipalCreateResponse, status_code=201)
 async def create_smoke_principal(
     req: SmokePrincipalCreate,
     request: Request,
@@ -201,7 +203,7 @@ async def create_smoke_principal(
     )
 
 
-@smoke_router.delete("/smoke/{name}")
+@smoke_router.delete("/{name}")
 async def retire_smoke_principal(
     name: str,
     request: Request,
@@ -214,9 +216,6 @@ async def retire_smoke_principal(
     if result is None:
         raise HTTPException(status_code=404, detail="Principal not found.")
     return {"status": "ok", "name": name, "active": False}
-
-
-router.include_router(smoke_router)
 
 
 @router.post("", response_model=PrincipalCreateResponse)

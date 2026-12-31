@@ -1469,23 +1469,28 @@ async def _seat_claim(
             await lock_names(conn, "session", [json.dumps([project, session_key])])
         if smoke is not None:
             await lock_names(conn, "seat", [smoke["seat"]])
-            occupied = await conn.fetchrow(
+            occupied_rows = await conn.fetch(
                 """
-                SELECT metadata FROM memories
+                SELECT project, metadata FROM memories
                 WHERE namespace = $1 AND scope = 'seat' AND user_id = 'global'
-                  AND project = $2 AND key = $3
+                  AND key = $2
                 FOR UPDATE
                 """,
-                SEAT_NAMESPACE, smoke["project"], f"seat/{smoke['seat']}",
+                SEAT_NAMESPACE, f"seat/{smoke['seat']}",
             )
-            if occupied is not None:
+            caller = (principal or {}).get("name")
+            for occupied in occupied_rows:
                 meta = occupied["metadata"] or {}
                 if isinstance(meta, str):
                     meta = json.loads(meta)
-                caller = (principal or {}).get("name")
-                if (meta.get("session_key") != session_key
-                        or meta.get("session_nonce") != session_nonce
-                        or meta.get("claimant_principal") not in (None, caller)):
+                same = (
+                    occupied["project"] == smoke["project"]
+                    and meta.get("session_key") == session_key
+                    and meta.get("session_nonce") == session_nonce
+                    and meta.get("claimant_principal") == caller
+                    and caller
+                )
+                if not same:
                     raise session_credentials.refusal("smoke_seat_collision", 409)
         key = None
         if binding:
@@ -1670,10 +1675,10 @@ async def _seat_claim(
             return result
 
         previous = []
+        target = f"seat/{assigned_seat}" if assigned_seat else None
         if assigned_seat and smoke is None:
             # Only the assigned name can reconnect. Keep the other names locked
             # with the target and retire them only if the assignment succeeds.
-            target = f"seat/{assigned_seat}"
             previous = [row for row in held_rows if row["key"] != target]
             held_rows = [row for row in held_rows if row["key"] == target]
         previous_names = [row["key"].removeprefix("seat/") for row in previous]
@@ -2937,13 +2942,6 @@ async def seat_release(session_key: str, project: str,
                     sweep_id, SEAT_IDLE_LIMIT, PRESENCE_SCOPE, WATCH_SCOPE, WATCH_USER_ID,
                     sorted(SEAT_EXEMPT_IDENTITIES),
                 )
-            elif smoke is not None:
-                guard = """
-                  AND metadata->>'session_nonce' = $6
-                  AND s.key = 'seat/' || $9
-                  AND metadata->>'claimant_principal' = $10
-                """
-                args += (smoke["seat"], (principal or {}).get("name"))
             else:
                 guard = """
                   AND CASE
@@ -2962,6 +2960,13 @@ async def seat_release(session_key: str, project: str,
                     credential.key_id if credential else None, granted_seat,
                     credential.token_hash if credential else None,
                 )
+                if smoke is not None:
+                    guard += """
+                  AND metadata->>'session_nonce' = $6
+                  AND s.key = 'seat/' || $13
+                  AND metadata->>'claimant_principal' = $14
+                    """
+                    args += (smoke["seat"], (principal or {}).get("name"))
             row = await conn.fetchrow(
                 """
                 WITH revocation AS MATERIALIZED (

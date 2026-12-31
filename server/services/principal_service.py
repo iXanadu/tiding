@@ -115,11 +115,9 @@ async def lock_address_spelling(conn, canonical: str) -> None:
     # cannot insert an alias between the check and the write.
     await conn.execute("LOCK TABLE principal_aliases IN ROW EXCLUSIVE MODE")
     await conn.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"principal-alias/{canonical}",
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"address-spelling/{canonical}",
     )
-
-
-_lock_alias_spelling = lock_address_spelling
 
 
 def _protected_alias_overrides(actor: dict | None) -> set[str]:
@@ -244,7 +242,7 @@ async def create_principal(
     try:
         async with pool.acquire() as conn, conn.transaction():
             await conn.execute("LOCK TABLE principals IN ROW EXCLUSIVE MODE")
-            await _lock_alias_spelling(conn, name)
+            await lock_address_spelling(conn, name)
             if await conn.fetchval("""
                 SELECT EXISTS(
                     SELECT 1 FROM principal_aliases a JOIN principals p ON p.id = a.principal_id
@@ -348,7 +346,6 @@ async def get_principal_by_token(raw_token: str, *, record_usage: bool = True) -
             SELECT p.id, p.name, p.type, p.is_admin, p.is_key_admin, p.assign_roles, p.provision_smoke,
                    p.smoke_created_by, p.smoke_expires_at, p.password_hash, p.read_namespaces,
                    p.write_namespaces, p.active, p.created_at, p.updated_at,
-                   {_SMOKE_LIVE_SQL} AS smoke_live,
                    k.id AS key_id, k.name AS key_name, k.token_hash AS key_hash,
                    k.token_lookup AS key_lookup, k.active AS key_active, TRUE AS has_token,
                    k.kind AS key_kind, k.bound_project, k.bound_session_key, k.bound_seat,
@@ -973,9 +970,6 @@ async def spelling_reserved(conn, name: str) -> bool:
     )
 
 
-_smoke_name_conflicts = spelling_reserved
-
-
 async def create_smoke_principal(req, actor, credential) -> tuple[dict, str]:
     name = req.name
     pool = await get_pool()
@@ -986,12 +980,7 @@ async def create_smoke_principal(req, actor, credential) -> tuple[dict, str]:
             await _lock_smoke_holder(conn, actor, credential)
             await conn.execute("LOCK TABLE principals IN ROW EXCLUSIVE MODE")
             await lock_address_spelling(conn, name)
-            if await conn.fetchval("""
-                SELECT EXISTS(
-                    SELECT 1 FROM principal_aliases a JOIN principals p ON p.id = a.principal_id
-                    WHERE lower(btrim(a.alias)) = $1
-                )
-            """, name) or await spelling_reserved(conn, name):
+            if await spelling_reserved(conn, name):
                 raise SmokeConflictError
             row = await conn.fetchrow(
                 f"""
@@ -1109,7 +1098,7 @@ async def add_alias(
     pool = await get_pool()
     canonical = alias.strip().lower()
     async with pool.acquire() as conn, conn.transaction():
-        await _lock_alias_spelling(conn, canonical)
+        await lock_address_spelling(conn, canonical)
         if reserved_principals and await _matching_protected_alias_targets(
             conn, canonical, reserved_principals,
         ):
@@ -1167,7 +1156,7 @@ async def remove_alias(
     if source == "rename" and principal_name:
         canonical = alias.strip().lower()
         async with pool.acquire() as conn, conn.transaction():
-            await _lock_alias_spelling(conn, canonical)
+            await lock_address_spelling(conn, canonical)
             result = await conn.execute("""
                 DELETE FROM principal_aliases a USING principals p
                 WHERE p.name = $1 AND a.principal_id = p.id AND lower(btrim(a.alias)) = $2

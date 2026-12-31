@@ -185,11 +185,14 @@ def canonical_address(addr: str | None) -> str | None:
     return a
 
 
-async def expand_listen_set(listen_set: list[str]) -> list[str]:
+async def expand_listen_set(listen_set: list[str], principal=None) -> list[str]:
     """Extra addresses to ADD to a reader's listen set (never a
     replacement): every other name in the family of each listened project
     name, keeping any ``@host`` qualifier, plus every role (ROLE-1) that a
     listened address currently holds."""
+    from server.services.smoke_gate import blocks_alias_expansion
+    if blocks_alias_expansion(principal):
+        return []
     from server.services import address_roles
     await refresh()
     await address_roles.refresh()
@@ -292,6 +295,9 @@ async def relabel(sources: list[str], target: str, dry_run: bool = True,
             f"'{target}'. Leave it out of sources.")
     async with pool.acquire() as conn:
         async with conn.transaction():
+            from server.services.principal_service import lock_address_spelling
+            for spelling in sorted({*srcs, target}):
+                await lock_address_spelling(conn, spelling)
             await lock_role_project_rewrite(conn, exclusive=True)
             async with snapshot(conn):
                 family_names = {name for project in [*srcs, target] for name in family(project)}
@@ -376,6 +382,9 @@ async def reverse(source: str, target: str, actor: str | None = None) -> dict:
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            from server.services.principal_service import lock_address_spelling
+            for spelling in sorted({source, target}):
+                await lock_address_spelling(conn, spelling)
             await lock_role_project_rewrite(conn, exclusive=True)
             rows = await conn.fetch(
                 """

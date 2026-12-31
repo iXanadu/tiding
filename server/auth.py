@@ -70,9 +70,9 @@ def invalid_token_detail() -> str:
 
 def _skip_token_usage(request: Request) -> bool:
     path = request.url.path.rstrip("/")
-    if request.method == "POST" and path == "/admin/principals/smoke":
+    if request.method == "POST" and path == "/admin/smoke-principals":
         return True
-    prefix = "/admin/principals/smoke/"
+    prefix = "/admin/smoke-principals/"
     return (
         request.method == "DELETE"
         and path.startswith(prefix)
@@ -183,7 +183,12 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
                    or self._fence_service_sender(request, principal))
         if refused is not None:
             return refused
-        return await call_next(request)
+        from server.services.smoke_gate import bind_request_principal, reset_request_principal
+        token = bind_request_principal(principal)
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_principal(token)
 
     def _refuse_admin_on_public(self, request: Request, principal: dict | None):
         """PUBLIC-SURFACE-2: an admin credential must not work from the open

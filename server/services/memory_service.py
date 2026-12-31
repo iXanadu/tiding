@@ -1964,8 +1964,10 @@ async def prepare_delivery_addresses(
     """Normalize, expand, then lower/strip/dict.fromkeys before UNNEST."""
     addresses = normalize_delivery_addresses(listen_set)
     if expand_addresses:
-        addresses += admin_listen_expansion(addresses)
-        addresses += await expand_listen_set(addresses)
+        from server.services.smoke_gate import blocks_alias_expansion
+        if not blocks_alias_expansion():
+            addresses += admin_listen_expansion(addresses)
+            addresses += await expand_listen_set(addresses)
     return list(dict.fromkeys(
         a.strip().lower() for a in addresses if a and a.strip()
     ))
@@ -2066,10 +2068,10 @@ async def inbox_list_page(
     # waiting on a bridge sweep (a bridge change lands only at the next
     # session start, and admin sessions on quiet boxes live for weeks).
     if expand_addresses:
-        listen_set += admin_listen_expansion(listen_set)
-    # PROJECT-RENAME-1: a renamed project's old and new names are one
-    # mailbox — same read-time reasoning as the admin expansion above.
-        listen_set += await expand_listen_set(listen_set)
+        from server.services.smoke_gate import blocks_alias_expansion
+        if not blocks_alias_expansion():
+            listen_set += admin_listen_expansion(listen_set)
+            listen_set += await expand_listen_set(listen_set)
     # A row outside its address's newest N cannot be in the global newest N.
     # Each address must contribute only once, even when both routes match.
     extra = [] if (delivery or forward_window) else (sent_to or [])

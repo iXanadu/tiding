@@ -537,9 +537,11 @@ async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expa
     """Bind each enforce-mode mailbox read to one authorization snapshot."""
     from server.db import get_pool
 
+    from server.services.principal_service import is_smoke_marked
     renamed = expand_principal_listen_set(policy.principal, addresses)
     aliases = (policy.principal or {}).get("listen_aliases")
-    if aliases and addresses:
+    smoke_reader = is_smoke_marked(policy.principal)
+    if aliases and addresses and not smoke_reader:
         renamed = list(dict.fromkeys(renamed + [
             policy.name + sep + host
             for base, sep, host in (address.partition("@") for address in addresses)
@@ -549,12 +551,12 @@ async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expa
         yield renamed, [], None
         return
     from server.services.identity import admin_listen_expansion
-    from server.services.principal_service import is_smoke_marked
     from server.services.project_alias import expand_listen_set
 
-    expanded = renamed + (admin_listen_expansion(addresses) if admin_expansion else [])
-    if not is_smoke_marked(policy.principal):
-        expanded += await expand_listen_set(expanded)
+    expanded = renamed
+    if not smoke_reader:
+        expanded = renamed + (admin_listen_expansion(addresses) if admin_expansion else [])
+        expanded += await expand_listen_set(expanded, policy.principal)
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
         held = await held_addresses(conn, policy, expanded)

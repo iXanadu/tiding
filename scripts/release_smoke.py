@@ -118,12 +118,18 @@ class Smoke:
         require(self.namespace in writer["write_namespaces"], "missing_namespace_write")
         writer_hex = writer["id"].replace("-", "")
         require(len(writer_hex) == 32, "credentials_not_disposable")
-        self.project = PREFIX + writer_hex
-        self.seat = f"{self.project}-smoke-2"
-        self.session["project"] = self.project
-        self.session["session_key"] = self.project
-        self.memory["key"] = self.project
-        self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
+        try:
+            await call(self.writer, "/session/watch/beat",
+                       {"seat": self.seat, "nonce": "0" * 8})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 403:
+                raise
+            self.project = PREFIX + writer_hex
+            self.seat = f"{self.project}-smoke-2"
+            self.session["project"] = self.project
+            self.session["session_key"] = self.project
+            self.memory["key"] = self.project
+            self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
         self.credential_names = {writer["name"], sender["name"]}
         self.memory["user_id"] = writer["name"]
 
