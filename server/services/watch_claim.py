@@ -89,7 +89,7 @@ MUTE_GRACE_SECONDS = 600
 MUTE_LOOKBACK_SECONDS = 6 * 3600
 
 
-async def _coalesce_shared_claim_key(conn, seat: str, key: str) -> str:
+async def _coalesce_shared_claim_key(conn, seat: str, key: str, *, reuse_progress=False) -> str:
     """Reuse a pre-normalization FQDN-suffixed watch key so a short-host
     claim does not INSERT a second row for the same box."""
     if seat not in SEAT_EXEMPT_IDENTITIES or "@" not in key:
@@ -105,6 +105,8 @@ async def _coalesce_shared_claim_key(conn, seat: str, key: str) -> str:
         f"watch/{seat}@{short}.%",
     )
     if not rows:
+        if not reuse_progress:
+            return key
         return await conn.fetchval(
             """
             SELECT binding->>'key' FROM watch_progress
@@ -230,7 +232,8 @@ async def watch_claim(
     result = None
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        key = await _coalesce_shared_claim_key(conn, seat, key)
+        key = await _coalesce_shared_claim_key(
+            conn, seat, key, reuse_progress=progress is not None)
         grant = {}
         if progress is not None:
             binding, current_grant = await watch_progress.claim_binding(

@@ -517,6 +517,33 @@ async def test_ttl_expiry(watcher, db_pool):
 
 
 @pytest.mark.asyncio
+async def test_non_opt_in_shared_claim_keeps_base_key_after_release(watcher, db_pool):
+    client, _, claim = watcher
+    _, token = await create_principal(f"operator-{_uid()[:12]}", "agent", is_admin=True)
+    async with _wire(client) as peer:
+        peer.headers["Authorization"] = f"Bearer {token}"
+        host = f"sample-{_uid()[:8]}"
+        progress = {
+            **claim, "seat": "admin", "seat_nonce": None, "reader_identity": f"admin@{host}",
+            "listen_set": [f"admin@{host}"], "attempt": _uid(),
+        }
+        legacy = {k: progress[k] for k in ("seat", "nonce", "listen_set")}
+        old = await _post(peer, CLAIM, legacy)
+        fqdn_key = old["key"] + ".example.test"
+        await db_pool.execute(
+            """UPDATE memories SET key=$2, metadata=jsonb_set(metadata, '{last_beat}', to_jsonb($3::text))
+               WHERE scope='watch' AND key=$1""",
+            old["key"], fqdn_key, (_now() - timedelta(days=1)).isoformat(),
+        )
+        armed = await _arm(peer, progress)
+        assert armed["key"] == fqdn_key
+        await _post(peer, RELEASE, _fence(progress, armed))
+        legacy["nonce"] = _uid()
+        granted = await _post(peer, CLAIM, legacy)
+        assert granted["verdict"] == "granted" and granted["key"] == old["key"]
+
+
+@pytest.mark.asyncio
 async def test_legacy_wire(watcher):
     client, _, claim = watcher
     seat = claim["seat"]

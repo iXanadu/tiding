@@ -173,7 +173,7 @@ class Fifo:
 
 
 class Fleet:
-    def __init__(self, python, url, wire, tmp, token, parent, claim):
+    def __init__(self, python, url, wire, tmp, token, parent, claim, sock):
         self.python = python
         self.url = url
         self.wire = wire
@@ -181,8 +181,30 @@ class Fleet:
         self.token = token
         self.parent = parent
         self.claim = claim
+        self.sock = sock
+        self.host, self.port = sock.getsockname()[:2]
+        self.server = None
+        self.serve = None
         self.fifos = []
         self.processes = []
+
+    async def _serve(self, graceful=1):
+        self.server = uvicorn.Server(uvicorn.Config(
+            self.wire, lifespan="off", access_log=False, log_level="critical",
+            timeout_graceful_shutdown=graceful,
+        ))
+        self.serve = asyncio.create_task(self.server.serve(sockets=[self.sock]))
+        await _until(lambda: self.server.started)
+
+    async def restart(self):
+        self.server.should_exit = True
+        await self.serve
+        await asyncio.sleep(0.5)
+        if self.sock.fileno() < 0:
+            self.sock = socket.socket()
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind((self.host, self.port))
+        await self._serve(graceful=0)
 
     def fifo(self):
         fifo = Fifo(self.tmp / f"watch-{len(self.fifos)}.fifo")
@@ -232,15 +254,12 @@ async def fleet(watcher, tmp_path):
     client, parent, claim = watcher
     wire = Wire()
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(uvicorn.Config(
-            wire, lifespan="off", access_log=False, log_level="critical", timeout_graceful_shutdown=1,
-        ))
-        serve = asyncio.create_task(server.serve(sockets=[sock]))
         peers = Fleet(python, f"http://127.0.0.1:{sock.getsockname()[1]}", wire,
-                      tmp_path, client.headers["Authorization"].split()[1], parent, claim)
+                      tmp_path, client.headers["Authorization"].split()[1], parent, claim, sock)
+        await peers._serve()
         try:
-            await _until(lambda: server.started)
             yield peers
         finally:
             for fifo in peers.fifos:
@@ -251,8 +270,8 @@ async def fleet(watcher, tmp_path):
                 _, stderr = await proc.communicate()
                 if stderr:
                     print(stderr.decode())
-            server.should_exit = True
-            await serve
+            peers.server.should_exit = True
+            await peers.serve
 
 
 async def _arrive(db_pool, claim, mail_count, wake_count):
@@ -263,6 +282,19 @@ async def _arrive(db_pool, claim, mail_count, wake_count):
                  for i in range(wake_count)]
     inbox_notify.bump()
     return mail, wakes
+
+
+async def _caught_up(db_pool, subscription, after_revision=-1):
+    async with asyncio.timeout(8):
+        while True:
+            row = dict(await db_pool.fetchrow(
+                "SELECT revision, mail_next, wake_next, mail_more, wake_more, offers, subscription "
+                "FROM watch_progress WHERE subscription=$1", subscription,
+            ))
+            if (row["revision"] > after_revision and not row["mail_more"] and not row["wake_more"]
+                    and all("page" not in offer for offer in json.loads(row["offers"]).values())):
+                return row
+            await asyncio.sleep(0.01)
 
 
 async def _assert_coverage(fleet, db_pool, state, mail, wakes):
@@ -474,8 +506,103 @@ async def test_epipe_reattach_displaced(fleet, watcher, db_pool):
     assert Counter(await next_fifo.read_ids(4)) == Counter(mail + wakes)
     saved = await wire.saved(live["revision"], ("mail", "wake"))
     fifo.attach()
-    assert await asyncio.wait_for(first.wait(), 8) == 4
+    assert await asyncio.wait_for(first.wait(), 8) == 5
     assert fifo.ids() == [first_id]
+    await _stop(second)
+    await _assert_coverage(fleet, db_pool, saved, mail, wakes)
+
+
+@pytest.mark.asyncio
+async def test_planned_server_restart_keeps_fifo_delivery(fleet, watcher, db_pool):
+    _, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    proc = await fleet.start(fifo)
+    live = await wire.bootstrapped()
+    mail, wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(2)) == Counter(mail + wakes)
+    first = await _caught_up(db_pool, live["subscription"], live["revision"])
+    await fleet.restart()
+    assert proc.returncode is None
+    more_mail, more_wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(4)) == Counter(mail + wakes + more_mail + more_wakes)
+    assert proc.returncode is None
+    saved = await _caught_up(db_pool, live["subscription"], first["revision"])
+    await _stop(proc)
+    await _assert_coverage(fleet, db_pool, saved, mail + more_mail, wakes + more_wakes)
+
+
+@pytest.mark.asyncio
+async def test_cut_and_transient_beat_failure_keep_incumbent_delivering(fleet, watcher, db_pool):
+    _, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    failed = []
+
+    async def fault(path, body):
+        if path == WAIT and body.get("timeout_seconds", 0) > 0:
+            failed.append("cut")
+            return 500
+        if path == BEAT:
+            failed.append("beat")
+            n = failed.count("beat")
+            if n < 3:
+                return 503
+            if n == 3:
+                raise ConnectionError("cut beat")
+
+    proc = await fleet.start(fifo)
+    live = await wire.bootstrapped()
+    mail, wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(2)) == Counter(mail + wakes)
+    first = await _caught_up(db_pool, live["subscription"], live["revision"])
+    await _until(lambda: any(path == WAIT and body.get("timeout_seconds", 0) > 0
+                             for path, body, _ in wire.calls))
+    wire.fault = fault
+    await _until(lambda: failed.count("beat") >= 1)
+    assert proc.returncode is None
+    mid_mail, mid_wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(4)) == Counter(mail + wakes + mid_mail + mid_wakes)
+    mid = await _caught_up(db_pool, live["subscription"], first["revision"])
+    await _until(lambda: "cut" in failed or proc.returncode is not None)
+    assert proc.returncode is None
+    wire.fault = None
+    more_mail, more_wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(6)) == Counter(
+        mail + wakes + mid_mail + mid_wakes + more_mail + more_wakes)
+    assert proc.returncode is None
+    saved = await _caught_up(db_pool, live["subscription"], mid["revision"])
+    await _stop(proc)
+    await _assert_coverage(
+        fleet, db_pool, saved,
+        mail + mid_mail + more_mail, wakes + mid_wakes + more_wakes,
+    )
+    assert "beat" in failed and "cut" in failed
+
+
+@pytest.mark.asyncio
+async def test_displaced_without_old_reader_exits_without_waiting_for_reattach(
+        fleet, watcher, db_pool):
+    client, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    detach = asyncio.Event()
+
+    async def observe_detach(path, body):
+        if path == BEAT and body.get("reader_attached") is False:
+            detach.set()
+
+    wire.fault = observe_detach
+    first = await fleet.start(fifo, WCD_STOP_AFTER_LINE="1")
+    live = await wire.bootstrapped()
+    mail, wakes = await _arrive(db_pool, claim, 2, 2)
+    await fifo.read_ids(1)
+    fifo.detach()
+    first.send_signal(signal.SIGCONT)
+    await asyncio.wait_for(detach.wait(), 5)
+    await fleet.rotate_parent(client)
+    next_fifo = fleet.fifo()
+    second = await fleet.start(next_fifo)
+    assert Counter(await next_fifo.read_ids(4)) == Counter(mail + wakes)
+    saved = await wire.saved(live["revision"], ("mail", "wake"))
+    assert await asyncio.wait_for(first.wait(), 8) == 5
     await _stop(second)
     await _assert_coverage(fleet, db_pool, saved, mail, wakes)
 

@@ -1429,6 +1429,85 @@ def _reattach_fifo(reason: str = "EPIPE on emit") -> None:
     _FIFO_FD = f.fileno()
 
 
+_default_reattach_fifo = _reattach_fifo
+
+
+async def _reattach_holding_claim(client, reason: str) -> None:
+    """Wait for a reader, but stand down as soon as another holder is confirmed."""
+    global _FIFO_FILE, _FIFO_FD
+    import errno as _errno
+    import fcntl as _fcntl
+    print(f"inbox-wait: wake consumer DETACHED ({reason}) — blocking until "
+          "a new consumer attaches; the claim expires meanwhile and is "
+          "re-asserted on attach", file=sys.stderr, flush=True)
+    path = _FIFO_PATH
+    if not os.path.exists(path):
+        os.mkfifo(path, 0o600)
+    _maybe_sweep_fifo_orphans(path, force=True)
+    print(f"inbox-wait: waiting for a wake consumer on {path} "
+          "(claim follows attach)", file=sys.stderr, flush=True)
+    while True:
+        run = _current_run()
+        if run is not None and run.budget.expired():
+            run.record("DEADLINE")
+            raise WatchStop("deadline")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError as e:
+            if e.errno != _errno.ENXIO:
+                raise
+        if _orphaned():
+            print("inbox-wait: bridge is gone (ppid 1) while waiting for a "
+                  "consumer — exiting, not orphaning", file=sys.stderr,
+                  flush=True)
+            if run is not None:
+                run.record("ORPHAN")
+                raise WatchStop("orphan")
+            raise SystemExit(0)
+        if run is not None and run.budget.expired():
+            run.record("DEADLINE")
+            raise WatchStop("deadline")
+        if client is not None and _ACTIVE_CLAIM is not None:
+            if await _ACTIVE_CLAIM.beat(client, reader_attached=False) == "displaced":
+                _ACTIVE_CLAIM.log_displacement()
+                _ACTIVE_CLAIM.drop_hold()
+                if run is not None:
+                    run.note_displaced()
+                raise WatchDisplacedOnDetach()
+        outcome = await _sleep_budget(1.0)
+        if outcome == "orphan":
+            print("inbox-wait: bridge is gone (ppid 1) while waiting for a "
+                  "consumer — exiting, not orphaning", file=sys.stderr,
+                  flush=True)
+            run = _current_run()
+            if run is not None:
+                run.record("ORPHAN")
+                raise WatchStop("orphan")
+            raise SystemExit(0)
+        if outcome == "expired":
+            run = _current_run()
+            if run is not None:
+                run.record("DEADLINE")
+                raise WatchStop("deadline")
+    flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
+    _fcntl.fcntl(fd, _fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    f = os.fdopen(fd, "w", buffering=1)
+    print("inbox-wait: consumer attached", file=sys.stderr, flush=True)
+    _maybe_sweep_fifo_orphans(path, force=True)
+    if _MIRROR_TO_STDOUT:
+        os.dup2(f.fileno(), 1)
+    _FIFO_FILE = f
+    _FIFO_FD = f.fileno()
+
+
+async def _reattach_after_detach(client, reason: str = "EPIPE on emit") -> None:
+    if _reattach_fifo is not _default_reattach_fifo:
+        _reattach_fifo()
+        return
+    await _reattach_holding_claim(client, reason)
+
+
 def _fifo_has_reader(path: str | None) -> bool:
     """FALSE-COVERED-1 (2026-10-07): is anyone reading the wake FIFO NOW?
 
@@ -1495,7 +1574,7 @@ async def _out(line: str, *, client=None) -> None:
                 raise WatchStop("epipe")
             if client is not None and _ACTIVE_CLAIM is not None:
                 await _ACTIVE_CLAIM.report_reader_detached(client)
-            _reattach_fifo()
+            await _reattach_after_detach(client)
             if delivery:
                 try:
                     await delivery.ensure_lease(client, force=True)
@@ -2511,8 +2590,7 @@ class DeliverySession:
 
     async def ensure_lease(self, client, *, force=False):
         if force or time.monotonic() >= self.lease_until:
-            if await self.claim.beat(client) != "holder":
-                raise WatchDisplaced()
+            await _check_watch_beat(client, self.claim)
 
     async def fetch(self, client, op, listen, streams, *, hold=0):
         started = time.monotonic()
@@ -3239,6 +3317,9 @@ async def _run(args) -> int:
                 run.record("AUTH", e.code)
             except WatchDisplacedOnDetach:
                 run.note_displaced()
+                run.explicit_rc = EXIT_PARTIAL_CLAIM
+                if run.claim_state is not None:
+                    run.claim_state.drop_hold()
             except WatchDisplaced:
                 run.note_displaced()
             except WatchProtocolChanged as exc:
@@ -3499,10 +3580,6 @@ async def _run_loop(args) -> None:
             if run is not None and run.budget.expired():
                 run.note_displaced()
                 return EXIT_DISPLACED
-            if _fifo_mode() and not _fifo_has_reader(_FIFO_PATH):
-                if run is not None:
-                    run.note_displaced()
-                return EXIT_DISPLACED
             if claim_state is not None:
                 if progress:
                     claim_state.drop_hold()
@@ -3673,7 +3750,8 @@ async def _run_loop(args) -> None:
                             return
                         if claim_state is not None:
                             await claim_state.report_reader_detached(client)
-                        _reattach_fifo(reason="no reader on the FIFO (probe)")
+                        await _reattach_after_detach(
+                            client, reason="no reader on the FIFO (probe)")
                         if progress:
                             await claim_state.delivery.ensure_lease(client, force=True)
                 # Wait renewals never report reader observations or delivery.
