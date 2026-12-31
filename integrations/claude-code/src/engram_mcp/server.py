@@ -879,13 +879,17 @@ _BOUND_WATCH_SESSION = False
 
 async def _claim_seat(
     project_dir: str | None, *, requested: str | None = None,
+    bypass_reprobe: bool = False,
 ) -> str | None:
     async with _SEAT_CLAIM_LOCK:
-        return await _refresh_seat_registration(project_dir, requested=requested)
+        return await _refresh_seat_registration(
+            project_dir, requested=requested, bypass_reprobe=bypass_reprobe,
+        )
 
 
 async def _refresh_seat_registration(
     project_dir: str | None, *, requested: str | None = None,
+    bypass_reprobe: bool = False,
 ) -> str | None:
     """Claim — and REFRESH — this session's unique inbox address.
 
@@ -924,7 +928,7 @@ async def _refresh_seat_registration(
         if not assignment or _SEAT_CLAIM_REPROBE_AT is None:
             return
     if _SEAT_CLAIM_REPROBE_AT is not None:
-        if requested is None and time.monotonic() < _SEAT_CLAIM_REPROBE_AT:
+        if requested is None and not bypass_reprobe and time.monotonic() < _SEAT_CLAIM_REPROBE_AT:
             return
         _SEAT_CLAIM_REPROBE_AT = (
             time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
@@ -1742,11 +1746,9 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     _last_heartbeat = now
     if activity:
         _last_activity_beat = now
-    # BRIDGE-2: backoff-and-STOP. BRIDGE-1 rightly treats claim/presence
-    # failures as transient and keeps retrying — but a 401/403 is a FINAL
-    # answer, not a blip, and retrying it forever is what put weeks of silent
-    # 401s in prod's logs. A real tool call still attempts and surfaces its own
-    # error; only this best-effort path gives up.
+    # Terminal authentication refusal suppresses heartbeat requests.
+    # Seat claim 403s latch separately, then heartbeat claims re-probe
+    # once per interval while the refusal persists.
     refused = auth_is_refused()
     if _bridge_watcher_enabled():
         if not refused:
@@ -2512,7 +2514,7 @@ async def memory_take_seat(
     else:
         take_seat(seat)
         globals()["_SEAT_CLAIMED"] = False
-        await _claim_seat(project_dir or None)
+        await _claim_seat(project_dir or None, bypass_reprobe=True)
         final = current_seat() or seat
     if final != seat:
         # Server refused the name (held by another live session) and the

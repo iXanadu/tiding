@@ -789,3 +789,30 @@ async def test_heartbeat_keeps_presence_without_watcher(
     )
     assert srv.compute_identity(None) == (expected_identity, expected_listen_set)
     wake_supervisor.assert_not_called()
+
+
+async def test_hand_started_explicit_seat_retries_latched_403(
+    launch, wake_supervisor, monkeypatch, mock_api,
+):
+    monkeypatch.delenv("ENGRAM_SEAT_ASSIGNED_BY", raising=False)
+    launch(key=None, assigned=None)
+    monkeypatch.setattr(identity, "derive_session_key", lambda: "auto-test")
+    claim = mock_api.post("/session/claim").respond(403, json={})
+    now = 100.0
+    monkeypatch.setattr(srv, "time", SimpleNamespace(monotonic=lambda: now))
+
+    await srv._heartbeat(None, activity=False)
+    now += srv._HEARTBEAT_EVERY_SECONDS
+    await srv._heartbeat(None, activity=False)
+    assert claim.call_count == 1
+
+    seat = "proj-audit"
+    claim.respond(200, json={"seat": seat})
+    result = await srv.memory_take_seat(seat)
+
+    assert claim.call_count == 2
+    request = json.loads(claim.calls.last.request.content)
+    assert request["preferred_seat"] == seat
+    assert request["runtime_seat"] is True
+    assert "Registered server-side" in result
+    assert_seat(seat)
