@@ -1428,6 +1428,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
     is the exact population watchers exist for. A thread owes nothing to the
     loop: plain subprocess + sleep, it ticks while the session dreams.
     """
+    import secrets
     import time as _t
     key = resolve_session_key() or "unkeyed"
     safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in key)
@@ -1440,6 +1441,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
 
     backoff = 5.0
     displaced_failures = 0
+    predecessor_nonce = ""
     while True:
         started = _t.monotonic()
         try:
@@ -1456,6 +1458,7 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                 if poll_override:
                     cmd += ["--poll-interval", poll_override]
                 bound = _BOUND_WATCH_SESSION
+                child_nonce = secrets.token_hex(16)
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL,  # wakes ride the FIFO, not stdout
@@ -1481,6 +1484,8 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
                         **os.environ,
                         "ENGRAM_ASSIGNMENT_REFUSAL": "",
                         "ENGRAM_SEAT_NONCE": _SESSION_NONCE,
+                        "ENGRAM_WATCH_NONCE": child_nonce,
+                        "ENGRAM_WATCH_PREDECESSOR_NONCE": predecessor_nonce,
                         "ENGRAM_WATCH_SESSION_KEY": key,
                         "ENGRAM_WATCH_SESSION_BOUND": "1" if bound else "",
                         "ENGRAM_PRESENCE_PROJECT": _PRESENCE_PROJECT,
@@ -1492,6 +1497,8 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
             while proc.poll() is None:
                 _t.sleep(2.0)
             rc = proc.returncode
+            # Only pass proof of a predecessor after observing its exit.
+            predecessor_nonce = child_nonce
             # Child gone: stop treating local coverage as a substitute for
             # GET /session/watch/status (PERF-POLL-1 slice 2).
             _WATCH_STATE["state"] = "expired"

@@ -330,16 +330,21 @@ async def test_watcher_sends_the_bridges_seat_nonce_so_the_claim_follows_the_sea
     assert calls[-1]["seat_nonce"] is None
 
 
-def test_spawned_watcher_env_carries_the_bridge_seat_nonce(monkeypatch, tmp_path):
-    """The supervisor's Popen passes ENGRAM_SEAT_NONCE = this bridge's
-    _SESSION_NONCE (the value seat_claim registers as the occupant's
-    per-process identity), on top of the inherited environment."""
+def test_spawned_watcher_env_carries_seat_and_dead_child_nonces(monkeypatch, tmp_path):
+    """Only a respawn after confirmed exit carries the preceding child nonce."""
     import subprocess
     import time as _t
     import engram_mcp.server as srv
     captured = {}
+    children = []
 
     real_popen = subprocess.Popen
+
+    class ExitedChild:
+        returncode = -9
+
+        def poll(self):
+            return self.returncode
 
     def fake_popen(cmd, **kw):
         if not (isinstance(cmd, list) and "engram_mcp.inbox_wait" in cmd):
@@ -347,13 +352,16 @@ def test_spawned_watcher_env_carries_the_bridge_seat_nonce(monkeypatch, tmp_path
         captured["cmd"] = cmd
         captured["env"] = kw.get("env")
         captured["start_new_session"] = kw.get("start_new_session")
-        raise RuntimeError("stop-after-capture")  # spawn "fails" → supervisor backs off
+        children.append(kw["env"])
+        if len(children) == 2:
+            raise KeyboardInterrupt
+        return ExitedChild()
 
-    def fake_sleep(_):
-        raise KeyboardInterrupt  # BaseException: escapes the supervisor's except Exception
+    delays = []
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(_t, "sleep", fake_sleep)
+    monkeypatch.setattr(_t, "sleep", delays.append)
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {})
     monkeypatch.setattr(srv, "_wake_state_dir", lambda: str(tmp_path))
     monkeypatch.setattr(srv, "resolve_session_key", lambda: "testkey-spawn-env")
     with pytest.raises(KeyboardInterrupt):
@@ -361,6 +369,11 @@ def test_spawned_watcher_env_carries_the_bridge_seat_nonce(monkeypatch, tmp_path
     assert captured["env"] is not None, "Popen was not given an env"
     assert captured["env"]["ENGRAM_SEAT_NONCE"] == srv._SESSION_NONCE
     assert captured["env"]["PATH"] == os.environ["PATH"]  # inherited, not replaced
+    first, successor = children
+    assert first["ENGRAM_WATCH_PREDECESSOR_NONCE"] == ""
+    assert successor["ENGRAM_WATCH_PREDECESSOR_NONCE"] == first["ENGRAM_WATCH_NONCE"]
+    assert successor["ENGRAM_WATCH_NONCE"] != first["ENGRAM_WATCH_NONCE"]
+    assert delays == [5.0]
     assert "--claim" in captured["cmd"]
     # FAREWELL-2: the watcher runs in its OWN session, so a force-quit aimed
     # at the session's process group cannot take it down before it observes

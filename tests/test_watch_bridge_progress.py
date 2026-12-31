@@ -23,7 +23,7 @@ from server.services import inbox_notify
 from tests.test_watch_cut_delivery import _insert_mail, _insert_wake
 from tests.test_watch_progress import (
     BEAT, CLAIM, COMMIT, LIST, STATUS, WAIT, WAKE, WATCH_EXPIRY_SECONDS,
-    _assert_unread, _now, _post, _uid, watcher,
+    _assert_unread, _fence, _now, _operation, _post, _uid, watcher,
 )
 
 _BRIDGE_SRC = Path(__file__).resolve().parents[1] / "integrations/claude-code/src"
@@ -364,6 +364,63 @@ async def test_sigkill_same_seat_resumes_at_lease_boundary(fleet, watcher, db_po
     assert grant["revision"] == saved["revision"]
     await _caught_up(db_pool, live["subscription"], saved["revision"])
     await _stop(second)
+
+
+@pytest.mark.asyncio
+async def test_sigkill_same_bridge_resumes_with_live_lease(fleet, watcher, db_pool):
+    client, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    nonce = _uid()
+    first = await fleet.start(fifo, ENGRAM_WATCH_NONCE=nonce, WCD_STOP_AFTER_LINE="2")
+    live = await wire.bootstrapped()
+    committed, _ = await _arrive(db_pool, claim, 1, 0)
+    assert await fifo.read_ids(1) == committed
+    saved = await _caught_up(db_pool, live["subscription"], live["revision"])
+    pending, _ = await _arrive(db_pool, claim, 2, 0)
+    seen = await fifo.read_ids(2)
+    killed_at = time.monotonic()
+    await _stop(first, signal.SIGKILL)
+
+    # An ordinary contender without the dead child's nonce must still wait.
+    held = await _post(client, CLAIM, {**claim, "nonce": _uid(), "attempt": _uid()})
+    assert held["verdict"] == "held"
+    # Include the supervisor's first-crash polling and backoff budget in
+    # the kill-to-wake deadline. The spawn unit test covers the actual handoff.
+    await asyncio.sleep(7)
+    tail, _ = await _arrive(db_pool, claim, 10, 0)
+    second = await fleet.start(fifo, ENGRAM_WATCH_PREDECESSOR_NONCE=nonce)
+    await _until(lambda: len(fifo.ids()) > len(seen), timeout=15 - (time.monotonic() - killed_at))
+    elapsed = time.monotonic() - killed_at
+    assert elapsed < 15
+    print(f"kill to first resumed FIFO wake: {elapsed:.3f}s")
+    await fifo.read_ids(14)
+    assert Counter(fifo.ids()) == Counter(seen + pending + tail)
+    grant, = wire.replied(CLAIM, lambda body, reply: reply.get("epoch") not in (None, live["epoch"]))
+    assert grant["subscription"] == live["subscription"]
+    assert grant["revision"] == saved["revision"]
+    assert grant["displaced_reason"] == "supervisor-restart"
+    previous = {**claim, "nonce": nonce}
+    previous_state = {**live, "revision": saved["revision"]}
+    for route, payload in ((BEAT, _fence(previous, previous_state)),
+                           (COMMIT, _operation(previous, previous_state, mail=1))):
+        rejected = await _post(client, route, payload, status=409)
+        assert rejected["detail"]["code"] == "watch_displaced"
+    await _caught_up(db_pool, live["subscription"], saved["revision"])
+    await _stop(second)
+
+
+@pytest.mark.asyncio
+async def test_different_session_cannot_replace_live_predecessor(watcher):
+    client, parent, claim = watcher
+    original = await _post(client, CLAIM, claim)
+    other = {**parent, "session_key": _uid(), "session_nonce": _uid()}
+    assert (await _post(client, "/session/claim", other))["seat"] != claim["seat"]
+    refused = await _post(client, CLAIM, {
+        **claim, "nonce": _uid(), "attempt": _uid(), "seat_nonce": other["session_nonce"],
+        "predecessor_nonce": claim["nonce"],
+    })
+    assert refused["verdict"] == "unseated-refused"
+    assert (await _post(client, CLAIM, claim))["epoch"] == original["epoch"]
 
 
 @pytest.mark.asyncio

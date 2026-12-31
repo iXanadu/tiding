@@ -293,6 +293,7 @@ async def watch_claim(
                 result = {"verdict": "granted", "seat": seat, "key": key,
                           "expiry_seconds": WATCH_EXPIRY_SECONDS, **grant}
             else:
+                predecessor = None
                 if progress is not None:
                     watch = await watch_progress.lock_watch(conn, key)
                     resumed = await watch_progress.retry_grant(
@@ -300,7 +301,12 @@ async def watch_claim(
                     )
                     if resumed is not None:
                         return {"verdict": "granted", "seat": seat, "key": key, **grant, **resumed}
-                # Occupied. Steal iff expired OR delivery-dead — ONE CAS statement,
+                    if await watch_progress.can_replace_predecessor(
+                            conn, watch, binding, current_grant, seat_nonce,
+                            progress.predecessor_nonce):
+                        predecessor = progress.predecessor_nonce
+                # Occupied. Replace only on one of the conditions below in a
+                # single CAS statement,
                 # so a concurrent steal and a stalled holder's late beat cannot both
                 # win (P1).
                 #
@@ -334,6 +340,7 @@ async def watch_claim(
                       AND (
                         (w.metadata->>'last_beat')::timestamptz
                             < NOW() - make_interval(secs => $6)
+                        OR w.metadata->>'nonce' = $11::text
                         -- WATCH-CLAIM-4(b) claim-follows-seat: the claimant IS the
                         -- register's current occupant (its nonce matches the seat
                         -- row) and the incumbent watch does not carry that nonce.
@@ -362,17 +369,19 @@ async def watch_claim(
                     """,
                     WATCH_NAMESPACE, key, WATCH_SCOPE, WATCH_USER_ID, json.dumps(meta),
                     WATCH_EXPIRY_SECONDS, MUTE_GRACE_SECONDS, MUTE_LOOKBACK_SECONDS,
-                    seat_nonce, seat,
+                    seat_nonce, seat, predecessor,
                 )
                 if stole:
                     staged = (seat, occupant_claimant_id)
+                    reason = "expired-or-mute"
+                    if predecessor:
+                        reason = "supervisor-restart"
+                    elif seat_nonce and prior_md.get("seat_nonce") != seat_nonce:
+                        reason = "claim-follows-seat"
                     result = {
                         "verdict": "granted", "seat": seat, "key": key, "stolen": True,
                         **grant,
-                        "displaced_reason": (
-                            "claim-follows-seat"
-                            if seat_nonce and prior_md.get("seat_nonce") != seat_nonce
-                            else "expired-or-mute"),
+                        "displaced_reason": reason,
                         "expiry_seconds": WATCH_EXPIRY_SECONDS,
                         "catch_up_after": (prior_md.get("fetched_through")
                                            or prior_md.get("claimed_at")),

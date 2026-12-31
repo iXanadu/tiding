@@ -1163,6 +1163,7 @@ class WatchClaimRequest(BaseModel):
     seat_nonce: str | None = Field(default=None, max_length=64)
 
     progress_version: Literal[1] | None = None
+    predecessor_nonce: str | None = Field(default=None, min_length=8, max_length=64)
     attempt: UUID | None = None
     reader_identity: str | None = Field(default=None, max_length=200)
     project: str | None = Field(default=None, min_length=1, max_length=200)

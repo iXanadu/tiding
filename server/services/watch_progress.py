@@ -226,6 +226,19 @@ def _same_binding(row, binding):
     return {k: v for k, v in _obj(row["binding"]).items() if k != "grant"} == binding
 
 
+async def can_replace_predecessor(conn, watch, binding, grant, seat_nonce, predecessor_nonce):
+    """Require both the old watch nonce and the same registered session."""
+    md = _obj(watch["metadata"]) if watch else {}
+    if (not predecessor_nonce or grant is None or not md.get("subscription")
+            or md.get("nonce") != predecessor_nonce or md.get("seat_nonce") != seat_nonce):
+        return False
+    row = await conn.fetchrow(
+        "SELECT * FROM watch_progress WHERE subscription=$1 FOR UPDATE", md["subscription"],
+    )
+    return bool(row and str(row["epoch"]) == md.get("epoch")
+                and row["current_grant"] == grant and _same_binding(row, binding))
+
+
 async def open_grant(conn, binding, grant, attempt, include_existing, verdict):
     row = await conn.fetchrow(
         """

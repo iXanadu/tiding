@@ -2637,10 +2637,13 @@ class DeliverySession:
         self.history_after = None
 
     def claim_fields(self):
-        return {
+        fields = {
             "progress_version": 1, "attempt": str(uuid4()), "reader_identity": self.reader,
             "project": self.project, "filters": {"include_existing": self.include_existing},
         }
+        if self.claim.predecessor_nonce:
+            fields["predecessor_nonce"] = self.claim.predecessor_nonce
+        return fields
 
     def fence(self, *, release=False):
         fields = {key: self.state[key] for key in ("subscription", "epoch")}
@@ -3024,7 +3027,8 @@ class _WatchClaimState:
     def __init__(self, seat: str):
         import secrets
         self.seat = seat
-        self.nonce = secrets.token_hex(16)   # random, never pid (ghost class)
+        self.nonce = os.environ.get("ENGRAM_WATCH_NONCE") or secrets.token_hex(16)
+        self.predecessor_nonce = os.environ.get("ENGRAM_WATCH_PREDECESSOR_NONCE")
         # WATCH-CLAIM-4(b): the seat register's per-process nonce of the
         # bridge that spawned us (ENGRAM_SEAT_NONCE, set at spawn). With it
         # the store can tell the OCCUPANT's watcher from a corpse's and let
