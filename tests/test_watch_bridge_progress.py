@@ -624,6 +624,7 @@ async def test_old_server_7a4a5f4_restores_seat_dms(
     )
     tree = tmp_path / "old-server"
     tarfile.open(fileobj=io.BytesIO(archive)).extractall(tree)
+    (tree / "BUILD_SHA").write_text(_OLD_SERVER + "\n")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -631,9 +632,13 @@ async def test_old_server_7a4a5f4_restores_seat_dms(
     async with scratch_database(db_test_target, prefix="engram_test_wcdold") as (name, conn):
         await conn.close()
         env = {
-            **os.environ,
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("ENGRAM_", "TIDING_", "MEMORY_"))
+        }
+        env.update({
             "PYTHONPATH": str(tree),
             "PORT": str(port),
+            "TMPDIR": str(tmp_path),
             "ENGRAM_DB_HOST": str(db_test_target["host"]),
             "ENGRAM_DB_PORT": str(db_test_target["port"]),
             "ENGRAM_DB_USER": str(db_test_target["user"]),
@@ -642,17 +647,21 @@ async def test_old_server_7a4a5f4_restores_seat_dms(
             "ENGRAM_HOST": "127.0.0.1",
             "ENGRAM_API_TOKEN": "",
             "ENGRAM_INBOX_AUTHZ_MODE": "off",
+            "ENGRAM_EMBED_MODEL": "nomic-ai/nomic-embed-text-v1.5",
+            "ENGRAM_EMBED_MODEL_REVISION": "e9b6763023c676ca8431644204f50c2b100d9aab",
             "HF_HUB_OFFLINE": "1",
-        }
+            "TOKENIZERS_PARALLELISM": "false",
+        })
         if db_test_target.get("password"):
             env["ENGRAM_DB_PASSWORD"] = db_test_target["password"]
+        log = (tmp_path / "old-server.log").open("wb")
         server = subprocess.Popen(
             [sys.executable, "-c",
              "import os, uvicorn; from server.main import app; "
              "uvicorn.run(app, host='127.0.0.1', port=int(os.environ['PORT']), "
              "log_level='critical')"],
             env=env, cwd=str(tree),
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            stdout=log, stderr=subprocess.STDOUT,
         )
         try:
             async with httpx.AsyncClient(base_url=url, timeout=30) as client:
@@ -663,7 +672,9 @@ async def test_old_server_7a4a5f4_restores_seat_dms(
                                 break
                         except httpx.HTTPError:
                             if server.poll() is not None:
-                                raise RuntimeError(server.stderr.read().decode())
+                                log.flush()
+                                raise RuntimeError(
+                                    (tmp_path / "old-server.log").read_text(errors="replace"))
                             await asyncio.sleep(0.2)
                 created = await client.post("/admin/principals", json={
                     "name": f"wcdold-{_uid()[:12]}", "type": "agent",
@@ -727,3 +738,4 @@ async def test_old_server_7a4a5f4_restores_seat_dms(
         finally:
             server.kill()
             server.wait(timeout=10)
+            log.close()
