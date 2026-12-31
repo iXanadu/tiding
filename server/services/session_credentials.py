@@ -66,12 +66,16 @@ async def lock_principal(conn, credential, principal, namespace):
 
     current = await conn.fetchrow(
         """
-        SELECT id, name, is_admin, active, write_namespaces
+        SELECT id, name, is_admin, active, write_namespaces,
+               smoke_created_by, smoke_expires_at,
+               (smoke_created_by IS NULL AND smoke_expires_at IS NULL)
+               OR (smoke_created_by IS NOT NULL AND smoke_expires_at IS NOT NULL
+                   AND clock_timestamp() < smoke_expires_at) AS smoke_live
         FROM principals WHERE id = $1 FOR NO KEY UPDATE
         """,
         principal["id"],
     )
-    if not current or not current["active"]:
+    if not current or not current["active"] or not current["smoke_live"]:
         raise HTTPException(401, detail=invalid_token_detail())
     if current["is_admin"] or is_owner_relay(dict(current)):
         raise refusal("session_key_privileged_principal")
@@ -212,8 +216,11 @@ async def slot_claimed_child(conn, project, session_key):
 
 
 async def issue(credential, principal, namespace, project, session_key, nonce=None):
+    from server.services.principal_service import smoke_binding
     from server.services.session_registry import prepare_session_mint
 
+    if smoke_binding(principal) is not None:
+        raise refusal("smoke_session_restricted")
     if not settings.session_keys_enabled_for(principal, session_key):
         raise refusal("session_keys_disabled")
     if credential is None:

@@ -1389,6 +1389,21 @@ async def _seat_claim(
         raise session_credentials.refusal("session_keys_disabled")
     if keys_enabled:
         project = project_alias.canonical(project)
+    from server.services.principal_service import smoke_binding as _smoke_binding
+    smoke = _smoke_binding(principal)
+    if smoke is not None:
+        if role_grant or runtime_seat or assigned_by:
+            raise session_credentials.refusal("smoke_session_restricted")
+        if (provider or "").strip().lower() != "smoke":
+            raise session_credentials.refusal("smoke_session_restricted")
+        resolved_project = project_alias.canonical(project)
+        if resolved_project != project or project != smoke["project"]:
+            raise session_credentials.refusal("smoke_session_restricted")
+        if (session_key or "").strip().lower() != smoke["session_key"]:
+            raise session_credentials.refusal("smoke_session_restricted")
+        preferred = (preferred_seat or "").strip().lower() or None
+        if preferred != smoke["seat"]:
+            raise session_credentials.refusal("smoke_session_restricted")
     if binding:
         session_nonce = (session_nonce or "").strip()
         if not session_nonce or len(session_nonce) > MAX_ADDR:
@@ -1414,6 +1429,10 @@ async def _seat_claim(
     intent = _claim_intent(project, provider, preferred, assigned_by, runtime_seat)
     preferred, assigned_seat, runtime_seat = intent.preferred, intent.assigned, intent.deliberate
     candidates = intent.candidate_names(project, lane_provider)
+    if smoke is not None:
+        preferred = assigned_seat = smoke["seat"]
+        runtime_seat = False
+        candidates = [smoke["seat"]]
     locks_claim = bool(checking or assigned_seat or protect_bindings)
 
     now = datetime.now(timezone.utc)
@@ -1447,6 +1466,22 @@ async def _seat_claim(
                 binding_project = project_alias.canonical(project)
                 await session_credentials.lock_project(conn, binding_project)
             await lock_names(conn, "session", [json.dumps([project, session_key])])
+        if smoke is not None:
+            occupied = await conn.fetchrow(
+                """
+                SELECT metadata FROM memories
+                WHERE namespace = $1 AND scope = 'seat' AND user_id = 'global'
+                  AND key = $2
+                """,
+                SEAT_NAMESPACE, f"seat/{smoke['seat']}",
+            )
+            if occupied is not None:
+                meta = occupied["metadata"] or {}
+                if isinstance(meta, str):
+                    meta = json.loads(meta)
+                if (meta.get("session_key") != session_key
+                        or meta.get("session_nonce") != session_nonce):
+                    raise session_credentials.refusal("smoke_seat_collision", 409)
         key = None
         if binding:
             key = await session_credentials.lock_principal(conn, credential, principal, SEAT_NAMESPACE)

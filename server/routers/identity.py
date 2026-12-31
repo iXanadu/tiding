@@ -32,7 +32,10 @@ async def whoami(principal: dict = Depends(require_principal)):
             identity.pop("bound_seat", None)
     else:
         address = identity["name"].strip().lower()
-    listen_set = [address] + await expand_listen_set([address]) if address else []
+    from server.services.principal_service import is_smoke_marked
+    listen_set = [address] if address else []
+    if address and not is_smoke_marked(identity):
+        listen_set = [address] + await expand_listen_set([address])
     listen_set = expand_principal_listen_set(principal, listen_set)
     shown_name = display_address(identity["name"])
     return WhoamiResponse(

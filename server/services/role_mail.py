@@ -25,6 +25,10 @@ class RoleGrant:
 
 
 def require_assigner(principal, credential):
+    from server.services.principal_service import smoke_binding
+
+    if smoke_binding(principal) is not None:
+        raise session_credentials.refusal("smoke_session_restricted")
     if not principal or not principal.get("assign_roles") or not credential or credential.kind != "machine":
         raise session_credentials.refusal("role_assignment_required")
 
@@ -39,6 +43,7 @@ async def holder_for_grant(actor, credential, role, holder_key_name, nonce, runt
         holder = await conn.fetchrow(
             """
             SELECT p.id, p.name, p.active, p.is_admin, p.write_namespaces,
+                   p.smoke_created_by, p.smoke_expires_at,
                    k.id AS child_id, k.token_hash, k.kind AS key_kind,
                    parent.name AS parent_key_name, k.bound_session_key, k.bound_project,
                    k.bound_seat, k.bound_nonce, k.id AS key_id, k.parent_key_id
@@ -50,6 +55,9 @@ async def holder_for_grant(actor, credential, role, holder_key_name, nonce, runt
         )
     if not holder or not settings.session_keys_enabled_for(dict(holder)):
         raise session_credentials.refusal("role_holder_invalid")
+    from server.services.principal_service import is_smoke_marked
+    if is_smoke_marked(holder):
+        raise session_credentials.refusal("smoke_session_restricted")
     principal = dict(holder)
     principal["id"] = str(holder["id"])
     holder_credential = PrincipalCredential(holder["child_id"], principal.pop("token_hash"), "session")

@@ -34,6 +34,7 @@ from server.services.cleanup_task import (
     inbox_janitor_loop,
     request_log_prune_loop,
     seat_sweep_loop,
+    smoke_expiry_sweep_loop,
 )
 from server.services.seat_act_check import seat_act_check_loop
 from server.standby import StandbyMiddleware, standby_lifespan
@@ -250,7 +251,10 @@ async def lifespan(app: FastAPI):
     # would fire after the long-polls it needs to release.
     install_signal_hook()
 
-    background_tasks = [asyncio.create_task(seat_sweep_loop())]
+    background_tasks = [
+        asyncio.create_task(seat_sweep_loop()),
+        asyncio.create_task(smoke_expiry_sweep_loop()),
+    ]
     if skipped_homes:
         background_tasks.append(
             asyncio.create_task(seat_homes.retry_skipped_seats(skipped_homes))

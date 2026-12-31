@@ -68,6 +68,13 @@ def invalid_token_detail() -> str:
     return "Invalid or inactive token." if settings.require_auth else "Invalid API token."
 
 
+def _skip_token_usage(request: Request) -> bool:
+    path = request.url.path.rstrip("/")
+    if request.method == "POST" and path == "/admin/principals/smoke":
+        return True
+    return request.method == "DELETE" and path.startswith("/admin/principals/smoke/")
+
+
 class PrincipalAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Always allow exempt paths without auth (/static: the dashboard's
@@ -118,7 +125,9 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return self._reject(request, "Authentication required. Provide a Bearer token.")
 
         # Try principal lookup
-        principal = await get_principal_by_token(token)
+        principal = await get_principal_by_token(
+            token, record_usage=not _skip_token_usage(request),
+        )
         if principal:
             return await self._accept_principal(request, call_next, principal)
 
@@ -141,7 +150,9 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Try principal lookup first
-        principal = await get_principal_by_token(token)
+        principal = await get_principal_by_token(
+            token, record_usage=not _skip_token_usage(request),
+        )
         if principal:
             return await self._accept_principal(request, call_next, principal)
 

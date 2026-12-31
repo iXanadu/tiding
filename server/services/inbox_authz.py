@@ -220,6 +220,9 @@ WHERE a.source = 'rename'
 
 
 def expand_principal_listen_set(principal: dict | None, addresses: list[str]) -> list[str]:
+    from server.services.principal_service import is_smoke_marked
+    if is_smoke_marked(principal):
+        return addresses
     aliases = (principal or {}).get("rename_aliases")
     if not aliases:
         return addresses

@@ -278,6 +278,16 @@ async def test_fresh_db_matches_e24d162_catalog(db_test_target, monkeypatch):
             "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS actor_is_admin BOOLEAN"
         )
         await legacy.execute(
+            "ALTER TABLE principals ADD COLUMN IF NOT EXISTS "
+            "provision_smoke BOOLEAN NOT NULL DEFAULT false"
+        )
+        await legacy.execute(
+            "ALTER TABLE principals ADD COLUMN IF NOT EXISTS smoke_created_by UUID"
+        )
+        await legacy.execute(
+            "ALTER TABLE principals ADD COLUMN IF NOT EXISTS smoke_expires_at TIMESTAMPTZ"
+        )
+        await legacy.execute(
             "ALTER TABLE memories ADD COLUMN IF NOT EXISTS delivery_xid xid8 NOT NULL DEFAULT '0'"
         )
         await legacy.execute("""
@@ -1017,6 +1027,7 @@ async def test_lifespan_shutdown_completes_while_seat_lock_held(
                 await asyncio.Event().wait()
 
             monkeypatch.setattr(main, "seat_sweep_loop", _idle)
+            monkeypatch.setattr(main, "smoke_expiry_sweep_loop", _idle)
             monkeypatch.setattr(main, "_project_alias_refresh_loop", _idle)
             for flag in (
                 "cleanup_enabled", "inbox_autoresolve_enabled",

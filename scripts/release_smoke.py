@@ -116,6 +116,15 @@ class Smoke:
         writer, sender = principals
         require(writer["id"] != sender["id"], "identities_must_differ")
         require(self.namespace in writer["write_namespaces"], "missing_namespace_write")
+        if writer.get("smoke_expires_at"):
+            writer_hex = writer["id"].replace("-", "")
+            require(len(writer_hex) == 32, "credentials_not_disposable")
+            self.project = PREFIX + writer_hex
+            self.seat = f"{self.project}-smoke-2"
+            self.session["project"] = self.project
+            self.session["session_key"] = self.project
+            self.memory["key"] = self.project
+            self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
         self.credential_names = {writer["name"], sender["name"]}
         self.memory["user_id"] = writer["name"]
 
@@ -211,6 +220,9 @@ class Smoke:
                 and claim["is_new"] and not claim.get("warning")
                 and not claim.get("reclaimed_from") and not claim.get("refusal_code"),
                 "unexpected_seat_grant")
+        if claim.get("raw_token"):
+            self._machine_auth = self.writer.headers.get("Authorization")
+            self.writer.headers["Authorization"] = f"Bearer {claim['raw_token']}"
         self.claimed = True
         return {"seat": self.seat}
 
@@ -312,6 +324,8 @@ class Smoke:
             await clean("seat_released", self.writer, "/session/release",
                         {**self.session, "evidence": "performed"}, "released",
                         {self.seat} if self.claimed else None)
+            if getattr(self, "_machine_auth", None):
+                self.writer.headers["Authorization"] = self._machine_auth
             await clean("project_root", self.writer, "/memory/forget", {
                 "namespace": self.namespace, "key": f"project/{self.project}",
                 "scope": "project-root", "user_id": "global", "project": self.project,
