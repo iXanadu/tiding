@@ -2320,7 +2320,8 @@ async def _progress_list(req, request, addresses):
     fields = await _offer_progress_page(req, request, fence, caller, reader, allowed, pages)
     payload.pop("wakes")
     return InboxListResponse(
-        status="ok", **(payload if fields else {"messages": []}), **(fields or reader.echo()),
+        status="ok" if fields else "timeout",
+        **(payload if fields else {"messages": []}), **(fields or reader.echo()),
     )
 
 

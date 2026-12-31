@@ -83,10 +83,14 @@ def test_orphan_log_only(tmp_path, sweep):
     marker = tmp_path / "old.fifo.estate-survey-day"
     marker.touch()
     aged(marker)
+    old_positions = tmp_path / "old.fifo.seat-wakes"
+    old_positions.write_text("old contents\n")
+    aged(old_positions)
     _, log = pair(tmp_path, "old")
     (tmp_path / "old.fifo").unlink()
     sweep[0]()
     assert marker.exists() and not log.exists()
+    assert old_positions.read_text() == "old contents\n"
 
 
 def test_daily_sweep_off_startup_path(tmp_path, monkeypatch):

@@ -13,7 +13,7 @@ import sys
 import pytest
 
 import engram_mcp.server as server
-from engram_mcp.inbox_wait import _WatchClaimState, _open_fifo_for_write
+from engram_mcp.inbox_wait import EXIT_DISPLACED, _WatchClaimState, _open_fifo_for_write
 
 
 def test_supervisor_references_resolve():
@@ -107,26 +107,20 @@ async def test_unseated_claim_exits_quietly_on_first_response(capsys):
     code = await state.acquire(client, "/tmp", ["proj-claude-2"])
     assert code == EXIT_PARTIAL_CLAIM
     assert client.calls == 1
-    assert not state.held and not state.unheld_mode
+    assert not state.held
     assert capsys.readouterr().err == ""
     assert next_watcher_respawn(code, 0)[0] == 300
 
 
 @pytest.mark.asyncio
-async def test_claim_api_unreachable_runs_unheld_not_dead():
-    """K3: the repair crew's case. Claim API down → run UNHELD, and beats
-    report holder (emission is legitimate) without ever touching the API."""
+async def test_claim_api_unreachable_exits_displaced():
     class DeadClient:
         async def watch_claim(self, **kw):
             raise ConnectionError("store is sick")
 
-        async def watch_beat(self, *a):
-            raise AssertionError("unheld mode must not beat a dead API")
-
     st = _WatchClaimState("proj-claude-2")
     rc = await st.acquire(DeadClient(), "/tmp", ["proj-claude-2"])
-    assert rc is None and st.unheld_mode and not st.held
-    assert await st.beat(DeadClient()) == "holder"
+    assert rc == EXIT_DISPLACED and not st.held
 
 
 @pytest.mark.asyncio

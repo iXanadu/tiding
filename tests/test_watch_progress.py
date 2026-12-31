@@ -237,6 +237,22 @@ async def test_empty_more_echo_shutdown(watcher, db_pool, monkeypatch):
     assert echo["mail_next"] == saved["mail_next"] and "fetch_seq" not in echo
 
 
+@pytest.mark.asyncio
+async def test_progress_list_no_offer_is_timeout(watcher, db_pool, monkeypatch):
+    client, _, claim = watcher
+    live = await _live(client, claim)
+    tail = await _insert_mail(db_pool, claim["seat"], "tail", _now())
+    try:
+        monkeypatch.setattr(memory, "after_wait_page", _set_shutdown)
+        echo = await _post(client, LIST, _fetch(claim, live, 2))
+    finally:
+        memory.shutting_down.clear()
+    assert echo["status"] == "timeout"
+    assert echo["messages"] == [] and "fetch_seq" not in echo
+    assert echo["mail_next"] == live["mail_next"]
+    await _assert_unread(db_pool, [tail])
+
+
 async def _set_shutdown():
     memory.shutting_down.set()
 
@@ -295,6 +311,39 @@ async def test_commit_reply_lost_db_rollback(watcher, db_pool):
     await _post(client, COMMIT, {**operation, "op_uuid": _uid()}, 409)
     assert await report() == {**initial, "commit_db_errors": initial["commit_db_errors"] + 1}
     await _assert_unread(db_pool, [mid])
+
+
+@pytest.mark.asyncio
+async def test_seed_111_directive_once(watcher, db_pool):
+    client, _, claim = watcher
+    ids, directives = [], []
+    async with db_pool.acquire() as conn, conn.transaction():
+        for i in range(111):
+            intent = "authority-directive" if i in (0, 50, 110) else "action"
+            mid = await _insert_mail(conn, claim["project"], "queued", _now(), intent=intent)
+            ids.append(mid)
+            if intent == "authority-directive":
+                directives.append(mid)
+    state = await _arm(client, claim)
+    for seq in (1, 2, 3):
+        seed = await _post(client, LIST, _fetch(claim, state, seq, bootstrap=True))
+        assert seed["offered"] == ["bootstrap"] and not _ids(seed)
+        assert seed["mail_more"] is (seq < 3)
+        if seq < 3:
+            assert "bootstrap_directive" not in seed and "bootstrap_digest" not in seed
+        else:
+            assert seed["bootstrap_digest"]["addresses"][claim["project"]]["unread_count"] == 111
+            directive = seed["bootstrap_directive"]
+            assert directive["id"] == directives[-1] and directive["count"] == 3
+            assert "body" not in directive
+        state = await _commit(client, claim, state, bootstrap=seq)
+    assert state["bootstrap_phase"] == "done"
+    await _post(client, RELEASE, _fence(claim, state))
+    resumed = await _post(client, CLAIM, {**claim, "attempt": _uid()})
+    assert resumed["subscription"] == state["subscription"] and resumed["revision"] == 3
+    echo = await _post(client, LIST, _fetch(claim, resumed, 1))
+    assert "bootstrap_directive" not in echo and not _ids(echo)
+    await _assert_unread(db_pool, ids)
 
 
 @pytest.mark.asyncio

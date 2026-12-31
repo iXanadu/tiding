@@ -40,10 +40,11 @@ import time
 from contextlib import suppress
 from contextvars import ContextVar
 from urllib.parse import urlparse
+from uuid import UUID, uuid4
 
 import httpx
 
-from engram_mcp.client import MemoryClient, is_transient_held_wait_failure
+from engram_mcp.client import MemoryClient, is_transient_held_wait_failure, standby_line
 from engram_mcp import client as _client_mod
 from engram_mcp.config import settings
 from engram_mcp.session_token import watcher_token_source
@@ -87,6 +88,10 @@ class WatchAuthFailed(Exception):
     def __init__(self, code: int):
         self.code = int(code)
         super().__init__(f"auth {self.code}")
+
+
+class WatchProtocolChanged(RuntimeError):
+    pass
 
 
 class WatchStop(Exception):
@@ -544,7 +549,7 @@ class WatchDisplacedOnDetach(WatchDisplaced):
 
 
 _WATCH_CONTROL = (
-    WatchStop, WatchAuthFailed, WatchDisplaced, WatchDisplacedOnDetach,
+    WatchStop, WatchAuthFailed, WatchDisplaced, WatchDisplacedOnDetach, WatchProtocolChanged,
 )
 
 
@@ -629,7 +634,7 @@ def _classify_wait_child(outcome, *, held, claim_state, requested_cancel=False):
 
 async def _held_wait_interruptible(
     client, listen_set, reader_identity, since, hold_s, *,
-    poll_interval, claim_state, project_dir, watched,
+    poll_interval, claim_state, project_dir, watched, request=None,
 ):
     """Acknowledge renewal per request, never cache it across server changes."""
     held = claim_state is not None and claim_state.held
@@ -645,7 +650,7 @@ async def _held_wait_interruptible(
         if not explicit_beats and now < next_beat:
             next_beat = now + WATCH_RENEWAL_TIMEOUT_SECONDS
 
-    wait_task = asyncio.create_task(primary(
+    wait_task = asyncio.create_task(request if request is not None else primary(
         "inbox_wait", client.inbox_wait,
         listen_set=listen_set,
         reader_identity=reader_identity,
@@ -659,6 +664,8 @@ async def _held_wait_interruptible(
     try:
         while True:
             run = _current_run()
+            if _PROGRESS_STOP:
+                break
             if _orphaned():
                 if run is not None:
                     run.record("ORPHAN")
@@ -760,6 +767,8 @@ async def _held_wait_interruptible(
         raise wait_error
     if isinstance(beat_error, BaseException):
         raise beat_error
+    if request is not None and wait_result is None:
+        return {}
     if wait_result is not None:
         if held:
             status = wait_result.get("watch_status")
@@ -799,7 +808,7 @@ async def _fallback_poll_and_emit(
     for m in fresh:
         await _emit(m, client=client)
         if claim_state is not None:
-            claim_state.record_delivery(m, reader_identity)
+            claim_state.record_delivery(m)
     return fresh, wakes, completed_at
 
 
@@ -1105,8 +1114,7 @@ def _sweep_wake_dir(fd: int, directory: str, own: str) -> None:
 
     def snapshot(key: str) -> dict[str, os.stat_result]:
         result = {}
-        for suffix, check in ((".fifo", stat.S_ISFIFO), (".log", stat.S_ISREG),
-                              (".fifo.seat-wakes", stat.S_ISREG)):
+        for suffix, check in ((".fifo", stat.S_ISFIFO), (".log", stat.S_ISREG)):
             name = key + suffix
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -1464,7 +1472,12 @@ def _write_line(line: str) -> None:
 
 async def _out(line: str, *, client=None) -> None:
     """On EPIPE, report the detach and resend the line after reattach."""
+    delivery = _ACTIVE_CLAIM.delivery if client is not None and _ACTIVE_CLAIM else None
     while True:
+        if delivery:
+            if _fifo_mode() and _FIFO_FD is None:
+                raise BrokenPipeError("watch stream has no writer")
+            await delivery.ensure_lease(client)
         try:
             _write_line(line)
             return
@@ -1479,6 +1492,11 @@ async def _out(line: str, *, client=None) -> None:
             if client is not None and _ACTIVE_CLAIM is not None:
                 await _ACTIVE_CLAIM.report_reader_detached(client)
             _reattach_fifo()
+            if delivery:
+                try:
+                    await delivery.ensure_lease(client, force=True)
+                except WatchDisplaced as exc:
+                    raise WatchDisplacedOnDetach() from exc
 
 
 def _rearm_command() -> str:
@@ -2052,10 +2070,6 @@ FAREWELL_ON_SIGNAL_WINDOW = 8.0
 FAREWELL_ON_SIGNAL_POLL = 0.5
 
 
-def _seat_wake_opener(path: str, flags: int) -> int:
-    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-
-
 # Latest probe for the watched process. Decision paths only assign
 # ``_PROBE_MEASUREMENT``; a daemon thread publishes ``<fifo>.probe``.
 _PROBE_RESULTS = ("Same", "Absent", "Unknown", "not armed", "identified")
@@ -2151,7 +2165,7 @@ def _close_probe_dirfd() -> None:
         os.close(to_close)
 
 
-def _write_probe_sidecar(measurement: tuple) -> bool:
+def _write_probe_sidecar(measurement: tuple, *, unsaved: bool = False) -> bool:
     """Publish one measurement via dir_fd open/replace. Never raises. Silent on failure."""
     owned = False
     dirfd = _PROBE_DIRFD
@@ -2173,6 +2187,7 @@ def _write_probe_sidecar(measurement: tuple) -> bool:
                 "probed_pid": probed_pid,
                 "at": at,
                 "writer_pid": writer_pid,
+                **({"position_unsaved": True} if unsaved else {}),
             },
             separators=(",", ":"),
         ) + "\n"
@@ -2209,10 +2224,12 @@ def _publish_probe_if_changed() -> None:
     global _PROBE_WRITTEN
     try:
         slot = _PROBE_MEASUREMENT
-        if slot is None or slot == _PROBE_WRITTEN:
+        claim = _ACTIVE_CLAIM
+        unsaved = bool(claim and claim.delivery and claim.delivery.warned)
+        if slot is None or (slot, unsaved) == _PROBE_WRITTEN:
             return
-        if _write_probe_sidecar(slot):
-            _PROBE_WRITTEN = slot
+        if _write_probe_sidecar(slot, unsaved=unsaved):
+            _PROBE_WRITTEN = slot, unsaved
     except Exception:
         pass
 
@@ -2292,7 +2309,8 @@ def _reject_probe_json_constant(value):
 
 def _validated_probe_sidecar(data: dict):
     """Return (result, probed_pid, stamp, writer_pid) or None if unreadable."""
-    if type(data) is not dict or set(data) != _PROBE_SIDECAR_KEYS:
+    if (type(data) is not dict or set(data) - {"position_unsaved"} != _PROBE_SIDECAR_KEYS
+            or ("position_unsaved" in data and data["position_unsaved"] is not True)):
         return None
     result = data["result"]
     at = data["at"]
@@ -2331,9 +2349,8 @@ def watcher_probe_status_line(
         raw = os.read(fd, _PROBE_SIDECAR_MAX + 1)
         if len(raw) > _PROBE_SIDECAR_MAX:
             return "  watcher probe: unreadable"
-        parsed = _validated_probe_sidecar(
-            json.loads(raw.decode("utf-8"), parse_constant=_reject_probe_json_constant),
-        )
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_probe_json_constant)
+        parsed = _validated_probe_sidecar(data)
         if parsed is None:
             return "  watcher probe: unreadable"
         result, probed, stamp, writer = parsed
@@ -2357,6 +2374,7 @@ def watcher_probe_status_line(
         return (
             f"  watcher probe: {head} at {at} ({when}) "
             f"— written by watcher pid {writer}"
+            + (f"\n  wake stream: WARNING — {_POSITION_WARNING}" if data.get("position_unsaved") else "")
         )
     except FileNotFoundError:
         return "  watcher probe: not reported"
@@ -2375,19 +2393,459 @@ def watcher_probe_status_line(
                 os.close(to_close)
 
 
+SAVE_RETRY_WINDOW = 60.0
+SAVE_RETRY_SECONDS = 2.0
+_POSITION_WARNING = "watch position isn't being saved"
+_PROGRESS_STOP = False
+
+
+def _protocol_status(exc):
+    return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+
+
+def _protocol_exit(exc):
+    if _protocol_status(exc) in (404, 405, 422):
+        raise WatchProtocolChanged("watch progress protocol rejected; restart to renegotiate") from exc
+    if _protocol_status(exc) == 409:
+        detail = exc.response.json().get("detail")
+        if isinstance(detail, dict) and detail.get("code") == "watch_fetch_stale":
+            return
+        raise WatchDisplaced() from exc
+
+
+async def _negotiate_watch(client, seat):
+    while True:
+        try:
+            reply = await primary("watch_status", client.watch_status, seat, capabilities=True)
+        except _WATCH_CONTROL:
+            raise
+        except Exception as exc:
+            if _protocol_status(exc) in (404, 405):
+                return False
+            print(f"inbox-wait: watch capabilities unavailable ({exc}); retrying",
+                  file=sys.stderr, flush=True)
+            if await _sleep_budget(1.0) != "elapsed":
+                raise WatchStop("watch-negotiation")
+            continue
+        if (not isinstance(reply, dict) or standby_line(reply)
+                or reply.get("state") not in {"covered", "uncovered", "unknown"}
+                or reply.get("seat") != seat):
+            raise RuntimeError("invalid watch capabilities response")
+        if "watch_progress_version" not in reply:
+            return False
+        version = reply["watch_progress_version"]
+        if type(version) is not int or version != 1:
+            raise RuntimeError("unsupported watch progress version")
+        return True
+
+
+class DeliverySession:
+    def __init__(self, claim, reader, project, include_existing):
+        self.claim = claim
+        self.reader = reader
+        self.project = project
+        self.include_existing = include_existing
+        self.state = None
+        self.seq = 0
+        self.lease_until = 0.0
+        self.accepted = {}
+        self.frontiers = {}
+        self.emitted = {stream: set() for stream in ("mail", "wake", "bootstrap")}
+        self.history = set()
+        self.reread = False
+        self.operation = None
+        self.failed_at = None
+        self.warned = False
+        self.zero_poll = True
+        self.seed_wake = False
+        self.history_after = None
+
+    def claim_fields(self):
+        return {
+            "progress_version": 1, "attempt": str(uuid4()), "reader_identity": self.reader,
+            "project": self.project, "filters": {"include_existing": self.include_existing},
+        }
+
+    def fence(self, *, release=False):
+        fields = {key: self.state[key] for key in ("subscription", "epoch")}
+        if not release:
+            fields["expected_revision"] = self.state["revision"]
+        return {"seat": self.claim.seat, "nonce": self.claim.nonce, **fields}
+
+    @staticmethod
+    def validate_state(reply):
+        if (not isinstance(reply, dict) or standby_line(reply)
+                or type(reply.get("revision")) is not int or reply["revision"] < 0
+                or not re.fullmatch("[a-f0-9]{64}", str(reply.get("subscription")))
+                or reply.get("bootstrap_phase") not in ("pending", "history", "done")
+                or type(reply.get("expiry_seconds")) not in (int, float)
+                or not 0 < reply["expiry_seconds"] <= 300
+                or any(not isinstance(reply.get(k), str) or not reply[k]
+                       for k in ("delivery_arm", "mail_next", "wake_next"))
+                or any(type(reply.get(k)) is not bool for k in ("mail_more", "wake_more"))):
+            raise ValueError("incomplete watch progress state")
+        UUID(reply["epoch"])
+
+    def grant(self, reply, started):
+        self.validate_state(reply)
+        if self.state is None:
+            self.reread = self.include_existing and reply["bootstrap_phase"] != "history"
+        elif self.state["subscription"] != reply["subscription"]:
+            for ids in self.emitted.values():
+                ids.clear()
+            self.history.clear()
+        self.state = reply
+        self.seq = 0
+        self.renewed(started)
+        self.accepted.clear()
+        self.frontiers.clear()
+        self.operation = None
+        self.zero_poll = True
+
+    def renewed(self, started):
+        self.lease_until = max(self.lease_until, started + self.state["expiry_seconds"])
+
+    async def ensure_lease(self, client, *, force=False):
+        if force or time.monotonic() >= self.lease_until:
+            if await self.claim.beat(client) != "holder":
+                raise WatchDisplaced()
+
+    async def fetch(self, client, op, listen, streams, *, hold=0):
+        started = time.monotonic()
+        self.seq += 1
+        seq = self.seq
+        payload = {
+            **self.fence(), "listen_set": listen, "reader_identity": self.reader,
+            "delivery_version": 1, "fetch_seq": seq,
+            "advance_after": {s: self.accepted[s] for s in streams if s in self.accepted},
+        }
+        if op == "inbox_list":
+            payload["bootstrap"] = streams == ("bootstrap",)
+        else:
+            payload["timeout_seconds"] = hold
+            if op == "inbox_wait":
+                payload["watch_nonce"] = self.claim.nonce
+        try:
+            reply = await primary(op, client.watch_fetch, op, payload)
+        except _WATCH_CONTROL:
+            raise
+        except Exception as exc:
+            _protocol_exit(exc)
+            raise
+        if isinstance(reply, dict) and reply.get("watch_status") == "displaced":
+            raise WatchDisplaced()
+        self.validate_page(reply, seq, streams, op)
+        if reply.get("offered"):
+            self.renewed(started)
+        return reply
+
+    def validate_page(self, reply, seq, streams, op):
+        if (not isinstance(reply, dict) or standby_line(reply)
+                or reply.get("refusal_code") or reply.get("refused_addresses")
+                or reply.get("status") not in ("ok", "timeout")
+                or type(reply.get("delivery_version")) is not int or reply["delivery_version"] != 1
+                or reply.get("delivery_arm") != self.state["delivery_arm"]
+                or (op != "inbox_list" and reply.get("watch_status") != "renewed")):
+            raise ValueError("invalid watch page")
+        offered = reply.get("offered", [])
+        if (type(offered) is not list or any(s not in streams for s in offered)
+                or len(set(offered)) != len(offered)
+                or (offered and (type(reply.get("fetch_seq")) is not int or reply["fetch_seq"] != seq))
+                or (not offered and "fetch_seq" in reply)):
+            raise ValueError("invalid watch offer")
+        for field, stream in (("messages", "bootstrap" if "bootstrap" in streams else "mail"),
+                              ("wakes", "wake")):
+            if stream in streams:
+                key = "mail" if stream == "bootstrap" else stream
+                if (not isinstance(reply.get(f"{key}_next"), str) or not reply[f"{key}_next"]
+                        or type(reply.get(f"{key}_more")) is not bool):
+                    raise ValueError("missing watch position")
+            if field == "wakes" and op == "inbox_list":
+                continue
+            items = reply.get(field)
+            if (not self.valid_items(items, field) or (items and stream not in offered)):
+                raise ValueError("invalid watch events")
+        digest = reply.get("bootstrap_digest")
+        directive = reply.get("bootstrap_directive")
+        if digest is not None or directive is not None:
+            if "bootstrap" not in offered or reply["mail_more"]:
+                raise ValueError("bootstrap summary outside final offer")
+            if digest is not None and (
+                type(digest) is not dict or type(digest.get("addresses")) is not dict
+                or type(digest.get("directive_count")) is not int
+                or any(
+                    type(counts) is not dict or type(counts.get("unread_count")) is not int
+                    or type(counts.get("top_senders")) is not list
+                    or any(not isinstance(sender, str) for sender in counts["top_senders"])
+                    for counts in digest["addresses"].values()
+                )
+            ):
+                raise ValueError("invalid bootstrap digest")
+            if directive is not None and (
+                type(directive) is not dict or not isinstance(directive.get("id"), str)
+                or not directive["id"] or type(directive.get("count")) is not int
+            ):
+                raise ValueError("invalid bootstrap directive")
+
+    @staticmethod
+    def valid_items(items, field):
+        required = ("id", "to", "body", "created_at") if field == "messages" else ("id", "to", "at")
+        return (type(items) is list and len(items) <= 50
+                and all(isinstance(item, dict)
+                        and all(isinstance(item.get(key), str) for key in required)
+                        and (field == "messages" or ("ref" in item and (
+                            item["ref"] is None or isinstance(item["ref"], str)
+                        ))) and item["id"] for item in items)
+                and len({item["id"] for item in items}) == len(items))
+
+    async def deliver(self, client, pages):
+        emitted = []
+        for page in pages:
+            for stream in page.get("offered", []):
+                key = "mail" if stream == "bootstrap" else stream
+                seen = self.emitted[stream]
+                for item in page["wakes" if stream == "wake" else "messages"]:
+                    mid = item["id"]
+                    if mid in seen or (stream != "wake" and mid in self.history):
+                        continue
+                    sender = item.get("from_") or item.get("from") or item.get("from_principal") or ""
+                    if (stream != "wake" and self.state["bootstrap_phase"] != "history"
+                            and (sender.strip().lower() in _own_addresses(self.reader)
+                                 or (item.get("intent") or "").strip().lower() == "fyi")):
+                        continue
+                    await (_emit_wake if stream == "wake" else _emit)(item, client=client)
+                    seen.add(mid)
+                    if stream != "wake":
+                        self.claim.record_delivery(item)
+                    emitted.append(item)
+                digest = page.get("bootstrap_digest") if stream == "bootstrap" else None
+                if digest is not None and ("digest",) not in seen:
+                    await _write_backlog_summary("backlog-digest", digest, client)
+                    seen.add(("digest",))
+                    emitted.append(digest)
+                directive = page.get("bootstrap_directive") if stream == "bootstrap" else None
+                if directive is not None and directive["id"] not in seen:
+                    await _write_backlog_summary("authority-directive-queued", {
+                        **_mail_wake_header(directive), "count": directive["count"],
+                        "created_at": directive.get("created_at"),
+                    }, client)
+                    seen.add(directive["id"])
+                    emitted.append(directive)
+                self.accepted[stream] = page["fetch_seq"]
+                self.frontiers[stream] = (page[f"{key}_next"], page[f"{key}_more"])
+                self.operation = None
+        return emitted
+
+    async def commit(self, client, *, must_save):
+        if not self.accepted:
+            return
+        if self.operation is None:
+            self.operation = {**self.fence(), "op_uuid": str(uuid4()), "accepted": dict(self.accepted)}
+        reconcile = False
+        while True:
+            try:
+                reply = await primary("watch_commit", client.watch_commit, self.operation)
+                self.validate_state(reply)
+                for key in ("subscription", "epoch", "delivery_arm"):
+                    if reply[key] != self.state[key]:
+                        raise ValueError("watch commit changed binding")
+                if reply["revision"] != self.state["revision"] + 1:
+                    raise ValueError("watch commit returned the wrong revision")
+                for stream, pos in self.frontiers.items():
+                    if stream != "bootstrap" and (reply[f"{stream}_next"], reply[f"{stream}_more"]) != pos:
+                        raise ValueError("watch commit returned the wrong position")
+                if "bootstrap" in self.accepted and (
+                    (reply["bootstrap_phase"] == "done") == self.frontiers["bootstrap"][1]
+                ):
+                    raise ValueError("watch commit returned the wrong bootstrap phase")
+            except _WATCH_CONTROL:
+                raise
+            except Exception as exc:
+                _protocol_exit(exc)
+                now = time.monotonic()
+                if self.failed_at is None:
+                    self.failed_at = now
+                    print(f"inbox-wait: {_POSITION_WARNING} ({exc}); pausing fetches",
+                          file=sys.stderr, flush=True)
+                if _orphaned():
+                    raise WatchStop("orphan")
+                overdue = now >= self.failed_at + SAVE_RETRY_WINDOW
+                if overdue and not self.warned:
+                    self.warned = True
+                    await _out(json.dumps({"event": "watch-progress-warning",
+                                           "note": _POSITION_WARNING}), client=client)
+                if overdue and not (must_save or _PROGRESS_STOP or reconcile):
+                    try:
+                        if await self.claim.beat(client) == "holder":
+                            return
+                    except WatchDisplaced:
+                        # A lost commit reply can make the old revision fail a beat.
+                        reconcile = True
+                if not reconcile and time.monotonic() >= self.claim.next_reader_beat:
+                    try:
+                        await self.claim.beat(client)
+                    except WatchDisplaced:
+                        # Reconcile the identical operation on the next retry.
+                        pass
+                if await Budget(None).sleep(random.uniform(0.8, 1.0) * SAVE_RETRY_SECONDS) == "orphan":
+                    raise WatchStop("orphan")
+                continue
+            self.state = reply
+            for stream in self.accepted:
+                self.emitted[stream].clear()
+            self.accepted.clear()
+            self.frontiers.clear()
+            self.operation = None
+            self.failed_at = None
+            if self.warned:
+                self.warned = False
+                await _out(json.dumps({"event": "watch-progress-recovered",
+                                       "note": "watch position is being saved"}), client=client)
+            return
+
+    def more(self, stream):
+        if stream in self.frontiers:
+            return self.frontiers[stream][1]
+        return self.state[f"{stream}_more"]
+
+
+async def _progress_poll(client, delivery, listen, requests):
+    results = await asyncio.gather(*(
+        delivery.fetch(client, op, listen, streams) for op, streams in requests
+    ), return_exceptions=True)
+    completed = time.monotonic()
+    run = _current_run()
+    if run is not None and run.has_auth():
+        raise WatchAuthFailed(run.auth_code())
+    for result in results:
+        if isinstance(result, (*_WATCH_CONTROL, asyncio.CancelledError)):
+            raise result
+    pages = []
+    for result in results:
+        if isinstance(result, Exception):
+            print(f"inbox-wait: progress poll failed ({result})", file=sys.stderr, flush=True)
+        else:
+            pages.append(result)
+    return pages, completed if len(pages) == len(requests) else None
+
+
+async def _progress_cycle(
+    client, delivery, listen, *, follow, poll_interval, project_dir, watched, final=False,
+):
+    run = _current_run()
+    phase = delivery.state["bootstrap_phase"]
+    if phase != "done":
+        requests = []
+        if not delivery.seed_wake and delivery.frontiers.get("bootstrap", (None, True))[1]:
+            requests.append(("inbox_list", ("bootstrap",)))
+            delivery.seed_wake = True
+        else:
+            requests.append(("wake_poll", ("wake",)))
+            delivery.seed_wake = False
+        pages, completed = await _progress_poll(client, delivery, listen, requests)
+        emitted = await delivery.deliver(client, pages)
+        await delivery.commit(client, must_save=not follow)
+        if not pages or (not emitted and delivery.failed_at is not None):
+            await _sleep_budget(1.0)
+        # Finish history through the arm before ending a one-shot.
+        if phase == "history" and delivery.state["bootstrap_phase"] != "done":
+            return [], [], {}, False, None, False
+        return emitted, [], {}, False, completed, False
+
+    if delivery.reread:
+        emitted = await _reread_history(client, delivery, listen)
+        if emitted and not follow:
+            return emitted, [], {}, False, None, False
+
+    used_fallback = final
+    hold = 0.0
+    if follow and not final and not delivery.zero_poll and not any(
+        delivery.more(stream) for stream in ("mail", "wake")
+    ):
+        cap = SAVE_RETRY_SECONDS if delivery.accepted else HELD_WAIT_TIMEOUT_SECONDS
+        hold = run.budget.remaining(cap)
+    delivery.zero_poll = False
+    started = time.monotonic()
+    pages, completed = [], None
+    if not final:
+        try:
+            if hold:
+                request = delivery.fetch(client, "inbox_wait", listen, ("mail", "wake"), hold=hold)
+                page = await _held_wait_interruptible(
+                    client, listen, delivery.reader, None, hold,
+                    poll_interval=poll_interval, claim_state=delivery.claim,
+                    project_dir=project_dir, watched=watched, request=request,
+                )
+            else:
+                page = await delivery.fetch(client, "inbox_wait", listen, ("mail", "wake"))
+            pages = [page]
+        except _WATCH_CONTROL:
+            raise
+        except Exception as exc:
+            print(f"inbox-wait: progress wait cut ({exc}); polling both streams",
+                  file=sys.stderr, flush=True)
+            used_fallback = True
+    if used_fallback and not _PROGRESS_STOP:
+        await delivery.ensure_lease(client, force=True)
+        pages, completed = await _progress_poll(client, delivery, listen, (
+            ("inbox_list", ("mail",)), ("wake_poll", ("wake",)),
+        ))
+    emitted = await delivery.deliver(client, pages)
+    await delivery.commit(client, must_save=not follow or final)
+    if (not final and not emitted and (used_fallback or hold)
+            and time.monotonic() - started < 1.0 and not _PROGRESS_STOP):
+        await _sleep_budget(1.0)
+    return emitted, [], {}, used_fallback, completed, used_fallback
+
+
+async def _reread_history(client, delivery, listen):
+    emitted = []
+    while True:
+        payload = {
+            "listen_set": listen, "reader_identity": delivery.reader,
+            "delivery_version": 1, "limit": 50, "unread_only": False,
+            "include_resolved": True,
+        }
+        if delivery.history_after is not None:
+            payload["mail_after"] = delivery.history_after
+        try:
+            reply = await primary("inbox_list", client.watch_fetch, "inbox_list", payload)
+        except _WATCH_CONTROL:
+            raise
+        except Exception as exc:
+            _protocol_exit(exc)
+            raise
+        if (not isinstance(reply, dict) or standby_line(reply) or reply.get("status") != "ok"
+                or reply.get("refused_addresses") or reply.get("refusal_code")
+                or reply.get("delivery_version") != 1
+                or not DeliverySession.valid_items(reply.get("messages"), "messages")
+                or not isinstance(reply.get("mail_next"), str) or not reply["mail_next"]
+                or type(reply.get("mail_more")) is not bool):
+            raise ValueError("invalid watch history page")
+        for item in reply["messages"]:
+            if item["id"] not in delivery.history:
+                await _emit(item, client=client)
+                delivery.history.add(item["id"])
+                emitted.append(item)
+        delivery.history_after = reply["mail_next"]
+        if not reply["mail_more"]:
+            delivery.reread = False
+            break
+        if _PROGRESS_STOP or _orphaned() or _current_run().budget.expired():
+            break
+    return emitted
+
+
+async def _write_backlog_summary(event, payload, client):
+    if event == "backlog-digest":
+        payload = {**payload, "addresses": {
+            address: {**counts, "top_senders": [_defang(sender) for sender in counts["top_senders"]]}
+            for address, counts in payload["addresses"].items()
+        }}
+    await _out(json.dumps({"event": event, **payload}, separators=(",", ":")), client=client)
+
+
 class _WatchClaimState:
-    """The watcher's side of one-seat-one-watch (docs/design/watch-claim.md v2).
-
-    The contract this implements, in the reviewer's words: refused launchers
-    RE-CLAIM ON A TIMER (exit-forever meant mail died with whichever process
-    claimed first); a displaced verdict stops emission until reacquisition.
-    Failed beats leave coverage unconfirmed while delivery continues.
-    When the claim API itself is unreachable, the watcher RUNS UNCLAIMED
-    and loudly UNHELD — the repair
-    crew hears each other while the store is sick (K3), the register just
-    never shows the seat as covered.
-    """
-
     def __init__(self, seat: str):
         import secrets
         self.seat = seat
@@ -2399,7 +2857,7 @@ class _WatchClaimState:
         # Absent on a hand-launched watcher: the old rules apply unchanged.
         self.seat_nonce = (os.environ.get("ENGRAM_SEAT_NONCE") or "").strip() or None
         self.held = False
-        self.unheld_mode = False             # K3: running without a claim
+        self.delivery: DeliverySession | None = None
         self._beat_failed = False
         # K2 delivery-liveness: the newest mail created_at this process has
         # actually EMITTED. Beating proves existence; THIS proves delivery,
@@ -2411,39 +2869,10 @@ class _WatchClaimState:
         self.catch_up_after: str | None = None   # P4, set on a stolen grant
         self.seat_granted_at: _dt.datetime | None = None
 
-    def restore_seat_wakes(self, seen: set) -> None:
-        # Release deletes the watch row and its fetched_through. Even on a
-        # steal that watermark covers every address and can lag a FIFO write.
-        # The session FIFO survives respawns. Keep only grant and message IDs.
-        if not _FIFO_PATH or not self.seat_granted_at:
-            return
-        try:
-            with open(_FIFO_PATH + ".seat-wakes", encoding="utf-8",
-                      errors="replace", opener=_seat_wake_opener) as f:
-                for line in f:
-                    try:
-                        grant, mid = json.loads(line)
-                        if grant == self.seat_granted_at.isoformat():
-                            seen.add(mid)
-                    except (ValueError, TypeError):
-                        continue
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print(f"inbox-wait: cannot restore seat wakes ({exc})", file=sys.stderr)
-
-    def record_delivery(self, msg: dict, reader: str) -> None:
+    def record_delivery(self, msg: dict) -> None:
         created = msg.get("created_at")
         if created and (not self.fetched_through or created > self.fetched_through):
             self.fetched_through = created
-        if (_FIFO_PATH and self.seat_granted_at
-                and (msg.get("to") or "").lower() in _own_addresses(reader)):
-            try:
-                with open(_FIFO_PATH + ".seat-wakes", "a", encoding="utf-8",
-                          opener=_seat_wake_opener) as f:
-                    print(json.dumps([self.seat_granted_at.isoformat(), msg["id"]]), file=f)
-            except OSError as exc:
-                print(f"inbox-wait: cannot save seat wake ({exc})", file=sys.stderr)
 
     async def release(self, client) -> bool:
         """Give the watch back on the way out (best-effort, nonce-guarded —
@@ -2459,7 +2888,8 @@ class _WatchClaimState:
         if _ACTIVE_CLAIM is self:
             _ACTIVE_CLAIM = None
         try:
-            await client.watch_release(self.seat, self.nonce)
+            fields = {"fence": self.delivery.fence(release=True)} if self.delivery else {}
+            await client.watch_release(self.seat, self.nonce, **fields)
             return True
         except Exception:
             return False
@@ -2483,49 +2913,41 @@ class _WatchClaimState:
         already started before the deadline and returns granted is success
         even if the response arrives after it; auth (401/403) returns
         EXIT_AUTH_FAILED — it wins over displacement. Returns an EXIT_ code
-        for a refused claim; None once we hold OR run unheld.
+        for a refused claim; None once we hold.
         """
         run = _current_run()
+        fields = {"progress": self.delivery.claim_fields()} if self.delivery else {}
         while True:
+            if _PROGRESS_STOP:
+                raise WatchStop("planned-stop")
             end = run.budget.end if run is not None else deadline
             if end is not None and time.monotonic() >= end:
                 if run is not None:
                     run.note_displaced()
                 return EXIT_DISPLACED
+            started = time.monotonic()
             try:
                 r = await primary(
                     "watch_claim", client.watch_claim,
                     seat=self.seat, nonce=self.nonce, armed_by="bridge",
                     project_dir=project_dir or "", listen_set=listen_set,
-                    seat_nonce=self.seat_nonce,
+                    seat_nonce=self.seat_nonce, **fields,
                 )
+                if not isinstance(r, dict) or standby_line(r):
+                    raise ValueError("invalid watch claim response")
+                if self.delivery and r.get("verdict") == "granted":
+                    self.delivery.grant(r, started)
             except _WATCH_CONTROL:
                 raise
-            except Exception as e:
-                if run is not None and run.displacement_pending:
-                    print(
-                        "inbox-wait: watch-claim transport error "
-                        f"({e.__class__.__name__}); displacement still pending",
-                        file=sys.stderr, flush=True)
-                    if run.budget.expired():
-                        return EXIT_DISPLACED
-                    outcome = await run.budget.sleep(1.0)
-                    if outcome == "orphan":
-                        await _orphan_observe(client)
-                        run.note_displaced()
-                        raise WatchStop("orphan")
-                    if outcome == "expired" or run.budget.expired():
-                        return EXIT_DISPLACED
-                    continue
-                self.unheld_mode = True
-                if run is not None:
-                    run.clear_displacement()
-                print(
-                    "inbox-wait: ⚠ UNHELD — watch-claim API unreachable "
-                    f"({e.__class__.__name__}); running WITHOUT a claim. Mail "
-                    "still wakes this session, but the register will not show "
-                    "the seat as covered.", file=sys.stderr, flush=True)
-                return None
+            except Exception as exc:
+                if self.delivery:
+                    _protocol_exit(exc)
+                print(f"inbox-wait: watch claim failed ({exc})", file=sys.stderr, flush=True)
+                if not self.delivery and not (run and run.displacement_pending):
+                    return EXIT_DISPLACED
+                if await _sleep_budget(1.0) == "orphan":
+                    raise WatchStop("orphan")
+                continue
             v = r.get("verdict")
             if v == "granted":
                 self.held = True
@@ -2609,22 +3031,28 @@ class _WatchClaimState:
 
     async def beat(self, client, *, reader_attached: bool | None = None) -> str:
         """Return holder, displaced, or unknown. Only displacement gates delivery."""
-        if self.unheld_mode:
-            return "holder"  # no claim to defend; emission legitimate (K3)
         try:
             if reader_attached is None:
                 readers = count_fifo_readers(_FIFO_PATH)
                 reader_attached = None if readers is None else readers > 0
             observed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            started = time.monotonic()
+            fields = {"fence": self.delivery.fence()} if self.delivery else {}
             r = await primary(
                 "watch_beat", client.watch_beat,
                 self.seat, self.nonce, fetched_through=self.fetched_through,
                 reader_attached=reader_attached,
-                reader_observed_at=observed_at,
+                reader_observed_at=observed_at, **fields,
             )
+            if not isinstance(r, dict) or standby_line(r):
+                raise ValueError("invalid watch beat response")
         except _WATCH_CONTROL:
             raise
-        except Exception:
+        except Exception as exc:
+            if self.delivery:
+                if _protocol_status(exc) == 409 and reader_attached is False:
+                    return "displaced"
+                _protocol_exit(exc)
             self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_RETRY_SECONDS
             if not self._beat_failed:
                 self._beat_failed = True
@@ -2632,6 +3060,8 @@ class _WatchClaimState:
                       file=sys.stderr, flush=True)
             return "unknown"
         if r.get("verdict") == "holder":
+            if self.delivery:
+                self.delivery.renewed(started)
             self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_SECONDS
             self.reported_through = self.fetched_through
             if self._beat_failed:
@@ -2779,6 +3209,9 @@ async def _run(args) -> int:
                 run.note_displaced()
             except WatchDisplaced:
                 run.note_displaced()
+            except WatchProtocolChanged as exc:
+                print(f"inbox-wait: {exc}", file=sys.stderr, flush=True)
+                run.explicit_rc = 1
             except (KeyboardInterrupt, SystemExit):
                 raise
             except asyncio.CancelledError:
@@ -2861,17 +3294,24 @@ async def _run_loop(args) -> None:
         _FIFO_FILE = fifo_f
         _FIFO_FD = fifo_f.fileno()
     claim_state = None
-    if getattr(args, "claim", False):
-        # Re-resolve NOW, not at process start: this watcher is typically
-        # spawned by the bridge in the same breath as the bridge's own seat
-        # claim, and the FIFO block above may have held us long enough for
-        # the seat to land. An identity read too early claims a STALE string
-        # — the step-6 gate caught exactly that on its first run: the watch
-        # held by a previous incarnation's wrong-seat claim while the real
-        # seat read unheld.
-        if not args.address:
-            reader_identity, listen_set = compute_identity(args.project_dir or None)
-        claim_state = _WatchClaimState(reader_identity.split("@", 1)[0])
+    # Re-resolve NOW, not at process start: this watcher is typically
+    # spawned by the bridge in the same breath as the bridge's own seat
+    # claim, and the FIFO block above may have held us long enough for
+    # the seat to land. An identity read too early claims a STALE string
+    # — the step-6 gate caught exactly that on its first run: the watch
+    # held by a previous incarnation's wrong-seat claim while the real
+    # seat read unheld.
+    if getattr(args, "claim", False) and not args.address:
+        reader_identity, listen_set = compute_identity(args.project_dir or None)
+    seat = reader_identity.split("@", 1)[0]
+    progress = await _negotiate_watch(client, seat)
+    if progress or getattr(args, "claim", False):
+        claim_state = _WatchClaimState(seat)
+        if progress:
+            claim_state.delivery = DeliverySession(
+                claim_state, reader_identity, derive_project_name(args.project_dir or None),
+                args.include_existing,
+            )
         if run is not None:
             run.claim_state = claim_state
         _WATCHED_READER_IDENTITY = reader_identity
@@ -2926,10 +3366,8 @@ async def _run_loop(args) -> None:
         # history nobody acts on, with no error on either side.
         # See _emit_backlog_digest.
         seen: set = set()
-        if not args.include_existing:
+        if not args.include_existing and not progress:
             try:
-                if claim_state and args.follow:
-                    claim_state.restore_seat_wakes(seen)
                 run = _current_run()
                 if run is not None and run.budget.expired():
                     run.record("DEADLINE")
@@ -2962,7 +3400,7 @@ async def _run_loop(args) -> None:
                         gap_count += wake
                     if wake:
                         await _emit(m, client=client)
-                        claim_state.record_delivery(m, reader_identity)
+                        claim_state.record_delivery(m)
                     else:
                         remaining.append(m)
                 if gap_count:
@@ -2994,6 +3432,17 @@ async def _run_loop(args) -> None:
             except Exception as e:  # seeding failure is non-fatal — start clean
                 print(f"inbox-wait: seed poll failed ({e})", file=sys.stderr, flush=True)
 
+        if progress and not args.include_existing:
+            project = derive_project_name(args.project_dir or None)
+            try:
+                reg = await client.session_addresses(project=project)
+                await emit_estate_survey_if_due(reg.get("entries") or [], project,
+                                               fifo_path=_FIFO_PATH, client=client)
+            except _WATCH_CONTROL:
+                raise
+            except Exception as exc:
+                print(f"inbox-wait: estate survey skipped ({exc})", file=sys.stderr, flush=True)
+
         run = _current_run()
         deadline = run.budget.end if run is not None else (
             (time.monotonic() + args.timeout) if args.timeout else None)
@@ -3021,7 +3470,10 @@ async def _run_loop(args) -> None:
                     run.note_displaced()
                 return EXIT_DISPLACED
             if claim_state is not None:
-                claim_state.drop_hold()
+                if progress:
+                    await claim_state.release(client)
+                else:
+                    claim_state.drop_hold()
                 code = await claim_state.acquire(
                     client, args.project_dir or "", listen_set,
                     deadline=deadline)
@@ -3049,16 +3501,25 @@ async def _run_loop(args) -> None:
                      or (end is not None and last_fallback_at < end))
             )
             g4_attempted = True
+            if progress and claim_state.delivery.accepted:
+                await claim_state.delivery.commit(client, must_save=True)
             if need_g4:
                 try:
-                    await _fallback_poll_and_emit(
-                        client, listen_set, reader_identity, seen,
-                        since, claim_state=claim_state)
+                    if progress:
+                        await _progress_cycle(
+                            client, claim_state.delivery, listen_set, follow=True, final=True,
+                            poll_interval=args.poll_interval, project_dir=args.project_dir or None,
+                            watched=watched,
+                        )
+                    else:
+                        await _fallback_poll_and_emit(
+                            client, listen_set, reader_identity, seen,
+                            since, claim_state=claim_state)
                 except WatchDisplacedOnDetach:
                     raise
                 except WatchAuthFailed:
                     raise
-                except WatchStop:
+                except (WatchStop, WatchProtocolChanged):
                     raise
                 except WatchDisplaced:
                     if run is not None:
@@ -3074,6 +3535,9 @@ async def _run_loop(args) -> None:
                 run.record("DEADLINE")
 
         while True:
+            if _PROGRESS_STOP:
+                await claim_state.delivery.commit(client, must_save=True)
+                return
             # SEAT-2: re-resolve identity every poll, so a seat taken mid-session
             # by our sibling bridge reaches us WITHOUT a restart.
             #
@@ -3086,7 +3550,7 @@ async def _run_loop(args) -> None:
             # --address is an explicit operator override and always wins.
             if not args.address:
                 new_identity, new_listen = compute_identity(args.project_dir or None)
-                if new_identity != reader_identity:
+                if new_identity != reader_identity or (progress and new_listen != listen_set):
                     # WATCH-1, mid-run edition: a re-resolved identity that
                     # contradicts the project is NOT followed. At arm time we
                     # refuse and exit; here the session is live and dying
@@ -3113,6 +3577,8 @@ async def _run_loop(args) -> None:
                             f"{new_identity!r}; now listening on {new_listen}",
                             file=sys.stderr, flush=True,
                         )
+                        if progress:
+                            await claim_state.delivery.commit(client, must_save=True)
                         reader_identity, listen_set = new_identity, new_listen
                         _WATCHED_READER_IDENTITY = reader_identity
                         if claim_state is not None:
@@ -3122,6 +3588,11 @@ async def _run_loop(args) -> None:
                             await claim_state.release(client)
                             claim_state = _WatchClaimState(
                                 reader_identity.split("@", 1)[0])
+                            if progress:
+                                claim_state.delivery = DeliverySession(
+                                    claim_state, reader_identity,
+                                    derive_project_name(args.project_dir or None), args.include_existing,
+                                )
                             if run is not None:
                                 run.claim_state = claim_state
                             code = await claim_state.acquire(
@@ -3169,6 +3640,8 @@ async def _run_loop(args) -> None:
                         if claim_state is not None:
                             await claim_state.report_reader_detached(client)
                         _reattach_fifo(reason="no reader on the FIFO (probe)")
+                        if progress:
+                            await claim_state.delivery.ensure_lease(client, force=True)
                 # Wait renewals never report reader observations or delivery.
                 # Only a successful
                 # explicit beat can publish a newly emitted watermark.
@@ -3181,21 +3654,29 @@ async def _run_loop(args) -> None:
                 if run is not None and run.budget.expired():
                     await _deadline_exit()
                     return
-                fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = (
-                    await _fetch_cycle(
-                        client, listen_set, reader_identity, seen, since,
-                        follow=bool(args.follow), deadline=deadline,
-                        poll_interval=args.poll_interval,
-                        claim_state=claim_state,
-                        project_dir=args.project_dir or None,
+                if progress:
+                    cycle = await _progress_cycle(
+                        client, claim_state.delivery, listen_set, follow=bool(args.follow),
+                        poll_interval=args.poll_interval, project_dir=args.project_dir or None,
                         watched=watched,
                     )
-                )
+                else:
+                    cycle = (
+                        await _fetch_cycle(
+                            client, listen_set, reader_identity, seen, since,
+                            follow=bool(args.follow), deadline=deadline,
+                            poll_interval=args.poll_interval,
+                            claim_state=claim_state,
+                            project_dir=args.project_dir or None,
+                            watched=watched,
+                        )
+                    )
+                fresh, wakes, wait_result, used_fallback, fallback_completed, degraded = cycle
             except WatchDisplacedOnDetach:
                 raise
             except WatchAuthFailed:
                 raise
-            except WatchStop:
+            except (WatchStop, WatchProtocolChanged):
                 raise
             except WatchDisplaced:
                 code = await _after_displaced()
@@ -3231,10 +3712,11 @@ async def _run_loop(args) -> None:
                 if nxt:
                     since = nxt
                 degraded_n = 0
-                for m in fresh:
-                    await _emit(m, client=client)
-                    if claim_state is not None:
-                        claim_state.record_delivery(m, reader_identity)
+                if not progress:
+                    for m in fresh:
+                        await _emit(m, client=client)
+                        if claim_state is not None:
+                            claim_state.record_delivery(m)
             if (args.follow and not used_fallback
                     and (wait_result or {}).get("status") == "ok"
                     and not fresh and not wakes):
@@ -3393,10 +3875,24 @@ _SIGNAL_EXIT_CODES = {143: "SIGTERM", 129: "SIGHUP"}
 
 
 def _on_sigterm(signum, frame):
+    global _PROGRESS_STOP
+    if _ACTIVE_CLAIM is not None and _ACTIVE_CLAIM.delivery is not None:
+        _PROGRESS_STOP = True
+        return
     raise SystemExit(143)
 
 
+def _on_sigint(signum, frame):
+    if _ACTIVE_CLAIM is not None and _ACTIVE_CLAIM.delivery is not None:
+        _on_sigterm(signum, frame)
+        return
+    raise KeyboardInterrupt
+
+
 def _on_sighup(signum, frame):
+    if _ACTIVE_CLAIM is not None and _ACTIVE_CLAIM.delivery is not None:
+        _on_sigterm(signum, frame)
+        return
     raise SystemExit(129)
 
 
@@ -3408,6 +3904,7 @@ def _install_signal_handlers() -> None:
     FAREWELL-2 adds SIGHUP — a closed terminal / hung-up controlling tty
     delivers it; unhandled it was a silent death with no observation."""
     signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigint)
     try:
         signal.signal(signal.SIGHUP, _on_sighup)
     except (AttributeError, ValueError, OSError):
@@ -3436,8 +3933,7 @@ def main() -> None:
     p.add_argument("--include-existing", action="store_true", help="also wake on already-unread backlog")
     p.add_argument("--claim", action="store_true", help=(
         "hold the one-seat-one-watch claim (watch-claim v2): claim before "
-        "polling, beat each poll, exit DISPLACED for supervisor respawn; "
-        "runs UNHELD (loud) if the claim API is unreachable"))
+        "polling, beat each poll, exit DISPLACED for supervisor respawn"))
     p.add_argument("--fifo", default="", help=(
         "write wake lines to this FIFO instead of stdout; the watcher waits "
         "until a consumer attaches (and exits if its bridge dies meanwhile), "
