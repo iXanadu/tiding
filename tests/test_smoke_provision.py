@@ -1541,8 +1541,9 @@ async def test_smoke_new_mutation_inherits_router_deny(client, harness, monkeypa
 
 
 @pytest.mark.parametrize("operation", [
-    "claim", "death", "release", "farewell", "change_home",
-    "issue", "prepare_mint", "lock_principal", "mint_pending", "bind", "role_grant", "record_grant",
+    "claim", "death_actor", "death_certifier", "release", "farewell", "change_home",
+    "issue", "prepare_mint", "lock_principal", "mint_pending", "bind", "role_grant",
+    "record_grant_actor", "record_grant_holder",
 ])
 async def test_smoke_service_mutation_refuses_before_writes(
     db_pool, harness, monkeypatch, operation,
@@ -1586,6 +1587,8 @@ async def test_smoke_service_mutation_refuses_before_writes(
             principal = holder
             credential = holder["_credential"]
 
+    stale = {key: value for key, value in principal.items()
+             if key not in {"smoke_created_by", "smoke_expires_at"}}
     before = await mutation_state(db_pool)
     with pytest.raises(HTTPException) as refused:
         if operation == "claim":
@@ -1593,13 +1596,18 @@ async def test_smoke_service_mutation_refuses_before_writes(
                                       credential=credential)
         elif operation == "role_grant":
             await registry.seat_claim(project, project, "smoke", role_grant=grant)
-        elif operation == "death":
+        elif operation in {"death_actor", "death_certifier"}:
+            policy = inbox_authz.Decision(
+                "/session/death", stale if operation == "death_actor" else harness.holder, "off",
+            )
+            certifier = harness.holder["name"] if operation == "death_actor" else stale
             await registry.death_certify(
                 project, project, f"{project}-smoke", project, "smoke", "localhost",
-                datetime.now(timezone.utc), "observed", True, principal, credential=credential,
+                datetime.now(timezone.utc), "observed", True, certifier, authz=policy,
+                credential=credential,
             )
         elif operation == "release":
-            policy = inbox_authz.Decision("/session/release", principal, "off")
+            policy = inbox_authz.Decision("/session/release", stale, "off")
             await registry.seat_release(project, project, "performed", authz=policy)
         elif operation == "farewell":
             policy = inbox_authz.Decision("/memory/presence", principal, "off")
@@ -1615,10 +1623,8 @@ async def test_smoke_service_mutation_refuses_before_writes(
                 parent = await conn.fetchrow("SELECT * FROM principal_keys WHERE id = $1",
                                              credential.key_id)
                 if operation == "prepare_mint":
-                    await registry.prepare_session_mint(conn, parent, principal, project, project, nonce)
+                    await registry.prepare_session_mint(conn, parent, stale, project, project, nonce)
                 elif operation in {"lock_principal", "mint_pending", "bind"}:
-                    stale = {key: value for key, value in principal.items()
-                             if key not in {"smoke_created_by", "smoke_expires_at"}}
                     if operation == "lock_principal":
                         await credentials.lock_principal(conn, credential, stale, namespace)
                     elif operation == "mint_pending":
@@ -1626,8 +1632,12 @@ async def test_smoke_service_mutation_refuses_before_writes(
                     else:
                         await credentials.bind(conn, child, stale, namespace, seat, nonce)
                 else:
+                    actor, holder = (stale, harness.holder) if operation == "record_grant_actor" else (
+                        harness.holder, stale,
+                    )
                     await role_mail.record_grant(
-                        conn, grant, "test", harness.holder, parent, namespace, project, project, nonce,
+                        conn, role_mail.RoleGrant("pm", actor, credential), "test", holder,
+                        parent, namespace, project, project, nonce,
                     )
 
     assert refused.value.status_code == 403

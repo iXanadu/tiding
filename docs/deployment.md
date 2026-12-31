@@ -293,9 +293,18 @@ python scripts/smoke_operator.py setup --url https://engram.example.com \
 
 Setup creates an agent with empty namespace grants and no admin, key-admin,
 or role-assignment privileges. It grants and verifies `provision_smoke`.
-Record the principal name and fingerprint from stdout. If setup reports an
-unknown create outcome, have the owner check the named principal before
-retrying.
+Setup prints this line to stdout on success.
+
+```text
+<name> <out> provision_smoke=true fingerprint=<8 hex>
+```
+
+Record the principal name and fingerprint. If setup reports an unknown create
+outcome, have the owner check the named principal before retrying. If setup
+reports `Could not retire <name>`, have the owner send
+`DELETE /admin/principals/<name>` with their admin machine credential. Confirm
+the response reports `"active": false`. If the API returns 404, check the
+principal inventory to confirm the operator is inactive or absent before retrying.
 
 Every release runner uses the same command with the installed operator file.
 Use the server's configured primary namespace in place of `fleet` if it differs.
