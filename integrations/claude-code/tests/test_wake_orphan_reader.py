@@ -425,56 +425,53 @@ def _fifo_has_any_reader(path: str) -> bool:
 
 @pytest.mark.parametrize("shell_name,shell_path", _shells_present() or [("skip", "skip")])
 def test_builtin_consumer_no_orphan_after_sigkill_and_delivers_lines(
-        shell_name, shell_path, tmp_path):
+        shell_name, shell_path, tmp_path, process_group):
     if shell_name == "skip":
         pytest.skip("neither bash nor zsh on PATH")
     fifo = str(tmp_path / "wake.fifo")
     os.mkfifo(fifo, 0o600)
     cmd = wake_consumer_command(fifo)
-    proc = subprocess.Popen(
+    with process_group(
         [shell_path, "-c", cmd],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-    )
-    w = None
-    try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-                break
-            except OSError:
-                time.sleep(0.05)
-        assert w is not None, f"{shell_name} never opened the FIFO for read"
-
-        os.write(w, b"hello world\n")
-        os.write(w, b"path\\with\\backslashes and spaces\n")
-        got = b""
-        out_fd = proc.stdout.fileno()
-        end = time.monotonic() + 3
-        while time.monotonic() < end and got.count(b"\n") < 2:
-            r, _, _ = select.select([out_fd], [], [], 0.2)
-            if r:
-                chunk = os.read(out_fd, 4096)
-                if not chunk:
+    ) as proc:
+        w = None
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                     break
-                got += chunk
-        assert b"hello world\n" in got, (
-            f"{shell_name} buffered or dropped the line: {got!r}")
-        assert b"path\\with\\backslashes and spaces\n" in got, (
-            f"{shell_name} mangled backslashes/spaces: {got!r}")
+                except OSError:
+                    time.sleep(0.05)
+            assert w is not None, f"{shell_name} never opened the FIFO for read"
 
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-        time.sleep(0.2)
-        assert not _fifo_has_any_reader(fifo), (
-            f"{shell_name} left a reader on the FIFO after SIGKILL (pid was {proc.pid})")
-    finally:
-        if w is not None:
-            try:
-                os.close(w)
-            except OSError:
-                pass
-        if proc.poll() is None:
-            proc.kill()
+            os.write(w, b"hello world\n")
+            os.write(w, b"path\\with\\backslashes and spaces\n")
+            got = b""
+            out_fd = proc.stdout.fileno()
+            end = time.monotonic() + 3
+            while time.monotonic() < end and got.count(b"\n") < 2:
+                r, _, _ = select.select([out_fd], [], [], 0.2)
+                if r:
+                    chunk = os.read(out_fd, 4096)
+                    if not chunk:
+                        break
+                    got += chunk
+            assert b"hello world\n" in got, (
+                f"{shell_name} buffered or dropped the line: {got!r}")
+            assert b"path\\with\\backslashes and spaces\n" in got, (
+                f"{shell_name} mangled backslashes/spaces: {got!r}")
+
+            os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5)
+            time.sleep(0.2)
+            assert not _fifo_has_any_reader(fifo), (
+                f"{shell_name} left a reader on the FIFO after SIGKILL (pid was {proc.pid})")
+        finally:
+            if w is not None:
+                try:
+                    os.close(w)
+                except OSError:
+                    pass

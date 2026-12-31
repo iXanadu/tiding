@@ -1,5 +1,9 @@
+from contextlib import contextmanager
 import os
+import signal
+import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 # Test THIS tree, not whichever tree the shared venv's editable install
@@ -165,3 +169,29 @@ async def client(mock_api):
     c = MemoryClient("http://localhost:8920")
     yield c
     await c.close()
+
+
+@pytest.fixture
+def process_group():
+    """Own the entire subprocess group, including children of shell loops."""
+    @contextmanager
+    def run(*args, **kwargs):
+        with subprocess.Popen(*args, start_new_session=True, **kwargs) as proc:
+            try:
+                yield proc
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    assert time.monotonic() < deadline, f"process group {proc.pid} survived teardown"
+                    time.sleep(0.05)
+
+    return run

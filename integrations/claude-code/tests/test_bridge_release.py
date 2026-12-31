@@ -1097,6 +1097,8 @@ def _init_production_repo(path: Path) -> Path:
 
 
 def _start_local_endpoint():
+    stop = threading.Event()
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def _ok(self, body: bytes = b'{"status":"ok"}') -> None:
             self.send_response(200)
@@ -1112,7 +1114,7 @@ def _start_local_endpoint():
             if length:
                 self.rfile.read(length)
             if self.path.rstrip("/").endswith("wait"):
-                time.sleep(3600)
+                stop.wait()
             self._ok(b'{"status":"ok","messages":[],"wakes":[]}')
 
         def log_message(self, *_args: object) -> None:
@@ -1123,17 +1125,10 @@ def _start_local_endpoint():
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     host, port = httpd.server_address[:2]
-    return httpd, f"http://{host}:{port}"
+    return httpd, f"http://{host}:{port}", stop
 
 
-def _kill_pid(pid: int) -> None:
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-
-
-def test_live_parent_respawn_keeps_build(env, monkeypatch):
+def test_live_parent_respawn_keeps_build(env, monkeypatch, process_group):
     """Production supervisor from the staged wheel respawns on the parent python."""
     repo = _init_production_repo(env["tmp"] / "prod-repo")
     sha_a = _sha(repo)
@@ -1150,26 +1145,37 @@ def test_live_parent_respawn_keeps_build(env, monkeypatch):
     assert br.cmd_activate(sha_a) == 0
     py_a = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_a))) / "bin" / "python")
     py_b = str(Path(br.venv_dir(str(env["root"]), br.release_name(sha_b))) / "bin" / "python")
-    httpd, endpoint = _start_local_endpoint()
     home = env["tmp"] / "home-respawn"
     home.mkdir()
-    wake_dir = env["tmp"] / "wake-dir"
+    wake_dir = env["tmp"] / "engram-respawn-group-test"
     wake_dir.mkdir()
-    driver = env["tmp"] / "respawn_driver.py"
+    driver = env["tmp"] / "engram-respawn-group-test.py"
     driver.write_text(
         textwrap.dedent(
             """\
-            import os, signal, sys, time
+            import os, signal, subprocess, sys, time
             os.environ["ENGRAM_BRIDGE_WATCHER"] = "on"
             os.environ.setdefault("ENGRAM_WATCH_SESSION_KEY", "respawn-test")
             from engram_mcp.server import (
-                _ensure_watcher_supervisor, _WATCHER_SUP, _kill_watcher_child,
+                _ensure_watcher_supervisor, _WATCHER_SUP,
             )
             import engram_mcp.server as _srv
             print("MODULE", _srv.__file__, flush=True)
             wake = os.environ["ENGRAM_WAKE_DIR"]
             os.makedirs(wake, exist_ok=True)
             _srv._wake_state_dir = lambda: wake
+
+            # Production detaches watchers. Keep them in the test driver's
+            # group so teardown can still reach them before their PID is printed.
+            real_popen = subprocess.Popen
+
+            def grouped_popen(args, **kwargs):
+                if "engram_mcp.inbox_wait" in args:
+                    kwargs["start_new_session"] = False
+                    args = [args[0], "-B", *args[1:]]
+                return real_popen(args, **kwargs)
+
+            subprocess.Popen = grouped_popen
 
             def wait_child(exclude_pid=None):
                 for _ in range(400):
@@ -1206,13 +1212,10 @@ def test_live_parent_respawn_keeps_build(env, monkeypatch):
             exit_flag = os.environ["ENGRAM_RESPAWN_EXIT_FLAG"]
             while not os.path.exists(exit_flag):
                 time.sleep(0.05)
-            _kill_watcher_child()
-            leftover = _WATCHER_SUP.get("proc")
-            if leftover is not None and leftover.poll() is None:
-                try:
-                    os.kill(leftover.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            with _srv._WATCHER_GATE:
+                _srv._watcher_allowed = lambda: False
+                nxt.kill()
+                nxt.wait(timeout=5)
             """
         )
     )
@@ -1220,9 +1223,6 @@ def test_live_parent_respawn_keeps_build(env, monkeypatch):
     def run_parent(python: str, *, flip_to: str | None, tag: str):
         kill_flag = env["tmp"] / f"kill-{tag}"
         exit_flag = env["tmp"] / f"exit-{tag}"
-        for p in (kill_flag, exit_flag):
-            if p.exists():
-                p.unlink()
         child_env = {
             **os.environ,
             "HOME": str(home),
@@ -1239,16 +1239,14 @@ def test_live_parent_respawn_keeps_build(env, monkeypatch):
             "PYTHONUNBUFFERED": "1",
             "PYTHONPATH": "",
         }
-        proc = subprocess.Popen(
-            [python, "-I", str(driver)],
+        with process_group(
+            [python, "-I", "-B", str(driver)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             env=child_env,
-        )
-        pids: list[int] = []
-        lines: list[str] = []
-        try:
+        ) as proc:
+            lines: list[str] = []
             assert proc.stdout is not None
             deadline = time.monotonic() + 25
             got_first = False
@@ -1270,15 +1268,11 @@ def test_live_parent_respawn_keeps_build(env, monkeypatch):
                     continue
                 lines.append(line)
                 if line.startswith("FIRST "):
-                    parts = line.split()
-                    pids.append(int(parts[-1]))
                     got_first = True
                     if flip_to is not None:
                         assert br.cmd_activate(flip_to) == 0
                     kill_flag.write_text("1")
                 elif line.startswith("RESPAWN "):
-                    parts = line.split()
-                    pids.append(int(parts[-1]))
                     got_respawn = True
                     break
             dumped = " out=" + "\n".join(lines)
@@ -1290,52 +1284,24 @@ def test_live_parent_respawn_keeps_build(env, monkeypatch):
             first_exe = [ln.split()[1] for ln in lines if ln.startswith("FIRST ")][0]
             respawn_exe = [ln.split()[1] for ln in lines if ln.startswith("RESPAWN ")][0]
             module = [ln.split(" ", 1)[1] for ln in lines if ln.startswith("MODULE ")][0]
-            return first_exe, respawn_exe, module, pids, proc, exit_flag
-        except Exception:
-            proc.kill()
-            for pid in pids:
-                _kill_pid(pid)
-            raise
+            exit_flag.write_text("1")
+            assert proc.wait(timeout=8) == 0
+            return first_exe, respawn_exe, module
 
-    procs = []
-    all_pids: list[int] = []
+    httpd, endpoint, stop = _start_local_endpoint()
     try:
-        first_a, respawn_a, mod_a, pids_a, proc_a, exit_a = run_parent(
-            py_a, flip_to=sha_b, tag="a"
-        )
-        procs.append((proc_a, exit_a))
-        all_pids.extend(pids_a)
+        first_a, respawn_a, mod_a = run_parent(py_a, flip_to=sha_b, tag="a")
         assert "site-packages" in mod_a.replace("\\", "/")
         assert os.path.normpath(first_a) == os.path.normpath(py_a)
         assert os.path.normpath(respawn_a) == os.path.normpath(py_a)
         assert os.path.normpath(respawn_a) != os.path.normpath(py_b)
-        exit_a.write_text("1")
-        proc_a.wait(timeout=8)
 
-        first_b, respawn_b, mod_b, pids_b, proc_b, exit_b = run_parent(
-            py_b, flip_to=None, tag="b"
-        )
-        procs.append((proc_b, exit_b))
-        all_pids.extend(pids_b)
+        first_b, respawn_b, mod_b = run_parent(py_b, flip_to=None, tag="b")
         assert "site-packages" in mod_b.replace("\\", "/")
         assert os.path.normpath(first_b) == os.path.normpath(py_b)
         assert os.path.normpath(respawn_b) == os.path.normpath(py_b)
-        exit_b.write_text("1")
-        proc_b.wait(timeout=8)
     finally:
-        for proc, flag in procs:
-            try:
-                flag.write_text("1")
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                pass
-        for pid in all_pids:
-            _kill_pid(pid)
+        stop.set()
         httpd.shutdown()
         httpd.server_close()
 
