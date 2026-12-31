@@ -16,6 +16,7 @@ from httpx import AsyncClient
 from starlette.responses import JSONResponse
 
 from server.config import settings
+from server.services import principal_service as ps
 from test_release_smoke import serve
 from test_smoke_provision import bearer, harness
 
@@ -177,6 +178,19 @@ async def test_setup_rolls_back(operator_cli, db_pool, fault):
         assert row is not None and row["active"] is False
     else:
         assert row is None
+
+
+async def test_setup_accepts_existing_admin_machine_token(operator_cli, harness, monkeypatch):
+    cli = operator_cli
+    name = f"{harness.prefix}-legacy-owner"
+    token = f"legacy-{uuid4().hex}"
+    await ps.create_principal(name=name, type="agent", is_admin=True, token=token)
+    harness.names.append(name)
+    monkeypatch.setattr(settings, "owner_principal_name", name)
+    cli.tokens.append(token)
+    cli.owner_token.write_text(token + "\n")
+    code, _, stderr = await cli.setup()
+    assert code == 0 and not stderr
 
 
 @pytest.mark.parametrize("fault", [None, "unsafe-input", "writer", "sender", "write", "check", "retire"])

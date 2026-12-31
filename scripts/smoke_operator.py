@@ -36,7 +36,9 @@ def read_token(path, *, dir_fd=None):
         info = os.fstat(source.fileno())
         require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
                 and info.st_uid == os.getuid(), "token_file_requires_owned_regular_mode_0600")
-        return token_value(source.read(8192).strip())
+        token = source.read(8192).strip()
+        require(re.fullmatch(r"[!-~]+", token), "invalid_machine_token")
+        return token
 
 
 def open_private(path, *, dir_fd=None):
@@ -67,8 +69,9 @@ def retire(client, path, name, *, missing_ok=False):
 
 
 def setup_operator(args, url):
-    name = args.operator
-    require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name) and not name.startswith(PREFIX),
+    name = args.operator.strip().lower()
+    require(re.fullmatch(r"[a-z0-9._-]+", name) and name not in (".", "..")
+            and not name.startswith(PREFIX),
             "invalid_operator_name")
     with client_for(url, read_token(args.owner_token_file)) as owner:
         identity = owner.get("/whoami").raise_for_status().json()
