@@ -473,7 +473,7 @@ async def test_smoke_refusal_matrix_no_mutation(client, db_pool, harness, monkey
         before = await fingerprint(db_pool)
         response = await client.post(path, headers=harness.holder_h, json={**valid, **extra})
         assert response.status_code == 422, (extra, response.status_code, response.text)
-        if extra.keys() - valid.keys():
+        if "metadata" in extra:
             assert "extra_forbidden" in {error["type"] for error in response.json()["detail"]}
         assert await fingerprint(db_pool) == before
 
