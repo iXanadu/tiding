@@ -13,7 +13,6 @@ from server.services import project_alias, session_credentials
 from server.services.audit_service import write_audit
 from server.services.principal_service import PrincipalCredential, credential_active_on
 from server.services.project_partition import EFFECTIVE_PERSON_SQL
-from server.services.smoke_gate import refuse_mutation
 
 ROLES = frozenset({"senior_staff", "product", "pm", "worker"})
 
@@ -68,7 +67,7 @@ async def verify_grant(conn, grant, holder, key, namespace, project, slot, nonce
         FROM principals p JOIN principal_keys k ON k.principal_id = p.id
         WHERE p.id = $1 AND p.active AND k.id = $2 AND k.kind = 'machine'
           AND k.active AND k.token_hash = $3
-        FOR SHARE OF p, k
+        FOR NO KEY UPDATE OF p FOR SHARE OF k
         """,
         grant.actor["id"], grant.credential.key_id, grant.credential.token_hash,
     )
@@ -108,8 +107,8 @@ async def verify_grant(conn, grant, holder, key, namespace, project, slot, nonce
 
 
 async def record_grant(conn, grant, person, holder, key, namespace, project, seat, nonce):
-    refuse_mutation(grant.actor)
-    refuse_mutation(holder)
+    await session_credentials._lock_unmarked_principal(conn, holder["id"])
+    await session_credentials._lock_unmarked_principal(conn, grant.actor["id"])
     occupancy = uuid4()
     inserted = await conn.fetchval(
         """

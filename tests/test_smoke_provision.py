@@ -1541,8 +1541,9 @@ async def test_smoke_new_mutation_inherits_router_deny(client, harness, monkeypa
 
 
 @pytest.mark.parametrize("operation", [
-    "claim", "death", "release", "farewell", "change_home",
-    "issue", "prepare_mint", "mint_pending", "bind", "role_grant", "record_grant",
+    "claim", "death_actor", "death_certifier", "release", "farewell", "change_home",
+    "issue", "prepare_mint", "lock_principal", "mint_pending", "bind", "role_grant",
+    "record_grant_actor", "record_grant_holder",
 ])
 async def test_smoke_service_mutation_refuses_before_writes(
     db_pool, harness, monkeypatch, operation,
@@ -1578,7 +1579,16 @@ async def test_smoke_service_mutation_refuses_before_writes(
                 "JOIN principal_keys parent ON parent.id = k.parent_key_id WHERE k.name = $1",
                 pending["key_name"],
             )
+            await db_pool.execute(
+                "UPDATE principals SET smoke_created_by = $2, "
+                "smoke_expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1",
+                holder["id"], harness.owner["id"],
+            )
+            principal = holder
+            credential = holder["_credential"]
 
+    stale = {key: value for key, value in principal.items()
+             if key not in {"smoke_created_by", "smoke_expires_at"}}
     before = await mutation_state(db_pool)
     with pytest.raises(HTTPException) as refused:
         if operation == "claim":
@@ -1586,13 +1596,18 @@ async def test_smoke_service_mutation_refuses_before_writes(
                                       credential=credential)
         elif operation == "role_grant":
             await registry.seat_claim(project, project, "smoke", role_grant=grant)
-        elif operation == "death":
+        elif operation in {"death_actor", "death_certifier"}:
+            policy = inbox_authz.Decision(
+                "/session/death", stale if operation == "death_actor" else harness.holder, "off",
+            )
+            certifier = harness.holder["name"] if operation == "death_actor" else stale
             await registry.death_certify(
                 project, project, f"{project}-smoke", project, "smoke", "localhost",
-                datetime.now(timezone.utc), "observed", True, principal, credential=credential,
+                datetime.now(timezone.utc), "observed", True, certifier, authz=policy,
+                credential=credential,
             )
         elif operation == "release":
-            policy = inbox_authz.Decision("/session/release", principal, "off")
+            policy = inbox_authz.Decision("/session/release", stale, "off")
             await registry.seat_release(project, project, "performed", authz=policy)
         elif operation == "farewell":
             policy = inbox_authz.Decision("/memory/presence", principal, "off")
@@ -1608,14 +1623,21 @@ async def test_smoke_service_mutation_refuses_before_writes(
                 parent = await conn.fetchrow("SELECT * FROM principal_keys WHERE id = $1",
                                              credential.key_id)
                 if operation == "prepare_mint":
-                    await registry.prepare_session_mint(conn, parent, principal, project, project, nonce)
-                elif operation == "mint_pending":
-                    await credentials.mint_pending(conn, parent, principal, namespace, project, project)
-                elif operation == "bind":
-                    await credentials.bind(conn, child, principal, namespace, seat, nonce)
+                    await registry.prepare_session_mint(conn, parent, stale, project, project, nonce)
+                elif operation in {"lock_principal", "mint_pending", "bind"}:
+                    if operation == "lock_principal":
+                        await credentials.lock_principal(conn, credential, stale, namespace)
+                    elif operation == "mint_pending":
+                        await credentials.mint_pending(conn, parent, stale, namespace, project, project)
+                    else:
+                        await credentials.bind(conn, child, stale, namespace, seat, nonce)
                 else:
+                    actor, holder = (stale, harness.holder) if operation == "record_grant_actor" else (
+                        harness.holder, stale,
+                    )
                     await role_mail.record_grant(
-                        conn, grant, "test", harness.holder, parent, namespace, project, project, nonce,
+                        conn, role_mail.RoleGrant("pm", actor, credential), "test", holder,
+                        parent, namespace, project, project, nonce,
                     )
 
     assert refused.value.status_code == 403
@@ -1651,23 +1673,34 @@ async def test_smoke_service_mint_refuses_expired_principal_without_sweep(
     assert await mutation_state(db_pool) == before
 
 
-async def test_session_mint_rechecks_liveness_at_insert(db_pool, harness, monkeypatch):
+@pytest.mark.parametrize("expiry_seconds", [0, 3600])
+async def test_session_mint_rechecks_markers_at_insert(
+    db_pool, harness, monkeypatch, expiry_seconds,
+):
     from server.services import session_credentials, session_registry
 
     monkeypatch.setattr(settings, "session_keys", "on")
     monkeypatch.setattr(settings, "session_keys_scope", "")
     principal = await ps.get_principal_by_token(harness.holder_token, record_usage=False)
     prepare = session_registry.prepare_session_mint
+    hash_token = ps._hash_token
+    write_conn = None
 
-    async def expire_before_insert(conn, parent, principal, project, session_key, nonce):
+    async def record_connection(conn, parent, principal, project, session_key, nonce):
+        nonlocal write_conn
+        write_conn = conn
         await prepare(conn, parent, principal, project, session_key, nonce)
-        await conn.execute(
-            "UPDATE principals SET smoke_created_by = $2, smoke_expires_at = clock_timestamp() "
-            "WHERE id = $1",
-            principal["id"], harness.owner["id"],
-        )
 
-    monkeypatch.setattr(session_registry, "prepare_session_mint", expire_before_insert)
+    async def mark_before_insert(token):
+        await write_conn.execute(
+            "UPDATE principals SET smoke_created_by = $2, "
+            "smoke_expires_at = clock_timestamp() + make_interval(secs => $3) WHERE id = $1",
+            principal["id"], harness.owner["id"], expiry_seconds,
+        )
+        return await hash_token(token)
+
+    monkeypatch.setattr(session_registry, "prepare_session_mint", record_connection)
+    monkeypatch.setattr(ps, "_hash_token", mark_before_insert)
     before = await mutation_state(db_pool)
     with pytest.raises(HTTPException) as refused:
         await session_credentials.issue(

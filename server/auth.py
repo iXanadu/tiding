@@ -68,7 +68,7 @@ def invalid_token_detail() -> str:
     return "Invalid or inactive token." if settings.require_auth else "Invalid API token."
 
 
-def _skip_token_usage(request: Request) -> bool:
+def _smoke_provision_route(request: Request) -> bool:
     path = request.url.path.rstrip("/")
     if request.method == "POST" and path == "/admin/principals/smoke":
         return True
@@ -132,7 +132,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
 
         # Try principal lookup
         principal = await get_principal_by_token(
-            token, record_usage=not _skip_token_usage(request),
+            token, record_usage=not _smoke_provision_route(request),
         )
         if principal:
             return await self._accept_principal(request, call_next, principal)
@@ -157,7 +157,7 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
 
         # Try principal lookup first
         principal = await get_principal_by_token(
-            token, record_usage=not _skip_token_usage(request),
+            token, record_usage=not _smoke_provision_route(request),
         )
         if principal:
             return await self._accept_principal(request, call_next, principal)
@@ -180,7 +180,8 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
         bind_request_actor(principal)
         refused = (self._refuse_admin_on_public(request, principal)
                    or self._fence_owner_relay(request, principal)
-                   or self._fence_service_sender(request, principal))
+                   or self._fence_service_sender(request, principal)
+                   or self._fence_provision_only(request, principal))
         if refused is not None:
             return refused
         from server.services.smoke_gate import bind_request_principal, reset_request_principal
@@ -254,6 +255,20 @@ class PrincipalAuthMiddleware(BaseHTTPMiddleware):
                        principal["name"], request.method, redact_tokens(redact_path(request.url.path)))
         return JSONResponse(
             status_code=403, content={"detail": "Route forbidden by the service-sender rule."},
+        )
+
+    def _fence_provision_only(self, request: Request, principal: dict) -> JSONResponse | None:
+        if not principal.get("provision_smoke") or any(principal.get(field) for field in (
+            "is_admin", "is_key_admin", "assign_roles", "read_namespaces", "write_namespaces",
+        )):
+            return None
+        if _smoke_provision_route(request) or (
+            request.method == "GET" and request.url.path.rstrip("/") == "/whoami"
+        ):
+            return None
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "This principal can only provision release-check principals."},
         )
 
     def _warn_unauthed(self, request: Request, reason: str) -> None:

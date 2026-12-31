@@ -1184,7 +1184,7 @@ def _check_session_successor(meta, principal, parent_id, nonce):
 
 
 async def prepare_session_mint(conn, parent, principal, project, session_key, nonce):
-    refuse_mutation(principal)
+    await session_credentials._lock_unmarked_principal(conn, principal["id"])
     child = await session_credentials.slot_claimed_child(conn, project, session_key)
     if child and (nonce is None or child["parent_key_id"] != parent["id"]
                   or child["principal_id"] != parent["principal_id"]):
@@ -2358,9 +2358,11 @@ async def death_certify(
     and true repeats stay idempotent. Never keyed per incarnation: the
     spawner's view of a session IS the stable key.
     """
-    refuse_mutation(authz.principal if authz else None)
+    principal_ids = set()
+    if authz and authz.principal:
+        principal_ids.add(str(authz.principal["id"]))
     if isinstance(certified_by, dict):
-        refuse_mutation(certified_by)
+        principal_ids.add(str(certified_by["id"]))
         certified_by = certified_by.get("name")
     project = (project or "").strip().lower()
     if authz and authz.checking:
@@ -2390,7 +2392,8 @@ async def death_certify(
     }
     pool = await get_pool()
     checking = bool(authz and authz.checking)
-    async with pool.acquire() as conn, (conn.transaction() if checking or keys_enabled else nullcontext()):
+    transactional = checking or keys_enabled or bool(principal_ids)
+    async with pool.acquire() as conn, (conn.transaction() if transactional else nullcontext()):
         if keys_enabled:
             await project_alias.lock_role_project_rewrite(conn)
             async with project_alias.snapshot(conn):
@@ -2398,7 +2401,9 @@ async def death_certify(
             await session_credentials.lock_project(conn, project)
         if checking and session_key:
             await lock_names(conn, "session", [json.dumps([project, session_key])])
-        if authz and authz.checking:
+        for principal_id in sorted(principal_ids):
+            await session_credentials._lock_unmarked_principal(conn, principal_id)
+        if checking:
             occupant_query = """
                 SELECT key, metadata FROM memories
                 WHERE namespace = $1 AND scope = $2 AND user_id = $3
@@ -2421,7 +2426,7 @@ async def death_certify(
             )
         if keys_enabled and not checking and seat:
             await lock_names(conn, "seat", [seat])
-        async with (nullcontext() if checking or keys_enabled else conn.transaction()):
+        async with (nullcontext() if transactional else conn.transaction()):
             bound = await conn.fetch(
                 """
                 SELECT key, metadata, created_at FROM memories
@@ -2807,10 +2812,10 @@ async def seat_release(session_key: str, project: str,
     the nonce they retained at registration, never one looked up from the
     current holder at Stop time (that would authorise the stale caller).
     """
-    refuse_mutation(authz.principal if authz else None)
+    checking = bool(authz and authz.checking)
     project = (project or "").strip().lower()
     keys_enabled = settings.session_keys == "on"
-    if (authz and authz.checking) or (keys_enabled and sweep_id is None):
+    if checking or (keys_enabled and sweep_id is None):
         project = project_alias.canonical(project)
     nonce = (session_nonce or "").strip() or None
     declared = (evidence or "").strip().lower() or None
@@ -2845,8 +2850,11 @@ async def seat_release(session_key: str, project: str,
         async with conn.transaction():
             if keys_enabled:
                 await session_credentials.lock_project(conn, project)
-            if authz and authz.checking:
+            if checking:
                 await lock_names(conn, "session", [json.dumps([project, session_key])])
+            if authz and authz.principal:
+                await session_credentials._lock_unmarked_principal(conn, authz.principal["id"])
+            if checking:
                 lookup = """
                     SELECT key, metadata FROM memories
                     WHERE namespace = $1 AND scope = $2 AND user_id = $3
