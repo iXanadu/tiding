@@ -19,6 +19,7 @@ def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_SEAT_CLAIM_LOCK", asyncio.Lock())
     monkeypatch.setattr(srv, "_SEAT_CLAIMED", False)
     monkeypatch.setattr(srv, "_SEAT_CLAIM_REPROBE_AT", None)
+    monkeypatch.setattr(srv, "_SEAT_CLAIM_WRITE_DENIED", False)
     monkeypatch.setattr(srv, "_WATCH_STATE", {"state": None, "checked": 0.0})
     monkeypatch.setattr(srv, "_SEAT_CLAIM_FAILURES", 0)
     monkeypatch.setattr(srv, "_SEAT_LAST_CLAIM_ERROR", None)
@@ -446,6 +447,7 @@ async def test_mismatched_assignment_releases_grant(launch, monkeypatch, mock_ap
 
 
 async def test_held_assignment_stays_unseated(launch, monkeypatch, capsys, mock_api):
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "on")
     monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
     root = launch()
     (root / ".engram.cfg").write_text("project = proj\ngroups = team\n")
@@ -524,6 +526,7 @@ def test_unseated_notice_without_code_keeps_old_text(launch, capsys):
 
 @pytest.mark.parametrize("source", ["assigned", "env", "file"])
 async def test_foreign_launch_stays_unseated(launch, registry, monkeypatch, capsys, mock_api, source):
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "on")
     if source == "assigned":
         monkeypatch.setenv("ENGRAM_SEAT_ASSIGNED_BY", "launcher")
     root = launch(assigned="proj-claude-2" if source == "file" else "project-claude-2")
@@ -591,6 +594,8 @@ async def test_hand_started_explicit_seat_supersedes_foreign_env(launch, registr
     (" GROK ", "grok"), ("Codex ", "codex"), (" Cursor", "cursor"),
 ])
 async def test_provider_on_heartbeat_and_status(launch, registry, monkeypatch, raw, expected):
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "on")
+    monkeypatch.setattr(srv, "_ensure_watcher_supervisor", Mock())
     lane = "proj-" + ("claude" if expected == "unknown" else expected)
     directory = launch(provider=raw, assigned=lane)
     registry.return_value = {"seat": lane + "-2"}
@@ -724,3 +729,63 @@ async def test_seated_watcher_starts_and_reports_covered(launch, wake_supervisor
     spawn.assert_called_once()
     assert "--claim" in spawn.call_args.args[0]
     assert "wake stream: COVERED (seat proj-claude-2, reader attached" in await srv.memory_status()
+
+
+@pytest.mark.parametrize("code", [
+    "session_key_binding_mismatch", "claim_retry_later", "namespace_write_denied", None,
+])
+async def test_heartbeat_reprobes_claim_403_after_interval(
+    launch, wake_supervisor, monkeypatch, mock_api, code,
+):
+    launch(assigned=None)
+    claim = mock_api.post("/session/claim").respond(
+        403, json={"detail": {"code": code}} if code else {},
+    )
+    presence = mock_api.post("/memory/presence").respond(200, json={})
+    monkeypatch.delattr(srv._client, "presence_update")
+    now = 100.0
+    monkeypatch.setattr(srv, "time", SimpleNamespace(monotonic=lambda: now))
+
+    for _ in range(4):
+        await srv._heartbeat(None, activity=False)
+        now += srv._HEARTBEAT_EVERY_SECONDS
+
+    assert claim.call_count == 1
+    assert presence.call_count == 4
+    mock_api.get("/health").respond(200, json={"status": "ok"})
+    status = await srv.memory_status()
+    reason = f"HTTP 403: {code}" if code else "HTTP 403"
+    if code == "namespace_write_denied":
+        assert f"UNSEATED — seat claim refused ({reason})" in status
+    else:
+        assert f"seat claim: refused ({reason})" in status
+
+    now = 100.0 + srv._SEAT_CLAIM_REPROBE_SECONDS
+    claim.respond(200, json={"seat": "proj-claude-2"})
+    await srv._heartbeat(None, activity=False)
+    assert claim.call_count == 2
+    assert presence.call_count == 5
+    assert "seat claim: ok (registered)" in await srv.memory_status()
+
+
+@pytest.mark.parametrize("assigned", [None, "proj-claude-2"])
+async def test_heartbeat_keeps_presence_without_watcher(
+    launch, wake_supervisor, registry, monkeypatch, assigned,
+):
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "off")
+    launch(assigned=assigned)
+    registry.return_value = {"seat": assigned or "proj-claude-2"}
+    expected_identity, expected_listen_set = srv.compute_identity(None)
+
+    for _ in range(3):
+        monkeypatch.setattr(srv, "_last_heartbeat", float("-inf"))
+        await srv._heartbeat(None, activity=False)
+
+    registry.assert_not_awaited()
+    assert srv._client.presence_update.await_count == 3
+    assert all(
+        call.kwargs["identity"] == expected_identity.split("@", 1)[0]
+        for call in srv._client.presence_update.await_args_list
+    )
+    assert srv.compute_identity(None) == (expected_identity, expected_listen_set)
+    wake_supervisor.assert_not_called()

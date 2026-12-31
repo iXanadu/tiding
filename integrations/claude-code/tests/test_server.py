@@ -911,16 +911,6 @@ async def test_no_session_key_retries_instead_of_latching(monkeypatch):
 @pytest.mark.parametrize("error", [
     RuntimeError("server exploded"),
     httpx.ConnectError("connection refused"),
-    httpx.HTTPStatusError(
-        "403: session key refused",
-        request=httpx.Request("POST", "/session/claim"),
-        response=httpx.Response(403, json={"detail": {"code": "session_key_binding_mismatch"}}),
-    ),
-    httpx.HTTPStatusError(
-        "403: try again later",
-        request=httpx.Request("POST", "/session/claim"),
-        response=httpx.Response(403, json={"detail": {"code": "claim_retry_later"}}),
-    ),
     httpx.HTTPStatusError("409: conflict", request=httpx.Request("POST", "/session/claim"),
                           response=httpx.Response(409)),
     httpx.HTTPStatusError("500: unavailable", request=httpx.Request("POST", "/session/claim"),

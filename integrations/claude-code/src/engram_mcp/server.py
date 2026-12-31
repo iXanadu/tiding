@@ -811,14 +811,8 @@ def _allowlisted_refusal_clause(detail: dict) -> str:
     return code
 
 
-def _permanent_claim_refusal(response: httpx.Response) -> str | None:
-    """Recognize only a namespace write denial as permanent for heartbeats."""
-    if response.status_code != 403:
-        return None
-    try:
-        detail = response.json()["detail"]
-    except (KeyError, TypeError, ValueError):
-        return None
+def _namespace_write_refusal(detail: object) -> str | None:
+    """Recognize a namespace write denial that requires unseating."""
     if isinstance(detail, dict) and detail.get("code") == "namespace_write_denied":
         return "namespace_write_denied"
     # The namespace guard currently sends a plain detail string.
@@ -895,9 +889,8 @@ async def _refresh_seat_registration(
 ) -> str | None:
     """Claim — and REFRESH — this session's unique inbox address.
 
-    Refresh on every heartbeat unless namespace write access was denied or
-    the route is in its hourly 404 probe interval. Explicit requests bypass
-    both gates.
+    Refresh on each watcher-enabled heartbeat, with hourly probes after
+    a 403 or 404. Explicit requests bypass the probe interval.
 
     The refresh is the load-bearing part and was missing in the first cut:
 
@@ -925,10 +918,9 @@ async def _refresh_seat_registration(
     """
     global _SEAT_CLAIMED, _SEAT_CLAIM_FAILURES, _SEAT_LAST_CLAIM_ERROR, _SEAT_REVERT_NOTICE
     global _SEAT_CLAIM_REPROBE_AT, _BOUND_WATCH_SESSION, _SEAT_CLAIM_WRITE_DENIED
-    if _SEAT_CLAIM_WRITE_DENIED and requested is None:
-        return
     assignment = session_identity.ASSIGNMENT
-    if session_identity.ASSIGNMENT_REFUSAL and requested is None:
+    assignment_refused = session_identity.ASSIGNMENT_REFUSAL and not _SEAT_CLAIM_WRITE_DENIED
+    if assignment_refused and requested is None:
         if not assignment or _SEAT_CLAIM_REPROBE_AT is None:
             return
     if _SEAT_CLAIM_REPROBE_AT is not None:
@@ -936,7 +928,7 @@ async def _refresh_seat_registration(
             return
         _SEAT_CLAIM_REPROBE_AT = (
             time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
-            if session_identity.ASSIGNMENT_REFUSAL else None
+            if assignment_refused else None
         )
     session_key = resolve_session_key()
     if not session_key:
@@ -951,11 +943,11 @@ async def _refresh_seat_registration(
         # The SEAT's project is this session's own project (anchor), never
         # the project of the memory call that triggered the heartbeat.
         project = _own_project()
-        if requested is None and session_identity.ASSIGNMENT_REFUSAL:
+        if requested is None and assignment and session_identity.ASSIGNMENT_REFUSAL:
             preferred = assignment[0]
         elif requested is None:
             reader_identity, _ = compute_identity(project_dir or None)
-            if session_identity.ASSIGNMENT_REFUSAL:
+            if session_identity.ASSIGNMENT_REFUSAL and not _SEAT_CLAIM_WRITE_DENIED:
                 return
             preferred = reader_identity.split("@", 1)[0]
         else:
@@ -982,7 +974,8 @@ async def _refresh_seat_registration(
         # allocation ever looks at preferences.
         implicit_lane = f"{project}-{session_identity.lane_provider()}"
         send_preferred = preferred
-        if preferred == implicit_lane and not runtime:
+        if not runtime and (preferred == implicit_lane
+                            or (_SEAT_CLAIM_WRITE_DENIED and not assignment)):
             send_preferred = None
         resp = await _client.session_claim(
             session_key=session_key,
@@ -1106,32 +1099,40 @@ async def _refresh_seat_registration(
         if granted:
             _resume_wake_after_grant()
     except Exception as e:
-        permanent_code = (
-            _permanent_claim_refusal(e.response) if isinstance(e, httpx.HTTPStatusError) else None
-        )
-        if permanent_code:
-            if not _SEAT_CLAIM_WRITE_DENIED:
-                _SEAT_CLAIM_WRITE_DENIED = True
-                banner = (
-                    f"⛔ UNSEATED — seat claim refused (HTTP 403: {permanent_code}). "
-                    "Automatic claims are paused. After write access is granted, "
-                    "use memory_take_seat to retry."
-                )
-                _mark_unseated(banner, banner)
+        status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+        if status == 403:
+            _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
             _SEAT_CLAIM_FAILURES = 0
-            _SEAT_LAST_CLAIM_ERROR = None
+            try:
+                detail = e.response.json()["detail"]
+            except (KeyError, TypeError, ValueError):
+                detail = None
+            code = _namespace_write_refusal(detail)
+            if code:
+                if not _SEAT_CLAIM_WRITE_DENIED:
+                    _SEAT_CLAIM_WRITE_DENIED = True
+                    banner = (
+                        f"⛔ UNSEATED — seat claim refused (HTTP 403: {code}). "
+                        "Automatic claims are paused until the next probe. "
+                        "After write access is granted, use memory_take_seat to retry sooner."
+                    )
+                    _mark_unseated(banner, banner)
+            elif isinstance(detail, dict):
+                code = _allowlisted_refusal_clause(detail)
+            _SEAT_LAST_CLAIM_ERROR = f"HTTP 403: {code}" if code else "HTTP 403"
             return
-        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
+        if status == 409:
             try:
                 detail = e.response.json()["detail"]
             except (KeyError, ValueError, TypeError):
                 detail = str(e)
             if assignment or (isinstance(detail, dict)
                               and detail.get("code") == "session_key_reseat_forbidden"):
+                _SEAT_CLAIM_WRITE_DENIED = False
                 _refuse_assignment(preferred, detail if isinstance(detail, dict) else {"detail": detail})
                 _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
                 return
-        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
+        if status == 404:
             _SEAT_CLAIM_REPROBE_AT = time.monotonic() + _SEAT_CLAIM_REPROBE_SECONDS
             _SEAT_CLAIM_FAILURES = 0
             _SEAT_LAST_CLAIM_ERROR = None
@@ -1524,10 +1525,12 @@ def _watcher_supervisor_thread(project_dir: str | None) -> None:
         _t.sleep(delay)
 
 
+def _bridge_watcher_enabled() -> bool:
+    return os.environ.get("ENGRAM_BRIDGE_WATCHER", "on").lower() not in ("off", "0", "false")
+
+
 def _ensure_watcher_supervisor(project_dir: str | None) -> None:
-    if _WATCHER_SUP["started"] or not _watcher_allowed():
-        return
-    if os.environ.get("ENGRAM_BRIDGE_WATCHER", "on").lower() in ("off", "0", "false"):
+    if _WATCHER_SUP["started"] or not _watcher_allowed() or not _bridge_watcher_enabled():
         return
     _WATCHER_SUP["started"] = True
     t = threading.Thread(target=_watcher_supervisor_thread,
@@ -1745,16 +1748,17 @@ async def _heartbeat(project_dir: str | None, activity: bool = True) -> None:
     # 401s in prod's logs. A real tool call still attempts and surfaces its own
     # error; only this best-effort path gives up.
     refused = auth_is_refused()
-    if not refused:
-        await _claim_seat(project_dir)
-    # Mint-at-claim must publish the child before the watcher can make its
-    # first request, even when the FIFO reader is already attached.
-    if session_identity.ASSIGNMENT:
-        if refused or not (_SEAT_CLAIMED or session_identity.ASSIGNMENT_REFUSAL):
-            return
-    elif not _WATCHER_SUP["started"]:
-        compute_identity(project_dir)
-    _ensure_watcher_supervisor(_PRESENCE_DIR)
+    if _bridge_watcher_enabled():
+        if not refused:
+            await _claim_seat(project_dir)
+        # Mint-at-claim must publish the child before the watcher can make its
+        # first request, even when the FIFO reader is already attached.
+        if session_identity.ASSIGNMENT:
+            if refused or not (_SEAT_CLAIMED or session_identity.ASSIGNMENT_REFUSAL):
+                return
+        elif not _WATCHER_SUP["started"]:
+            compute_identity(project_dir)
+        _ensure_watcher_supervisor(_PRESENCE_DIR)
     if refused:
         return
     try:
@@ -2740,6 +2744,8 @@ async def memory_status() -> str:
         # the one place that KNOWS must say.
         if session_identity.ASSIGNMENT_REFUSAL:
             lines.append("  seat claim: refused")
+        elif _SEAT_CLAIM_REPROBE_AT is not None and _SEAT_LAST_CLAIM_ERROR:
+            lines.append(f"  seat claim: refused ({_SEAT_LAST_CLAIM_ERROR}); automatic retry paused")
         elif _SEAT_CLAIM_REPROBE_AT is not None:
             reader_identity, _ = compute_identity(None)
             lines.append(

@@ -15,6 +15,7 @@ async def test_cross_project_call_keeps_watcher_on_bridge_project(monkeypatch, t
     project = server._own_project()
     start = Mock()
     presence = AsyncMock(return_value={})
+    monkeypatch.setenv("ENGRAM_BRIDGE_WATCHER", "on")
     monkeypatch.setattr(server, "_ensure_watcher_supervisor", start)
     monkeypatch.setattr(server, "_claim_seat", AsyncMock())
     monkeypatch.setattr(server, "_refresh_watch_state", AsyncMock())
