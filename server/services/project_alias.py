@@ -185,14 +185,23 @@ def canonical_address(addr: str | None) -> str | None:
     return a
 
 
-async def expand_listen_set(listen_set: list[str]) -> list[str]:
+async def expand_listen_set(listen_set: list[str], *, connection=None) -> list[str]:
     """Extra addresses to ADD to a reader's listen set (never a
     replacement): every other name in the family of each listened project
     name, keeping any ``@host`` qualifier, plus every role (ROLE-1) that a
     listened address currently holds."""
     from server.services import address_roles
-    await refresh()
-    await address_roles.refresh()
+    roles = None
+    if connection is None:
+        await refresh()
+        await address_roles.refresh()
+    else:
+        roles = {}
+        for row in await connection.fetch(
+            "SELECT role, holder FROM address_roles WHERE holder=ANY($1) ORDER BY role",
+            list({_split(a.lower())[0] for a in listen_set}),
+        ):
+            roles.setdefault(row["holder"], []).append(row["role"])
     have = {a.lower() for a in listen_set}
     extra: list[str] = []
 
@@ -210,7 +219,8 @@ async def expand_listen_set(listen_set: list[str]) -> list[str]:
         # ROLE-1: the holder of a role hears the role's mailbox. Roles are
         # fleet-wide, so the bare role is added whatever qualifier the
         # holder's own address carries.
-        for role in address_roles.roles_held_by(base):
+        role_names = address_roles.roles_held_by(base) if roles is None else roles.get(base, ())
+        for role in role_names:
             _add(role)
     return extra
 

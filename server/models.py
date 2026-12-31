@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_serializer, model_validator
 
+from server.watch_protocol import WatchFetch
 from server.config import settings
 from server.services.display_names import display_address
 
@@ -975,7 +976,7 @@ class InboxSendResponse(BaseModel):
     cost_warnings: list[str] | None = None
 
 
-class InboxListRequest(BaseModel):
+class InboxListRequest(WatchFetch):
     listen_set: list[str] = Field(max_length=MAX_LIST)
     reader_identity: str | None = Field(default=None, max_length=MAX_ADDR)
     unread_only: bool = True
@@ -998,6 +999,8 @@ class InboxListRequest(BaseModel):
     watch_since: datetime | None = None
     delivery_version: int | None = Field(default=None, ge=1, le=1)
     mail_after: str | None = Field(default=None, max_length=4096)
+    bootstrap: bool = False
+    include_fyi: bool | None = None
 
     @field_validator("watch_since")
     @classmethod
@@ -1006,6 +1009,10 @@ class InboxListRequest(BaseModel):
 
 
 class InboxListResponse(BaseModel):
+    fetch_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    offered: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    bootstrap_digest: dict | None = Field(default=None, exclude_if=lambda value: value is None)
+    bootstrap_directive: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     status: str
     hidden_count: int = 0
     messages: list[InboxMessage]
@@ -1053,13 +1060,16 @@ class InboxUnreadSummaryResponse(BaseModel):
 
 # --- Inbox long-poll wait (any-harness wake primitive) --------------------
 
-class _WaitRequest(BaseModel):
+class _WaitRequest(WatchFetch):
     """Block until new mail arrives (or timeout). Lets ANY harness — anything
     that can POST — implement wake-on-message without engram's watcher binary."""
     listen_set: list[str]
     reader_identity: str | None = None
     timeout_seconds: float = 30.0   # capped server-side
     since: datetime | None = None   # only mail newer than this; default = request arrival
+    unread_only: bool | None = None
+    include_resolved: bool | None = None
+    unhandled_only: bool | None = None
     include_fyi: bool = False       # fyi is informational: excluded from wakes by default
     delivery_version: int | None = Field(default=None, ge=1, le=1)
     mail_after: str | None = Field(default=None, max_length=4096)
@@ -1102,6 +1112,8 @@ class WakePollRequest(_WaitRequest):
 
 
 class InboxWaitResponse(BaseModel):
+    fetch_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    offered: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
     status: str                 # "ok" (messages) | "timeout" (none arrived)
     watch_status: Literal["renewed", "displaced", "disconnected"] | None = Field(
         default=None, exclude_if=lambda status: status is None)

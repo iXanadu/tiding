@@ -12,12 +12,14 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from server.config import settings
 from server.services.inbox_authz import decision, session_report
-from server.services import project_alias, role_mail, session_credentials
+from server.services import project_alias, role_mail, session_credentials, watch_progress
 from server.dependencies import check_namespace_access, get_current_principal
 from server.models import (
     AddressEntry,
@@ -444,7 +446,9 @@ async def list_seats(req: SeatListRequest, request: Request):
 # reach them runs UNCLAIMED and loudly UNHELD (kill K3) — the repair crew
 # hears each other while the store is sick.
 
-from pydantic import AwareDatetime, BaseModel as _BM, Field as _F, StrictBool  # local: models.py additions ride next pass
+from pydantic import AwareDatetime, BaseModel as _BM, Field as _F, StrictBool, model_validator  # local: models.py additions ride next pass
+
+from server.watch_protocol import Revision, Subscription, WatchCommitRequest, WatchFence, WatchFilters
 
 from server.services.watch_claim import (  # noqa: E402
     watch_beat as _watch_beat,
@@ -466,6 +470,20 @@ class WatchClaimRequest(_BM):
     # their bridge). Lets the claim follow the seat; optional.
     seat_nonce: str | None = _F(default=None, max_length=64)
 
+    progress_version: Literal[1] | None = None
+    attempt: UUID | None = None
+    reader_identity: str | None = _F(default=None, max_length=200)
+    project: str | None = _F(default=None, min_length=1, max_length=200)
+    filters: WatchFilters | None = None
+
+    @model_validator(mode="after")
+    def complete_progress_claim(self):
+        if self.progress_version is not None and (
+            self.attempt is None or not self.reader_identity or not self.project or self.filters is None
+        ):
+            raise ValueError("progress claims require attempt, reader_identity, project and filters")
+        return self
+
 
 class WatchBeatRequest(_BM):
     seat: str = _F(max_length=200)
@@ -478,6 +496,17 @@ class WatchBeatRequest(_BM):
     reader_attached: StrictBool | None = None
     reader_observed_at: AwareDatetime | None = None
 
+    subscription: Subscription | None = None
+    epoch: UUID | None = None
+    expected_revision: Revision | None = None
+
+    def fence(self):
+        if all(value is None for value in (self.subscription, self.epoch, self.expected_revision)):
+            return None
+        if self.subscription is None or self.epoch is None:
+            raise HTTPException(422, detail={"code": "watch_fence_incomplete"})
+        return WatchFence.model_validate(self, from_attributes=True)
+
 
 @router.post("/watch/claim")
 async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
@@ -486,11 +515,15 @@ async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
     await session_report(decision("/session/watch/claim", principal), request,
                          reader=req.seat, listen_set=req.listen_set or ())
     try:
+        progress = req if req.progress_version is not None else None
+        caller = watch_progress.identity(request) if progress else None
         return await _watch_claim(
             seat=req.seat, nonce=req.nonce, armed_by=req.armed_by,
             project_dir=req.project_dir, listen_set=req.listen_set,
-            host=req.host, seat_nonce=req.seat_nonce,
+            host=req.host, seat_nonce=req.seat_nonce, progress=progress, progress_caller=caller,
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("watch_claim failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -503,10 +536,17 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
     await session_report(decision("/session/watch/beat", principal), request,
                          reader=req.seat)
     try:
+        fence = req.fence()
+        if fence:
+            if fence.expected_revision is None:
+                raise HTTPException(422, detail={"code": "watch_fence_incomplete"})
+            return await watch_progress.beat(fence, watch_progress.identity(request), req)
         return await _watch_beat(
             seat=req.seat, nonce=req.nonce, fetched_through=req.fetched_through,
             reader_attached=req.reader_attached, reader_observed_at=req.reader_observed_at,
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("watch_beat failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -519,21 +559,39 @@ async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
     await session_report(decision("/session/watch/release", principal), request,
                          reader=req.seat)
     try:
+        fence = req.fence()
+        if fence:
+            return await watch_progress.release(fence, watch_progress.identity(request, need_read=False))
         return await _watch_release(seat=req.seat, nonce=req.nonce)
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("watch_release failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 
 
+@router.post("/watch/commit")
+async def watch_commit_endpoint(req: WatchCommitRequest, request: Request):
+    try:
+        return await watch_progress.commit(req, watch_progress.identity(request))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("watch_commit failed")
+        raise HTTPException(status_code=500, detail="internal error — see server logs")
+
+
 @router.get("/watch/status")
-async def watch_status_endpoint(seat: str, request: Request):
+async def watch_status_endpoint(seat: str, request: Request, capabilities: bool = False):
     check_namespace_access(get_current_principal(request), SEAT_NAMESPACE, "read")
     try:
         # WATCH-ADMIN-SEAT-1: a shared role's coverage is per box; every
         # bridge stamps its box on X-Engram-Machine (client.py), so the
         # asking box is known without a bridge sweep.
-        return await _watch_status(
-            seat=seat, host=request.headers.get("x-engram-machine"))
+        status = await _watch_status(seat=seat, host=request.headers.get("x-engram-machine"))
+        if capabilities:
+            status["watch_progress_version"] = watch_progress.WATCH_PROGRESS_VERSION
+        return status
     except Exception:
         logger.exception("watch_status failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")

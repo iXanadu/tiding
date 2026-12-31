@@ -43,7 +43,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from server.services import role_mail
+from server.services import role_mail, watch_progress
 from server.config import settings
 from server.services.display_names import display_address
 from server.db import get_pool
@@ -1937,38 +1937,30 @@ async def _seat_claim(
                                 and not owns_held and not held_mail_block
                                 and await _inheritance_would_be_refused(conn, seat, project, authz)
                             )
+                            new_meta = _meta(
+                                session_key, session_nonce, provider, host, superseded,
+                                granted_at=(held_md.get("granted_at") or held_md.get("claimed_at"))
+                                if session_nonce and held_nonce == session_nonce else None,
+                                runtime=held_runtime or (runtime_seat and preferred == seat),
+                                preferred=held_md.get("preferred_seat")
+                                or (preferred if preferred and preferred != base else None),
+                                claimant=caller, assigned_by=assigned_by,
+                                claimant_principal_id=claimant_principal_id,
+                                inherited_mail_blocked=bool(report_mail_block or held_mail_block),
+                            )
                             await conn.execute(
                                 """
                                 UPDATE memories SET metadata = $1::jsonb, last_used_at = NOW()
                                 WHERE namespace = $2 AND scope = $3 AND user_id = $4
                                   AND project = $5 AND key = $6
                                 """,
-                                json.dumps(
-                                    _meta(session_key, session_nonce, provider, host,
-                                          superseded,
-                                          # Refresh updates claimed_at for the death certificate
-                                          # checks, but must not move the watcher's mail boundary.
-                                          granted_at=(held_md.get("granted_at") or held_md.get("claimed_at"))
-                                          if session_nonce and held_nonce == session_nonce else None,
-                                          # A registered runtime seat stays runtime across
-                                          # ordinary refreshes — including from a restarted
-                                          # bridge that no longer knows it took one (the
-                                          # flag lives here precisely because process
-                                          # memory does not survive).
-                                          runtime=held_runtime or (runtime_seat
-                                                                   and preferred == seat),
-                                          # Carry the grant-time ask forward; a refresh
-                                          # must not erase what the original claim wanted.
-                                          preferred=held_md.get("preferred_seat")
-                                          or (preferred if preferred and preferred != base
-                                              else None),
-                                          claimant=caller, assigned_by=assigned_by,
-                                          claimant_principal_id=claimant_principal_id,
-                                          inherited_mail_blocked=bool(report_mail_block or held_mail_block))
-                                ),
-                                SEAT_NAMESPACE, SEAT_SCOPE,
+                                json.dumps(new_meta), SEAT_NAMESPACE, SEAT_SCOPE,
                                 SEAT_USER_ID, project, held["key"],
                             )
+                            if (not takeover_seat and held_nonce and session_nonce
+                                    and held_nonce != session_nonce and claimant_principal_id
+                                    and held_md.get("claimant_principal_id") == claimant_principal_id):
+                                await watch_progress.carry_grant(conn, seat, project, held_md, new_meta)
                             if takeover_seat and not claimed_child and held_nonce != session_nonce:
                                 await session_credentials.audit_stale_takeover(conn, principal, seat)
                             if report_mail_block:

@@ -2012,6 +2012,7 @@ async def inbox_list_page(
     forward_window: bool = False,
     delivery_start: DeliveryPosition | None = None,
     delivery_stop: DeliverySnapshot | None = None,
+    delivery_keys: list[str] | None = None,
 ) -> tuple:
     """List inbox messages addressed to any member of ``listen_set``.
 
@@ -2041,7 +2042,7 @@ async def inbox_list_page(
 
     ``delivery_start`` / ``delivery_stop`` is the v1 snapshot-difference page:
     XID holes and range, ``LIMIT n+1``, consume n RAW. Returns
-    ``(messages, hidden_count, next_position, more)``.
+    ``(messages, hidden_count, next_position, more, raw_count)``.
     """
     delivery = delivery_start is not None
     if delivery and delivery_stop is None:
@@ -2054,7 +2055,7 @@ async def inbox_list_page(
                 limit=limit, stream=delivery_start.stream or "mail",
                 context=delivery_start.context or "",
             )
-            return [], 0, nxt, more
+            return [], 0, nxt, more, 0
         if forward_window:
             if created_before is None:
                 raise ValueError("forward_window requires created_before")
@@ -2145,6 +2146,8 @@ async def inbox_list_page(
             args.append(value)
             return f"${len(args)}"
 
+        if delivery_keys is not None:
+            match += f" AND key = ANY({_bind(delivery_keys)}::text[])"
         n1_ph = "$6"
         sh_ph = _bind(binds["sh"])
         th_ph = _bind(binds["th"])
@@ -2251,7 +2254,7 @@ async def inbox_list_page(
         if mark_delivered:
             await _mark_delivered(conn, messages, reader_identity)
     if delivery:
-        return messages, hidden_count, delivery_next, delivery_more
+        return messages, hidden_count, delivery_next, delivery_more, len(rows)
     if forward_window:
         return messages, hidden_count, frontier
     return messages, hidden_count
@@ -4354,6 +4357,7 @@ async def wake_list_fresh(
     forward_window: bool = False,
     delivery_start: DeliveryPosition | None = None,
     delivery_stop: DeliverySnapshot | None = None,
+    delivery_keys: list[str] | None = None,
 ):
     """Unexpired wake rows for the listen_set, newest first.
 
@@ -4366,7 +4370,7 @@ async def wake_list_fresh(
     filtering. The default listing is unchanged.
 
     ``delivery_start`` / ``delivery_stop`` is the v1 snapshot-difference page.
-    Returns ``(events, next_position, more)`` from the RAW page (self-echo
+    Returns ``(events, next_position, more, raw_count)`` from the RAW page (self-echo
     is filtered after the cursor advances).
     """
     delivery = delivery_start is not None
@@ -4383,7 +4387,7 @@ async def wake_list_fresh(
                 limit=FORWARD_WINDOW_LIMIT, stream=delivery_start.stream or "wake",
                 context=delivery_start.context or "",
             )
-            return [], nxt, more
+            return [], nxt, more, 0
         if forward_window:
             if created_before is None:
                 raise ValueError("forward_window requires created_before")
@@ -4428,6 +4432,8 @@ async def wake_list_fresh(
                     WHERE namespace = $1 AND scope = $2
                       AND user_id = addr
                       AND expires_at > NOW()"""
+        if delivery_keys is not None:
+            match += f" AND key = ANY({_bind(delivery_keys)}::text[])"
         sql = _delivery_page_sql(
             match, n1=n1_ph, sh=sh_ph, th=th_ph, tp=tp_ph,
             holes=holes_ph, seek=seek,
@@ -4521,7 +4527,7 @@ async def wake_list_fresh(
             "at": r["created_at"].isoformat() if r["created_at"] else None,
         })
     if delivery:
-        return out, delivery_next, delivery_more
+        return out, delivery_next, delivery_more, len(rows)
     if forward_window:
         return out, frontier
     return out
