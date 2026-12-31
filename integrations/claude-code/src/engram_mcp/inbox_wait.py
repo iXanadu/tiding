@@ -1052,10 +1052,33 @@ def _parse_lsof_F(blob: str, path: str) -> list[FifoHolder]:
     return holders
 
 
+_LSOF_SYSTEM_PATHS = ("/usr/sbin/lsof", "/usr/bin/lsof")
+_PROC_ROOT = "/proc"
+
+
+def _resolve_lsof() -> str | None:
+    import shutil
+
+    for candidate in ("lsof", *_LSOF_SYSTEM_PATHS):
+        path = shutil.which(candidate)
+        if path and os.path.isabs(path):
+            return path
+    return None
+
+
+def fifo_reader_check_unavailable() -> str | None:
+    if not os.path.isdir(_PROC_ROOT) and _resolve_lsof() is None:
+        return "reader check unavailable: lsof not found on PATH or in /usr/sbin or /usr/bin"
+    return None
+
+
 def _run_lsof(args: list[str]):
     import subprocess
 
-    return subprocess.run(["lsof", "-nP", *args], capture_output=True,
+    executable = _resolve_lsof()
+    if executable is None:
+        raise FileNotFoundError("lsof not found on PATH or in /usr/sbin or /usr/bin")
+    return subprocess.run([executable, "-nP", *args], capture_output=True,
                           text=True, timeout=8)
 
 
@@ -1201,7 +1224,7 @@ def _list_fifo_holders_lsof(path: str) -> list[FifoHolder] | None:
 
 
 def _list_fifo_holders_proc(path: str) -> list[FifoHolder] | None:
-    proc_root = "/proc"
+    proc_root = _PROC_ROOT
     if not os.path.isdir(proc_root):
         return None
     try:

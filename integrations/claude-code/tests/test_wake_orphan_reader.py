@@ -140,6 +140,39 @@ async def test_wake_reader_status_matches_server(monkeypatch, state, count, expe
     watch_status.assert_awaited_once_with("demo")
 
 
+async def test_status_reports_missing_lsof(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(iw, "_PROC_ROOT", str(tmp_path / "no-proc"))
+    monkeypatch.setattr(iw, "_LSOF_SYSTEM_PATHS", tuple(
+        str(tmp_path / path.lstrip("/")) for path in iw._LSOF_SYSTEM_PATHS
+    ))
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+    monkeypatch.setattr(srv._client, "watch_status", AsyncMock(return_value={"state": "unknown"}))
+    monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": str(tmp_path / "seat.fifo")})
+
+    assert iw.count_fifo_readers(str(tmp_path / "seat.fifo")) is None
+    status = await srv.memory_status()
+    wake_line = next(line.strip() for line in status.splitlines() if "wake stream:" in line)
+    assert "reader check unavailable: lsof not found on PATH or in /usr/sbin or /usr/bin" in wake_line
+    assert not wake_line.startswith("wake stream: COVERED")
+
+
+@pytest.mark.parametrize("path", [".", ".:/usr/bin:/bin", ":/usr/bin"])
+def test_resolve_lsof_ignores_relative_path_hit(tmp_path, monkeypatch, path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", path)
+    fake_lsof = tmp_path / "lsof"
+    fake_lsof.write_text("#!/bin/sh\nexit 0\n")
+    try:
+        fake_lsof.chmod(0o700)
+        fallback = shutil.which("/usr/sbin/lsof") or shutil.which("/usr/bin/lsof")
+        assert iw._resolve_lsof() == fallback
+    finally:
+        fake_lsof.unlink()
+
+
 async def test_old_store_last_beat_on_fresh_watch_row(monkeypatch):
     """memory_status force-reads watch_status; last_beat is the store field.
 
@@ -307,13 +340,19 @@ async def test_memory_status_accepts_watch_claim_now_text(
     assert "unparseable" not in line
 
 
-def test_list_fifo_holders_sees_live_cat(tmp_path):
+@pytest.mark.parametrize("restricted_path", [False, True])
+def test_list_fifo_holders_sees_live_cat(tmp_path, monkeypatch, restricted_path):
     """F1: lsof-by-path is empty for a FIFO on macOS; listing must still
     report the live cat. No mocks — a real cat, a real writer, the real OS."""
+    if restricted_path:
+        if not shutil.which("/usr/sbin/lsof"):
+            pytest.skip("/usr/sbin/lsof unavailable")
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        assert iw._resolve_lsof() == "/usr/sbin/lsof"
     cat_bin = shutil.which("cat")
     if not cat_bin:
         pytest.skip("cat not on PATH")
-    if not shutil.which("lsof") and not os.path.isdir("/proc"):
+    if not iw._resolve_lsof() and not os.path.isdir("/proc"):
         pytest.skip("neither lsof nor /proc")
     fifo = str(tmp_path / "wake.fifo")
     os.mkfifo(fifo, 0o600)
@@ -332,7 +371,10 @@ def test_list_fifo_holders_sees_live_cat(tmp_path):
         assert w is not None, "writer never attached; cat did not open the FIFO"
         holders = None
         for _ in range(20):
-            holders = iw._list_fifo_holders(fifo)
+            if restricted_path:
+                holders = iw._list_fifo_holders_lsof(fifo)
+            else:
+                holders = iw._list_fifo_holders(fifo)
             if holders and any(h.pid == cat.pid for h in holders):
                 break
             time.sleep(0.1)
@@ -399,56 +441,53 @@ def _fifo_has_any_reader(path: str) -> bool:
 
 @pytest.mark.parametrize("shell_name,shell_path", _shells_present() or [("skip", "skip")])
 def test_builtin_consumer_no_orphan_after_sigkill_and_delivers_lines(
-        shell_name, shell_path, tmp_path):
+        shell_name, shell_path, tmp_path, process_group):
     if shell_name == "skip":
         pytest.skip("neither bash nor zsh on PATH")
     fifo = str(tmp_path / "wake.fifo")
     os.mkfifo(fifo, 0o600)
     cmd = wake_consumer_command(fifo)
-    proc = subprocess.Popen(
+    with process_group(
         [shell_path, "-c", cmd],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-    )
-    w = None
-    try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-                break
-            except OSError:
-                time.sleep(0.05)
-        assert w is not None, f"{shell_name} never opened the FIFO for read"
-
-        os.write(w, b"hello world\n")
-        os.write(w, b"path\\with\\backslashes and spaces\n")
-        got = b""
-        out_fd = proc.stdout.fileno()
-        end = time.monotonic() + 3
-        while time.monotonic() < end and got.count(b"\n") < 2:
-            r, _, _ = select.select([out_fd], [], [], 0.2)
-            if r:
-                chunk = os.read(out_fd, 4096)
-                if not chunk:
+    ) as proc:
+        w = None
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                     break
-                got += chunk
-        assert b"hello world\n" in got, (
-            f"{shell_name} buffered or dropped the line: {got!r}")
-        assert b"path\\with\\backslashes and spaces\n" in got, (
-            f"{shell_name} mangled backslashes/spaces: {got!r}")
+                except OSError:
+                    time.sleep(0.05)
+            assert w is not None, f"{shell_name} never opened the FIFO for read"
 
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-        time.sleep(0.2)
-        assert not _fifo_has_any_reader(fifo), (
-            f"{shell_name} left a reader on the FIFO after SIGKILL (pid was {proc.pid})")
-    finally:
-        if w is not None:
-            try:
-                os.close(w)
-            except OSError:
-                pass
-        if proc.poll() is None:
-            proc.kill()
+            os.write(w, b"hello world\n")
+            os.write(w, b"path\\with\\backslashes and spaces\n")
+            got = b""
+            out_fd = proc.stdout.fileno()
+            end = time.monotonic() + 3
+            while time.monotonic() < end and got.count(b"\n") < 2:
+                r, _, _ = select.select([out_fd], [], [], 0.2)
+                if r:
+                    chunk = os.read(out_fd, 4096)
+                    if not chunk:
+                        break
+                    got += chunk
+            assert b"hello world\n" in got, (
+                f"{shell_name} buffered or dropped the line: {got!r}")
+            assert b"path\\with\\backslashes and spaces\n" in got, (
+                f"{shell_name} mangled backslashes/spaces: {got!r}")
+
+            os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5)
+            time.sleep(0.2)
+            assert not _fifo_has_any_reader(fifo), (
+                f"{shell_name} left a reader on the FIFO after SIGKILL (pid was {proc.pid})")
+        finally:
+            if w is not None:
+                try:
+                    os.close(w)
+                except OSError:
+                    pass
