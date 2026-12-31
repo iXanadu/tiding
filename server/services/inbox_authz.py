@@ -549,10 +549,12 @@ async def inbox_read_scope(policy: Decision, addresses: list[str], *, admin_expa
         yield renamed, [], None
         return
     from server.services.identity import admin_listen_expansion
+    from server.services.principal_service import is_smoke_marked
     from server.services.project_alias import expand_listen_set
 
     expanded = renamed + (admin_listen_expansion(addresses) if admin_expansion else [])
-    expanded += await expand_listen_set(expanded)
+    if not is_smoke_marked(policy.principal):
+        expanded += await expand_listen_set(expanded)
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
         held = await held_addresses(conn, policy, expanded)

@@ -2489,6 +2489,7 @@ async def presence_update(
     session_nonce: str | None = None,
     host: str | None = None,
     activity: bool = True,
+    principal=None,
 ) -> dict | None:
     """Upsert this identity's presence row (self-reported heartbeat).
 
@@ -2500,6 +2501,8 @@ async def presence_update(
     First insert embeds a small search text (column is NOT NULL); subsequent
     heartbeats update only value/metadata — no re-embedding on every beat.
     """
+    from server.services.smoke_gate import refuse_mutation
+    refuse_mutation(principal, "presence")
     identity = identity.lower()
     project = project.lower()
     if not provider or not provider.strip():
@@ -2693,7 +2696,7 @@ async def presence_update(
     return None
 
 
-async def presence_watcher_beat(identity: str, project: str) -> bool:
+async def presence_watcher_beat(identity: str, project: str, principal=None) -> bool:
     """Record that this identity's inbox WATCHER is alive (MSG-5, SEAT-7).
 
     A session's liveness and its ability to HEAR are different properties. The
@@ -2721,6 +2724,8 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
     session working uninterrupted for hours no longer ages into reclaimable
     while it is alive and listening.
     """
+    from server.services.smoke_gate import refuse_mutation
+    refuse_mutation(principal, "presence")
     identity = identity.lower()
     project = project.lower()
     now = datetime.now(timezone.utc)
@@ -2796,7 +2801,8 @@ async def presence_watcher_beat(identity: str, project: str) -> bool:
 
 async def presence_farewell(identity: str, project: str,
                             authz: Decision | None = None,
-                            session_nonce: str | None = None) -> bool:
+                            session_nonce: str | None = None,
+                            principal=None) -> bool:
     """Record that a watcher OBSERVED this session's process exit.
 
     Narrow, like presence_watcher_beat, and for the same reasons: merges with
@@ -2820,6 +2826,8 @@ async def presence_farewell(identity: str, project: str,
     code that reads absence as a signal has rebuilt the 600-second window under
     a better name.
     """
+    from server.services.smoke_gate import refuse_mutation
+    refuse_mutation(principal, "presence")
     identity = identity.lower()
     project = project.lower()
     reported = (session_nonce or "").strip() or None

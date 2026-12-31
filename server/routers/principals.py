@@ -72,10 +72,7 @@ def _unique_json_object(pairs):
     return seen
 
 
-_SMOKE_CREATE_FIELDS = frozenset({
-    "name", "type", "read_namespaces", "write_namespaces",
-    "is_admin", "is_key_admin", "assign_roles",
-})
+_SMOKE_CREATE_FIELDS = frozenset(SmokePrincipalCreate.model_fields)
 
 
 def _smoke_holder_or_raise(request: Request) -> dict:
@@ -105,7 +102,7 @@ class SmokeRoute(PrincipalRoute):
             if request.query_params:
                 raise HTTPException(status_code=422, detail="Query parameters are not allowed.")
             raw = await request.body()
-            if request.method == "DELETE" and raw.strip():
+            if request.method == "DELETE" and raw:
                 raise HTTPException(status_code=422, detail="Request body is not allowed.")
             if request.method == "POST":
                 try:
@@ -119,11 +116,6 @@ class SmokeRoute(PrincipalRoute):
                 extra = sorted(set(payload) - _SMOKE_CREATE_FIELDS)
                 if extra:
                     raise HTTPException(status_code=422, detail=f"Unknown fields: {extra}")
-                for field in ("is_admin", "is_key_admin", "assign_roles"):
-                    if field in payload and payload[field] is not False:
-                        raise HTTPException(
-                            status_code=422, detail=f"{field} must be false",
-                        )
             return await handle(request)
 
         return handle_smoke_request
@@ -217,6 +209,7 @@ async def retire_smoke_principal(
 ):
     if not ps.SMOKE_NAME_RE.fullmatch(name):
         raise HTTPException(status_code=422, detail="Invalid smoke principal name.")
+    await require_owner_for_protected_name(name, caller)
     result = await ps.retire_smoke_principal(name, caller, request.state.principal_credential)
     if result is None:
         raise HTTPException(status_code=404, detail="Principal not found.")

@@ -116,15 +116,14 @@ class Smoke:
         writer, sender = principals
         require(writer["id"] != sender["id"], "identities_must_differ")
         require(self.namespace in writer["write_namespaces"], "missing_namespace_write")
-        if writer.get("smoke_expires_at"):
-            writer_hex = writer["id"].replace("-", "")
-            require(len(writer_hex) == 32, "credentials_not_disposable")
-            self.project = PREFIX + writer_hex
-            self.seat = f"{self.project}-smoke-2"
-            self.session["project"] = self.project
-            self.session["session_key"] = self.project
-            self.memory["key"] = self.project
-            self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
+        writer_hex = writer["id"].replace("-", "")
+        require(len(writer_hex) == 32, "credentials_not_disposable")
+        self.project = PREFIX + writer_hex
+        self.seat = f"{self.project}-smoke-2"
+        self.session["project"] = self.project
+        self.session["session_key"] = self.project
+        self.memory["key"] = self.project
+        self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
         self.credential_names = {writer["name"], sender["name"]}
         self.memory["user_id"] = writer["name"]
 

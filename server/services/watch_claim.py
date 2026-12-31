@@ -168,6 +168,7 @@ async def watch_claim(
     listen_set: list[str],
     host: str | None = None,
     seat_nonce: str | None = None,
+    principal=None,
 ) -> dict:
     """Claim the watch for ``seat``. Returns a verdict dict, never raises
     for protocol outcomes.
@@ -196,10 +197,12 @@ async def watch_claim(
     beats. Shared roles in SEAT_EXEMPT_IDENTITIES do not have seat rows
     and keep their existing per-host watch behavior.
     """
+    from server.services.smoke_gate import refuse_mutation
     seat = (seat or "").strip().lower()
     if not seat:
         return {"verdict": "partial-refused", "reason": "empty seat"}
     normalized = [a.strip().lower() for a in (listen_set or []) if a and a.strip()]
+    refuse_mutation(principal, "watch_claim", seat=seat, listen_set=normalized, nonce=nonce)
     bare = [a.split("@", 1)[0] for a in normalized]
     if seat not in normalized and seat not in bare:
         return {
@@ -227,6 +230,7 @@ async def watch_claim(
             # The bridge supplies the occupant's nonce, even when the
             # request has no session credential. Lock the occupancy until
             # the claim is decided so release/reseat cannot race the grant.
+            from server.services.principal_service import is_smoke_marked
             occupancy = await conn.fetchrow(
                 """
                 SELECT COALESCE(metadata->>'granted_at', metadata->>'claimed_at')
@@ -236,9 +240,11 @@ async def watch_claim(
                 WHERE namespace=$1 AND scope=$2 AND user_id='global'
                   AND key=$3 AND metadata->>'session_nonce'=$4
                   AND NULLIF(metadata->>'session_key', '') IS NOT NULL
+                  AND ($5::text IS NULL OR metadata->>'claimant_principal' = $5)
                 FOR SHARE
                 """,
                 WATCH_NAMESPACE, SEAT_SCOPE, f"seat/{seat}", seat_nonce,
+                (principal or {}).get("name") if is_smoke_marked(principal) else None,
             )
             if occupancy is None:
                 result = {
@@ -390,7 +396,8 @@ async def watch_beat(seat: str, nonce: str,
                      fetched_through: str | None = None, *,
                      wait_renewal: bool = False,
                      reader_attached: bool | None = None,
-                     reader_observed_at: datetime | None = None) -> dict:
+                     reader_observed_at: datetime | None = None,
+                     principal=None) -> dict:
     """One beat. Returns ``holder`` or ``displaced`` — never ambiguity.
 
     The beat is a CAS on the nonce: if this process no longer holds the
@@ -407,6 +414,8 @@ async def watch_beat(seat: str, nonce: str,
     Seat-act evidence comes from this UPDATE's RETURNING (joined to the seat
     row the watch is bound to). No extra round trip.
     """
+    from server.services.smoke_gate import refuse_mutation
+    refuse_mutation(principal, "watch_beat")
     seat = (seat or "").strip().lower()
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -450,9 +459,11 @@ async def watch_beat(seat: str, nonce: str,
     return {"verdict": "displaced", "seat": seat}
 
 
-async def watch_release(seat: str, nonce: str) -> dict:
+async def watch_release(seat: str, nonce: str, principal=None) -> dict:
     """Graceful exit: free the slot iff we still hold it (same CAS rule —
     releasing a watch someone else now holds would free THEIR claim)."""
+    from server.services.smoke_gate import refuse_mutation
+    refuse_mutation(principal, "watch_release")
     seat = (seat or "").strip().lower()
     pool = await get_pool()
     async with pool.acquire() as conn:

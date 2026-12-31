@@ -2569,6 +2569,7 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
                 identity=req.identity, project=req.project,
                 authz=decision("/memory/presence/farewell", principal),
                 session_nonce=req.session_nonce,
+                principal=principal,
             )
             return PresenceUpdateResponse(
                 status="ok", identity=req.identity, state=req.state, collision=None
@@ -2579,7 +2580,9 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
             # liveness (presence + seat) without touching anything the session
             # reported, and never reports a collision — one watcher per
             # session is the correct arrangement, not a misconfiguration.
-            await presence_watcher_beat(identity=req.identity, project=req.project)
+            await presence_watcher_beat(
+                identity=req.identity, project=req.project, principal=principal,
+            )
             return PresenceUpdateResponse(
                 status="ok", identity=req.identity, state=req.state, collision=None
             )
@@ -2593,6 +2596,7 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
             session_nonce=req.session_nonce,
             host=req.host,
             activity=req.activity,
+            principal=principal,
         )
         return PresenceUpdateResponse(
             status="ok", identity=req.identity, state=req.state, collision=collision

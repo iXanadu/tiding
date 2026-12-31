@@ -676,11 +676,18 @@ class SmokePrincipalCreate(BaseModel):
 
     name: str
     type: Literal["agent"]
-    read_namespaces: list[str] = []
-    write_namespaces: list[str] = []
+    read_namespaces: list[str] | None = None
+    write_namespaces: list[str] | None = None
     is_admin: Literal[False] = False
     is_key_admin: Literal[False] = False
     assign_roles: Literal[False] = False
+
+    @field_validator("is_admin", "is_key_admin", "assign_roles", mode="before")
+    @classmethod
+    def flags_are_false(cls, value):
+        if value is not False:
+            raise ValueError("must be false")
+        return value
 
     @field_validator("name", mode="before")
     @classmethod
@@ -689,17 +696,19 @@ class SmokePrincipalCreate(BaseModel):
             raise ValueError("name must match release-smoke-[32 lowercase hex digits]")
         return value
 
-    @field_validator("read_namespaces", "write_namespaces", mode="before")
-    @classmethod
-    def primary_namespace_only(cls, value):
-        primary = (settings.primary_namespace or "").strip()
-        if not primary or primary == "*":
+    @model_validator(mode="after")
+    def primary_namespace_only(self):
+        primary = settings.primary_namespace
+        if not isinstance(primary, str) or not primary or primary == "*":
             raise ValueError("primary namespace is not a concrete namespace")
-        if value is None or not isinstance(value, list):
-            raise ValueError("namespaces must be a list")
-        if value in ([], [primary]):
-            return value
-        raise ValueError("namespaces must be empty or the primary namespace only")
+        for field in ("read_namespaces", "write_namespaces"):
+            value = getattr(self, field)
+            if value is None:
+                value = []
+                object.__setattr__(self, field, value)
+            if not isinstance(value, list) or value not in ([], [primary]):
+                raise ValueError("namespaces must be empty or the primary namespace only")
+        return self
 
 
 class PrincipalUpdate(BaseModel):
@@ -774,6 +783,17 @@ class WhoamiResponse(PrincipalResponse):
     bound_project: str | None = None
     bound_seat: str | None = None
     bound_session_key: str | None = None
+    smoke_expires_at: datetime | None = Field(default=None, exclude=True)
+    smoke_created_by: str | None = Field(default=None, exclude=True)
+
+
+WHOAMI_FIELDS = (
+    "assign_roles", "person", "id", "name", "type", "is_admin", "is_key_admin",
+    "provision_smoke", "has_token", "has_password", "read_namespaces",
+    "write_namespaces", "active", "created_at", "updated_at",
+    "key_name", "key_kind", "parent_key_name", "bound_project", "bound_seat",
+    "bound_session_key", "bound_nonce",
+)
 
 
 class PrincipalListResponse(BaseModel):

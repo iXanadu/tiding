@@ -72,7 +72,13 @@ def _skip_token_usage(request: Request) -> bool:
     path = request.url.path.rstrip("/")
     if request.method == "POST" and path == "/admin/principals/smoke":
         return True
-    return request.method == "DELETE" and path.startswith("/admin/principals/smoke/")
+    prefix = "/admin/principals/smoke/"
+    return (
+        request.method == "DELETE"
+        and path.startswith(prefix)
+        and path[len(prefix):]
+        and "/" not in path[len(prefix):]
+    )
 
 
 class PrincipalAuthMiddleware(BaseHTTPMiddleware):

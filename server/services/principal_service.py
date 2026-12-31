@@ -110,13 +110,16 @@ _SMOKE_LIVE_SQL = """(
 )"""
 
 
-async def _lock_alias_spelling(conn, canonical: str) -> None:
+async def lock_address_spelling(conn, canonical: str) -> None:
     # Take the table lock before checking reservations so a concurrent rename
     # cannot insert an alias between the check and the write.
     await conn.execute("LOCK TABLE principal_aliases IN ROW EXCLUSIVE MODE")
     await conn.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"principal-alias/{canonical}",
     )
+
+
+_lock_alias_spelling = lock_address_spelling
 
 
 def _protected_alias_overrides(actor: dict | None) -> set[str]:
@@ -400,7 +403,11 @@ async def get_principal_by_token(raw_token: str, *, record_usage: bool = True) -
 
         if row is None or not row["active"] or not row["key_active"]:
             return None
-        if not row["smoke_live"]:
+        if is_smoke_partial(row) or is_smoke_marked(row):
+            from server.db import smoke_columns_match
+            if not await smoke_columns_match(conn):
+                return None
+        if not await _smoke_live_now(conn, row["id"]):
             return None
         credential = PrincipalCredential(row["key_id"], row["key_hash"], row["key_kind"])
         if row["key_kind"] == "session" and not await credential_active_on(conn, credential):
@@ -569,9 +576,23 @@ async def update_principal(
             raise SmokeFrozenError
         if provision_smoke is not None and not _owner_machine_actor(actor):
             raise OwnerRequired
-        if is_admin or is_key_admin or provision_smoke:
+        if is_admin or is_key_admin:
             # Wait for delegated writes in _guard_key_target before taking the
             # snapshot used to check keys.
+            conflicts = await conn.fetch(
+                """
+                SELECT name FROM principal_keys
+                WHERE principal_id = $1 AND active AND issuer->>'is_admin' IS DISTINCT FROM 'true'
+                ORDER BY name
+                """,
+                current["id"],
+            )
+            if conflicts:
+                names = ", ".join(key["name"] for key in conflicts)
+                raise KeyConflictError(
+                    f"Before promotion, have a full admin rotate or revoke these keys: {names}."
+                )
+        elif provision_smoke:
             conflicts = await conn.fetch(
                 """
                 SELECT name FROM principal_keys
@@ -874,9 +895,20 @@ async def revoke_key(principal, name, actor) -> dict:
     return {field: row[field] for field in _KEY_METADATA.split(", ")}
 
 
+async def _smoke_live_now(conn, principal_id) -> bool:
+    live = await conn.fetchval(
+        f"SELECT {_SMOKE_LIVE_SQL} FROM principals p WHERE p.id = $1",
+        principal_id,
+    )
+    return bool(live)
+
+
 async def _lock_smoke_holder(conn, actor, credential):
     from fastapi import HTTPException
+    from server.db import smoke_columns_match
 
+    if not await smoke_columns_match(conn):
+        raise HTTPException(403, detail="Smoke provisioning is unavailable.")
     row = await conn.fetchrow(
         """
         SELECT p.id, p.name, p.active, p.provision_smoke,
@@ -894,7 +926,7 @@ async def _lock_smoke_holder(conn, actor, credential):
     return row
 
 
-async def _smoke_name_conflicts(conn, name: str) -> bool:
+async def spelling_reserved(conn, name: str) -> bool:
     from server.auth import owner_relay_names
 
     reserved = {
@@ -925,14 +957,23 @@ async def _smoke_name_conflicts(conn, name: str) -> bool:
                 SELECT 1 FROM mail_signal
                 WHERE lower(split_part(address, '@', 1)) = $1 AND revoked_at IS NULL
             )
+            OR EXISTS (SELECT 1 FROM seat_homes WHERE seat = $1)
             OR EXISTS (
                 SELECT 1 FROM memories
-                WHERE scope IN ('seat', 'presence')
-                  AND (project = $1 OR user_id = $1 OR key = 'seat/' || $1)
+                WHERE (
+                    scope IN ('seat', 'presence')
+                    AND (project = $1 OR user_id = $1
+                         OR key = 'seat/' || $1 OR key = 'presence/' || $1)
+                ) OR (
+                    scope IN ('project-root', 'seat') AND project = $1
+                )
             )
         """,
         name,
     )
+
+
+_smoke_name_conflicts = spelling_reserved
 
 
 async def create_smoke_principal(req, actor, credential) -> tuple[dict, str]:
@@ -944,13 +985,13 @@ async def create_smoke_principal(req, actor, credential) -> tuple[dict, str]:
         async with pool.acquire() as conn, conn.transaction():
             await _lock_smoke_holder(conn, actor, credential)
             await conn.execute("LOCK TABLE principals IN ROW EXCLUSIVE MODE")
-            await _lock_alias_spelling(conn, name)
+            await lock_address_spelling(conn, name)
             if await conn.fetchval("""
                 SELECT EXISTS(
                     SELECT 1 FROM principal_aliases a JOIN principals p ON p.id = a.principal_id
                     WHERE lower(btrim(a.alias)) = $1
                 )
-            """, name) or await _smoke_name_conflicts(conn, name):
+            """, name) or await spelling_reserved(conn, name):
                 raise SmokeConflictError
             row = await conn.fetchrow(
                 f"""
@@ -992,8 +1033,6 @@ async def retire_smoke_principal(name: str, actor, credential) -> dict | None:
             name,
         )
         if row is None or not row["active"] or is_smoke_partial(row) or not is_smoke_marked(row):
-            if row is not None and is_smoke_partial(row):
-                raise SmokeFrozenError
             return None
         return await _retire_marked_row(conn, row, actor, "holder")
 
@@ -1076,7 +1115,7 @@ async def add_alias(
         ):
             raise ProtectedAliasError
         principal = await conn.fetchrow(
-            "SELECT id, smoke_created_by, smoke_expires_at FROM principals WHERE name = $1 FOR NO KEY UPDATE",
+            "SELECT id, smoke_created_by, smoke_expires_at FROM principals WHERE name = $1",
             principal_name,
         )
         if not principal:
@@ -1084,10 +1123,7 @@ async def add_alias(
         if is_smoke_partial(principal) or is_smoke_marked(principal):
             raise SmokeFrozenError
         shadowed = await conn.fetchrow(
-            """
-            SELECT smoke_created_by, smoke_expires_at FROM principals
-            WHERE name = $1 FOR SHARE
-            """,
+            "SELECT smoke_created_by, smoke_expires_at FROM principals WHERE name = $1",
             canonical,
         )
         if is_smoke_partial(shadowed) or is_smoke_marked(shadowed):

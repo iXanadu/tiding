@@ -1315,6 +1315,47 @@ def _parse_sql_default(text: str) -> str | None:
     return re.split(r"\s", raw, 1)[0].rstrip(",")
 
 
+SMOKE_COLUMN_SPECS = {
+    "provision_smoke": ("boolean", True, "false"),
+    "smoke_created_by": ("uuid", False, None),
+    "smoke_expires_at": ("timestamptz", False, None),
+}
+
+
+async def _principal_column_catalog(conn, column: str):
+    return await conn.fetchrow(
+        """
+        SELECT replace(format_type(a.atttypid, a.atttypmod),
+                       'timestamp with time zone', 'timestamptz') AS data_type,
+               a.attnotnull,
+               a.atthasdef AND a.attgenerated = '' AS has_default,
+               pg_get_expr(ad.adbin, ad.adrelid) AS column_default
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+        WHERE n.nspname = 'public' AND c.relname = 'principals' AND a.attname = $1
+          AND a.attnum > 0 AND NOT a.attisdropped
+        """,
+        column,
+    )
+
+
+async def smoke_columns_match(conn) -> bool:
+    for column, (col_type, not_null, default) in SMOKE_COLUMN_SPECS.items():
+        att = await _principal_column_catalog(conn, column)
+        if att is None:
+            return False
+        if _norm_catalog_type(att["data_type"]) != col_type:
+            return False
+        if bool(att["attnotnull"]) != not_null:
+            return False
+        live_default = _norm_catalog_default(att["column_default"]) if att["has_default"] else None
+        if live_default != default:
+            return False
+    return True
+
+
 def _add_column_specs(stmt: str) -> list[tuple[str, str, str, bool, str | None]] | None:
     """Return (table, column, type, not_null, default) for each ADD COLUMN, or None if unparseable."""
     m = _ALTER_TABLE.match(stmt)
@@ -2065,7 +2106,7 @@ async def _startup_statement_is_noop_pinned(conn, stmt: str) -> bool:
                 if not exists:
                     return False
                 continue
-            att = await conn.fetchrow(
+            att = await _principal_column_catalog(conn, col) if table == "principals" else await conn.fetchrow(
                 """
                 SELECT replace(format_type(a.atttypid, a.atttypmod),
                                'timestamp with time zone', 'timestamptz') AS data_type,

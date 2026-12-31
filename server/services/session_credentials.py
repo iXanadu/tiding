@@ -63,15 +63,14 @@ async def audit_stale_takeover(conn, principal, seat):
 
 async def lock_principal(conn, credential, principal, namespace):
     from server.auth import invalid_token_detail, is_owner_relay
+    from server.services.principal_service import _SMOKE_LIVE_SQL
 
     current = await conn.fetchrow(
-        """
+        f"""
         SELECT id, name, is_admin, active, write_namespaces,
                smoke_created_by, smoke_expires_at,
-               (smoke_created_by IS NULL AND smoke_expires_at IS NULL)
-               OR (smoke_created_by IS NOT NULL AND smoke_expires_at IS NOT NULL
-                   AND clock_timestamp() < smoke_expires_at) AS smoke_live
-        FROM principals WHERE id = $1 FOR NO KEY UPDATE
+               {_SMOKE_LIVE_SQL} AS smoke_live
+        FROM principals p WHERE id = $1 FOR NO KEY UPDATE
         """,
         principal["id"],
     )
@@ -169,6 +168,8 @@ async def mint_pending(conn, parent, principal, namespace, project, session_key,
     # mint paths. Never hash a request whose quota check already failed.
     raw = generate_raw_token(SESSION_TOKEN_PREFIX)
     hashed = await _hash_token(raw)
+    from server.auth import invalid_token_detail
+    from server.services.principal_service import _SMOKE_LIVE_SQL
     await set_revocation_actor(conn, principal["name"], "pending_replaced")
     await conn.execute(
         """
@@ -179,17 +180,21 @@ async def mint_pending(conn, parent, principal, namespace, project, session_key,
         parent["id"], session_key,
     )
     child = await conn.fetchrow(
-        """
+        f"""
         INSERT INTO principal_keys
             (id, principal_id, name, token_hash, token_lookup, kind, issuer, parent_key_id,
              bound_project, bound_session_key, pending_expires_at, bound_nonce)
-        VALUES ($1, $2, $3, $4, $5, 'session', '{"is_admin": false}', $6, $7, $8,
-                clock_timestamp() + make_interval(secs => $9), $11)
+        SELECT $1, $2, $3, $4, $5, 'session', '{{"is_admin": false}}', $6, $7, $8,
+                clock_timestamp() + make_interval(secs => $9), $11
+        FROM principals p
+        WHERE p.id = $2 AND {_SMOKE_LIVE_SQL}
         RETURNING *, $10::text AS parent_key_name
         """,
         key_id, parent["principal_id"], name, hashed, _token_lookup(raw), parent["id"],
         project, session_key, settings.session_key_pending_seconds, parent["name"], nonce,
     )
+    if child is None:
+        raise HTTPException(401, detail=invalid_token_detail())
     await write_audit(conn, "session_key.mint", principal,
                       {**detail, "reason": "issued"}, principal["id"], wall_clock=True)
     return child, raw
@@ -216,11 +221,10 @@ async def slot_claimed_child(conn, project, session_key):
 
 
 async def issue(credential, principal, namespace, project, session_key, nonce=None):
-    from server.services.principal_service import smoke_binding
     from server.services.session_registry import prepare_session_mint
+    from server.services.smoke_gate import refuse_mutation
 
-    if smoke_binding(principal) is not None:
-        raise refusal("smoke_session_restricted")
+    refuse_mutation(principal, "mint")
     if not settings.session_keys_enabled_for(principal, session_key):
         raise refusal("session_keys_disabled")
     if credential is None:

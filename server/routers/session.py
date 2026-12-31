@@ -176,27 +176,6 @@ async def issue_session_credential(req: SessionCredentialRequest, request: Reque
     return result
 
 
-def _refuse_smoke_outside_binding(principal, *, project=None, seat=None, session_key=None, listen_set=None):
-    from server.services.principal_service import smoke_binding
-    from server.services import project_alias as _project_alias
-
-    smoke = smoke_binding(principal)
-    if smoke is None:
-        return
-    if project is not None:
-        resolved = _project_alias.canonical(project)
-        if resolved != project or resolved != smoke["project"]:
-            raise session_credentials.refusal("smoke_session_restricted")
-    if session_key is not None and session_key != smoke["session_key"]:
-        raise session_credentials.refusal("smoke_session_restricted")
-    if seat is not None and seat != smoke["seat"]:
-        raise session_credentials.refusal("smoke_session_restricted")
-    if listen_set:
-        allowed = {smoke["seat"], smoke["project"], (principal or {}).get("name")}
-        if any((item or "").strip().lower() not in allowed for item in listen_set):
-            raise session_credentials.refusal("smoke_session_restricted")
-
-
 @router.post("/claim", response_model=SeatClaimResponse, response_model_exclude_unset=True)
 async def claim_seat(req: SeatClaimRequest, request: Request, response: Response):
     """Allocate (or re-confirm) this session's unique inbox address.
@@ -207,9 +186,6 @@ async def claim_seat(req: SeatClaimRequest, request: Request, response: Response
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
-    _refuse_smoke_outside_binding(
-        principal, project=req.project, seat=req.preferred_seat, session_key=req.session_key,
-    )
     credential = getattr(request.state, "principal_credential", None)
     role_grant = None
     if {"assigned_role", "holder_key_name"} & req.model_fields_set:
@@ -286,10 +262,6 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
     """
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
-    _refuse_smoke_outside_binding(
-        principal, project=req.project, session_key=req.session_key,
-        seat=req.seat.strip().lower() if req.seat is not None else None,
-    )
     policy = decision("/session/release", principal)
     await session_report(policy, request, seat_proof=False, project=req.project)
     if principal and principal.get("key_kind") == "session" and (
@@ -307,6 +279,7 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
             credential=getattr(request.state, "principal_credential", None),
             actor=(principal or {}).get("name"),
             granted_seat=req.seat.strip().lower() if req.seat is not None else None,
+            principal=principal,
         )
     except HTTPException:
         raise
@@ -384,6 +357,7 @@ async def certify_death(req: DeathCertRequest, request: Request):
             certified_by=certifier,
             authz=policy,
             credential=getattr(request.state, "principal_credential", None),
+            principal=principal,
         )
     except HTTPException:
         raise
@@ -511,17 +485,16 @@ class WatchBeatRequest(_BM):
 async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
-    _refuse_smoke_outside_binding(
-        principal, seat=req.seat, listen_set=req.listen_set or (),
-    )
     await session_report(decision("/session/watch/claim", principal), request,
                          reader=req.seat, listen_set=req.listen_set or ())
     try:
         return await _watch_claim(
             seat=req.seat, nonce=req.nonce, armed_by=req.armed_by,
             project_dir=req.project_dir, listen_set=req.listen_set,
-            host=req.host, seat_nonce=req.seat_nonce,
+            host=req.host, seat_nonce=req.seat_nonce, principal=principal,
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("watch_claim failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -531,14 +504,16 @@ async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
 async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
-    _refuse_smoke_outside_binding(principal, seat=req.seat)
     await session_report(decision("/session/watch/beat", principal), request,
                          reader=req.seat)
     try:
         return await _watch_beat(
             seat=req.seat, nonce=req.nonce, fetched_through=req.fetched_through,
             reader_attached=req.reader_attached, reader_observed_at=req.reader_observed_at,
+            principal=principal,
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("watch_beat failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -548,11 +523,12 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
 async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
     principal = get_current_principal(request)
     check_namespace_access(principal, SEAT_NAMESPACE, "write")
-    _refuse_smoke_outside_binding(principal, seat=req.seat)
     await session_report(decision("/session/watch/release", principal), request,
                          reader=req.seat)
     try:
-        return await _watch_release(seat=req.seat, nonce=req.nonce)
+        return await _watch_release(seat=req.seat, nonce=req.nonce, principal=principal)
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("watch_release failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
