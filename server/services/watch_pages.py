@@ -1,6 +1,7 @@
-"""Read and re-read bounded watch pages from committed delivery positions."""
+"""Read watch pages from committed positions and server-issued offers."""
 
 import json
+from copy import deepcopy
 from datetime import datetime
 
 from fastapi import HTTPException
@@ -35,6 +36,10 @@ class WatchPages:
         self.own = {self.reader, binding["seat"]}
         self.filters = binding["filters"]
         self.streams = streams
+        self.advance_after = req.advance_after
+        if self.advance_after.keys() - set(streams):
+            raise HTTPException(422, detail={"code": "watch_offer_stream_mismatch"})
+        self.highwater = {stream: self.offers.get(stream, {}).get("highwater", 0) for stream in streams}
         self.scoped_reader = principal_name
         if (normalize_delivery_addresses(addresses) != binding["listen_set"]
                 or (req.reader_identity or "").strip().lower() != self.reader
@@ -81,7 +86,20 @@ class WatchPages:
         snap = await capture_delivery_snapshot(conn)
         for stream in self.streams:
             pending = self.offers.get(stream, {}).get("page")
-            start = self.decode(stream, self.position(stream))
+            after = self.advance_after.get(stream)
+            start_token = pending.get("start", self.position(stream)) if pending else self.position(stream)
+            seed = self.bootstrap
+            if after is not None:
+                if pending and after == self.highwater[stream]:
+                    start_token = pending["next"]
+                    if stream == "bootstrap":
+                        seed = pending["bootstrap"]
+                        if seed["phase"] == "done":
+                            raise HTTPException(409, detail={"code": "watch_bootstrap_phase"})
+                    pending = None
+                elif not pending or after != pending.get("after"):
+                    raise HTTPException(409, detail={"code": "watch_offer_conflict"})
+            start = self.decode(stream, start_token)
             stop = (
                 self.decode(stream, pending["next"]).t if pending else
                 self.arm if stream == "bootstrap" else start.t if not start.completed else snap
@@ -93,7 +111,7 @@ class WatchPages:
                     connection=conn, delivery_start=start, delivery_stop=stop, delivery_keys=ids,
                 )
             else:
-                history = stream == "bootstrap" and self.bootstrap["phase"] == "history"
+                history = stream == "bootstrap" and seed["phase"] == "history"
                 items, _, nxt, more, raw_count = await self._mail(
                     conn, addresses, start, stop, ids=ids, history=history,
                 )
@@ -101,10 +119,12 @@ class WatchPages:
                     items = [item for item in items if self._eligible(item)]
             if stream != "bootstrap" and not (pending or raw_count or not start.completed):
                 continue
-            page = pending or {"next": encode_delivery_token(nxt), "more": more}
+            page = pending or {
+                "start": start_token, "next": encode_delivery_token(nxt), "more": more, "after": after,
+            }
             if stream == "bootstrap":
                 if pending is None:
-                    page["bootstrap"], items = self._seed(items, page, history)
+                    page["bootstrap"], items = self._seed(items, page, history, seed)
                 if not page["more"] and not history:
                     await self._finish_seed(conn, addresses, page["bootstrap"], payload)
             if pending is None:
@@ -130,8 +150,8 @@ class WatchPages:
             and (self.filters["include_fyi"] or (item.intent or "").strip().lower() != "fyi")
         )
 
-    def _seed(self, items, page, history):
-        seed = json.loads(self.row["bootstrap"])
+    def _seed(self, items, page, history, seed):
+        seed = deepcopy(seed)
         seed["next"] = page["next"]
         if not page["more"]:
             seed["phase"] = "done"

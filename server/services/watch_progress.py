@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
+import asyncpg
 from fastapi import HTTPException
 
 from server.auth import invalid_token_detail
@@ -36,6 +37,7 @@ from server.services.principal_service import PrincipalCredential, credential_ac
 from server.shutdown import shutting_down
 
 WATCH_PROGRESS_VERSION = 1
+_commit_db_errors = 0
 
 _SEAT_MATCH = "namespace=$1 AND scope=$2 AND user_id='global' AND key=$3 AND project=$4"
 _WATCH_MATCH = "namespace=$1 AND scope=$2 AND user_id=$3 AND key=$4 AND project=''"
@@ -361,24 +363,27 @@ async def load_fetch(fence, caller):
         return row, allowed
 
 
-async def register_offers(fence, caller, seq, pages, read_addresses):
+async def register_offers(fence, caller, seq, pages, read_addresses, highwater):
     async with fenced(fence, caller) as (conn, watch_id, row, allowed):
         if allowed != read_addresses:
             raise HTTPException(403, detail={"code": "watch_listen_changed"})
         if shutting_down.is_set():
             return False
         offers = _obj(row["offers"])
-        if ("bootstrap" in pages and offers.get("wake", {}).get("page")
-                or "wake" in pages and offers.get("bootstrap", {}).get("page")):
-            raise _conflict("watch_offer_pending")
+        now = datetime.now(timezone.utc).isoformat()
         for stream, page in pages.items():
             slot = offers.get(stream, {})
-            pending = slot.get("page")
-            if seq <= slot.get("highwater", 0):
+            prior_seq = slot.get("highwater", 0)
+            prior_page = slot.get("page")
+            if seq <= prior_seq or (
+                highwater[stream] != prior_seq and (not prior_page or prior_page.get("start") != page["start"])
+            ):
                 raise _conflict("watch_fetch_stale")
-            if pending and page != pending:
-                raise _conflict("watch_offer_pending")
-            offers[stream] = {"highwater": seq, "seq": seq, "page": page}
+            first_offer = row["updated_at"].isoformat() if prior_page else now
+            offers[stream] = {
+                "highwater": seq, "seq": seq, "page": page,
+                "first_offered_at": slot.get("first_offered_at", first_offer),
+            }
         await conn.execute(
             "UPDATE watch_progress SET offers=$2, updated_at=NOW() WHERE subscription=$1",
             fence.subscription, _json(offers),
@@ -409,8 +414,8 @@ async def commit(req, caller):
                 positions[f"{stream}_next"] = page["next"]
                 positions[f"{stream}_more"] = page["more"]
             offers[stream] = {"highwater": seq}
-        # Invalidate old-revision offer sequences while retaining any omitted
-        # page's ceiling. A split commit must not open a second page on it.
+        # A split commit invalidates old-revision offers but retains the
+        # uncommitted frontier and outage age of omitted streams.
         for slot in offers.values():
             slot.pop("seq", None)
         row = await conn.fetchrow(
@@ -425,6 +430,35 @@ async def commit(req, caller):
             _json(offers), _json(operation),
         )
         return state(row)
+
+
+def record_commit_failure(exc):
+    """Count database failures served by this primary process."""
+    global _commit_db_errors
+    if isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError, OSError)):
+        _commit_db_errors += 1
+
+
+async def outage_report():
+    pool = await get_pool()
+    rows = await pool.fetch(
+        """
+        SELECT binding->>'reader' AS reader, binding->>'project' AS project
+        FROM watch_progress
+        WHERE EXISTS (
+            SELECT 1 FROM jsonb_each(offers) AS stream(name, slot)
+            WHERE slot ? 'page'
+              AND COALESCE((slot->>'first_offered_at')::timestamptz, updated_at)
+                    < NOW() - interval '60 seconds'
+        )
+        ORDER BY project, reader, subscription
+        """,
+    )
+    return {
+        "overdue_subscriptions": len(rows),
+        "subscriptions": [dict(row) for row in rows],
+        "commit_db_errors": _commit_db_errors,
+    }
 
 
 async def carry_grant(conn, seat, project, old_meta, new_meta):

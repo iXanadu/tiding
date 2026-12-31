@@ -2299,7 +2299,9 @@ async def _read_progress_page(caller, reader, allowed):
 async def _offer_progress_page(req, request, fence, caller, reader, allowed, pages):
     if not pages or shutting_down.is_set() or await _watch_disconnected(request):
         return None
-    if not await watch_progress.register_offers(fence, caller, req.fetch_seq, pages, allowed):
+    if not await watch_progress.register_offers(
+        fence, caller, req.fetch_seq, pages, allowed, reader.highwater,
+    ):
         return None
     fields = {**reader.echo(), "fetch_seq": req.fetch_seq, "offered": list(pages)}
     for stream, page in pages.items():

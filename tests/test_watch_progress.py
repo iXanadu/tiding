@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -26,6 +27,7 @@ STATUS = "/session/watch/status"
 LIST = "/memory/inbox"
 WAIT = "/memory/inbox/wait"
 WAKE = "/memory/wake/poll"
+REPORT = "/admin/inbox-authz/report"
 
 
 def _uid():
@@ -247,6 +249,27 @@ async def test_commit_reply_lost_db_rollback(watcher, db_pool):
     page = await _post(client, LIST, _fetch(claim, live, 2))
     assert _ids(page) == [mid]
     operation = _operation(claim, live, mail=2)
+    _, token = await create_principal(f"operator-{_uid()[:12]}", "agent", is_admin=True)
+    admin = {"Authorization": f"Bearer {token}"}
+    assert (await client.get(REPORT)).status_code == 403
+
+    async def report():
+        res = await client.get(REPORT, headers=admin)
+        assert res.status_code == 200, res.text
+        return res.json()["watch_progress"]
+
+    initial = await report()
+    await db_pool.execute(
+        """
+        UPDATE watch_progress SET offers=jsonb_set(
+            offers, '{mail,first_offered_at}', to_jsonb((NOW()-interval '61 seconds')::text)
+        ) WHERE subscription=$1
+        """,
+        live["subscription"],
+    )
+    overdue = await report()
+    assert overdue["overdue_subscriptions"] == initial["overdue_subscriptions"] + 1
+    assert {"reader": claim["reader_identity"], "project": claim["project"]} in overdue["subscriptions"]
     before = await _progress(db_pool, live)
     constraint = f"commit_fault_{_uid()[:12]}"
     await db_pool.execute(
@@ -256,6 +279,7 @@ async def test_commit_reply_lost_db_rollback(watcher, db_pool):
     try:
         await _post(client, COMMIT, operation, 500)
         assert await _progress(db_pool, live) == before
+        assert (await report())["commit_db_errors"] == initial["commit_db_errors"] + 1
     finally:
         await db_pool.execute(f"ALTER TABLE watch_progress DROP CONSTRAINT {constraint}")
 
@@ -269,6 +293,7 @@ async def test_commit_reply_lost_db_rollback(watcher, db_pool):
     assert saved["mail_next"] == page["mail_next"]
     assert await _progress(db_pool, live) == committed
     await _post(client, COMMIT, {**operation, "op_uuid": _uid()}, 409)
+    assert await report() == {**initial, "commit_db_errors": initial["commit_db_errors"] + 1}
     await _assert_unread(db_pool, [mid])
 
 
@@ -464,30 +489,42 @@ async def test_legacy_wire(watcher):
 
 
 @pytest.mark.asyncio
-async def test_one_outstanding_batch(watcher, db_pool):
+async def test_latest_offer_commits_all_unsaved_pages(watcher, db_pool):
     client, _, claim = watcher
     live = await _live(client, claim)
     async with db_pool.acquire() as conn, conn.transaction():
-        mails = [await _insert_mail(conn, claim["seat"], "mail", _now()) for _ in range(50)]
-        wakes = [await _insert_wake(conn, claim["seat"], "wake", _now()) for _ in range(50)]
-    first = await _post(client, WAIT, _fetch(claim, live, 2, timeout_seconds=0))
-    assert _ids(first) == mails and _ids(first, "wakes") == wakes
-    late = await _insert_mail(db_pool, claim["seat"], "queued during outage", _now())
-    late_wake = await _insert_wake(db_pool, claim["seat"], "queued during outage", _now())
-    await _post(client, LIST, _fetch(claim, live, 3, mail_after=first["mail_next"]), 422)
-    retry = await _post(client, WAIT, _fetch(claim, live, 4, timeout_seconds=0))
-    assert _ids(retry) == mails and _ids(retry, "wakes") == wakes
-    await _post(client, COMMIT, _operation(claim, live, mail=2, wake=2), 409)
-    assert (await _progress(db_pool, live))["revision"] == live["revision"]
+        mails = [await _insert_mail(conn, claim["seat"], "mail", _now()) for _ in range(120)]
+        wakes = [await _insert_wake(conn, claim["seat"], "wake", _now()) for _ in range(120)]
 
-    saved = await _commit(client, claim, live, mail=4)
-    repeat_wake = await _post(client, WAKE, _fetch(claim, saved, 5))
-    assert _ids(repeat_wake, "wakes") == wakes
-    mail_page = await _post(client, LIST, _fetch(claim, saved, 6))
-    assert _ids(mail_page) == [late]
-    saved = await _commit(client, claim, saved, mail=6, wake=5)
-    assert _ids(await _post(client, WAKE, _fetch(claim, saved, 7)), "wakes") == [late_wake]
-    await _assert_unread(db_pool, [*mails, late])
+    first = await _post(client, WAIT, _fetch(claim, live, 2, timeout_seconds=0))
+    assert _ids(first) == mails[:50] and _ids(first, "wakes") == wakes[:50]
+    oldest = json.loads((await _progress(db_pool, live))["offers"])
+    second_req = _fetch(claim, live, 3, timeout_seconds=0, advance_after={"mail": 2, "wake": 2})
+    second = await _post(client, WAIT, second_req)
+    assert _ids(second) == mails[50:100] and _ids(second, "wakes") == wakes[50:100]
+
+    # The predecessor in a retry can still name the page before the lost reply.
+    retry = await _post(client, WAIT, {**second_req, "fetch_seq": 4})
+    assert _ids(retry) == _ids(second) and _ids(retry, "wakes") == _ids(second, "wakes")
+    last = await _post(client, WAIT, _fetch(
+        claim, live, 5, timeout_seconds=0, advance_after={"mail": 4, "wake": 4},
+    ))
+    assert _ids(last) == mails[100:] and _ids(last, "wakes") == wakes[100:]
+    unchanged = await _progress(db_pool, live)
+    assert unchanged["revision"] == live["revision"]
+    for stream in ("mail", "wake"):
+        assert unchanged[f"{stream}_next"] == live[f"{stream}_next"]
+        slot = json.loads(unchanged["offers"])[stream]
+        assert slot["first_offered_at"] == oldest[stream]["first_offered_at"]
+        await _post(client, COMMIT, _operation(claim, live, **{stream: 4}), 409)
+    assert await _progress(db_pool, live) == unchanged
+
+    saved = await _commit(client, claim, live, mail=5, wake=5)
+    assert saved["revision"] == live["revision"] + 1
+    assert all(saved[f"{stream}_next"] == last[f"{stream}_next"] for stream in ("mail", "wake"))
+    empty = await _post(client, WAIT, _fetch(claim, saved, 6, timeout_seconds=0))
+    assert not _ids(empty) and not _ids(empty, "wakes")
+    await _assert_unread(db_pool, mails)
 
 
 @pytest.mark.asyncio

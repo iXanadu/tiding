@@ -576,7 +576,8 @@ async def watch_commit_endpoint(req: WatchCommitRequest, request: Request):
         return await watch_progress.commit(req, watch_progress.identity(request))
     except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
+        watch_progress.record_commit_failure(exc)
         logger.exception("watch_commit failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
 

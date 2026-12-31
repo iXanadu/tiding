@@ -4,6 +4,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Sequence = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+Stream = Literal["mail", "wake", "bootstrap"]
 Revision = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Subscription = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
@@ -31,7 +32,7 @@ class WatchCommitRequest(WatchFence):
 
     expected_revision: Revision
     op_uuid: UUID
-    accepted: dict[Literal["mail", "wake", "bootstrap"], Sequence] = Field(min_length=1)
+    accepted: dict[Stream, Sequence] = Field(min_length=1)
 
 
 class WatchFetch(BaseModel):
@@ -41,11 +42,12 @@ class WatchFetch(BaseModel):
     epoch: UUID | None = None
     expected_revision: Revision | None = None
     fetch_seq: Sequence | None = None
+    advance_after: dict[Stream, Sequence] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def complete_watch_fetch(self):
         fields = ("seat", "nonce", "subscription", "epoch", "expected_revision", "fetch_seq")
-        if any(getattr(self, field) is not None for field in fields[2:]):
+        if self.advance_after or any(getattr(self, field) is not None for field in fields[2:]):
             if any(getattr(self, field) is None for field in fields):
                 raise ValueError("progress polling requires a complete fence and fetch_seq")
             if self.delivery_version != 1:
