@@ -39,6 +39,9 @@ REQUEST_TIMEOUT_SECONDS = 8
 # The restored schema must match this server release, including columns added
 # by migrations. Extension version skew is allowed.
 SCHEMA_COLUMNS = {
+    "watch_progress": "subscription binding:jsonb current_grant:timestamptz arm mail_next wake_next "
+                      "mail_more:boolean wake_more:boolean bootstrap:jsonb revision:bigint "
+                      "epoch:uuid attempt:uuid offers:jsonb last_commit:jsonb updated_at:timestamptz",
     "memories": "id:bigint namespace key value scope user_id project tags tags_search "
                 "embedding:vector(768) search_text created_at:timestamptz written_at:timestamptz "
                 "last_used_at:timestamptz expires_at:timestamptz metadata:jsonb owner custodian "

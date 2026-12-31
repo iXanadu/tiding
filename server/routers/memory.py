@@ -17,7 +17,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from server.config import settings
 from server.shutdown import shutting_down
 from server.services.smoke_gate import deny_smoke_mutation, refuse_mutation
-from server.services import inbox_notify
+from server.services import inbox_notify, watch_progress
+from server.services.watch_pages import WatchPages
 from server.services.watch_claim import watch_beat
 from server.standby import reject_scope
 from server.dependencies import (
@@ -1655,6 +1656,8 @@ async def list_inbox(req: InboxListRequest, request: Request):
     try:
         policy = decision("/memory/inbox", _principal)
         await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
+        if req.subscription is not None:
+            return await _progress_list(req, request, listen_set)
         requested = listen_set
         enforced = policy.mode == "enforce"
         watch_since = req.watch_since
@@ -1676,7 +1679,7 @@ async def list_inbox(req: InboxListRequest, request: Request):
                         stop = snap
                     else:
                         stop = start.t
-                    messages, hidden_count, nxt, more = await inbox_list_page(
+                    messages, hidden_count, nxt, more, _ = await inbox_list_page(
                         listen_set=allowed,
                         reader_identity=req.reader_identity,
                         unread_only=req.unread_only,
@@ -2005,6 +2008,8 @@ async def poll_wakes(req: WakePollRequest, request: Request):
     try:
         policy = decision("/memory/wake/poll", principal)
         await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
+        if req.subscription is not None:
+            return await _progress_wait(req, request, policy, listen_set, ("wake",))
         if req.timeout_seconds > 0:
             return await _held_wait(
                 req, request, policy, listen_set, include_messages=False)
@@ -2083,6 +2088,8 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
     policy = decision("/memory/inbox/wait", principal)
     try:
         await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
+        if req.subscription is not None:
+            return await _progress_wait(req, request, policy, listen_set, ("mail", "wake"))
         return await _held_wait(
             req, request, policy, listen_set, include_messages=True)
     except HTTPException:
@@ -2157,6 +2164,7 @@ async def _wait_hold_loop(
     req, request, policy, listen_set, *, include_messages: bool,
     started, credential, nonce, refresh_at, allowed, refused, stream_keepalives,
     page_once, page_response, unchanged, displaced, drop_payload_on_positive_stop: bool,
+    progress_renew=None,
 ):
     """Keepalive, watch renewal, auth refresh and shutdown for both wait paths."""
 
@@ -2164,6 +2172,11 @@ async def _wait_hold_loop(
         nonlocal refresh_at, allowed, refused
         refresh_at = now + _INBOX_WAIT_AUTHZ_TTL
         await _recheck_delivery(credential)
+        if progress_renew is not None:
+            if await _watch_disconnected(request):
+                return displaced("disconnected", monotonic() - started)
+            await progress_renew()
+            return None
         async with inbox_read_scope(policy, listen_set, admin_expansion=True) as scope:
             allowed, refused, _ = scope
         if nonce:
@@ -2231,7 +2244,7 @@ async def _wait_hold_loop(
                 return unchanged(
                     waited, guidance=stop_guidance(shutdown), refused_out=refused,
                 )
-            result = page_response(
+            result = await page_response(
                 page, waited, refused, deadline=deadline, shutdown=shutdown,
             )
             if result is not None:
@@ -2275,6 +2288,93 @@ async def _wait_hold_loop(
     if stream_keepalives:
         return _RenewedWait(poll, watch_status=None)
     return await poll()
+
+
+async def _progress_reader(req, request, addresses, streams):
+    fence = req.watch_fence()
+    caller = watch_progress.identity(request)
+    row, allowed = await watch_progress.load_fetch(fence, caller)
+    reader = WatchPages(row, req, addresses, streams, caller.principal["name"])
+    return fence, caller, reader, allowed
+
+
+async def _read_progress_page(caller, reader, allowed):
+    async with _read_rr() as conn:
+        current = await watch_progress.authorized_listen(conn, caller, reader.binding["listen_set"])
+        if current != allowed:
+            raise HTTPException(403, detail={"code": "watch_listen_changed"})
+        return await reader.read(conn, allowed)
+
+
+async def _offer_progress_page(req, request, fence, caller, reader, allowed, pages):
+    if not pages or shutting_down.is_set() or await _watch_disconnected(request):
+        return None
+    if not await watch_progress.register_offers(
+        fence, caller, req.fetch_seq, pages, allowed, reader.highwater,
+    ):
+        return None
+    fields = {**reader.echo(), "fetch_seq": req.fetch_seq, "offered": list(pages)}
+    for stream, page in pages.items():
+        key = "mail" if stream == "bootstrap" else stream
+        fields.update({f"{key}_next": page["next"], f"{key}_more": page["more"]})
+    return fields
+
+
+async def _progress_list(req, request, addresses):
+    streams = ("bootstrap",) if req.bootstrap else ("mail",)
+    fence, caller, reader, allowed = await _progress_reader(req, request, addresses, streams)
+    pages, payload = await _read_progress_page(caller, reader, allowed)
+    if after_wait_page is not None:
+        await after_wait_page()
+    await _recheck_delivery(caller.credential)
+    fields = await _offer_progress_page(req, request, fence, caller, reader, allowed, pages)
+    payload.pop("wakes")
+    return InboxListResponse(
+        status="ok", **(payload if fields else {"messages": []}), **(fields or reader.echo()),
+    )
+
+
+async def _progress_wait(req, request, policy, addresses, streams):
+    started = monotonic()
+    fence, caller, reader, allowed = await _progress_reader(req, request, addresses, streams)
+
+    async def renew():
+        await watch_progress.beat(fence, caller)
+
+    async def page_once(_allowed, _refused):
+        return await _read_progress_page(caller, reader, allowed)
+
+    def unchanged(waited, *, guidance=None, refused_out=None):
+        return InboxWaitResponse(
+            status="timeout", messages=[], waited_seconds=round(waited, 1),
+            watch_status="renewed", guidance=guidance, **reader.echo(),
+        )
+
+    def displaced(status, waited):
+        return InboxWaitResponse(
+            status="timeout", messages=[], waited_seconds=round(waited, 1),
+            watch_status=status, **reader.echo(),
+        )
+
+    async def page_response(page, waited, _refused, *, deadline, shutdown):
+        pages, payload = page
+        fields = await _offer_progress_page(req, request, fence, caller, reader, allowed, pages)
+        if fields:
+            return InboxWaitResponse(
+                status="ok" if payload["messages"] or payload["wakes"] else "timeout",
+                waited_seconds=round(waited, 1), watch_status="renewed", **payload, **fields,
+            )
+        if deadline or shutdown or pages:
+            return unchanged(waited)
+        return None
+
+    return await _wait_hold_loop(
+        req, request, policy, addresses, include_messages="mail" in streams,
+        started=started, credential=caller.credential, nonce=fence.nonce, refresh_at=started,
+        allowed=allowed, refused=[], stream_keepalives=False, page_once=page_once,
+        page_response=page_response, unchanged=unchanged, displaced=displaced,
+        drop_payload_on_positive_stop=True, progress_renew=renew,
+    )
 
 
 async def _held_wait_v1(req, request, policy, listen_set, *, include_messages: bool):
@@ -2344,7 +2444,7 @@ async def _held_wait_v1(req, request, policy, listen_set, *, include_messages: b
             mail_next = mail_pos
             if include_messages and mail_pos is not None:
                 stop = mail_pos.t if not mail_pos.completed else snap
-                msgs, _, mail_next, mail_more = await inbox_list_page(
+                msgs, _, mail_next, mail_more, _ = await inbox_list_page(
                     listen_set=allowed_now,
                     reader_identity=req.reader_identity,
                     unread_only=True,
@@ -2362,7 +2462,7 @@ async def _held_wait_v1(req, request, policy, listen_set, *, include_messages: b
             wake_next = wake_pos
             if wake_pos is not None:
                 stop = wake_pos.t if not wake_pos.completed else snap
-                wakes, wake_next, wake_more = await wake_list_fresh(
+                wakes, wake_next, wake_more, _ = await wake_list_fresh(
                     listen_set=allowed_now, connection=conn,
                     reader_identity=req.reader_identity, expand_addresses=not enforced,
                     delivery_start=wake_pos, delivery_stop=stop,
@@ -2374,7 +2474,7 @@ async def _held_wait_v1(req, request, policy, listen_set, *, include_messages: b
             "watermark": watermark,
         }
 
-    def page_response(page, waited, refused_now, *, deadline, shutdown):
+    async def page_response(page, waited, refused_now, *, deadline, shutdown):
         nonlocal mail_pos, wake_pos
         msgs = page["msgs"]
         mail_next, mail_more = page["mail_next"], page["mail_more"]
@@ -2517,7 +2617,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
             "arm": arm,
         }
 
-    def page_response(page, waited, refused_now, *, deadline, shutdown):
+    async def page_response(page, waited, refused_now, *, deadline, shutdown):
         fresh, wakes, cursor = page["fresh"], page["wakes"], page["cursor"]
         if page["mail_full"] or page["wake_full"] or fresh or wakes:
             fresh.sort(key=lambda m: m.created_at)
