@@ -157,10 +157,11 @@ def _note_auth_ok() -> None:
         _AUTH_FAILURES = 0
 
 
-# Set by inbox_wait.primary() for the five E1 operations. Side calls
+# Set by inbox_wait.primary() for the watcher operations. Side calls
 # (presence, survey, farewell, release) leave this unset.
 PRIMARY_OPS = frozenset({
     "inbox_wait", "inbox_list", "wake_poll", "watch_claim", "watch_beat",
+    "watch_status", "watch_commit",
 })
 _PRIMARY_OP: ContextVar[str | None] = ContextVar("engram_primary_op", default=None)
 
@@ -888,13 +889,10 @@ class MemoryClient:
         )
 
     # ─── Watch-claim (docs/design/watch-claim.md v2) ────────────────────────
-    # Sensing only: these say who HOLDS the watch for a seat, never whether
-    # delivery works, and never gate anything a deliverer does.
-
     async def watch_claim(self, seat: str, nonce: str, armed_by: str,
                           project_dir: str, listen_set: list[str],
                           host: str | None = None,
-                          seat_nonce: str | None = None) -> dict:
+                          seat_nonce: str | None = None, *, progress: dict | None = None) -> dict:
         return await self._request("POST", "/session/watch/claim", json={
             "seat": seat, "nonce": nonce, "armed_by": armed_by,
             "project_dir": project_dir, "listen_set": listen_set,
@@ -902,13 +900,21 @@ class MemoryClient:
             # WATCH-CLAIM-4(b): the seat register's nonce for the session
             # this watcher serves, so the claim follows the seat.
             "seat_nonce": seat_nonce,
-        }, headers=self._provenance_headers(None))
+            **(progress or {}),
+        }, headers=self._provenance_headers(None), retry_read=progress is None,
+            **({"timeout": 5.0} if progress is not None else {}))
 
     async def watch_beat(self, seat: str, nonce: str,
                          fetched_through: str | None = None, *,
                          reader_attached: bool | None = None,
-                         reader_observed_at: str | None = None) -> dict:
+                         reader_observed_at: str | None = None,
+                         fence: dict | None = None) -> dict:
         payload = {"seat": seat, "nonce": nonce, "fetched_through": fetched_through}
+        if fence is not None:
+            return await self._request("POST", "/session/watch/beat", json={
+                **payload, **fence, "reader_attached": reader_attached,
+                "reader_observed_at": reader_observed_at,
+            }, headers=self._provenance_headers(None), retry_read=False, timeout=5.0)
         headers = self._provenance_headers(None)
         # A detach report must get out of the reattach path promptly.
         retry_read = reader_attached is not False
@@ -928,16 +934,31 @@ class MemoryClient:
         return await self._request("POST", "/session/watch/beat", json=payload,
                                    headers=headers, retry_read=retry_read)
 
-    async def watch_release(self, seat: str, nonce: str) -> dict:
+    async def watch_release(self, seat: str, nonce: str, *, fence: dict | None = None) -> dict:
         return await self._request("POST", "/session/watch/release", json={
-            "seat": seat, "nonce": nonce,
+            "seat": seat, "nonce": nonce, **(fence or {}),
         }, headers=self._provenance_headers(None))
 
-    async def watch_status(self, seat: str) -> dict:
+    async def watch_status(self, seat: str, *, capabilities: bool = False) -> dict:
         """Read the seat's coverage: covered, uncovered, or unknown."""
         return await self._request("GET", "/session/watch/status",
-                                   params={"seat": seat},
-                                   headers=self._provenance_headers(None))
+                                   params={"seat": seat, **({"capabilities": "true"} if capabilities else {})},
+                                   headers=self._provenance_headers(None),
+                                   retry_read=not capabilities,
+                                   **({"timeout": 5.0} if capabilities else {}))
+
+    async def watch_commit(self, operation: dict) -> dict:
+        return await self._request("POST", "/session/watch/commit", json=operation,
+                                   retry_read=False, timeout=5.0)
+
+    async def watch_fetch(self, op: str, payload: dict) -> dict:
+        path = {
+            "inbox_wait": "/memory/inbox/wait",
+            "inbox_list": "/memory/inbox",
+            "wake_poll": "/memory/wake/poll",
+        }[op]
+        timeout = httpx.Timeout(payload.get("timeout_seconds", 0) + 5.0, connect=5.0)
+        return await self._request("POST", path, json=payload, retry_read=False, timeout=timeout)
 
     async def inbox_list(
         self,

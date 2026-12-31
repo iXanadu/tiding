@@ -12,8 +12,6 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Literal
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
@@ -38,6 +36,8 @@ from server.models import (
     SeatListResponse,
     SeatReleaseRequest,
     SeatReleaseResponse,
+    WatchBeatRequest,
+    WatchClaimRequest,
 )
 from server.services.mail_signal import redact_path
 from server.services.session_registry import (
@@ -51,6 +51,13 @@ from server.services.session_registry import (
     seat_list,
     seat_release,
 )
+from server.services.watch_claim import (
+    watch_beat as _watch_beat,
+    watch_claim as _watch_claim,
+    watch_release as _watch_release,
+    watch_status as _watch_status,
+)
+from server.watch_protocol import WatchCommitRequest, WatchFence
 from server.token_format import (
     PRINCIPAL_TOKEN_PREFIX,
     SESSION_TOKEN_PREFIX,
@@ -445,72 +452,12 @@ async def list_seats(req: SeatListRequest, request: Request):
     )
 
 
-# ─── Watch-claim: one seat, one watch (docs/design/watch-claim.md v2) ────────
-# Sensing only. These endpoints never gate delivery (a mute holder must not
-# lock out a working deliverer — review kill K2), and a watcher that cannot
-# reach them runs UNCLAIMED and loudly UNHELD (kill K3) — the repair crew
-# hears each other while the store is sick.
-
-from pydantic import AwareDatetime, BaseModel as _BM, Field as _F, StrictBool, model_validator  # local: models.py additions ride next pass
-
-from server.watch_protocol import Revision, Subscription, WatchCommitRequest, WatchFence, WatchFilters
-
-from server.services.watch_claim import (  # noqa: E402
-    watch_beat as _watch_beat,
-    watch_claim as _watch_claim,
-    watch_release as _watch_release,
-    watch_status as _watch_status,
-)
-
-
-class WatchClaimRequest(_BM):
-    seat: str = _F(max_length=200)
-    nonce: str = _F(min_length=8, max_length=64)
-    armed_by: str = _F(default="agent", max_length=20)
-    project_dir: str = _F(default="", max_length=4096)
-    listen_set: list[str] = _F(default_factory=list, max_length=32)
-    host: str | None = _F(default=None, max_length=200)
-    # WATCH-CLAIM-4(b): the seat register's per-process session_nonce of
-    # the session this watcher serves (bridge-spawned watchers get it from
-    # their bridge). Lets the claim follow the seat; optional.
-    seat_nonce: str | None = _F(default=None, max_length=64)
-
-    progress_version: Literal[1] | None = None
-    attempt: UUID | None = None
-    reader_identity: str | None = _F(default=None, max_length=200)
-    project: str | None = _F(default=None, min_length=1, max_length=200)
-    filters: WatchFilters | None = None
-
-    @model_validator(mode="after")
-    def complete_progress_claim(self):
-        if self.progress_version is not None and (
-            self.attempt is None or not self.reader_identity or not self.project or self.filters is None
-        ):
-            raise ValueError("progress claims require attempt, reader_identity, project and filters")
-        return self
-
-
-class WatchBeatRequest(_BM):
-    seat: str = _F(max_length=200)
-    nonce: str = _F(min_length=8, max_length=64)
-    # K2 delivery-liveness: the newest mail created_at this watcher has
-    # actually EMITTED. A holder that beats but never advances this while
-    # mail waits becomes displaceable — beating proves existence, this
-    # proves delivery.
-    fetched_through: str | None = _F(default=None, max_length=64)
-    reader_attached: StrictBool | None = None
-    reader_observed_at: AwareDatetime | None = None
-
-    subscription: Subscription | None = None
-    epoch: UUID | None = None
-    expected_revision: Revision | None = None
-
-    def fence(self):
-        if all(value is None for value in (self.subscription, self.epoch, self.expected_revision)):
-            return None
-        if self.subscription is None or self.epoch is None:
-            raise HTTPException(422, detail={"code": "watch_fence_incomplete"})
-        return WatchFence.model_validate(self, from_attributes=True)
+def _watch_fence(req: WatchBeatRequest) -> WatchFence | None:
+    if all(value is None for value in (req.subscription, req.epoch, req.expected_revision)):
+        return None
+    if req.subscription is None or req.epoch is None:
+        raise HTTPException(422, detail={"code": "watch_fence_incomplete"})
+    return WatchFence.model_validate(req, from_attributes=True)
 
 
 @router.post("/watch/claim")
@@ -541,7 +488,7 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
     await session_report(decision("/session/watch/beat", principal), request,
                          reader=req.seat)
     try:
-        fence = req.fence()
+        fence = _watch_fence(req)
         if fence:
             if fence.expected_revision is None:
                 raise HTTPException(422, detail={"code": "watch_fence_incomplete"})
@@ -564,7 +511,7 @@ async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
     await session_report(decision("/session/watch/release", principal), request,
                          reader=req.seat)
     try:
-        fence = req.fence()
+        fence = _watch_fence(req)
         if fence:
             return await watch_progress.release(fence, watch_progress.identity(request, need_read=False))
         return await _watch_release(seat=req.seat, nonce=req.nonce)
