@@ -214,6 +214,9 @@ class Smoke:
         return {"results": len(found["results"])}
 
     async def send_read(self):
+        if not self.provisioned:
+            require(self.claimed, "seat_claim_required")
+            await self.check_addresses(claimed=True)
         recipient = self.reader["reader_identity"]
         thread = f"{self.project}-p5"
         self.threads[thread] = False
@@ -354,12 +357,11 @@ class Smoke:
         if reported is None:
             reported = set()
         paths = [("P3", self.store_search)]
-        if self.provisioned:
-            paths.append(("P5", self.send_read))
-        else:
+        if not self.provisioned:
             paths.extend([("P4", self.claim), ("P1", lambda: self.send_wake("P1"))])
             if restart:
                 paths.append(("P8", self.across_restart))
+        paths.append(("P5", self.send_read))
         ok = True
         setup_error = None
         try:
@@ -382,6 +384,9 @@ class Smoke:
                 reported.add(path)
             if self.provisioned:
                 emit_phase_b(self.sha, reported)
+            elif not restart:
+                emit("P8", False, self.sha, monotonic(), status="NOT RUN")
+                reported.add("P8")
         finally:
             started = monotonic()
             try:
@@ -389,7 +394,13 @@ class Smoke:
             except asyncio.CancelledError:
                 results, errors = {"run_id": self.project}, ["interrupted"]
             emit("cleanup", not errors, self.sha, started, **results, errors=errors)
-        return int(not ok or bool(errors))
+        if not ok or errors:
+            return 1
+        if self.provisioned:
+            print(f"release smoke PARTIAL at {self.sha}: P3 PASS, P5 PASS, "
+                  "P1/P4/P8 NOT RUN (phase B, decision/smoke-provision-scope-r3-split-2026-12-30)",
+                  flush=True)
+        return 3 if self.provisioned or not restart else 0
 
 
 async def run_cli(args, reported):
@@ -424,14 +435,17 @@ def main():
     except (Exception, KeyboardInterrupt) as exc:
         code = 1
         paths = ["P3", "P5"] if args.provisioned else [
-            "P3", "P4", "P1", *(["P8"] if args.across_restart else []),
+            "P3", "P4", "P1", "P5", *(["P8"] if args.across_restart else []),
         ]
         for path in paths:
             if path not in reported:
                 emit(path, False, None, started, reason=reason(exc))
         if args.provisioned:
             emit_phase_b(None, reported)
-    print(json.dumps({"exit_code": code}), flush=True)
+        elif not args.across_restart and "P8" not in reported:
+            emit("P8", False, None, started, status="NOT RUN")
+    print(json.dumps({"exit_code": code, "result": {0: "PASS", 1: "FAIL", 3: "PARTIAL"}[code]}),
+          flush=True)
     return code
 
 

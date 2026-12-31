@@ -787,7 +787,7 @@ WHOAMI_FIELDS = (
     "provision_smoke", "has_token", "has_password", "read_namespaces",
     "write_namespaces", "active", "created_at", "updated_at",
     "key_name", "key_kind", "parent_key_name", "bound_project", "bound_seat",
-    "bound_session_key", "bound_nonce",
+    "bound_session_key",
 )
 
 

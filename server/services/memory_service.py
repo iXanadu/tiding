@@ -4,7 +4,7 @@ import json
 import re
 import uuid
 
-from server.services.smoke_gate import blocks_alias_expansion
+from server.services.smoke_gate import blocks_alias_expansion, refuse_mutation
 from server.services.project_partition import (
     LIVE_PROJECT_ROW,
     ProjectPartition,
@@ -2821,6 +2821,7 @@ async def presence_farewell(identity: str, project: str,
     code that reads absence as a signal has rebuilt the 600-second window under
     a better name.
     """
+    refuse_mutation(authz.principal if authz else None)
     identity = identity.lower()
     project = project.lower()
     reported = (session_nonce or "").strip() or None

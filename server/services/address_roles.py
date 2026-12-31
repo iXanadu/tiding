@@ -132,15 +132,11 @@ async def assign(role: str, new_holder: str, actor: str | None = None) -> dict:
     await refresh(force=True)
     if new_holder in _holder_of:
         raise ValueError(f"'{new_holder}' is itself a role — roles do not chain")
-    from server.services.principal_service import (
-        is_smoke_marked, is_smoke_partial, lock_address_spelling,
-    )
+    from server.services.principal_service import is_smoke_marked, is_smoke_partial
 
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            for spelling in sorted({role, new_holder}):
-                await lock_address_spelling(conn, spelling)
             holder_row = await conn.fetchrow(
                 "SELECT smoke_created_by, smoke_expires_at FROM principals WHERE name = $1",
                 new_holder,

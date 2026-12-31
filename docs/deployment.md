@@ -313,7 +313,13 @@ python scripts/release_smoke.py https://engram.example.com \
 P3 verifies storage and search. P5 sends a message from the sender to the
 writer and verifies it through the writer's inbox. The script checks health,
 cleans up the memory and message thread, and emits `NOT RUN (phase B)` for
-P4, P1, and P8.
+P4, P1, and P8. If the checks and cleanup pass, the process exits 3 and
+the final JSON line reports `{"exit_code": 3, "result": "PARTIAL"}`. The
+release record uses the server SHA in this line.
+
+```text
+release smoke PARTIAL at <sha>: P3 PASS, P5 PASS, P1/P4/P8 NOT RUN (phase B, decision/smoke-provision-scope-r3-split-2026-12-30)
+```
 
 After the command, use the flagged machine credential to send
 `DELETE /admin/principals/smoke/<name>` for each principal. Do this even if
@@ -349,9 +355,12 @@ collision involving its own project, seat, or credential addresses.
 The check prints one JSON line per path with its status, UTC time, the server's
 SHA, and latency in milliseconds. P3 stores and finds a memory, P4 claims a
 fresh seat, and P1 sends from the second principal to wake a held wait on that
-seat. A cleanup line records the forgotten memory, retired inbox threads, and
-released seat. Waking mail uses the inbox row itself. The final JSON line
-reports the process exit code. A failed path or cleanup returns a nonzero code.
+seat. P5 sends a message and reads it through the inbox. A cleanup line
+records the forgotten memory, retired inbox threads, and released seat.
+Waking mail uses the inbox row itself. The final JSON line reports the exit
+code and result. Exit 0 (`PASS`) requires every owner path, including P8,
+to run and pass. Exit 3 (`PARTIAL`) means the checks and cleanup passed with
+paths skipped. Any check or cleanup failure exits 1 (`FAIL`).
 
 To include P8, add `--across-restart`. Wait for `Restart the service now.`
 on stderr, then restart the service gracefully at the same SHA. The check has

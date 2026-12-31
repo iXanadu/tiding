@@ -13,6 +13,7 @@ from server.services import project_alias, session_credentials
 from server.services.audit_service import write_audit
 from server.services.principal_service import PrincipalCredential, credential_active_on
 from server.services.project_partition import EFFECTIVE_PERSON_SQL
+from server.services.smoke_gate import refuse_mutation
 
 ROLES = frozenset({"senior_staff", "product", "pm", "worker"})
 
@@ -107,6 +108,8 @@ async def verify_grant(conn, grant, holder, key, namespace, project, slot, nonce
 
 
 async def record_grant(conn, grant, person, holder, key, namespace, project, seat, nonce):
+    refuse_mutation(grant.actor)
+    refuse_mutation(holder)
     occupancy = uuid4()
     inserted = await conn.fetchval(
         """

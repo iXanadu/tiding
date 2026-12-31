@@ -73,9 +73,6 @@ def _unique_json_object(pairs):
     return seen
 
 
-_SMOKE_CREATE_FIELDS = frozenset(SmokePrincipalCreate.model_fields)
-
-
 def _smoke_holder_or_raise(request: Request) -> dict:
     if not settings.require_auth:
         raise HTTPException(status_code=403, detail="Smoke provisioning requires enforced authentication.")
@@ -114,9 +111,6 @@ class SmokeRoute(PrincipalRoute):
                     raise HTTPException(status_code=422, detail=str(exc)) from None
                 if not isinstance(payload, dict):
                     raise HTTPException(status_code=422, detail="JSON object required.")
-                extra = sorted(set(payload) - _SMOKE_CREATE_FIELDS)
-                if extra:
-                    raise HTTPException(status_code=422, detail=f"Unknown fields: {extra}")
             return await handle(request)
 
         return handle_smoke_request

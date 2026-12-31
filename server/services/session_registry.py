@@ -50,6 +50,7 @@ from server.db import get_pool
 from server.models import MAX_ADDR
 from server.dependencies import check_namespace_access
 from server.services import project_alias, seat_homes, session_credentials, watch_claim
+from server.services.smoke_gate import refuse_mutation
 from server.services.inbox_authz import (
     PRINCIPAL_ADDRESSES_SQL, Decision, lock_names, lock_seat_candidate, seat_attempt,
 )
@@ -1183,6 +1184,7 @@ def _check_session_successor(meta, principal, parent_id, nonce):
 
 
 async def prepare_session_mint(conn, parent, principal, project, session_key, nonce):
+    refuse_mutation(principal)
     child = await session_credentials.slot_claimed_child(conn, project, session_key)
     if child and (nonce is None or child["parent_key_id"] != parent["id"]
                   or child["principal_id"] != parent["principal_id"]):
@@ -1318,6 +1320,10 @@ async def seat_claim(
     credential=None,
     role_grant=None,
 ) -> dict:
+    refuse_mutation(principal)
+    refuse_mutation(authz.principal if authz else None)
+    if role_grant is not None:
+        refuse_mutation(role_grant.actor)
     for _ in range(2):
         try:
             return await _seat_claim(
@@ -2316,7 +2322,7 @@ async def death_certify(
     died_at,
     cause: str,
     graceful: bool | None,
-    certified_by: str | None,
+    certified_by: str | dict | None,
     authz: Decision | None = None,
     session_nonce: str | None = None,
     credential=None,
@@ -2352,6 +2358,10 @@ async def death_certify(
     and true repeats stay idempotent. Never keyed per incarnation: the
     spawner's view of a session IS the stable key.
     """
+    refuse_mutation(authz.principal if authz else None)
+    if isinstance(certified_by, dict):
+        refuse_mutation(certified_by)
+        certified_by = certified_by.get("name")
     project = (project or "").strip().lower()
     if authz and authz.checking:
         declared_project = project
@@ -2797,6 +2807,7 @@ async def seat_release(session_key: str, project: str,
     the nonce they retained at registration, never one looked up from the
     current holder at Stop time (that would authorise the stale caller).
     """
+    refuse_mutation(authz.principal if authz else None)
     project = (project or "").strip().lower()
     keys_enabled = settings.session_keys == "on"
     if (authz and authz.checking) or (keys_enabled and sweep_id is None):

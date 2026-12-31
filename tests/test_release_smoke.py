@@ -146,25 +146,30 @@ def test_refuses_credentials_with_open_permissions(tmp_path):
         release_smoke.credentials(token_file)
 
 
-def test_interrupt_does_not_repeat_reported_paths(monkeypatch, capsys):
-    async def interrupt(args, reported):
+@pytest.mark.parametrize("interrupted", [False, True], ids=["partial", "interrupted"])
+def test_cli_without_restart(monkeypatch, capsys, interrupted):
+    async def run(args, reported):
         smoke = release_smoke.Smoke(None, None, "test")
 
         async def success(*args):
             return {}
 
-        for name in ("prepare", "store_search", "claim", "send_wake"):
+        for name in ("prepare", "store_search", "claim", "send_wake", "send_read"):
             monkeypatch.setattr(smoke, name, success)
-        await smoke.run(False, reported)
-        raise KeyboardInterrupt
+        code = await smoke.run(False, reported)
+        if interrupted:
+            raise KeyboardInterrupt
+        return code
 
-    monkeypatch.setattr(release_smoke, "run_cli", interrupt)
+    monkeypatch.setattr(release_smoke, "run_cli", run)
     monkeypatch.setattr("sys.argv", ["release_smoke.py", "http://localhost",
                                     "--credentials", "unused", "--namespace", "test"])
-    assert release_smoke.main() == 1
+    code = 1 if interrupted else 3
+    assert release_smoke.main() == code
     rows = list(map(json.loads, capsys.readouterr().out.splitlines()))
-    assert [row["path"] for row in rows[:-1]] == ["P3", "P4", "P1", "cleanup"]
-    assert rows[-1] == {"exit_code": 1}
+    assert [row["path"] for row in rows[:-1]] == ["P3", "P4", "P1", "P5", "P8", "cleanup"]
+    assert rows[-3]["status"] == "NOT RUN"
+    assert rows[-1] == {"exit_code": code, "result": "FAIL" if interrupted else "PARTIAL"}
 
 
 @pytest.mark.asyncio
@@ -288,8 +293,8 @@ async def test_live_smoke_output(db_pool, smoke_tokens, monkeypatch, capsys, tmp
     assert all(token not in captured.out + captured.err for token in smoke_tokens)
     rows = list(map(json.loads, captured.out.splitlines()))
     assert code == 0, rows
-    assert [row["path"] for row in rows[:-1]] == ["P3", "P4", "P1", "P8", "cleanup"]
-    assert rows[-1] == {"exit_code": 0}
+    assert [row["path"] for row in rows[:-1]] == ["P3", "P4", "P1", "P8", "P5", "cleanup"]
+    assert rows[-1] == {"exit_code": 0, "result": "PASS"}
     for row in rows[:-1]:
         assert row["status"] == "PASS"
         assert row["sha"] == rows[0]["sha"]
@@ -298,15 +303,16 @@ async def test_live_smoke_output(db_pool, smoke_tokens, monkeypatch, capsys, tmp
     assert rows[2]["wake_latency_ms"] >= 0
     assert rows[3]["wake_latency_ms"] >= 0
     assert rows[3]["started_before_utc"] != rows[3]["started_after_utc"]
-    assert rows[4]["p1_inbox_retired"] == rows[4]["p8_inbox_retired"] == 1
+    cleanup = rows[-2]
+    assert cleanup["p1_inbox_retired"] == cleanup["p5_inbox_retired"] == cleanup["p8_inbox_retired"] == 1
     seat = rows[1]["seat"]
     assert await db_pool.fetchval(
         "SELECT count(*) FROM memories WHERE scope='inbox' AND user_id=$1 "
         "AND metadata->>'status' = 'resolved'", seat,
-    ) == 2
+    ) == 3
     assert await db_pool.fetchval("SELECT count(*) FROM memories WHERE scope='wake' AND user_id=$1",
                                   seat) == 0
-    project = rows[4]["run_id"]
+    project = cleanup["run_id"]
     assert f"{project}-smoke" not in project_lookups
     assert await db_pool.fetchval(
         "SELECT count(*) FROM memories WHERE key=$1 OR key=$2 OR key=$3",

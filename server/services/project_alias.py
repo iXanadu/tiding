@@ -295,9 +295,6 @@ async def relabel(sources: list[str], target: str, dry_run: bool = True,
             f"'{target}'. Leave it out of sources.")
     async with pool.acquire() as conn:
         async with conn.transaction():
-            from server.services.principal_service import lock_address_spelling
-            for spelling in sorted({*srcs, target}):
-                await lock_address_spelling(conn, spelling)
             await lock_role_project_rewrite(conn, exclusive=True)
             async with snapshot(conn):
                 family_names = {name for project in [*srcs, target] for name in family(project)}
@@ -382,9 +379,6 @@ async def reverse(source: str, target: str, actor: str | None = None) -> dict:
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            from server.services.principal_service import lock_address_spelling
-            for spelling in sorted({source, target}):
-                await lock_address_spelling(conn, spelling)
             await lock_role_project_rewrite(conn, exclusive=True)
             rows = await conn.fetch(
                 """

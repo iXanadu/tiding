@@ -12,6 +12,7 @@ from uuid import uuid4
 import bcrypt
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from fastapi.routing import APIRoute
 
 from conftest import scratch_database
@@ -472,6 +473,8 @@ async def test_smoke_refusal_matrix_no_mutation(client, db_pool, harness, monkey
         before = await fingerprint(db_pool)
         response = await client.post(path, headers=harness.holder_h, json={**valid, **extra})
         assert response.status_code == 422, (extra, response.status_code, response.text)
+        if extra.keys() - valid.keys():
+            assert "extra_forbidden" in {error["type"] for error in response.json()["detail"]}
         assert await fingerprint(db_pool) == before
 
     original_primary = settings.primary_namespace
@@ -887,8 +890,9 @@ async def test_smoke_preflight_migrate_idempotent(
 
 
 @pytest.mark.parametrize("keys", ["off", "on"])
+@pytest.mark.parametrize("failed", [False, True], ids=["partial", "failed"])
 async def test_release_smoke_provisioned_pair_is_seat_free(
-    client, db_pool, harness, monkeypatch, capsys, tmp_path, keys,
+    client, db_pool, harness, monkeypatch, capsys, tmp_path, keys, failed,
 ):
     from server.main import app
 
@@ -902,6 +906,11 @@ async def test_release_smoke_provisioned_pair_is_seat_free(
     token_file = tmp_path / "credentials"
     token_file.touch(mode=0o600)
     token_file.write_text(json.dumps(dict(zip(("writer_token", "sender_token"), tokens))))
+    if failed:
+        async def fail_send_read(self):
+            raise release_smoke.SmokeFailure("inbox_unavailable")
+
+        monkeypatch.setattr(release_smoke.Smoke, "send_read", fail_send_read)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -915,15 +924,23 @@ async def test_release_smoke_provisioned_pair_is_seat_free(
 
     captured = capsys.readouterr()
     assert all(token not in captured.out + captured.err for token in tokens)
-    rows = list(map(json.loads, captured.out.splitlines()))
-    assert code == 0, rows
+    lines = captured.out.splitlines()
+    assert code == (1 if failed else 3), lines
+    if not failed:
+        sha = json.loads(lines[0])["sha"]
+        assert lines.pop(-2) == (
+            f"release smoke PARTIAL at {sha}: P3 PASS, P5 PASS, "
+            "P1/P4/P8 NOT RUN (phase B, decision/smoke-provision-scope-r3-split-2026-12-30)"
+        )
+    rows = list(map(json.loads, lines))
     assert {row["path"]: row["status"] for row in rows[:-1]} == {
-        "P3": "PASS", "P5": "PASS", "P4": "NOT RUN (phase B)",
+        "P3": "PASS", "P5": "FAIL" if failed else "PASS", "P4": "NOT RUN (phase B)",
         "P1": "NOT RUN (phase B)", "P8": "NOT RUN (phase B)", "cleanup": "PASS",
     }
-    assert rows[-1] == {"exit_code": 0}
+    assert rows[-1] == {"exit_code": code, "result": "FAIL" if failed else "PARTIAL"}
     cleanup = rows[-2]
-    assert cleanup["p5_inbox_retired"] == 1
+    if not failed:
+        assert cleanup["p5_inbox_retired"] == 1
     assert cleanup["stored_memory"] == "ok"
     assert not await db_pool.fetchval(
         "SELECT 1 FROM memories WHERE key = $1 OR project = $1 OR "
@@ -1047,6 +1064,7 @@ async def test_smoke_whoami_field_allowlist(client, harness):
     assert body["name"] == created.json()["principal"]["name"]
     assert "smoke_created_by" not in body
     assert "smoke_expires_at" not in body
+    assert "bound_nonce" not in body
     create_principal = created.json()["principal"]
     assert "smoke_created_by" in create_principal
     assert "smoke_expires_at" in create_principal
@@ -1383,6 +1401,7 @@ async def mutation_state(db_pool):
             for table in (
                 "memories", "seat_homes", "address_roles", "address_role_history",
                 "project_aliases", "mail_signal", "audit_log", "principals", "principal_aliases",
+                "role_mail_occupancies", "seat_claimants",
             )
         ]
         # Auth records key usage before FastAPI dispatches a request.
@@ -1486,3 +1505,174 @@ async def test_smoke_mutations_denied_by_default_without_row_changes(
                                 headers={**harness.admin_h, "X-Watch-Ack": "early"})
     assert renewed.status_code == 200, renewed.text
     assert renewed.headers.get("X-Watch-Status") == "renewed", renewed.text
+
+
+@pytest.mark.parametrize("router_name", ["session", "admin", "principals", "presence"])
+async def test_smoke_new_mutation_inherits_router_deny(client, harness, monkeypatch, router_name):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from server.auth import PrincipalAuthMiddleware
+    from server.routers import admin, memory, principals, session
+
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    router = {
+        "session": session.router, "admin": admin.router,
+        "principals": principals.router, "presence": memory.presence_router,
+    }[router_name]
+    monkeypatch.setattr(router, "routes", router.routes.copy())
+
+    @router.post("/_test/new-mutation")
+    async def new_mutation():
+        return {"ran": True}
+
+    app = FastAPI()
+    app.add_middleware(PrincipalAuthMiddleware)
+    app.include_router(router)
+    path = f"{router.prefix}/_test/new-mutation"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=str(client.base_url)) as probe:
+        denied = await probe.post(path, headers=bearer(created.json()["raw_token"]))
+        allowed = await probe.post(path, headers=harness.admin_h)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["detail"] == {"code": "smoke_session_restricted"}
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json() == {"ran": True}
+
+
+@pytest.mark.parametrize("operation", [
+    "claim", "death", "release", "farewell", "change_home",
+    "issue", "prepare_mint", "mint_pending", "bind", "role_grant", "record_grant",
+])
+async def test_smoke_service_mutation_refuses_before_writes(
+    db_pool, harness, monkeypatch, operation,
+):
+    from server.services import inbox_authz, memory_service, role_mail, seat_homes
+    from server.services import session_credentials as credentials, session_registry as registry
+
+    monkeypatch.setattr(settings, "session_keys", "off")
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    principal = await ps.get_principal_by_token(created.json()["raw_token"], record_usage=False)
+    credential = principal["_credential"]
+    namespace = settings.primary_namespace
+    name = principal["name"]
+    project = f"{name}-direct"
+    nonce = uuid4().hex
+    harness.names.append(project)
+    grant = role_mail.RoleGrant("pm", principal, credential)
+
+    if operation in {"release", "farewell", "bind"}:
+        claimed = await registry.seat_claim(project, project, "smoke", session_nonce=nonce)
+        seat = claimed["seat"]
+        harness.names.append(seat)
+        if operation == "farewell":
+            await memory_service.presence_update(seat, project, "running", session_nonce=nonce)
+        if operation == "bind":
+            monkeypatch.setattr(settings, "session_keys", "on")
+            holder = await ps.get_principal_by_token(harness.holder_token, record_usage=False)
+            pending = await credentials.issue(holder["_credential"], holder, namespace, project, project)
+            child = await db_pool.fetchrow(
+                "SELECT k.*, parent.name AS parent_key_name FROM principal_keys k "
+                "JOIN principal_keys parent ON parent.id = k.parent_key_id WHERE k.name = $1",
+                pending["key_name"],
+            )
+
+    before = await mutation_state(db_pool)
+    with pytest.raises(HTTPException) as refused:
+        if operation == "claim":
+            await registry.seat_claim(project, project, "smoke", principal=principal,
+                                      credential=credential)
+        elif operation == "role_grant":
+            await registry.seat_claim(project, project, "smoke", role_grant=grant)
+        elif operation == "death":
+            await registry.death_certify(
+                project, project, f"{project}-smoke", project, "smoke", "localhost",
+                datetime.now(timezone.utc), "observed", True, principal, credential=credential,
+            )
+        elif operation == "release":
+            policy = inbox_authz.Decision("/session/release", principal, "off")
+            await registry.seat_release(project, project, "performed", authz=policy)
+        elif operation == "farewell":
+            policy = inbox_authz.Decision("/memory/presence", principal, "off")
+            await memory_service.presence_farewell(seat, project, authz=policy, session_nonce=nonce)
+        elif operation == "change_home":
+            await seat_homes.change_home(project, project, principal)
+        elif operation == "issue":
+            monkeypatch.setattr(settings, "session_keys", "on")
+            stale = {**principal, "smoke_created_by": None, "smoke_expires_at": None}
+            await credentials.issue(credential, stale, namespace, project, project)
+        else:
+            async with db_pool.acquire() as conn, conn.transaction():
+                parent = await conn.fetchrow("SELECT * FROM principal_keys WHERE id = $1",
+                                             credential.key_id)
+                if operation == "prepare_mint":
+                    await registry.prepare_session_mint(conn, parent, principal, project, project, nonce)
+                elif operation == "mint_pending":
+                    await credentials.mint_pending(conn, parent, principal, namespace, project, project)
+                elif operation == "bind":
+                    await credentials.bind(conn, child, principal, namespace, seat, nonce)
+                else:
+                    await role_mail.record_grant(
+                        conn, grant, "test", harness.holder, parent, namespace, project, project, nonce,
+                    )
+
+    assert refused.value.status_code == 403
+    assert refused.value.detail == {"code": "smoke_session_restricted"}
+    assert await mutation_state(db_pool) == before
+
+
+async def test_smoke_service_mint_refuses_expired_principal_without_sweep(
+    db_pool, harness, monkeypatch,
+):
+    from server.services import cleanup_task, session_credentials
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    monkeypatch.setattr(cleanup_task, "sweep_expired_smoke_principals",
+                        lambda: asyncio.sleep(0, result=0))
+    created = await harness.create_smoke()
+    assert created.status_code == 201, created.text
+    principal = await ps.get_principal_by_token(created.json()["raw_token"], record_usage=False)
+    await db_pool.execute(
+        "UPDATE principals SET smoke_expires_at = clock_timestamp() WHERE id = $1",
+        principal["id"],
+    )
+
+    before = await mutation_state(db_pool)
+    with pytest.raises(HTTPException) as refused:
+        await session_credentials.issue(
+            principal["_credential"], principal, settings.primary_namespace,
+            principal["name"], principal["name"],
+        )
+    assert refused.value.status_code == 401
+    assert (await ps.get_principal(principal["name"]))["active"]
+    assert await mutation_state(db_pool) == before
+
+
+async def test_session_mint_rechecks_liveness_at_insert(db_pool, harness, monkeypatch):
+    from server.services import session_credentials, session_registry
+
+    monkeypatch.setattr(settings, "session_keys", "on")
+    monkeypatch.setattr(settings, "session_keys_scope", "")
+    principal = await ps.get_principal_by_token(harness.holder_token, record_usage=False)
+    prepare = session_registry.prepare_session_mint
+
+    async def expire_before_insert(conn, parent, principal, project, session_key, nonce):
+        await prepare(conn, parent, principal, project, session_key, nonce)
+        await conn.execute(
+            "UPDATE principals SET smoke_created_by = $2, smoke_expires_at = clock_timestamp() "
+            "WHERE id = $1",
+            principal["id"], harness.owner["id"],
+        )
+
+    monkeypatch.setattr(session_registry, "prepare_session_mint", expire_before_insert)
+    before = await mutation_state(db_pool)
+    with pytest.raises(HTTPException) as refused:
+        await session_credentials.issue(
+            principal["_credential"], principal, settings.primary_namespace,
+            principal["name"], principal["name"],
+        )
+    assert refused.value.status_code == 401
+    assert await mutation_state(db_pool) == before
