@@ -402,6 +402,11 @@ async def watch_claim(
                         remaining = None
                     if remaining is None:
                         retry_after = WATCH_EXPIRY_SECONDS
+                    elif progress is not None:
+                        # The incumbent is fenced by the claim CAS. Retry at
+                        # the lease boundary, with enough margin for rounding
+                        # and a one-second floor if the holder is still live.
+                        retry_after = max(1.0, min(float(WATCH_EXPIRY_SECONDS), remaining + 0.1))
                     else:
                         retry_after = max(5.0, min(float(WATCH_EXPIRY_SECONDS), remaining + 2.0))
                     result = {

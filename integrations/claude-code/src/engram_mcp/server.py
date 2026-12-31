@@ -1352,45 +1352,46 @@ def _beat_age_text(seconds: float) -> str:
     return f"{int(seconds // 86400)}d ago"
 
 
-def _format_watch_last_beat() -> str:
-    """Render the store watch row's last_beat with its age.
+def _watch_last_beat_details() -> tuple[str, bool]:
+    """Render the store watch row's last beat and flag a missed reader beat.
 
-    STATUS-LASTBEAT-STALE-1: memory_status already force-reads watch_status.
-    The printed beat is that row's last_beat field, not a bridge cache skip
-    and not a server-side cache. Age the timestamp; past 3× the watch
-    heartbeat, label it stale. Coverage is unchanged.
+    Status uses the reader beat interval. The server's longer lease still
+    governs when a new claimant can acquire the watch.
     """
-    from engram_mcp.inbox_wait import WATCHER_PRESENCE_EVERY_SECONDS
+    from engram_mcp.inbox_wait import WATCH_READER_BEAT_SECONDS
 
+    parsed = _parse_watch_last_beat(_WATCH_STATE.get("last_beat"))
+    if parsed is None:
+        return "last beat unparseable", False
     try:
-        last = _WATCH_STATE.get("last_beat")
-        if last is None or str(last).strip() == "":
-            return "last beat unparseable"
-        parsed = _parse_watch_last_beat(last)
-        if parsed is None:
-            return "last beat unparseable"
         age = (_utc_now() - parsed).total_seconds()
         clock = parsed.strftime("%H:%M:%SZ")
         if age < 0:
-            return f"last beat {clock} (in the future (clock skew?))"
+            return f"last beat {clock} (in the future (clock skew?))", False
         age_text = _beat_age_text(age)
-        if age > WATCHER_PRESENCE_EVERY_SECONDS * 3:
-            return f"last beat {clock} stale ({age_text})"
-        return f"last beat {clock} ({age_text})"
+        if age > WATCH_READER_BEAT_SECONDS:
+            return f"last beat {clock} stale ({age_text})", True
+        return f"last beat {clock} ({age_text})", False
     except (ValueError, OverflowError):
-        return "last beat unparseable"
+        return "last beat unparseable", False
 
 
 def _wake_covered_line(attach: str) -> str:
     from engram_mcp.inbox_wait import count_fifo_readers
 
+    beat, stale = _watch_last_beat_details()
+    if stale:
+        return (
+            f"  wake stream: NOT COVERED (seat {_WATCH_STATE.get('seat')}, {beat}) "
+            f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
+        )
     n_readers = count_fifo_readers(_WATCHER_SUP.get("fifo"))
     covered = "COVERED"
     if n_readers is not None and n_readers > 1:
         covered += f" ({n_readers} readers — one may be stale)"
     return (
         f"  wake stream: {covered} (seat {_WATCH_STATE.get('seat')}, "
-        f"reader attached at last observation, {_format_watch_last_beat()}) "
+        f"reader attached at last observation, {beat}) "
         f"— consumer: {attach}  (log: {_WATCHER_SUP.get('log')})"
     )
 

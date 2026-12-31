@@ -215,6 +215,7 @@ class Fleet:
     def env(self, **extra):
         return {
             "PATH": os.environ["PATH"], "HOME": str(self.tmp), "PYTHONPATH": str(_BRIDGE_SRC),
+            "PYTHONDONTWRITEBYTECODE": "1",
             "MEMORY_API_URL": self.url, "MEMORY_API_TOKEN": self.token,
             "ENGRAM_SEAT_NONCE": self.parent["session_nonce"],
             "ENGRAM_SESSION_KEY": self.parent["session_key"],
@@ -317,6 +318,52 @@ async def _assert_coverage(fleet, db_pool, state, mail, wakes):
 async def _stop(proc, sig=signal.SIGTERM):
     proc.send_signal(sig)
     await asyncio.wait_for(proc.wait(), 10)
+
+
+@pytest.mark.asyncio
+async def test_sigkill_same_seat_resumes_at_lease_boundary(fleet, watcher, db_pool):
+    _, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    # Stop the old process after writing the committed batch and the first
+    # line of the next page. SIGKILL leaves its server lease in place.
+    first = await fleet.start(fifo, WCD_STOP_AFTER_LINE="2")
+    live = await wire.bootstrapped()
+    committed, _ = await _arrive(db_pool, claim, 1, 0)
+    assert await fifo.read_ids(1) == committed
+    saved = await _caught_up(db_pool, live["subscription"], live["revision"])
+    uncommitted, _ = await _arrive(db_pool, claim, 2, 0)
+    seen = await fifo.read_ids(2)
+    assert seen[0] == committed[0] and seen[1] in uncommitted
+    await _stop(first, signal.SIGKILL)
+    assert first.returncode == -signal.SIGKILL
+
+    # Advance the incumbent's clock to shortly before expiry so the test
+    # exercises the real held/retry/grant path without sleeping for 150 s.
+    async def age_incumbent(path, body):
+        if path == CLAIM:
+            wire.fault = None
+            await db_pool.execute(
+                "UPDATE memories SET metadata=jsonb_set(metadata, '{last_beat}', "
+                "to_jsonb((clock_timestamp() - make_interval(secs => $2))::text)) "
+                "WHERE scope='watch' AND key=$1",
+                f"watch/{claim['seat']}", WATCH_EXPIRY_SECONDS - 2,
+            )
+
+    wire.fault = age_incumbent
+    second = await fleet.start(fifo)
+    await _until(lambda: wire.replied(CLAIM, lambda body, reply: reply.get("verdict") == "held"))
+    assert wire.calls[-1][0] == CLAIM
+    tail, _ = await _arrive(db_pool, claim, 10, 0)
+    try:
+        await _until(lambda: len(fifo.ids()) >= 14, timeout=4)
+    except TimeoutError:
+        pytest.fail(f"respawn has not resumed near lease expiry. FIFO IDs: {len(fifo.ids())}/14")
+    assert Counter(fifo.ids()) == Counter(seen + uncommitted + tail)
+    grant, = wire.replied(CLAIM, lambda body, reply: reply.get("epoch") not in (None, live["epoch"]))
+    assert grant["subscription"] == live["subscription"]
+    assert grant["revision"] == saved["revision"]
+    await _caught_up(db_pool, live["subscription"], saved["revision"])
+    await _stop(second)
 
 
 @pytest.mark.asyncio

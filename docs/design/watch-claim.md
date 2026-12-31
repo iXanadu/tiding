@@ -66,6 +66,16 @@ claimed_at, last_beat}.
 - **Release** on graceful exit; crash is covered by expiry. Self-healing
   costs zero turns (I5).
 
+With server-held delivery progress, a respawn under the same seat can receive
+HTTP 200 with verdict `held` while the previous watch lease is live. It keeps
+the FIFO attached through the retry and resumes from the committed position
+when the server grants the claim. The lease is 150 seconds from the last
+renewal. For a normal first crash, the lease plus supervisor delay budgets
+157 seconds (150 for the lease, 5 for backoff, and up to 2 to detect exit),
+excluding request and scheduling latency. The retry runs while the lease
+ages and may straddle expiry by up to one second. Status reports a beat
+older than the 60-second reader beat interval as stale.
+
 Free wins: "already armed?" becomes a server query (kills the wrong-subject
 `ps` probe class at the boundary); the deaf-flag is just "seat with no live
 watch" read off the claims table; existing doubles converge at next beat.
