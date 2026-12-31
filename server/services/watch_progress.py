@@ -56,8 +56,16 @@ def _digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _conflict(code="watch_displaced"):
-    return HTTPException(409, detail={"code": code})
+def _conflict(code="watch_displaced", **extra):
+    detail = {"code": code, **{key: value for key, value in extra.items() if value is not None}}
+    return HTTPException(409, detail=detail)
+
+
+def _lease_lost(md, *, live):
+    if live:
+        holder = (md or {}).get("armed_by") or (md or {}).get("nonce")
+        return _conflict("watch_displaced", holder=holder)
+    return _conflict("watch_lease_expired")
 
 
 @dataclass(frozen=True)
@@ -289,21 +297,25 @@ async def fenced(fence, caller, *, release=False, reconcile=False):
                 raise _conflict()
         else:
             occupancy = await _occupancy(conn, fence.seat, binding["project"])
-            if occupancy is None:
-                raise _conflict()
         watch = await lock_watch(conn, binding["key"])
         md = _obj(watch["metadata"]) if watch else {}
-        if (md.get("nonce") != fence.nonce or md.get("epoch") != str(fence.epoch)
-                or md.get("subscription") != fence.subscription
-                or (not release and not watch_claim_is_fresh(md, datetime.now(timezone.utc)))):
-            raise _conflict()
+        same = (
+            md.get("nonce") == fence.nonce
+            and md.get("epoch") == str(fence.epoch)
+            and md.get("subscription") == fence.subscription
+        )
+        live = bool(watch and watch_claim_is_fresh(md, datetime.now(timezone.utc)))
+        if not same or (not release and not live):
+            raise _lease_lost(md, live=live and not same)
+        if occupancy is None and binding["grant"] != "shared":
+            raise _lease_lost(md, live=False)
         if occupancy:
             if not _occupies(occupancy, caller.principal, fence.seat, binding["project"], md.get("seat_nonce")):
-                raise _conflict()
+                raise _lease_lost(md, live=True)
             seat_meta = _obj(occupancy["metadata"])
             if (binding["host"] != short_watch_host(seat_meta.get("host"))
                     or binding["session"] != _digest(seat_meta["session_key"])):
-                raise _conflict()
+                raise _lease_lost(md, live=True)
         row = await conn.fetchrow(
             "SELECT * FROM watch_progress WHERE subscription=$1 FOR UPDATE", fence.subscription,
         )

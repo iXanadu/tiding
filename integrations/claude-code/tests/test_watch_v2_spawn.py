@@ -91,7 +91,7 @@ async def test_claim_state_retries_on_held_and_stops_on_partial():
 
 @pytest.mark.asyncio
 async def test_unseated_claim_exits_quietly_on_first_response(capsys):
-    from engram_mcp.inbox_wait import EXIT_PARTIAL_CLAIM
+    from engram_mcp.inbox_wait import EXIT_UNSEATED
     from engram_mcp.server import next_watcher_respawn
 
     class UnseatedClient:
@@ -105,7 +105,7 @@ async def test_unseated_claim_exits_quietly_on_first_response(capsys):
     client = UnseatedClient()
     state = _WatchClaimState("proj-claude-2")
     code = await state.acquire(client, "/tmp", ["proj-claude-2"])
-    assert code == EXIT_PARTIAL_CLAIM
+    assert code == EXIT_UNSEATED
     assert client.calls == 1
     assert not state.held
     assert capsys.readouterr().err == ""
@@ -424,8 +424,16 @@ def test_partial_after_hold_is_handover_not_crash_backoff():
     delay, failures, backoff = next_watcher_respawn(
         rc=5, lived=3.0, displaced_failures=0, crash_backoff=5.0)
     assert delay is None and failures == 0 and backoff == 5.0
-    first, _, first_backoff = next_watcher_respawn(rc=5, lived=0.2, crash_backoff=5.0)
+    first, _, first_backoff = next_watcher_respawn(rc=6, lived=0.2, crash_backoff=5.0)
     assert first == 300.0 and first_backoff == 5.0
+
+
+def test_supervisor_fast_confirmed_handover_has_no_retry():
+    from engram_mcp.server import next_watcher_respawn
+
+    delay, failures, backoff = next_watcher_respawn(
+        rc=5, lived=1.0, displaced_failures=0, crash_backoff=5.0)
+    assert delay is None and failures == 0 and backoff == 5.0
 
 
 def test_fifo_reader_probe_sees_absence_and_presence(tmp_path):

@@ -77,9 +77,23 @@ EXIT_IDENTITY_CONFLICT = 3
 # Watch-claim (v2): DISPLACED means another live watcher holds this seat's
 # watch — a supervisor should respawn-and-reclaim on a timer, never hot-loop.
 # PARTIAL means our own listen set omits the seat we would claim for: a
-# CONFIG error, not a race — retrying as-is can never succeed (F10).
+# CONFIG error, not a race — retrying as-is can never succeed (F10). Exit 5
+# is also a confirmed handover. UNSEATED is a first claim before the seat
+# exists; the supervisor retries that one.
 EXIT_DISPLACED = 4
 EXIT_PARTIAL_CLAIM = 5
+EXIT_UNSEATED = 6
+
+
+def _apply_watch_exit(run, code):
+    if run is None or code is None:
+        return
+    if code in (EXIT_PARTIAL_CLAIM, EXIT_UNSEATED):
+        run.explicit_rc = code
+    elif code == EXIT_DISPLACED:
+        run.note_displaced()
+    elif code == EXIT_AUTH_FAILED and not run.has_auth():
+        run.record("AUTH", 401)
 
 
 class WatchAuthFailed(Exception):
@@ -325,6 +339,8 @@ async def primary(op, fn, *args, **kwargs):
             raise
         except WatchDisplaced:
             raise
+        except WatchLeaseExpired:
+            raise
         except Exception as e:
             code = _auth_error_code(e)
             if code:
@@ -548,8 +564,13 @@ class WatchDisplacedOnDetach(WatchDisplaced):
     """Another watcher holds the seat while this watcher has no reader."""
 
 
+class WatchLeaseExpired(Exception):
+    """Progress fence rejected: the lease lapsed and no successor holds it."""
+
+
 _WATCH_CONTROL = (
-    WatchStop, WatchAuthFailed, WatchDisplaced, WatchDisplacedOnDetach, WatchProtocolChanged,
+    WatchStop, WatchAuthFailed, WatchDisplaced, WatchDisplacedOnDetach,
+    WatchLeaseExpired, WatchProtocolChanged,
 )
 
 
@@ -1436,7 +1457,6 @@ async def _reattach_holding_claim(client, reason: str) -> None:
     """Wait for a reader, but stand down as soon as another holder is confirmed."""
     global _FIFO_FILE, _FIFO_FD
     import errno as _errno
-    import fcntl as _fcntl
     print(f"inbox-wait: wake consumer DETACHED ({reason}) — blocking until "
           "a new consumer attaches; the claim expires meanwhile and is "
           "re-asserted on attach", file=sys.stderr, flush=True)
@@ -1490,8 +1510,6 @@ async def _reattach_holding_claim(client, reason: str) -> None:
             if run is not None:
                 run.record("DEADLINE")
                 raise WatchStop("deadline")
-    flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
-    _fcntl.fcntl(fd, _fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
     f = os.fdopen(fd, "w", buffering=1)
     print("inbox-wait: consumer attached", file=sys.stderr, flush=True)
     _maybe_sweep_fifo_orphans(path, force=True)
@@ -1537,6 +1555,18 @@ def _seat_wake_opener(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 
 
+def _write_view(view):
+    if _FIFO_FD is None:
+        raise BrokenPipeError("watch stream has no writer")
+    try:
+        n = os.write(_FIFO_FD, view)
+    except BlockingIOError:
+        return view
+    if n == 0:
+        raise BrokenPipeError("watch stream closed")
+    return view[n:]
+
+
 def _write_line(line: str) -> None:
     """Write directly to the FIFO so EPIPE leaves no buffered output."""
     # The FIFO path and descriptor are set at different moments. Log to
@@ -1549,21 +1579,31 @@ def _write_line(line: str) -> None:
         return
     view = memoryview((line + "\n").encode("utf-8", "replace"))
     while view:
-        n = os.write(_FIFO_FD, view)
-        view = view[n:]
+        view = _write_view(view)
+        if view:
+            raise BlockingIOError
+
+
+_default_write_line = _write_line
 
 
 async def _out(line: str, *, client=None) -> None:
     """On EPIPE, report the detach and resend the line after reattach."""
     delivery = _ACTIVE_CLAIM.delivery if client is not None and _ACTIVE_CLAIM else None
+    pending = memoryview((line + "\n").encode("utf-8", "replace"))
+    hooked = _write_line is not _default_write_line
     while True:
         if delivery:
             if _fifo_mode() and _FIFO_FD is None:
                 raise BrokenPipeError("watch stream has no writer")
             await delivery.ensure_lease(client)
         try:
-            _write_line(line)
-            return
+            if hooked or not _fifo_mode() or _FIFO_FD is None:
+                _write_line(line)
+                return
+            pending = _write_view(pending)
+            if not pending:
+                return
         except BrokenPipeError:
             if not _fifo_mode():
                 raise
@@ -1580,6 +1620,22 @@ async def _out(line: str, *, client=None) -> None:
                     await delivery.ensure_lease(client, force=True)
                 except WatchDisplaced as exc:
                     raise WatchDisplacedOnDetach() from exc
+            pending = memoryview((line + "\n").encode("utf-8", "replace"))
+            continue
+        except BlockingIOError:
+            pass
+        if delivery:
+            await delivery.ensure_lease(client, force=True)
+        elif client is not None and _ACTIVE_CLAIM is not None:
+            await _check_watch_beat(client, _ACTIVE_CLAIM)
+        outcome = await _sleep_budget(0.05)
+        if outcome == "orphan":
+            raise WatchStop("orphan")
+        if outcome == "expired":
+            run = _current_run()
+            if run is not None:
+                run.record("DEADLINE")
+            raise WatchStop("deadline")
 
 
 def _rearm_command() -> str:
@@ -1639,7 +1695,7 @@ def _dying_gasp(reason: str) -> None:
     # The log always gets the last word; the stream gets it if anyone is there.
     print(f"inbox-wait: dying — {reason}", file=sys.stderr, flush=True)
     # Last words have no consumer to wait for on EPIPE.
-    with suppress(BrokenPipeError):
+    with suppress(BrokenPipeError, BlockingIOError):
         _write_line(line)
 
 
@@ -2486,13 +2542,27 @@ def _protocol_status(exc):
     return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
 
 
+def _protocol_detail(exc):
+    if _protocol_status(exc) != 409:
+        return None
+    try:
+        detail = exc.response.json().get("detail")
+    except Exception:
+        return None
+    return detail if isinstance(detail, dict) else None
+
+
 def _protocol_exit(exc):
     if _protocol_status(exc) in (404, 405, 422):
         raise WatchProtocolChanged("watch progress protocol rejected; restart to renegotiate") from exc
-    if _protocol_status(exc) == 409:
-        detail = exc.response.json().get("detail")
-        if isinstance(detail, dict) and detail.get("code") == "watch_fetch_stale":
+    detail = _protocol_detail(exc)
+    if detail:
+        if detail.get("code") == "watch_fetch_stale":
             return
+        if detail.get("code") == "watch_lease_expired":
+            raise WatchLeaseExpired() from exc
+        raise WatchDisplaced() from exc
+    if _protocol_status(exc) == 409:
         raise WatchDisplaced() from exc
 
 
@@ -3078,9 +3148,7 @@ class _WatchClaimState:
                 self.seat_granted_at = _parse_ts(r.get("seat_granted_at"))
                 return None
             if r.get("code") == "watch_claim_unseated":
-                # Use the supervisor's existing slow retry for a claim
-                # whose prerequisites have not been met.
-                return EXIT_PARTIAL_CLAIM
+                return EXIT_UNSEATED
             if v == "partial-refused":
                 print(f"inbox-wait: watch claim PARTIAL-REFUSED: {r.get('reason')}",
                       file=sys.stderr, flush=True)
@@ -3160,7 +3228,12 @@ class _WatchClaimState:
             raise
         except Exception as exc:
             if self.delivery:
-                if _protocol_status(exc) == 409 and reader_attached is False:
+                detail = _protocol_detail(exc)
+                if detail and detail.get("code") == "watch_lease_expired":
+                    raise WatchLeaseExpired() from exc
+                if _protocol_status(exc) == 409 and (
+                        reader_attached is False
+                        or (detail and detail.get("code") == "watch_displaced")):
                     return "displaced"
                 _protocol_exit(exc)
             self.next_reader_beat = time.monotonic() + WATCH_READER_BEAT_RETRY_SECONDS
@@ -3233,16 +3306,15 @@ def _open_fifo_for_write(path: str):
     Implemented as a non-blocking open polled once a second rather than a
     blocking open(), so the wait is interruptible: a watcher whose bridge has
     died (ppid 1) exits here instead of sitting blocked forever as an orphan
-    (WATCH-CLAIM-3). Once a reader exists the descriptor is switched back to
-    blocking so a full pipe stalls the loop (beats stop, claim expires —
-    honest) rather than dropping wakes.
+    (WATCH-CLAIM-3). The write end stays non-blocking so a full pipe cannot
+    hide a confirmed displacement; a non-displaced write waits until the
+    pipe accepts the rest of the line.
 
     NOTE (corrects the v2 design text): a reader that later DETACHES does not
     make writes block — it makes them EPIPE. `_out` handles that by coming
     back here to wait for the next reader and re-sending the lost line.
     """
     import errno as _errno
-    import fcntl as _fcntl
     if not os.path.exists(path):
         os.mkfifo(path, 0o600)
     # WAKE-ORPHAN-1: drop reparented `cat` before we treat an existing
@@ -3287,8 +3359,6 @@ def _open_fifo_for_write(path: str):
             if run is not None:
                 run.record("DEADLINE")
                 raise WatchStop("deadline")
-    flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
-    _fcntl.fcntl(fd, _fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
     f = os.fdopen(fd, "w", buffering=1)
     print("inbox-wait: consumer attached", file=sys.stderr, flush=True)
     _maybe_sweep_fifo_orphans(path, force=True)
@@ -3322,6 +3392,9 @@ async def _run(args) -> int:
                     run.claim_state.drop_hold()
             except WatchDisplaced:
                 run.note_displaced()
+            except WatchLeaseExpired:
+                if run.claim_state is not None:
+                    run.claim_state.drop_hold()
             except WatchProtocolChanged as exc:
                 print(f"inbox-wait: {exc}", file=sys.stderr, flush=True)
                 run.explicit_rc = 1
@@ -3432,13 +3505,7 @@ async def _run_loop(args) -> None:
         code = await claim_state.acquire(
             client, args.project_dir or "", listen_set)
         if code is not None:
-            if run is not None:
-                if code == EXIT_PARTIAL_CLAIM:
-                    run.explicit_rc = code
-                elif code == EXIT_DISPLACED:
-                    run.note_displaced()
-                elif code == EXIT_AUTH_FAILED and not run.has_auth():
-                    run.record("AUTH", 401)
+            _apply_watch_exit(run, code)
             return
         if run is not None and run.budget.expired():
             run.record("NORMAL")
@@ -3567,6 +3634,25 @@ async def _run_loop(args) -> None:
         degraded_n = 0
         last_cycle_fallback = False
         g4_attempted = False
+
+        async def _after_expired() -> int | None:
+            run = _current_run()
+            if run is not None and run.has_auth():
+                return EXIT_AUTH_FAILED
+            if claim_state is None:
+                return EXIT_DISPLACED
+            claim_state.drop_hold()
+            code = await claim_state.acquire(
+                client, args.project_dir or "", listen_set, deadline=deadline)
+            run = _current_run()
+            if run is not None:
+                run.claim_state = claim_state
+            if code is None:
+                if run is not None and run.budget.expired():
+                    run.record("NORMAL")
+                    raise WatchStop("late-grant")
+                return None
+            return code
 
         async def _after_displaced() -> int | None:
             run = _current_run()
@@ -3710,13 +3796,7 @@ async def _run_loop(args) -> None:
                                 client, args.project_dir or "", listen_set,
                                 deadline=deadline)
                             if code is not None:
-                                if run is not None:
-                                    if code == EXIT_PARTIAL_CLAIM:
-                                        run.explicit_rc = code
-                                    elif code == EXIT_DISPLACED:
-                                        run.note_displaced()
-                                    elif code == EXIT_AUTH_FAILED and not run.has_auth():
-                                        run.record("AUTH", 401)
+                                _apply_watch_exit(run, code)
                                 return
                             if run is not None and run.budget.expired():
                                 run.record("NORMAL")
@@ -3790,17 +3870,16 @@ async def _run_loop(args) -> None:
                 raise
             except (WatchStop, WatchProtocolChanged):
                 raise
+            except WatchLeaseExpired:
+                code = await _after_expired()
+                if code is not None:
+                    _apply_watch_exit(_current_run(), code)
+                    return
+                continue
             except WatchDisplaced:
                 code = await _after_displaced()
                 if code is not None:
-                    run = _current_run()
-                    if run is not None:
-                        if code == EXIT_PARTIAL_CLAIM:
-                            run.explicit_rc = code
-                        elif code == EXIT_DISPLACED:
-                            run.note_displaced()
-                        elif code == EXIT_AUTH_FAILED and not run.has_auth():
-                            run.record("AUTH", 401)
+                    _apply_watch_exit(_current_run(), code)
                     return
                 continue
             except Exception as e:

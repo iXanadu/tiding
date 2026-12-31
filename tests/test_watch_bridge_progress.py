@@ -11,6 +11,7 @@ import sys
 import tarfile
 import time
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from server.main import app
 from server.services import inbox_notify
 from tests.test_watch_cut_delivery import _insert_mail, _insert_wake
 from tests.test_watch_progress import (
-    BEAT, CLAIM, COMMIT, LIST, STATUS, WAIT, WAKE,
+    BEAT, CLAIM, COMMIT, LIST, STATUS, WAIT, WAKE, WATCH_EXPIRY_SECONDS,
     _assert_unread, _now, _post, _uid, watcher,
 )
 
@@ -734,6 +735,72 @@ async def test_displaced_progress_watcher_hands_over_without_reclaim(fleet, watc
     ))
     await _stop(second)
     assert successor_fifo.ids() == []
+
+
+@pytest.mark.asyncio
+async def test_restart_past_lease_expiry_without_successor(fleet, watcher, db_pool):
+    _, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    proc = await fleet.start(fifo)
+    live = await wire.bootstrapped()
+    mail, wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(2)) == Counter(mail + wakes)
+    first = await _caught_up(db_pool, live["subscription"], live["revision"])
+    await db_pool.execute(
+        "UPDATE memories SET metadata=jsonb_set(metadata, '{last_beat}', to_jsonb($2::text)) "
+        "WHERE scope='watch' AND key=$1",
+        f"watch/{claim['seat']}",
+        (_now() - timedelta(seconds=WATCH_EXPIRY_SECONDS + 1)).isoformat(),
+    )
+    await fleet.restart()
+    assert proc.returncode is None
+    more_mail, more_wakes = await _arrive(db_pool, claim, 1, 1)
+    assert Counter(await fifo.read_ids(4)) == Counter(mail + wakes + more_mail + more_wakes)
+    assert proc.returncode is None
+    saved = await _caught_up(db_pool, live["subscription"], first["revision"])
+    await _stop(proc)
+    await _assert_coverage(
+        fleet, db_pool, saved, mail + more_mail, wakes + more_wakes,
+    )
+    assert any(
+        isinstance(reply.get("detail"), dict)
+        and reply["detail"].get("code") == "watch_lease_expired"
+        for _, _, reply in wire.replies
+    )
+    epoch = await db_pool.fetchval(
+        "SELECT epoch FROM watch_progress WHERE subscription=$1", live["subscription"],
+    )
+    assert str(epoch) != live["epoch"]
+    assert saved["subscription"] == live["subscription"]
+
+
+@pytest.mark.asyncio
+async def test_displaced_while_fifo_reader_is_attached_but_stalled(
+        fleet, watcher, db_pool):
+    client, _, claim = watcher
+    fifo, wire = fleet.fifo(), fleet.wire
+    first = await fleet.start(fifo)
+    live = await wire.bootstrapped()
+    async with db_pool.acquire() as conn, conn.transaction():
+        mail = [
+            await _insert_mail(conn, claim["project"], "x" * 4000, _now())
+            for _ in range(8)
+        ]
+        wakes = [
+            await _insert_wake(conn, claim["project"], f"test/stalled/{i}", _now())
+            for i in range(8)
+        ]
+    inbox_notify.bump()
+    await asyncio.sleep(0.4)
+    assert first.returncode is None
+    await fleet.rotate_parent(client)
+    next_fifo = fleet.fifo()
+    second = await fleet.start(next_fifo)
+    assert Counter(await next_fifo.read_ids(16)) == Counter(mail + wakes)
+    saved = await wire.saved(live["revision"], ("mail", "wake"))
+    assert await asyncio.wait_for(first.wait(), 8) == 5
+    await _stop(second)
+    await _assert_coverage(fleet, db_pool, saved, mail, wakes)
 
 
 _OLD_SERVER = "7a4a5f465aa91b9ac041b90b57db5642deff7142"
