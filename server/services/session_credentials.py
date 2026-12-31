@@ -62,8 +62,8 @@ async def audit_stale_takeover(conn, principal, seat):
     )
 
 
-async def lock_principal(conn, credential, principal, namespace):
-    from server.auth import invalid_token_detail, is_owner_relay
+async def _lock_unmarked_principal(conn, principal_id):
+    from server.auth import invalid_token_detail
     from server.services.principal_service import _SMOKE_LIVE_SQL
 
     current = await conn.fetchrow(
@@ -72,11 +72,18 @@ async def lock_principal(conn, credential, principal, namespace):
                smoke_created_by, smoke_expires_at, {_SMOKE_LIVE_SQL} AS live
         FROM principals p WHERE id = $1 FOR NO KEY UPDATE
         """,
-        principal["id"],
+        principal_id,
     )
     if not current or not current["active"] or not current["live"]:
         raise HTTPException(401, detail=invalid_token_detail())
     refuse_mutation(current)
+    return current
+
+
+async def lock_principal(conn, credential, principal, namespace):
+    from server.auth import invalid_token_detail, is_owner_relay
+
+    current = await _lock_unmarked_principal(conn, principal["id"])
     if current["is_admin"] or is_owner_relay(dict(current)):
         raise refusal("session_key_privileged_principal")
     check_namespace_access(dict(current), namespace, "write", force=True)
@@ -103,9 +110,9 @@ async def lock_principal(conn, credential, principal, namespace):
 
 async def mint_pending(conn, parent, principal, namespace, project, session_key, nonce=None):
     from server.auth import invalid_token_detail
-    from server.services.principal_service import _SMOKE_LIVE_SQL, _hash_token, _token_lookup
+    from server.services.principal_service import _hash_token, _token_lookup
 
-    refuse_mutation(principal)
+    await _lock_unmarked_principal(conn, parent["principal_id"])
 
     if parent["kind"] != "machine":
         raise refusal("session_key_child_ceiling")
@@ -182,13 +189,15 @@ async def mint_pending(conn, parent, principal, namespace, project, session_key,
         parent["id"], session_key,
     )
     child = await conn.fetchrow(
-        f"""
+        """
         INSERT INTO principal_keys
             (id, principal_id, name, token_hash, token_lookup, kind, issuer, parent_key_id,
              bound_project, bound_session_key, pending_expires_at, bound_nonce)
-        SELECT $1, p.id, $3, $4, $5, 'session', '{{"is_admin": false}}', $6, $7, $8,
+        SELECT $1, p.id, $3, $4, $5, 'session', '{"is_admin": false}', $6, $7, $8,
                clock_timestamp() + make_interval(secs => $9), $11
-        FROM principals p WHERE p.id = $2 AND p.active AND {_SMOKE_LIVE_SQL}
+        FROM principals p
+        WHERE p.id = $2 AND p.active
+          AND p.smoke_created_by IS NULL AND p.smoke_expires_at IS NULL
         RETURNING *, $10::text AS parent_key_name
         """,
         key_id, parent["principal_id"], name, hashed, _token_lookup(raw), parent["id"],
@@ -244,7 +253,11 @@ async def issue(credential, principal, namespace, project, session_key, nonce=No
 
 
 async def bind(conn, child, principal, namespace, seat, nonce):
-    refuse_mutation(principal)
+    from server.auth import invalid_token_detail
+
+    current = await _lock_unmarked_principal(conn, principal["id"])
+    if current["id"] != child["principal_id"]:
+        raise HTTPException(401, detail=invalid_token_detail())
     bound = await conn.fetchval(
         """
         UPDATE memories
@@ -271,7 +284,6 @@ async def bind(conn, child, principal, namespace, seat, nonce):
         child["id"], seat, nonce,
     )
     if claimed is None:
-        from server.auth import invalid_token_detail
         raise HTTPException(401, detail=invalid_token_detail())
     await write_audit(
         conn, "session_key.claim_bind", principal,
