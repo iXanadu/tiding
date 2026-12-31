@@ -2762,6 +2762,12 @@ async def memory_status() -> str:
                 wake_line = f"  wake stream: UNKNOWN (reader attachment unconfirmed) — consumer: {attach}"
             else:
                 wake_line = _wake_uncovered_line(f"state={st}", attach)
+            if st == "unknown":
+                from engram_mcp.inbox_wait import fifo_reader_check_unavailable
+
+                reason = fifo_reader_check_unavailable()
+                if reason:
+                    wake_line += f" — {reason}"
         else:
             wake_line = ("  wake stream: bridge watcher not started "
                          "(ENGRAM_BRIDGE_WATCHER=off, or no tool call yet)")

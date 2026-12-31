@@ -140,6 +140,23 @@ async def test_wake_reader_status_matches_server(monkeypatch, state, count, expe
     watch_status.assert_awaited_once_with("demo")
 
 
+async def test_status_reports_missing_lsof(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(iw, "_PROC_ROOT", str(tmp_path / "no-proc"))
+    monkeypatch.setattr(iw, "_LSOF_SYSTEM_PATHS", tuple(
+        str(tmp_path / path.lstrip("/")) for path in iw._LSOF_SYSTEM_PATHS
+    ))
+    monkeypatch.setattr(srv._client, "health", AsyncMock(return_value={"status": "ok"}))
+    monkeypatch.setattr(srv._client, "watch_status", AsyncMock(return_value={"state": "unknown"}))
+    monkeypatch.setattr(srv, "compute_identity", lambda _: ("demo@host", ["demo"]))
+    monkeypatch.setattr(srv, "_project_rename_line", AsyncMock(return_value=None))
+    monkeypatch.setattr(srv, "_WATCHER_SUP", {"fifo": str(tmp_path / "seat.fifo")})
+
+    assert iw.count_fifo_readers(str(tmp_path / "seat.fifo")) is None
+    status = await srv.memory_status()
+    assert "reader check unavailable: lsof not found on PATH or in /usr/sbin or /usr/bin" in status
+
+
 async def test_old_store_last_beat_on_fresh_watch_row(monkeypatch):
     """memory_status force-reads watch_status; last_beat is the store field.
 
@@ -307,13 +324,19 @@ async def test_memory_status_accepts_watch_claim_now_text(
     assert "unparseable" not in line
 
 
-def test_list_fifo_holders_sees_live_cat(tmp_path):
+@pytest.mark.parametrize("restricted_path", [False, True])
+def test_list_fifo_holders_sees_live_cat(tmp_path, monkeypatch, restricted_path):
     """F1: lsof-by-path is empty for a FIFO on macOS; listing must still
     report the live cat. No mocks — a real cat, a real writer, the real OS."""
+    if restricted_path:
+        if not shutil.which("/usr/sbin/lsof"):
+            pytest.skip("/usr/sbin/lsof unavailable")
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        assert iw._resolve_lsof() == "/usr/sbin/lsof"
     cat_bin = shutil.which("cat")
     if not cat_bin:
         pytest.skip("cat not on PATH")
-    if not shutil.which("lsof") and not os.path.isdir("/proc"):
+    if not iw._resolve_lsof() and not os.path.isdir("/proc"):
         pytest.skip("neither lsof nor /proc")
     fifo = str(tmp_path / "wake.fifo")
     os.mkfifo(fifo, 0o600)
@@ -332,7 +355,10 @@ def test_list_fifo_holders_sees_live_cat(tmp_path):
         assert w is not None, "writer never attached; cat did not open the FIFO"
         holders = None
         for _ in range(20):
-            holders = iw._list_fifo_holders(fifo)
+            if restricted_path:
+                holders = iw._list_fifo_holders_lsof(fifo)
+            else:
+                holders = iw._list_fifo_holders(fifo)
             if holders and any(h.pid == cat.pid for h in holders):
                 break
             time.sleep(0.1)
