@@ -16,3 +16,4 @@ build/
 
 # VER-ARCHIVE-1: commit stamp written into source-archive installs
 /BUILD_SHA
+.ab-inbox/
