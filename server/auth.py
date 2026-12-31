@@ -70,13 +70,13 @@ def invalid_token_detail() -> str:
 
 def _skip_token_usage(request: Request) -> bool:
     path = request.url.path.rstrip("/")
-    if request.method == "POST" and path == "/admin/smoke-principals":
+    if request.method == "POST" and path == "/admin/principals/smoke":
         return True
-    prefix = "/admin/smoke-principals/"
+    prefix = "/admin/principals/smoke/"
     return (
         request.method == "DELETE"
         and path.startswith(prefix)
-        and path[len(prefix):]
+        and path[len(prefix):] not in ("", "aliases")
         and "/" not in path[len(prefix):]
     )
 

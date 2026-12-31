@@ -43,9 +43,9 @@ def credentials(path):
     return tokens
 
 
-def emit(path, ok, sha, started, **details):
+def emit(path, ok, sha, started, *, status=None, **details):
     now = datetime.now(timezone.utc)
-    print(json.dumps({"path": path, "status": "PASS" if ok else "FAIL",
+    print(json.dumps({"path": path, "status": status or ("PASS" if ok else "FAIL"),
                       "sha": sha, "timestamp_utc": now.isoformat(),
                       "latency_ms": round((monotonic() - started) * 1000, 1),
                       **details}), flush=True)
@@ -68,11 +68,22 @@ async def call(client, path, payload=None, *, missing_ok=False):
         return response.json()
 
 
+SEAT_PATHS = ("P4", "P1", "P8")
+
+
+def emit_phase_b(sha, reported):
+    for path in SEAT_PATHS:
+        if path not in reported:
+            emit(path, False, sha, monotonic(), status="NOT RUN (phase B)")
+            reported.add(path)
+
+
 class Smoke:
-    def __init__(self, writer, sender, namespace):
+    def __init__(self, writer, sender, namespace, *, provisioned=False):
         self.writer = writer
         self.sender = sender
         self.namespace = namespace
+        self.provisioned = provisioned
         self.project = PREFIX + uuid4().hex
         self.seat = f"{self.project}-smoke-2"
         self.session = {"project": self.project, "session_key": self.project,
@@ -116,22 +127,10 @@ class Smoke:
         writer, sender = principals
         require(writer["id"] != sender["id"], "identities_must_differ")
         require(self.namespace in writer["write_namespaces"], "missing_namespace_write")
-        writer_hex = writer["id"].replace("-", "")
-        require(len(writer_hex) == 32, "credentials_not_disposable")
-        try:
-            await call(self.writer, "/session/watch/beat",
-                       {"seat": self.seat, "nonce": "0" * 8})
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 403:
-                raise
-            self.project = PREFIX + writer_hex
-            self.seat = f"{self.project}-smoke-2"
-            self.session["project"] = self.project
-            self.session["session_key"] = self.project
-            self.memory["key"] = self.project
-            self.reader = {"listen_set": [self.seat], "reader_identity": self.seat}
         self.credential_names = {writer["name"], sender["name"]}
         self.memory["user_id"] = writer["name"]
+        if self.provisioned:
+            self.reader = {"listen_set": [writer["name"]], "reader_identity": writer["name"]}
 
     def guard_address(self, address):
         require(re.fullmatch(PREFIX + r"[0-9a-f]{32}", self.project)
@@ -214,6 +213,22 @@ class Smoke:
                     for row in found["results"]), "search_missed_memory")
         return {"results": len(found["results"])}
 
+    async def send_read(self):
+        recipient = self.reader["reader_identity"]
+        thread = f"{self.project}-p5"
+        self.threads[thread] = False
+        sent = await call(self.sender, "/memory/send", {
+            "to": recipient, "body": thread, "thread_id": thread, "intent": "action",
+        })
+        self.threads[thread] = sent["status"] == "ok"
+        require(self.threads[thread], "send_refused")
+        inbox = await call(self.writer, "/memory/inbox", self.reader)
+        require(inbox["status"] == "ok"
+                and any(row["id"] == sent["id"] and row["to"] == recipient
+                        and row["thread_id"] == thread for row in inbox["messages"]),
+                "inbox_missed_message")
+        return {}
+
     async def claim(self):
         payload = {**self.session, "provider": "smoke", "preferred_seat": self.seat}
         self.guard_address(payload["project"])
@@ -225,9 +240,6 @@ class Smoke:
                 and claim["is_new"] and not claim.get("warning")
                 and not claim.get("reclaimed_from") and not claim.get("refusal_code"),
                 "unexpected_seat_grant")
-        if claim.get("raw_token"):
-            self._machine_auth = self.writer.headers.get("Authorization")
-            self.writer.headers["Authorization"] = f"Bearer {claim['raw_token']}"
         self.claimed = True
         return {"seat": self.seat}
 
@@ -329,8 +341,6 @@ class Smoke:
             await clean("seat_released", self.writer, "/session/release",
                         {**self.session, "evidence": "performed"}, "released",
                         {self.seat} if self.claimed else None)
-            if getattr(self, "_machine_auth", None):
-                self.writer.headers["Authorization"] = self._machine_auth
             await clean("project_root", self.writer, "/memory/forget", {
                 "namespace": self.namespace, "key": f"project/{self.project}",
                 "scope": "project-root", "user_id": "global", "project": self.project,
@@ -343,10 +353,13 @@ class Smoke:
     async def run(self, restart, reported=None):
         if reported is None:
             reported = set()
-        paths = [("P3", self.store_search), ("P4", self.claim),
-                 ("P1", lambda: self.send_wake("P1"))]
-        if restart:
-            paths.append(("P8", self.across_restart))
+        paths = [("P3", self.store_search)]
+        if self.provisioned:
+            paths.append(("P5", self.send_read))
+        else:
+            paths.extend([("P4", self.claim), ("P1", lambda: self.send_wake("P1"))])
+            if restart:
+                paths.append(("P8", self.across_restart))
         ok = True
         setup_error = None
         try:
@@ -367,6 +380,8 @@ class Smoke:
                 else:
                     emit(path, True, self.sha, started, **details)
                 reported.add(path)
+            if self.provisioned:
+                emit_phase_b(self.sha, reported)
         finally:
             started = monotonic()
             try:
@@ -389,7 +404,8 @@ async def run_cli(args, reported):
         httpx.AsyncClient(**options, headers={"Authorization": f"Bearer {writer}"}) as writer_client,
         httpx.AsyncClient(**options, headers={"Authorization": f"Bearer {sender}"}) as sender_client,
     ):
-        return await Smoke(writer_client, sender_client, args.namespace).run(args.across_restart, reported)
+        smoke = Smoke(writer_client, sender_client, args.namespace, provisioned=args.provisioned)
+        return await smoke.run(args.across_restart, reported)
 
 
 def main():
@@ -398,6 +414,8 @@ def main():
     parser.add_argument("--namespace", required=True, help="Server's primary namespace")
     parser.add_argument("--credentials", required=True, help="Path to the mode-0600 token file")
     parser.add_argument("--across-restart", action="store_true")
+    parser.add_argument("--provisioned", action="store_true",
+                        help="Run the seat-free checks with a smoke-provisioned pair")
     args = parser.parse_args()
     started = monotonic()
     reported = set()
@@ -405,10 +423,14 @@ def main():
         code = asyncio.run(run_cli(args, reported))
     except (Exception, KeyboardInterrupt) as exc:
         code = 1
-        paths = ["P3", "P4", "P1"] + (["P8"] if args.across_restart else [])
+        paths = ["P3", "P5"] if args.provisioned else [
+            "P3", "P4", "P1", *(["P8"] if args.across_restart else []),
+        ]
         for path in paths:
             if path not in reported:
                 emit(path, False, None, started, reason=reason(exc))
+        if args.provisioned:
+            emit_phase_b(None, reported)
     print(json.dumps({"exit_code": code}), flush=True)
     return code
 

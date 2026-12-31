@@ -361,8 +361,11 @@ async def report_session_ceiling(request: Request, exc: StarletteHTTPException):
 
 
 app.include_router(memory.router)
+app.include_router(memory.presence_router)
 app.include_router(session.router)
+app.include_router(session.read_router)
 app.include_router(admin.router)
+# Resolve the ordinary DELETE /principals/{name}/aliases before smoke retirement.
 app.include_router(principals.router)
 app.include_router(principals.smoke_router)
 app.include_router(identity.router)

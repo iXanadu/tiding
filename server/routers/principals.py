@@ -28,6 +28,7 @@ from server.models import (
     SmokePrincipalCreate,
     TokenResponse,
 )
+from server.services.smoke_gate import deny_smoke_mutation
 from server.services import principal_service as ps
 from server.services import principal_rename
 from server.services.audit_service import audit
@@ -121,9 +122,12 @@ class SmokeRoute(PrincipalRoute):
         return handle_smoke_request
 
 
-router = APIRouter(prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute)
+router = APIRouter(
+    prefix="/admin/principals", tags=["principals"], route_class=PrincipalRoute,
+    dependencies=[Depends(deny_smoke_mutation)],
+)
 smoke_router = APIRouter(
-    prefix="/admin/smoke-principals", tags=["principals"], route_class=SmokeRoute,
+    prefix="/admin/principals/smoke", tags=["principals"], route_class=SmokeRoute,
 )
 KeyPath = Annotated[str, Path(pattern=PRINCIPAL_KEY_NAME_PATTERN)]
 OWNER_REQUIRED = "This operation requires the configured owner."
@@ -186,15 +190,9 @@ async def create_smoke_principal(
     response: Response,
     caller=Depends(require_smoke_holder),
 ):
-    await require_owner_for_protected_name(req.name, caller)
-    try:
-        principal, raw_token = await ps.create_smoke_principal(
-            req, caller, request.state.principal_credential,
-        )
-    except ps.AliasConflictError:
-        raise HTTPException(status_code=409, detail={"code": "principal_alias_conflict"}) from None
-    except asyncpg.UniqueViolationError:
-        raise HTTPException(status_code=409, detail="Principal already exists.") from None
+    principal, raw_token = await ps.create_smoke_principal(
+        req, caller, request.state.principal_credential,
+    )
     response.headers["Cache-Control"] = "no-store"
     return PrincipalCreateResponse(
         status="ok",
@@ -211,7 +209,6 @@ async def retire_smoke_principal(
 ):
     if not ps.SMOKE_NAME_RE.fullmatch(name):
         raise HTTPException(status_code=422, detail="Invalid smoke principal name.")
-    await require_owner_for_protected_name(name, caller)
     result = await ps.retire_smoke_principal(name, caller, request.state.principal_credential)
     if result is None:
         raise HTTPException(status_code=404, detail="Principal not found.")

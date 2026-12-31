@@ -13,9 +13,10 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from server.config import settings
+from server.services.smoke_gate import deny_smoke_mutation
 from server.services.inbox_authz import decision, session_report
 from server.services import project_alias, role_mail, session_credentials
 from server.dependencies import check_namespace_access, get_current_principal
@@ -157,7 +158,11 @@ class SessionRoute(TokenCheckedRoute):
         return handle_session_request
 
 
-router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
+router = APIRouter(
+    prefix="/session", tags=["session"], route_class=SessionRoute,
+    dependencies=[Depends(deny_smoke_mutation)],
+)
+read_router = APIRouter(prefix="/session", tags=["session"], route_class=SessionRoute)
 
 
 @router.get("/role-capabilities")
@@ -279,7 +284,6 @@ async def release_seat(req: SeatReleaseRequest, request: Request):
             credential=getattr(request.state, "principal_credential", None),
             actor=(principal or {}).get("name"),
             granted_seat=req.seat.strip().lower() if req.seat is not None else None,
-            principal=principal,
         )
     except HTTPException:
         raise
@@ -357,7 +361,6 @@ async def certify_death(req: DeathCertRequest, request: Request):
             certified_by=certifier,
             authz=policy,
             credential=getattr(request.state, "principal_credential", None),
-            principal=principal,
         )
     except HTTPException:
         raise
@@ -412,7 +415,7 @@ async def list_projects(request: Request):
     )
 
 
-@router.post("/seats", response_model=SeatListResponse)
+@read_router.post("/seats", response_model=SeatListResponse)
 async def list_seats(req: SeatListRequest, request: Request):
     """Who holds which address. The registry's read side.
 
@@ -491,10 +494,8 @@ async def watch_claim_endpoint(req: WatchClaimRequest, request: Request):
         return await _watch_claim(
             seat=req.seat, nonce=req.nonce, armed_by=req.armed_by,
             project_dir=req.project_dir, listen_set=req.listen_set,
-            host=req.host, seat_nonce=req.seat_nonce, principal=principal,
+            host=req.host, seat_nonce=req.seat_nonce,
         )
-    except HTTPException:
-        raise
     except Exception:
         logger.exception("watch_claim failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -510,10 +511,7 @@ async def watch_beat_endpoint(req: WatchBeatRequest, request: Request):
         return await _watch_beat(
             seat=req.seat, nonce=req.nonce, fetched_through=req.fetched_through,
             reader_attached=req.reader_attached, reader_observed_at=req.reader_observed_at,
-            principal=principal,
         )
-    except HTTPException:
-        raise
     except Exception:
         logger.exception("watch_beat failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")
@@ -526,9 +524,7 @@ async def watch_release_endpoint(req: WatchBeatRequest, request: Request):
     await session_report(decision("/session/watch/release", principal), request,
                          reader=req.seat)
     try:
-        return await _watch_release(seat=req.seat, nonce=req.nonce, principal=principal)
-    except HTTPException:
-        raise
+        return await _watch_release(seat=req.seat, nonce=req.nonce)
     except Exception:
         logger.exception("watch_release failed")
         raise HTTPException(status_code=500, detail="internal error — see server logs")

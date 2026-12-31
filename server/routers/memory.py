@@ -10,12 +10,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from server.config import settings
 from server.shutdown import shutting_down
+from server.services.smoke_gate import deny_smoke_mutation, refuse_mutation
 from server.services import inbox_notify
 from server.services.watch_claim import watch_beat
 from server.standby import reject_scope
@@ -206,15 +207,22 @@ def _reject_reserved_scope(scope: str | None) -> None:
         )
 
 
-def _check_protocol_write(scope: str, key: str, policy: Decision) -> None:
-    scope_l = (scope or "").lower()
-    if scope_l in (_RESERVED_SCOPES | {"death", "lane_cursor"}):
-        from server.services.smoke_gate import refuse_mutation
-        refuse_mutation(policy.principal, "protocol_write")
-        if policy.checking:
-            policy.refuse("protocol_scope_requires_endpoint", key, site="protocol.write")
+def _check_protocol_write(scope: str, key: str, policy: Decision, *, reject_reserved=False) -> None:
+    if scope.lower() in (_RESERVED_SCOPES | {"death", "lane_cursor", "project-root", "watch"}):
+        refuse_mutation(policy.principal)
+    if reject_reserved:
+        _reject_reserved_scope(scope)
+    if policy.checking and (scope or "").lower() in (
+        _RESERVED_SCOPES | {"death", "lane_cursor"}
+    ):
+        policy.refuse("protocol_scope_requires_endpoint", key, site="protocol.write")
+
 
 router = APIRouter(prefix="/memory", tags=["memory"], route_class=TokenCheckedRoute)
+presence_router = APIRouter(
+    prefix="/memory", tags=["memory"], route_class=TokenCheckedRoute,
+    dependencies=[Depends(deny_smoke_mutation)],
+)
 
 
 async def _probe_namespaces(principal, fallback_ns: str) -> list[str]:
@@ -235,9 +243,8 @@ async def _probe_namespaces(principal, fallback_ns: str) -> list[str]:
 async def set_memory(req: MemorySetRequest, request: Request):
     logger.debug(f"SET ns={req.namespace} key={req.key} user_id={req.user_id} scope={req.scope}")
     reject_working_scope(req.scope)
-    _reject_reserved_scope(req.scope)
     principal = get_current_principal(request)
-    _check_protocol_write(req.scope, req.key, decision("/memory/set", principal))
+    _check_protocol_write(req.scope, req.key, decision("/memory/set", principal), reject_reserved=True)
     check_namespace_access(principal, req.namespace, "write")
     metadata = {}
     if principal:
@@ -645,9 +652,8 @@ async def list_keys(req: MemoryKeysRequest, request: Request):
 async def forget_memory(req: MemoryForgetRequest, request: Request):
     logger.debug(f"FORGET ns={req.namespace} key={req.key} scope={req.scope} user_id={req.user_id}")
     reject_working_scope(req.scope)
-    _reject_reserved_scope(req.scope)
     principal = get_current_principal(request)
-    _check_protocol_write(req.scope, req.key, decision("/memory/forget", principal))
+    _check_protocol_write(req.scope, req.key, decision("/memory/forget", principal), reject_reserved=True)
     check_namespace_access(principal, req.namespace, "write")
     partition = await project_partition(principal, req.scope, req.key)
     user_id = req.user_id
@@ -2072,6 +2078,8 @@ async def wait_inbox(req: InboxWaitRequest, request: Request):
         listen_set = validate_listen_set(req.listen_set)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    if req.watch_nonce:
+        refuse_mutation(principal)
     policy = decision("/memory/inbox/wait", principal)
     try:
         await session_report(policy, request, listen_set=listen_set, reader=req.reader_identity)
@@ -2163,9 +2171,7 @@ async def _wait_hold_loop(
                 status = "disconnected"
             else:
                 seat = req.reader_identity.split("@", 1)[0]
-                beat = await watch_beat(
-                    seat, nonce, wait_renewal=True, principal=policy.principal,
-                )
+                beat = await watch_beat(seat, nonce, wait_renewal=True)
                 if beat["verdict"] == "holder":
                     return
                 status = "displaced"
@@ -2551,7 +2557,7 @@ async def _held_wait(req, request, policy, listen_set, *, include_messages: bool
 
 # --- Presence / liveness roster (MSG-4) ----------------------------------
 
-@router.post("/presence", response_model=PresenceUpdateResponse)
+@presence_router.post("/presence", response_model=PresenceUpdateResponse)
 async def update_presence(req: PresenceUpdateRequest, request: Request):
     """Self-reported liveness heartbeat: the harness POSTs its own state
     transitions (running → awaiting-input → done). Engram never scrapes."""
@@ -2573,7 +2579,6 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
                 identity=req.identity, project=req.project,
                 authz=decision("/memory/presence/farewell", principal),
                 session_nonce=req.session_nonce,
-                principal=principal,
             )
             return PresenceUpdateResponse(
                 status="ok", identity=req.identity, state=req.state, collision=None
@@ -2584,9 +2589,7 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
             # liveness (presence + seat) without touching anything the session
             # reported, and never reports a collision — one watcher per
             # session is the correct arrangement, not a misconfiguration.
-            await presence_watcher_beat(
-                identity=req.identity, project=req.project, principal=principal,
-            )
+            await presence_watcher_beat(identity=req.identity, project=req.project)
             return PresenceUpdateResponse(
                 status="ok", identity=req.identity, state=req.state, collision=None
             )
@@ -2600,7 +2603,6 @@ async def update_presence(req: PresenceUpdateRequest, request: Request):
             session_nonce=req.session_nonce,
             host=req.host,
             activity=req.activity,
-            principal=principal,
         )
         return PresenceUpdateResponse(
             status="ok", identity=req.identity, state=req.state, collision=collision

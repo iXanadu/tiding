@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 
+from server.services.smoke_gate import blocks_alias_expansion
 from server.services.project_partition import (
     LIVE_PROJECT_ROW,
     ProjectPartition,
@@ -1963,11 +1964,9 @@ async def prepare_delivery_addresses(
 ) -> list[str]:
     """Normalize, expand, then lower/strip/dict.fromkeys before UNNEST."""
     addresses = normalize_delivery_addresses(listen_set)
-    if expand_addresses:
-        from server.services.smoke_gate import blocks_alias_expansion
-        if not blocks_alias_expansion():
-            addresses += admin_listen_expansion(addresses)
-            addresses += await expand_listen_set(addresses)
+    if expand_addresses and not blocks_alias_expansion():
+        addresses += admin_listen_expansion(addresses)
+        addresses += await expand_listen_set(addresses)
     return list(dict.fromkeys(
         a.strip().lower() for a in addresses if a and a.strip()
     ))
@@ -2067,11 +2066,11 @@ async def inbox_list_page(
     # new form is deliverable to every already-running admin session without
     # waiting on a bridge sweep (a bridge change lands only at the next
     # session start, and admin sessions on quiet boxes live for weeks).
-    if expand_addresses:
-        from server.services.smoke_gate import blocks_alias_expansion
-        if not blocks_alias_expansion():
-            listen_set += admin_listen_expansion(listen_set)
-            listen_set += await expand_listen_set(listen_set)
+    if expand_addresses and not blocks_alias_expansion():
+        listen_set += admin_listen_expansion(listen_set)
+        # PROJECT-RENAME-1: a renamed project's old and new names are one
+        # mailbox — same read-time reasoning as the admin expansion above.
+        listen_set += await expand_listen_set(listen_set)
     # A row outside its address's newest N cannot be in the global newest N.
     # Each address must contribute only once, even when both routes match.
     extra = [] if (delivery or forward_window) else (sent_to or [])
@@ -2491,7 +2490,6 @@ async def presence_update(
     session_nonce: str | None = None,
     host: str | None = None,
     activity: bool = True,
-    principal=None,
 ) -> dict | None:
     """Upsert this identity's presence row (self-reported heartbeat).
 
@@ -2503,8 +2501,6 @@ async def presence_update(
     First insert embeds a small search text (column is NOT NULL); subsequent
     heartbeats update only value/metadata — no re-embedding on every beat.
     """
-    from server.services.smoke_gate import refuse_mutation
-    refuse_mutation(principal, "presence")
     identity = identity.lower()
     project = project.lower()
     if not provider or not provider.strip():
@@ -2698,7 +2694,7 @@ async def presence_update(
     return None
 
 
-async def presence_watcher_beat(identity: str, project: str, principal=None) -> bool:
+async def presence_watcher_beat(identity: str, project: str) -> bool:
     """Record that this identity's inbox WATCHER is alive (MSG-5, SEAT-7).
 
     A session's liveness and its ability to HEAR are different properties. The
@@ -2726,8 +2722,6 @@ async def presence_watcher_beat(identity: str, project: str, principal=None) -> 
     session working uninterrupted for hours no longer ages into reclaimable
     while it is alive and listening.
     """
-    from server.services.smoke_gate import refuse_mutation
-    refuse_mutation(principal, "presence")
     identity = identity.lower()
     project = project.lower()
     now = datetime.now(timezone.utc)
@@ -2803,8 +2797,7 @@ async def presence_watcher_beat(identity: str, project: str, principal=None) -> 
 
 async def presence_farewell(identity: str, project: str,
                             authz: Decision | None = None,
-                            session_nonce: str | None = None,
-                            principal=None) -> bool:
+                            session_nonce: str | None = None) -> bool:
     """Record that a watcher OBSERVED this session's process exit.
 
     Narrow, like presence_watcher_beat, and for the same reasons: merges with
@@ -2828,8 +2821,6 @@ async def presence_farewell(identity: str, project: str,
     code that reads absence as a signal has rebuilt the 600-second window under
     a better name.
     """
-    from server.services.smoke_gate import refuse_mutation
-    refuse_mutation(principal, "presence")
     identity = identity.lower()
     project = project.lower()
     reported = (session_nonce or "").strip() or None

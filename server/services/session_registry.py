@@ -1371,7 +1371,6 @@ async def _seat_claim(
     Returns ``{seat, is_new, reclaimed_from, warning, renamed_from}``.
     """
     project = (project or "").strip().lower()
-    requested_project = project
     preferred = (preferred_seat or "").strip().lower() or None
     checking = bool(authz and authz.checking)
     if checking:
@@ -1388,21 +1387,8 @@ async def _seat_claim(
     claimant_principal_id = (principal or (authz.principal if authz else None) or {}).get("id")
     if credential is not None and credential.kind == "session" and not keys_enabled:
         raise session_credentials.refusal("session_keys_disabled")
-    from server.services.smoke_gate import refuse_mutation
-    smoke = refuse_mutation(
-        principal, "claim",
-        project=requested_project, seat=preferred,
-        session_key=(session_key or "").strip().lower(),
-        nonce=session_nonce,
-    )
     if keys_enabled:
         project = project_alias.canonical(project)
-    if smoke is not None:
-        if role_grant or runtime_seat or assigned_by:
-            raise session_credentials.refusal("smoke_session_restricted")
-        if (provider or "").strip().lower() != "smoke":
-            raise session_credentials.refusal("smoke_session_restricted")
-        session_nonce = (session_nonce or "").strip()
     if binding:
         session_nonce = (session_nonce or "").strip()
         if not session_nonce or len(session_nonce) > MAX_ADDR:
@@ -1428,10 +1414,6 @@ async def _seat_claim(
     intent = _claim_intent(project, provider, preferred, assigned_by, runtime_seat)
     preferred, assigned_seat, runtime_seat = intent.preferred, intent.assigned, intent.deliberate
     candidates = intent.candidate_names(project, lane_provider)
-    if smoke is not None:
-        preferred = assigned_seat = smoke["seat"]
-        runtime_seat = False
-        candidates = [smoke["seat"]]
     locks_claim = bool(checking or assigned_seat or protect_bindings)
 
     now = datetime.now(timezone.utc)
@@ -1444,9 +1426,7 @@ async def _seat_claim(
         inventory = _ClaimInventory(set(), set())
         try:
             bound_refresh = binding and credential.kind == "session" and principal.get("bound_seat")
-            if smoke is not None:
-                inventory = _ClaimInventory(set(), set())
-            elif not bound_refresh:
+            if not bound_refresh:
                 inventory = await _discover_allocation(
                     conn, candidates, project, session_nonce, session_key,
                 )
@@ -1467,31 +1447,6 @@ async def _seat_claim(
                 binding_project = project_alias.canonical(project)
                 await session_credentials.lock_project(conn, binding_project)
             await lock_names(conn, "session", [json.dumps([project, session_key])])
-        if smoke is not None:
-            await lock_names(conn, "seat", [smoke["seat"]])
-            occupied_rows = await conn.fetch(
-                """
-                SELECT project, metadata FROM memories
-                WHERE namespace = $1 AND scope = 'seat' AND user_id = 'global'
-                  AND key = $2
-                FOR UPDATE
-                """,
-                SEAT_NAMESPACE, f"seat/{smoke['seat']}",
-            )
-            caller = (principal or {}).get("name")
-            for occupied in occupied_rows:
-                meta = occupied["metadata"] or {}
-                if isinstance(meta, str):
-                    meta = json.loads(meta)
-                same = (
-                    occupied["project"] == smoke["project"]
-                    and meta.get("session_key") == session_key
-                    and meta.get("session_nonce") == session_nonce
-                    and meta.get("claimant_principal") == caller
-                    and caller
-                )
-                if not same:
-                    raise session_credentials.refusal("smoke_seat_collision", 409)
         key = None
         if binding:
             key = await session_credentials.lock_principal(conn, credential, principal, SEAT_NAMESPACE)
@@ -1675,10 +1630,10 @@ async def _seat_claim(
             return result
 
         previous = []
-        target = f"seat/{assigned_seat}" if assigned_seat else None
-        if assigned_seat and smoke is None:
+        if assigned_seat:
             # Only the assigned name can reconnect. Keep the other names locked
             # with the target and retire them only if the assignment succeeds.
+            target = f"seat/{assigned_seat}"
             previous = [row for row in held_rows if row["key"] != target]
             held_rows = [row for row in held_rows if row["key"] == target]
         previous_names = [row["key"].removeprefix("seat/") for row in previous]
@@ -1774,10 +1729,7 @@ async def _seat_claim(
                             and held["last_used_at"] > live_cutoff
                             and not _cert_is_for_this_occupant(held, exact_nonce=exact_nonce)
                         )
-                        caller = (
-                            principal["name"] if (smoke or binding)
-                            else (authz.name if checking else None)
-                        )
+                        caller = principal["name"] if binding else (authz.name if checking else None)
                         owns_held = bool(caller and (claimant == caller or legacy_attested))
                         if authz and authz.checking and not authz.admin and not owns_held:
                             authz.refuse("seat_claimant_required", held_seat, site="claim.continuity")
@@ -2136,10 +2088,7 @@ async def _seat_claim(
             meta = _meta(session_key, session_nonce, provider, host, displaced,
                          runtime=runtime_seat and seat == preferred,
                          preferred=distinct_preferred, assigned_by=assigned_by,
-                         claimant=(
-                             principal["name"] if (smoke or binding)
-                             else (authz.name if checking else None)
-                         ),
+                         claimant=principal["name"] if binding else (authz.name if checking else None),
                          claimant_principal_id=claimant_principal_id)
 
             # THE LADDER, one copy (ADDR-REG-1): facts gathered here, the
@@ -2371,7 +2320,6 @@ async def death_certify(
     authz: Decision | None = None,
     session_nonce: str | None = None,
     credential=None,
-    principal=None,
 ) -> dict:
     """LANE-4: record a spawner's death certificate and feed the lane cursor.
 
@@ -2404,8 +2352,6 @@ async def death_certify(
     and true repeats stay idempotent. Never keyed per incarnation: the
     spawner's view of a session IS the stable key.
     """
-    from server.services.smoke_gate import refuse_mutation
-    refuse_mutation(principal, "death")
     project = (project or "").strip().lower()
     if authz and authz.checking:
         declared_project = project
@@ -2801,8 +2747,7 @@ async def seat_release(session_key: str, project: str,
                        session_nonce: str | None = None,
                        authz: Decision | None = None, *,
                        sweep_id: int | None = None, credential=None,
-                       actor: str | None = None, granted_seat: str | None = None,
-                       principal: dict | None = None) -> str | None:
+                       actor: str | None = None, granted_seat: str | None = None) -> str | None:
     """Release this session's seat. Returns the freed seat, or None.
 
     The clean path, always preferable to waiting out the grace period: an
@@ -2853,12 +2798,6 @@ async def seat_release(session_key: str, project: str,
     current holder at Stop time (that would authorise the stale caller).
     """
     project = (project or "").strip().lower()
-    from server.services.smoke_gate import refuse_mutation
-    smoke = refuse_mutation(
-        principal, "release",
-        project=project, session_key=(session_key or "").strip().lower(),
-        seat=granted_seat, nonce=session_nonce,
-    )
     keys_enabled = settings.session_keys == "on"
     if (authz and authz.checking) or (keys_enabled and sweep_id is None):
         project = project_alias.canonical(project)
@@ -2960,13 +2899,6 @@ async def seat_release(session_key: str, project: str,
                     credential.key_id if credential else None, granted_seat,
                     credential.token_hash if credential else None,
                 )
-                if smoke is not None:
-                    guard += """
-                  AND metadata->>'session_nonce' = $6
-                  AND s.key = 'seat/' || $13
-                  AND metadata->>'claimant_principal' = $14
-                    """
-                    args += (smoke["seat"], (principal or {}).get("name"))
             row = await conn.fetchrow(
                 """
                 WITH revocation AS MATERIALIZED (

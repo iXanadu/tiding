@@ -25,9 +25,6 @@ class RoleGrant:
 
 
 def require_assigner(principal, credential):
-    from server.services.smoke_gate import refuse_mutation
-
-    refuse_mutation(principal, "role_grant")
     if not principal or not principal.get("assign_roles") or not credential or credential.kind != "machine":
         raise session_credentials.refusal("role_assignment_required")
 

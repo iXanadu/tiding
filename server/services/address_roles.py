@@ -119,8 +119,6 @@ async def _refuse_role_name(conn, role: str) -> None:
             "SELECT 1 FROM memories WHERE scope = 'presence' AND key = $1 "
             "LIMIT 1", f"presence/{role}"):
         reasons.append("a session is registered under it")
-    if await conn.fetchval("SELECT 1 FROM seat_homes WHERE seat = $1 LIMIT 1", role):
-        reasons.append("it is a persistent seat home")
     if reasons:
         raise ValueError(f"refusing role '{role}': " + "; ".join(reasons))
 
@@ -137,14 +135,14 @@ async def assign(role: str, new_holder: str, actor: str | None = None) -> dict:
     from server.services.principal_service import (
         is_smoke_marked, is_smoke_partial, lock_address_spelling,
     )
+
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await lock_address_spelling(conn, role)
-            await lock_address_spelling(conn, new_holder)
+            for spelling in sorted({role, new_holder}):
+                await lock_address_spelling(conn, spelling)
             holder_row = await conn.fetchrow(
-                "SELECT smoke_created_by, smoke_expires_at FROM principals "
-                "WHERE lower(name) = $1",
+                "SELECT smoke_created_by, smoke_expires_at FROM principals WHERE name = $1",
                 new_holder,
             )
             if is_smoke_marked(holder_row) or is_smoke_partial(holder_row):

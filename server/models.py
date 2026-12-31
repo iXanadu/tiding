@@ -676,8 +676,8 @@ class SmokePrincipalCreate(BaseModel):
 
     name: str
     type: Literal["agent"]
-    read_namespaces: list[str] | None = None
-    write_namespaces: list[str] | None = None
+    read_namespaces: list[str] = Field(default_factory=list)
+    write_namespaces: list[str] = Field(default_factory=list)
     is_admin: Literal[False] = False
     is_key_admin: Literal[False] = False
     assign_roles: Literal[False] = False
@@ -696,20 +696,6 @@ class SmokePrincipalCreate(BaseModel):
             raise ValueError("name must match release-smoke-[32 lowercase hex digits]")
         return value
 
-    @model_validator(mode="before")
-    @classmethod
-    def reject_null_namespaces(cls, value):
-        if isinstance(value, dict):
-            for field in ("read_namespaces", "write_namespaces"):
-                if field not in value:
-                    continue
-                item = value[field]
-                if item is None:
-                    raise ValueError(f"{field} must be a list")
-                if isinstance(item, list) and any(entry is None for entry in item):
-                    raise ValueError(f"{field} must not contain null")
-        return value
-
     @model_validator(mode="after")
     def primary_namespace_only(self):
         primary = settings.primary_namespace
@@ -717,10 +703,7 @@ class SmokePrincipalCreate(BaseModel):
             raise ValueError("primary namespace is not a concrete namespace")
         for field in ("read_namespaces", "write_namespaces"):
             value = getattr(self, field)
-            if value is None:
-                value = []
-                object.__setattr__(self, field, value)
-            if not isinstance(value, list) or value not in ([], [primary]):
+            if value not in ([], [primary]):
                 raise ValueError("namespaces must be empty or the primary namespace only")
         return self
 

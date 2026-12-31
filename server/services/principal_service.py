@@ -164,14 +164,6 @@ def _principal_dict(row) -> dict:
     }
 
 
-def smoke_project_for(principal_id) -> str:
-    return f"release-smoke-{UUID(str(principal_id)).hex}"
-
-
-def smoke_seat_for(principal_id) -> str:
-    return f"{smoke_project_for(principal_id)}-smoke-2"
-
-
 def is_smoke_marked(row) -> bool:
     if row is None:
         return False
@@ -187,12 +179,6 @@ def is_smoke_partial(row) -> bool:
     expires = row["smoke_expires_at"] if _row_has(row, "smoke_expires_at") else None
     return (created is None) != (expires is None)
 
-
-def smoke_binding(principal: dict | None) -> dict | None:
-    if not principal or not is_smoke_marked(principal):
-        return None
-    project = smoke_project_for(principal["id"])
-    return {"project": project, "session_key": project, "seat": smoke_seat_for(principal["id"])}
 
 
 def _owner_machine_actor(actor: dict | None) -> bool:
@@ -908,8 +894,7 @@ async def _lock_smoke_holder(conn, actor, credential):
         raise HTTPException(403, detail="Smoke provisioning is unavailable.")
     row = await conn.fetchrow(
         """
-        SELECT p.id, p.name, p.active, p.provision_smoke,
-               k.id AS key_id, k.token_hash, k.kind, k.active AS key_active
+        SELECT p.active, p.provision_smoke, k.kind, k.active AS key_active
         FROM principals p JOIN principal_keys k ON k.principal_id = p.id
         WHERE p.id = $1 AND k.id = $2 AND k.token_hash = $3
         FOR SHARE OF p, k
@@ -920,7 +905,6 @@ async def _lock_smoke_holder(conn, actor, credential):
         raise HTTPException(401, detail="Invalid or inactive token.")
     if row["kind"] != "machine" or not row["provision_smoke"]:
         raise HTTPException(403, detail="Smoke provisioning is not granted.")
-    return row
 
 
 async def spelling_reserved(conn, name: str) -> bool:
@@ -970,6 +954,16 @@ async def spelling_reserved(conn, name: str) -> bool:
     )
 
 
+async def _refuse_protected_smoke_name(conn, name: str) -> None:
+    from fastapi import HTTPException
+    from server.auth import owner_relay_names
+
+    owner = (settings.owner_principal_name or "").strip().lower()
+    protected = ({owner} | owner_relay_names()) if owner else set()
+    if name in protected or await protected_alias_targets(name, protected, conn=conn):
+        raise HTTPException(403, detail="Protected principal name.")
+
+
 async def create_smoke_principal(req, actor, credential) -> tuple[dict, str]:
     name = req.name
     pool = await get_pool()
@@ -980,6 +974,7 @@ async def create_smoke_principal(req, actor, credential) -> tuple[dict, str]:
             await _lock_smoke_holder(conn, actor, credential)
             await conn.execute("LOCK TABLE principals IN ROW EXCLUSIVE MODE")
             await lock_address_spelling(conn, name)
+            await _refuse_protected_smoke_name(conn, name)
             if await spelling_reserved(conn, name):
                 raise SmokeConflictError
             row = await conn.fetchrow(
@@ -1017,6 +1012,8 @@ async def retire_smoke_principal(name: str, actor, credential) -> dict | None:
     pool = await get_pool()
     async with pool.acquire() as conn, conn.transaction():
         await _lock_smoke_holder(conn, actor, credential)
+        await lock_address_spelling(conn, name)
+        await _refuse_protected_smoke_name(conn, name)
         row = await conn.fetchrow(
             f"SELECT p.*, {_HAS_TOKEN} FROM principals p WHERE p.name = $1 FOR UPDATE",
             name,
